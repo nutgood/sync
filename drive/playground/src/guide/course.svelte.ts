@@ -1,0 +1,105 @@
+import {tick} from "svelte";
+import {Lab} from "../lab.svelte";
+import type {Lesson, RecordStep, Target, Exercise} from "./lesson";
+import {note} from "./first-file";
+import {database} from "./database";
+
+export const lessons:Lesson[]=[note,database];
+
+function initial(step?:Exercise){
+  return step?.field?.initial??"";
+}
+export class Course{
+  lab=new Lab();
+  which=$state(0);
+  lesson=$derived(lessons[this.which]);
+  following=$derived(lessons[this.which+1]);
+  completed=$state.raw<string[]>([]);
+  menu=$state(false);
+  expanded=$state(false);
+  input=$state("");
+  records=$state.raw<RecordStep[]>([]);
+  page=$state(0);
+  step=$derived(this.lesson.steps[this.page]);
+  showing=$derived(this.records[this.page-1]);
+  reviewing=$derived(this.page<this.records.length);
+  finished=$derived(!this.step);
+  started=$state(false);
+  issue=$state("");
+  seed=$derived(this.lab.history.find(r=>r.title==="Start and pair devices"));
+  result=$derived(this.showing?.result??(this.lab.ready?this.lesson.intro(this.seed!.state):undefined));
+  accessible=$derived(!this.lab.busy&&!this.issue&&this.lab.ready);
+  focused=$derived(this.showing?.run??this.seed);
+  inspecting=$derived(this.lab.ready&&(this.lab.activeRun!==this.focused||!this.lab.end));
+
+  async start(id:string){
+    this.started=true;
+    this.which=Math.max(0,lessons.findIndex(l=>l.id===id));
+    this.page=0;
+    this.records=[];
+    this.menu=false;
+    this.issue="";
+    this.input=initial(this.step);
+    this.expanded=false;
+    this.lab.guided=true;
+    const job=this.lab.start();
+    const session=this.lab.session;
+    window.scrollTo({top:0});
+    await job;
+    if(this.lab.session===session)this.lab.scene=this.lesson.scene;
+  }
+  async act(){
+    const exercise=this.step;
+    if(!this.accessible||!exercise||this.reviewing)return;
+    const input=this.input;
+    if((exercise.field||exercise.choices)&&!input.trim())return;
+    const past=this.records;
+    const session=this.lab.session;
+    try{
+      const commands=exercise.commands({input,state:this.lab.current!,past});
+      const values=await this.lab.run(exercise.button,commands,false);
+      if(this.lab.session!==session)return;
+      if(!values)throw new Error(this.lab.error||"Sync did not finish this step.");
+      const run=this.lab.history[0];
+      const result=exercise.explain({input,state:run.state,past,values,run,requests:run.events.filter(e=>e.kind==="request")});
+      this.records=[...past,{input,run,result,values}];
+      this.page=this.records.length;
+      this.input=initial(this.step);
+      if(this.finished&&!this.completed.includes(this.lesson.id))this.completed=[...this.completed,this.lesson.id];
+      this.lab.dbView="map";
+      this.lab.pane="database";
+      this.lab.focusKey="";
+      this.lab.selectedTable="space_head";
+    }catch(e){
+      this.issue=e instanceof Error?e.message:String(e);
+    }
+  }
+  // History only moves the reader. It never repeats a command or rewinds
+  // the worker. The next command always starts at the latest completed step.
+  review(page:number){
+    if(this.lab.busy||page<0||page>this.records.length)return;
+    this.page=page;
+    this.focus();
+  }
+  focus(){
+    const i=this.lab.history.findIndex(r=>r===this.focused);
+    if(i>=0)this.lab.show(i);
+  }
+  async inspect(target:Target){
+    this.focus();
+    const lab=this.lab;
+    switch(target.pane){
+      case "changes":lab.changes(target.event);break;
+      case "database":lab.inspect(target.table,target.key);break;
+      case "objects":lab.objectKey=target.key??"";lab.pane="objects";break;
+      case "traffic":
+        if(target.event)lab.locate(target.event);
+        else lab.pane="traffic";
+        break;
+      default:lab.pane=target.pane;
+    }
+    this.expanded=true;
+    await tick();
+    document.getElementById("inspector")?.scrollIntoView({block:"start"});
+  }
+}

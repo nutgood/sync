@@ -3,11 +3,12 @@
   import type { Lab } from "./lab.svelte";
   import DeviceArt from "./DeviceArt.svelte";
   import {total} from "./model";
-  let {lab}:{lab:Lab}=$props();
+  let {lab,lesson,inspect}:{lab:Lab;lesson?:{status?:string[];run:number};inspect?:(i:number)=>void}=$props();
   let current=$derived(lab.current!);
   let state=$derived(lab.shown!);
-  let second=$derived(["sharing","references"].includes(lab.scene)&&current.devices[2].id?2:1);
-  let up=$derived(current.up);
+  let second=$derived(["sharing","references"].includes(lab.scene)&&state.devices[2]?.id?2:1);
+  let historical=$derived(!lab.end||lab.index>0);
+  let up=$derived(state.up);
   let bytesInServer=$derived(state.objects.reduce((n,r)=>n+r.bytes,0));
   function count(i:number){
     const d=state.devices[i];
@@ -19,6 +20,8 @@
     return (items.length===1?"1 item":items.length+" items")+" · "+(d.online?"Online":"Offline");
   }
   function show(i:number){
+    if(inspect){inspect(i);return}
+    if(historical){lab.go(i===-1?"database":"clients");return}
     if(i===-1){lab.dbView="map";lab.go("database");return}
     if(lab.guided){lab.go("clients");return}
     lab.device=i;lab.modal="device";
@@ -30,11 +33,13 @@
     <div class="stage-title">
       {#if lab.scene==="spaces"}<Cable size={14}/> Per-space storage{:else if lab.scene==="files"&&lab.selected?.mode==="Plaintext"}<Cable size={14}/> Server-readable{:else}<LockKeyhole size={13}/> End-to-end encrypted{/if}
     </div>
-    {#if !lab.guided}<button class="tune" onclick={()=>lab.modal="network"}><Settings2 size={15}/> Network <ChevronDown size={13}/></button>{:else}<span class="stage-title">Isolated tour</span>{/if}
+    {#if lesson}<span class="stage-title">{historical?"Viewing a past step":"Live in this tab"}</span>{:else if !lab.guided}<button class="tune" onclick={()=>lab.modal="network"}><Settings2 size={15}/> Network <ChevronDown size={13}/></button>{:else}<span class="stage-title">Isolated tour</span>{/if}
   </div>
   <div class="topology">
     {#each [0,second] as client}
-      {const d=$derived(current.devices[client])}
+      {const d=$derived(state.devices[client]??current.devices[client])}
+      {const recent=$derived(lesson&&!historical&&lesson.run&&lab.activeRun.events.filter(e=>e.device===d.label&&(e.kind==="request"||e.kind==="frame")))}
+      {const direction=$derived(recent&&recent.length?(recent.some(e=>e.method==="PUT"||e.path?.endsWith("/log")&&e.method==="POST"||e.direction==="up")?"up":"down"):null)}
       {const active=$derived(lab.traffic?.device===d.label)}
       <div class={["wire",{right:client!==0,offline:!d.online||!up,flow:active}]} aria-hidden="true">
         <span class="port"></span><span class="port"></span>
@@ -42,7 +47,10 @@
           {#if active}
             {#key lab.traffic?.id}<i class={["packet",{incoming:lab.traffic?.direction==="down"}]}></i>{/key}
           {:else if d.online&&up}
-            <span class="arrows">⇄</span>
+            <span class="arrows">{direction?(client===0)===(direction==="up")?"→":"←":"⇄"}</span>
+            {#if direction}
+              {#key lesson?.run}<i class={["packet","once",{incoming:direction==="down"}]}></i>{/key}
+            {/if}
           {:else}
             <span class="gap">×</span>
           {/if}
@@ -51,18 +59,18 @@
     {/each}
     {#each [0,-1,second] as i}
       {const isServer=$derived(i===-1)}
-      {const name=$derived(isServer?"Sync server":current.devices[i].label)}
-      {const online=$derived(isServer?up:current.devices[i].online)}
+      {const name=$derived(isServer?"Sync server":(state.devices[i]??current.devices[i]).label)}
+      {const online=$derived(isServer?up:(state.devices[i]??current.devices[i]).online)}
       <div class={["node",{middle:isServer}]}>
         <button class="art" aria-label={"Inspect "+name} onclick={()=>show(i)} title={isServer?bytesInServer+" stored bytes":"Inspect "+name}>
           <DeviceArt kind={i===0?"laptop":isServer?"server":"phone"} lit={online}/>
         </button>
         <div class="node-title">
           <button onclick={()=>show(i)}>{name}</button>
-          <button role="switch" aria-checked={online} aria-label={name+" online"} title={online?"Disconnect "+name:"Connect "+name} class={["switch",{on:online}]} disabled={!!lab.busy||lab.guided} onclick={()=>isServer?lab.toggleServer():lab.toggle(i)}><span></span></button>
+          {#if !lesson}<button role="switch" aria-checked={online} aria-label={name+" online"} title={online?"Disconnect "+name:"Connect "+name} class={["switch",{on:online}]} disabled={!!lab.busy||lab.guided||historical} onclick={()=>isServer?lab.toggleServer():lab.toggle(i)}><span></span></button>{/if}
         </div>
         <div class={["node-stat",{alert:!online}]}>
-          {isServer?up?total(state.tables)+" rows · "+state.objects.length+(state.objects.length===1?" object":" objects"):"Paused":count(i)}
+          {lesson?.status&&!historical?lesson.status[i===0?0:isServer?1:2]:isServer?up?total(state.tables)+" rows · "+state.objects.length+(state.objects.length===1?" object":" objects"):"Paused":count(i)}
         </div>
       </div>
     {/each}
@@ -99,8 +107,9 @@
   .wire.offline{background:repeating-linear-gradient(90deg,#656777 0 4px,transparent 4px 13px);color:#83899c}
   .gap{color:#ffbd9d}
   .packet{position:absolute;width:15px;height:9px;top:-4px;left:0;box-shadow:0 0 14px currentColor;animation:fly .52s ease-in-out infinite;background:currentColor;border-radius:5px}
+  .packet.once{animation-iteration-count:2;animation-fill-mode:forwards;animation-duration:.65s;opacity:0}
   .incoming,.right .packet{animation-direction:reverse}.right .incoming{animation-direction:normal}
-  @keyframes fly{from{left:-4px;opacity:.45}45%{opacity:1}to{left:calc(100% - 10px);opacity:.5}}
+  @keyframes fly{from{left:-4px;opacity:.45}45%{opacity:1}to{left:calc(100% - 10px);opacity:0}}
   @container workspace (max-width:840px){
     .topology{--art-height:106px;padding-top:42px}
     .wire{top:104px;left:calc(17.6% + 75px);right:calc(50% + 61px)}

@@ -1,22 +1,49 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { CircleHelp, RotateCcw, Menu, X, CloudCheck, ArrowUpRight, Cable, Database, HardDrive, Laptop, Play, ArrowRight, Network as NetworkIcon, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, Box, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
-  import Api from "./Api.svelte";
+  import { BookOpen, FlaskConical, CircleHelp, RotateCcw, Menu, X, Laptop, ArrowRight, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
   import Tour from "./Tour.svelte";
   import {guide} from "./tour";
   import Files from "./Files.svelte";
   import Experiments from "./Experiments.svelte";
   import {encode} from "./save";
   import Network from "./Network.svelte";
-  import DatabaseView from "./Database.svelte";
-  import Objects from "./Objects.svelte";
-  import Clients from "./Clients.svelte";
-  import Traffic from "./Traffic.svelte";
-  import Playback from "./Playback.svelte";
-  import {Lab,type Pane} from "./lab.svelte";
+  import Guide from "./guide/Guide.svelte";
+  import {Course,lessons} from "./guide/course.svelte";
+  import Inspector from "./Inspector.svelte";
+  import {Lab} from "./lab.svelte";
   import {scenes} from "./scenes";
   import {bytes,fullPath,space,quantity} from "./model";
   const primary=new Lab();
+  const course=new Course();
+  let learning=$state(!location.hash.startsWith("#playground"));
+  let workspaceStarted=false;
+  function route(){
+    const [,id]=location.hash.split("/");
+    learning=!location.hash.startsWith("#playground");
+    lab.menu=false;
+    lab.modal=null;
+    course.menu=false;
+    if(learning){
+      lab.pause();
+      const lesson=lessons.find(l=>l.id===id)??lessons[0];
+      if(!course.started||course.lesson!==lesson)void course.start(lesson.id);
+    }else{
+      course.lab.pause();
+      if(!workspaceStarted){workspaceStarted=true;void primary.start()}
+      if(id&&scenes.some(s=>s.id===id))explore(id);
+    }
+    window.scrollTo({top:0});
+  }
+  function move(hash:string){
+    if(location.hash!==hash)location.hash=hash;
+    else route();
+  }
+  function openPlayground(id?:string){move(id?"#playground/"+id:"#playground")}
+  function openGuide(id=course.lesson.id){move("#guide/"+id)}
+  function menu(){
+    if(learning)course.menu=!course.menu;
+    else lab.menu=!lab.menu;
+  }
   let guided=$state<Lab>();
   let starting=$state(false);
   let lab=$derived(guided??primary);
@@ -44,7 +71,6 @@
   let scene=$derived(scenes.find(x=>x.id===lab.scene)??scenes[0]);
   let covered=$derived(lab.covered);
   let calls=$derived(lab.referenceSet);
-  let tabs=[["database","Database",Database],["traffic","Network",NetworkIcon],["objects","Object store",HardDrive],["clients","Clients",Laptop],["api","API explorer",Code2]] as const;
   let file=$state("hello.txt");
   let text=$state("Hello from my laptop!");
 
@@ -77,7 +103,14 @@
       else await lab.mutate("Upload "+quantity(files.length,"file"),{op:"put-many",...target,files:items});
     }catch(e){if(instance===lab&&session===lab.session)lab.error=String(e)}
   }
-  onMount(()=>{void primary.start();return ()=>{primary.dispose();guided?.dispose()}});
+  onMount(()=>{
+    route();
+    window.addEventListener("hashchange",route);
+    return ()=>{
+      window.removeEventListener("hashchange",route);
+      primary.dispose();guided?.dispose();course.lab.dispose();
+    }
+  });
   $effect(()=>{
     if(lab.modal)panel?.showModal();
     else panel?.close();
@@ -86,22 +119,34 @@
 
 <header class="appbar">
   <div class="brand">
-    <button class="icon mobile" aria-label="Open experiments" onclick={()=>lab.menu=!lab.menu}><Menu size={21}/></button>
+    <button class="icon mobile" aria-label={learning?"Open lessons":"Open experiments"} aria-expanded={learning?course.menu:lab.menu} onclick={menu}><Menu size={21}/></button>
     <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
       <path d="m18 1 15 8.5v6.2L18 24 3 15.7V9.5Z" fill="#5738d8"/>
       <path d="M18 1 33 9.5 18 18 3 9.5Z" fill="#866cff"/>
       <path d="m3 20 15 8.4V35L3 26.6Z" fill="#866cff"/><path d="M33 20 18 28.4V35l15-8.4Z" fill="#5738d8"/>
       <path d="M3 9.5 18 18v6L3 15.7Z" fill="#7055ef"/>
     </svg>
-    <span>Sync</span><i></i><span class="product">Playground</span>
+    <span>Sync</span><i></i>
+    <div class="segments modes" role="group" aria-label="Choose how to explore Sync">
+      <button aria-pressed={learning} onclick={()=>openGuide()}><BookOpen size={15}/>Guide</button>
+      <button aria-pressed={!learning} onclick={()=>openPlayground()}><FlaskConical size={15}/>Playground</button>
+    </div>
   </div>
   <div class="header-tools">
     <span class="local"><span class="led"></span>Running in your browser</span>
+    {#if learning}
+    <button class="btn" aria-label="Restart lesson" onclick={()=>course.start(course.lesson.id)} disabled={!!course.lab.busy}><RotateCcw size={15}/><span>Restart lesson</span></button>
+    {:else}
     <button class="btn quiet" aria-label="How it works" onclick={()=>lab.modal="guide"}><CircleHelp size={16}/><span>How it works</span></button>
     <button class="btn" aria-label="Reset playground" disabled={starting} onclick={()=>{closeTour();primary.modal="reset"}}><RotateCcw size={15}/><span>Reset</span></button>
+    {/if}
   </div>
 </header>
 
+{#if learning}
+  <Guide {course} next={openGuide} explore={openPlayground}/>
+{/if}
+<div hidden={learning}>
 <div class="body">
   {#if lab.menu}<button class="shade" aria-label="Close experiment list" onclick={()=>lab.menu=false}></button>{/if}
   <aside class={{visible:lab.menu}}>
@@ -109,7 +154,7 @@
       <div class="kicker">Experiments</div>
       {#each scenes as item}
         {const Icon=$derived(item.icon)}
-        <button class={{active:!guided&&lab.scene===item.id}} aria-current={!guided&&lab.scene===item.id?"page":undefined} disabled={starting} onclick={()=>explore(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
+        <button class={{active:!guided&&lab.scene===item.id}} aria-current={!guided&&lab.scene===item.id?"page":undefined} disabled={starting} onclick={()=>openPlayground(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
       {/each}
     </nav>
     <button class="coverage" onclick={()=>lab.go("api")} title="See which reference calls have succeeded">
@@ -176,30 +221,7 @@
           <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{quantity(lab.activeRun.events.filter(e=>e.kind==="request").length,"request")} · {quantity(lab.activeRun.events.filter(e=>e.kind==="tx").length,"transaction")}{#if lab.activeRun.events.some(e=>e.kind==="frame")} · {quantity(lab.activeRun.events.filter(e=>e.kind==="frame").length,"frame")}{/if}</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
         {/if}
         {#key lab}
-        <section class="card inspector" id="inspector">
-          <div class="tabs" role="group" aria-label="Inspector">
-            {#each tabs as [id,title,Icon]}
-              <button class={{active:id===lab.pane}} aria-pressed={id===lab.pane} onclick={()=>lab.pane=id}><Icon size={16}/>{title}
-              {#if id==="traffic"}<span class="count">{lab.activeRun.events.filter(e=>e.kind==="request"||e.kind==="frame").length}</span>{/if}
-              </button>
-            {/each}
-          </div>
-          <Playback {lab}/>
-          {#if !lab.end||lab.index}
-            <div class="step-note">{lab.frame?.device??"Server"} · {lab.frame?.title??"Start of trace"} <button class="text-btn" onclick={()=>lab.show(0)}>Back to live</button></div>
-          {/if}
-          {#if lab.pane==="database"}
-            <DatabaseView {lab}/>
-          {:else if lab.pane==="traffic"}
-            <Traffic {lab}/>
-          {:else if lab.pane==="objects"}
-            <Objects {lab}/>
-          {:else if lab.pane==="clients"}
-            <Clients {lab}/>
-          {:else}
-            <Api {lab} onTour={tour} {explore}/>
-          {/if}
-        </section>
+        {#if !learning}<Inspector {lab} onTour={tour} explore={openPlayground}/>{/if}
         {/key}
       </div>
     {:else}
@@ -208,6 +230,7 @@
   </main>
 </div>
 
+</div>
 <dialog class={{wide:lab.modal==="files"||lab.modal==="device"}} bind:this={panel} onclose={()=>lab.modal=null}>
   <div class="modal-header">
     <h2>{lab.modal==="guide"?"How it works":lab.modal==="reset"?"Reset playground?":lab.modal==="network"?"Network controls":"Browse files"}</h2>
@@ -238,3 +261,15 @@
     {/if}
   </div>
 </dialog>
+
+<style>
+  .modes{margin-left:6px}
+  .modes button{font-size:13px;padding:6px 13px;letter-spacing:-.01em}
+  @media(max-width:570px){
+    .modes{margin-left:2px}
+    .modes button{font-size:12px;padding:5px 9px}
+    .brand i{display:none}
+  }
+  @media(max-width:423px){.modes :global(svg){display:none}}
+  @media(max-width:365px){.brand>svg{display:none}}
+</style>

@@ -1,0 +1,81 @@
+import {space, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
+
+// A lesson operates on the same command interface as the playground. The
+// evidence below comes from the worker's results, never from a second model.
+export type Target =
+  | {pane:"database";table:string;key?:string}
+  | {pane:"changes";event:number}
+  | {pane:"traffic";event?:number}
+  | {pane:"objects";key?:string}
+  | {pane:"clients"|"api"};
+export type Value=string|number;
+export type Fact={label:string;value:Value;before?:Value;target?:Target};
+export type Evidence={
+  title:string;
+  text:string;
+  facts?:Fact[];
+  samples?:{label:string;value:string;hex?:boolean}[];
+  links?:[string, Target][];
+  // Optional short labels in the device diagram, in screen order.
+  status?:[string,string,string];
+};
+export type RecordStep={
+  input:string;
+  run:Run;
+  values:Output[];
+  result:Evidence;
+};
+export type Context={
+  input:string;
+  state:Snapshot;
+  past:RecordStep[];
+};
+export type Observation=Context & {
+  run:Run;
+  values:Output[];
+  requests:Entry[];
+};
+export type Exercise={
+  label:string;
+  title:string;
+  prompt:string;
+  button:string;
+  field?:{label:string;initial:string;max?:number};
+  choices?:string[];
+  commands:(ctx:Context)=>Command|Command[];
+  explain:(obs:Observation)=>Evidence;
+};
+export type Lesson={
+  id:string;
+  group?:string;
+  short:string;
+  title:string;
+  lead:string;
+  scene:string;
+  intro:(s:Snapshot)=>Evidence;
+  steps:Exercise[];
+  takeaway:string;
+};
+export const home=(s:Snapshot,i=0)=>space(s.devices[i],s.home)!;
+export const position=(s:Snapshot)=>Number(s.tables.space_head.rows.find(r=>r.key===s.home)?.fields?.seq);
+export const client:Target={pane:"clients"};
+export const table=(table:string,key?:string):Target=>({pane:"database",table,key});
+export const tx=(event:Entry):Target=>({pane:"changes",event:event.id});
+export const object=(key?:string):Target=>({pane:"objects",key});
+export const request=(e?:Entry):Target=>({pane:"traffic",event:e?.request??e?.id});
+export const fact=(label:string,value:Value,target?:Target):Fact=>({label,value,target});
+export const delta=(label:string,before:Value,value:Value,target?:Target):Fact=>({label,value,before,target});
+export const online=(device:number,on:boolean)=>({op:"online",device,on});
+export const sync=(...indices:number[])=>indices.map(device=>({op:"sync",device}));
+export const prefix=(hex:string,size=16)=>hex.slice(0,size*2).match(/../g)?.join(" ")+(hex.length>size*2?" …":"");
+export function expect(v:unknown,msg:string):asserts v{
+  if(!v)throw new Error(msg);
+}
+export function counters(state:Snapshot):[string,string,string]{
+  const device=(i:number)=>{
+    const d=state.devices[i];
+    if(!d.online)return d.pending?d.pending+" waiting":"Offline";
+    return "Change "+home(state,i)?.seq;
+  };
+  return [device(0),"Change "+position(state),device(1)];
+}
