@@ -302,7 +302,8 @@ impl Playground {
         }
         Ok(
             json!({"up":self.up.get(),"now":self.clock.now_ms(),"devices":devices,"tables":self.db.snapshot()?,
-            "objects":self.blobs.snapshot(),"home":self.home.get()}),
+            "objects":self.blobs.snapshot(),"home":self.home.get(),
+            "workers":fsync_server::Worker::ALL.map(|w|w.name())}),
         )
     }
 
@@ -323,8 +324,12 @@ impl Playground {
         let op = c["op"].as_str().ok_or("Missing command")?;
 
         let text = c["text"].as_str().unwrap_or_default();
-        self.trace
-            .record("action", json!({"device":d.wire.link.device,"op":op}));
+        let actor = if op.starts_with("admin-") || matches!(op, "advance" | "server") {
+            "Server"
+        } else {
+            &d.wire.link.device
+        };
+        self.trace.record("action", json!({"device":actor,"op":op}));
         match op {
             "seed" => {
                 self.seed().await?;

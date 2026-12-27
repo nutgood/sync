@@ -28,7 +28,7 @@
 <div class={["stage",{stopped:!up}]}>
   <div class="net-tools">
     <div class="stage-title">
-      {#if lab.selected?.mode==="Plaintext"}<Cable size={14}/> Server-readable{:else}<LockKeyhole size={13}/> End-to-end encrypted{/if}
+      {#if lab.scene==="spaces"}<Cable size={14}/> Per-space storage{:else if lab.scene==="files"&&lab.selected?.mode==="Plaintext"}<Cable size={14}/> Server-readable{:else}<LockKeyhole size={13}/> End-to-end encrypted{/if}
     </div>
     {#if !lab.guided}<button class="tune" onclick={()=>lab.modal="network"}><Settings2 size={15}/> Network <ChevronDown size={13}/></button>{:else}<span class="stage-title">Isolated tour</span>{/if}
   </div>

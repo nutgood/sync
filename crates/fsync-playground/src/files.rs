@@ -46,6 +46,28 @@ impl Playground {
         } else {
             Confidentiality::E2ee
         };
+        if op == "compare" {
+            let mut results = Vec::new();
+            if text.is_empty() || text.len() > 140 {
+                return Err("Enter up to 140 bytes for the inline file comparison".into());
+            }
+            for (mode, name) in [
+                (Confidentiality::E2ee, "Vault"),
+                (Confidentiality::Plaintext, "Library"),
+            ] {
+                let s = d.sync.create_space_with_confidentiality(name, mode).await?;
+                let file = s
+                    .put(
+                        "/receipt.txt",
+                        PutSource::Bytes(text.as_bytes().to_vec()),
+                        Default::default(),
+                    )
+                    .await?;
+                s.flush().await?;
+                results.push(json!({"space":s.id(),"node":file.id()}));
+            }
+            return Ok(json!({"files":results}));
+        }
         if op == "new-space" || op == "home" {
             let name = if text.is_empty() { "Library" } else { text };
             let space = if op == "home" {

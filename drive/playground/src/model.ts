@@ -26,7 +26,7 @@ export interface Table {id:number; counter:boolean; rows:Row[]}
 export type Tables=Record<string,Table>;
 export interface BlobRow {key:string; bytes:number; hex:string; digest:string}
 export interface Snapshot {
-  devices:Device[]; objects:BlobRow[]; tables:Tables; now:number; up:boolean; home:string;
+  devices:Device[]; objects:BlobRow[]; tables:Tables; now:number; up:boolean; home:string; workers:string[];
 }
 export interface Change {
   op:"get"|"put"|"scan"|"delete"|"counter"|"range"|"add";table:string;
@@ -61,6 +61,7 @@ export const brief = (name:string,n=8) => name && name.length>n+2 ? name.slice(0
 export function bytes(n?:number|null):string {
   if(n==null) return "—";
   if(n<1024)return n+" B";
+  if(n>=1073741824)return (n/1073741824).toFixed(1)+" GiB";
   return n<1048576?(n/1024).toFixed(1)+" KiB":(n/1048576).toFixed(1)+" MiB";
 }
 export function total(t:Tables){return Object.values(t).reduce((n,v)=>n+v.rows.length,0)}
