@@ -4,6 +4,8 @@
 //! encryption and content-defined chunking measured in the browser tests.
 
 mod common;
+#[path = "support/inline.rs"]
+mod inline;
 mod storage_util;
 mod support;
 
@@ -84,6 +86,8 @@ async fn start(backend: &str, count: usize, mut cfg: Config) -> Vec<H> {
 enum Work {
     Read,
     Append,
+    CompactAppend,
+    Inline { compact: bool },
     Upload,
     Download,
 }
@@ -138,6 +142,10 @@ async fn signed_api_load() {
                 let work = match label {
                     "read" => Work::Read,
                     "append" => Work::Append,
+                    "commit-append" => Work::CompactAppend,
+                    "inline" | "commit-inline" => Work::Inline {
+                        compact: label == "commit-inline",
+                    },
                     "upload" | "mixed" => Work::Upload,
                     "download" => Work::Download,
                     _ => panic!("unknown workload"),
@@ -197,6 +205,8 @@ async fn signed_api_load() {
                             match work {
                                 Work::Read => user.read(h).await,
                                 Work::Append => user.append(h).await,
+                                Work::CompactAppend => user.compact_append(h).await,
+                                Work::Inline { compact } => user.inline(h, compact).await,
                                 Work::Upload => {
                                     stages.push(user.profile_upload(h, bytes, chunks).await)
                                 }
@@ -239,10 +249,10 @@ async fn signed_api_load() {
                 samples.sort_unstable();
                 let count = samples.len();
                 let at = |p: usize| samples[count * p / 100] as f64 / 1000.;
-                let body = if matches!(work, Work::Upload | Work::Download) {
-                    bytes * chunks
-                } else {
-                    0
+                let (body, parts) = match work {
+                    Work::Upload | Work::Download => (bytes * chunks, chunks),
+                    Work::Inline { .. } => (inline::MANIFEST_BYTES, 0),
+                    _ => (0, 0),
                 };
                 let mut upload_stages = serde_json::Map::new();
                 if !stages.is_empty() {
@@ -268,11 +278,20 @@ async fn signed_api_load() {
                     "backend":backend,"replicas":replicas,"clients":clients,
                     "pool_per_replica":pool,"requested_partitions":partitions,
                     "trial":trial,"work":label,"n":count,"seconds":duration,
-                    "ops_per_sec":count as f64/duration,"data_bytes_per_op":body,"chunks_per_file":chunks,
+                    "ops_per_sec":count as f64/duration,"data_bytes_per_op":body,"chunks_per_file":parts,
                     "median_ms":at(50),"p95_ms":at(95),"p99_ms":at(99),
                     "database":{"before":before,"after":metrics()},
                     "stages":{"before":before_stages,"after":api_timings()}
                 });
+                if matches!(work, Work::Inline { .. } | Work::CompactAppend) {
+                    for (i, user) in users[users.len() - clients..].iter().enumerate() {
+                        let replica = &nodes[(i + 1) % replicas];
+                        user.read(replica).await;
+                        if matches!(work, Work::Inline { .. }) {
+                            user.check_inline(replica).await;
+                        }
+                    }
+                }
                 println!("{summary}");
                 writeln!(output, "{summary}").unwrap();
                 output.flush().unwrap();
