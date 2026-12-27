@@ -1,0 +1,133 @@
+import {readFileSync} from "node:fs";
+import {deflateRawSync} from "node:zlib";
+
+// Include the actual definitions from this checkout. No request for source
+// leaves the browser, even when a reader opens the standalone HTML file.
+const root=new URL("../../",import.meta.url);
+const read=(file:string)=>readFileSync(new URL(file,root),"utf8");
+const reference=read("docs/impl/api-coverage.md");
+const protocol=read("PROTOCOL.md");
+const files=Object.fromEntries([...reference.matchAll(/^\[([^\]]+)\]: \.\.\/\.\.\/(crates\/[^\s#]+\.rs)$/gm)].map(m=>[m[1],m[2]]));
+const lines=new Map<string,string[]>();
+type Source={path:string;line:number;body:string;name:string};
+const entries=new Map<string,number>();
+const snippets:Source[]=[];
+const index:Record<string,[string,number][]>=Object.create(null);
+
+function include(group:string,role:string,path:string,name:string){
+  const key=path+"#"+name;
+  let id=entries.get(key);
+  if(id===undefined){
+    if(!path?.startsWith("crates/")||!/^\w+$/.test(name))throw Error("Invalid source for "+key);
+    if(!lines.has(path))lines.set(path,read(path).split("\n"));
+    const src=lines.get(path)!;
+    // The workspace uses rustfmt. A definition ends with a closing brace
+    // at its opening indentation. Reject a missing or incomplete snippet.
+    const start=new RegExp("^( *)(?:pub(?:\\([^()]+\\))? )?(?:async )?fn "+name+"\\b");
+    const first=src.findIndex(l=>start.test(l));
+    if(first<0)throw Error("Update source index. No function "+key);
+    const indent=src[first].match(start)![1];
+    const last=src.findIndex((l,i)=>i>first&&l===indent+"}");
+    if(last<0||last-first>500)throw Error("Incomplete Rust example "+key);
+    const body=src.slice(first,last+1).map(l=>l.slice(indent.length)).join("\n");
+    id=snippets.push({path,line:first+1,body,name})-1;
+    entries.set(key,id);
+  }
+  (index[group]??=[]).push([role,id]);
+}
+const http=(module:string)=>"crates/fsync-server/src/http/"+module+".rs";
+const client=(module:string)=>"crates/fsync-client/src/"+module+".rs";
+function roleFor(call:string,fn:string){
+  if(fn==="SessionManager::open")return files.session;
+  if(call.endsWith("/realtime"))return files.rtclient;
+  return files.api;
+}
+
+export const calls=reference.split("\n").filter(l=>/^\| `(?:POST|GET|PUT|DELETE) /.test(l)).map(row=>{
+  const [,route,clientNames,handler]=row.split("|").map(s=>s.trim());
+  const call=route.slice(1,-1);
+  const hit=handler.match(/^\[`(\w+)::(\w+)`\]\[(\w+)\]$/);
+  if(!hit||!files[hit[3]])throw Error("Update the API source index for "+handler);
+  const names=clientNames.split(", ").map(s=>s.slice(1,-1));
+  for(const fn of names)include(call,"Client",roleFor(call,fn),fn.split("::").at(-1)!);
+  if(call.endsWith("/realtime")){
+    // In the browser an in-memory socket takes the place of the HTTP upgrade.
+    include(call,"Server",files.rtsrv,"connect");
+    include(call,"Server",files.rtsrv,"handshake");
+    include(call,"Native server",files.rtsrv,hit[2]);
+  }else include(call,"Server",files[hit[3]],hit[2]);
+  return [call,names.join(", ")];
+});
+if(calls.length!==40)throw Error("Update the playground for the new API reference");
+
+const endpointTable=protocol.split("### Endpoints\n")[1].split("### Delivery and coverage")[0];
+export const extensions=[
+  ["POST /v1/spaces/{space_id}/manifests/edges","Space::put_many","Save the lists of parts for several files at once."],
+  ["POST /v1/spaces/{space_id}/chunks/read-batch","Node::read_all","Read parts of several small files in one request."],
+  ...endpointTable.split("\n").filter(l=>/^\| `[a-z-]+` \|/.test(l)&&l.includes("→")).map(l=>{
+    const [,route,types,purpose]=l.split("|").map(s=>s.trim());
+    return ["POST /v1/references/"+route.slice(1,-1),types.slice(1,-1),purpose];
+  })
+];
+if(extensions.length!==19)throw Error("Update the playground for the optional Sync APIs");
+for(const [i,[call]] of extensions.entries()){
+  const suffix=call.split("/").at(-1)!;
+  if(i<2){
+    include(call,"Client",files.api,i?"chunks_read_batch":"edge_batch");
+    include(call,"Server",files.storage,i?"read_batch":"edge_batch");
+  }else{
+    const [src,fn]=suffix==="fetch"?["media","container"]:suffix==="locate"?["mod","locate_enrollment"]:["mod","request"];
+    include(call,"Client",client("references/"+src),fn);
+    include(call,"Server",http("references"),suffix.replaceAll("-","_"));
+  }
+}
+
+// An app can also use these calls on the same server. They are separate
+// from the 40 routes and the two sets of extensions above.
+const appHandlers=[
+  ["GET /v1/me/sign-in/{namespace}","sign_in_options","accounts","sign_in_options"],
+  ["POST /v1/me/plaintext","plaintext_access","accounts","plaintext"],
+  ["GET /v1/me/homes/{namespace}","home_settings","spaces","home"],
+  ["POST /v1/me/homes","space_create","spaces","create_home"],
+  ["PUT /v1/me/homes/{namespace}","adopt_home","spaces","adopt"],
+  ["POST /v1/spaces/{space_id}/trash/log","log_append","log","discard"],
+  ["POST /v1/spaces/{space_id}/derived/{tag}/{version}/{slot}/log","log_append","log","attach"]
+];
+export const appCalls=appHandlers.map(([call,fn,module,handler])=>{
+  include(call,"Client",files.api,fn);
+  include(call,"Server",http(module),handler);
+  return [call,fn];
+});
+
+function code(group:string,role:string,module:string,names:string){
+  const [crate,...path]=module.split("/");
+  for(const fn of names.split(" "))include(group,role,"crates/fsync-"+crate+"/src/"+path.join("/")+".rs",fn);
+}
+code("POST /v1/spaces/{space_id}/log","Server","server/domain/commit","append commit_batch_tx");
+code("POST /v1/spaces/{space_id}/log","Protocol","proto/log","verify_batch_static next_head");
+code("POST /v1/sessions/{session_id}/prove","Protocol","crypto/session","verify_session session_key");
+code("GET /v1/realtime","Protocol","crypto/session","connect_mac");
+code("authentication","Protocol","crypto/session","body sign_session session_key request_mac_input request_mac timestamp_in_window connect_mac");
+code("primitives","Crypto","crypto/hash","hash mac kdf kdf_xof_bytes");
+code("key-agreement","Crypto","crypto/kem","encapsulate decapsulate combiner");
+code("keys","Crypto","crypto/space","op_key file_key_wrap_key meta_key history_key view_key live_root checkpoint_key");
+code("wrapping","Crypto","crypto/wrap","kem_wrap kem_unwrap sym_wrap sym_unwrap");
+code("file-parts","Crypto","crypto/space","chunk_mac chunk_key node_tag");
+code("file-parts","Crypto","crypto/chunk","manifest_root_key manifest_sub_key chunk_id");
+code("file-parts","Crypto","crypto/stream","segment_nonce seal");
+code("encrypted-changes","Protocol","proto/op","seal_op open_op");
+code("hashes","Protocol","proto/log","merkle_leaf merkle_root signed_body next_head verify_batch_static");
+code("hashes","Demo","playground/envelopes","verify_saved_change");
+code("signatures","Crypto","crypto/sig","verify sign protocol_ph");
+code("live","Crypto","crypto/live","enc_key mac_key seal open verify_mac");
+code("recovery","Crypto","crypto/master","to_display_string signing_key_pair kem_key_pair seal_blob open_blob");
+code("links","Crypto","crypto/link","kem_key_pair bearer bearer_hash");
+code("services","Client","client/machine","prepare_machine register revoke");
+code("trash","Client","client/trash","preview_trash discard_trash");
+code("home","Client","client/home","home_settings home");
+
+export const sources={
+  index,
+  // A reader who never opens the source browser need not parse all the Rust.
+  data:deflateRawSync(JSON.stringify(snippets),{level:9}).toString("base64")
+};

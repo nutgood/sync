@@ -1,5 +1,6 @@
 
 <script lang="ts">
+  import Source from "./Source.svelte";
   import { ArrowRight, ArrowLeft, Database, Box, HardDrive, Radio, ArrowDownToLine, ArrowUpFromLine, Search, CornerDownRight, CircleX, ChevronRight, Download } from "@lucide/svelte";
   import { tick } from "svelte";
   import { match,type Lab } from "./lab.svelte";
@@ -120,6 +121,7 @@
           <h3>{label(start)}</h3>
           {#if start.frame}<p>{bytes(start.bytes)} · Frame ID {start.seq} · {start.direction==="up"?"sent by client":"received from server"}</p>{/if}
         {/if}
+        <Source topic={start.frame?"GET /v1/realtime":match(start)??""}/>
         {#if group.error}
           <div class="notice">{response?.lost?"The server replied but the client did not receive it.":response?.error??response?.code??start.error??"Transaction rolled back"}</div>
         {/if}

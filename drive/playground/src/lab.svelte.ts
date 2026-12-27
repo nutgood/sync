@@ -3,6 +3,7 @@ import engineUrl from "../wasm/engine_bg.wasm?url";
 import runtime from "./worker.js?raw";
 import { empty, steps, replay, objectsAt, space, type Command, type Snapshot, type Update, type Run, type Entry, type Grid, type Output } from "./model";
 
+declare const __APP_CALLS__:[string,string][];
 declare const __REFERENCE_CALLS__:[string,string][];
 declare const __EXTENSION_CALLS__:[string,string,string][];
 function endpoint([call,sdk,purpose]:[string,string,string?]){
@@ -12,7 +13,8 @@ function endpoint([call,sdk,purpose]:[string,string,string?]){
 }
 export const calls=__REFERENCE_CALLS__.map(endpoint);
 export const extensions=__EXTENSION_CALLS__.map(endpoint);
-const endpoints=[...calls,...extensions];
+export const appCalls=__APP_CALLS__.map(endpoint);
+const endpoints=[...calls,...extensions,...appCalls];
 export function match(e:Entry){
   if(e.kind==="frame"&&e.frame==="WELCOME")return "GET /v1/realtime";
   if(e.kind!=="request")return;

@@ -3,6 +3,7 @@
   import {ArrowRight,ArrowUpRight,ArrowDown,ArrowLeft,Check,ChevronDown,ChevronUp,RotateCcw,Database,FileText,Lightbulb,CircleAlert,FlaskConical,BookOpen} from "@lucide/svelte";
   import {type Course,lessons} from "./course.svelte";
   import Network from "../Network.svelte";
+  import Source from "../Source.svelte";
   import Picture from "./Picture.svelte";
   import Inspector from "../Inspector.svelte";
   import {client,request,table} from "./lesson";
@@ -13,6 +14,18 @@
   let step=$derived(c.step);
   let result=$derived(c.result);
   let focus=$derived(c.focused);
+  const sourcesByStep:Record<string,string[]>={
+    encryption:["keys","encrypted-changes","file-parts","signatures"],
+    signatures:["signatures","POST /v1/spaces/{space_id}/log","hashes","signatures","hashes"],
+    sessions:["authentication","POST /v1/sessions/{session_id}/prove","authentication","GET /v1/realtime"],
+    "file-keys":["key-agreement","wrapping","keys","encrypted-changes","file-parts"],
+    sharing:["POST /v1/keyring","POST /v1/spaces/{space_id}/invites/{invite_id}/send","POST /v1/invites/{invite_id}/accept","keys","POST /v1/keyring"],
+    pairing:["keys","authentication","POST /v1/enrollments","wrapping","POST /v1/accounts/{account_id}/chain"],
+    "large-files":["file-parts","POST /v1/spaces/{space_id}/manifests/edges","POST /v1/spaces/{space_id}/chunks/read","file-parts"],
+    recovery:["recovery"],services:["services"],links:["links"]
+  };
+  let topics=$derived(sourcesByStep[lesson.id]);
+  let source=$derived(topics?.[c.page]??topics?.[0]);
   let stats=$derived(focus?[quantity(focus.events.filter(e=>e.kind==="request").length,"request"),
     quantity(focus.events.filter(e=>e.kind==="tx").length,"transaction")].join(" · "):"");
   let lessonTop:HTMLElement;
@@ -117,6 +130,7 @@
                     {#each result.more[1].split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
                   </details>
                 {/if}
+                {#if source}<Source topic={source} title={source.includes(" /")?source:lesson.title}/>{/if}
                 {#if result.links?.length}
                   <div class="row links">{#each result.links as [label,target]}<button class="text-btn" onclick={()=>c.inspect(target)}>{label}<ArrowDown size={13}/></button>{/each}</div>
                 {/if}

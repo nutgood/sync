@@ -1,5 +1,6 @@
 
 <script lang="ts">
+  import Source from "./Source.svelte";
   import { ArrowRight, ArrowUpRight, Check, Circle, Code2, Search, Play, ChevronRight, Database } from "@lucide/svelte";
   import { calls as core,extensions,match,type Lab } from "./lab.svelte";
   import { scenes } from "./scenes";
@@ -77,6 +78,7 @@
         <code>{item.call}</code>
         {#if item.purpose}<p class="hint">{item.purpose}</p>{/if}
         <div class="row"><span class="muted">{item.path.startsWith("/v1/references/")?"FS-CBOR":"SDK"}</span><code>{item.sdk}</code></div>
+        {#key item.call}<Source topic={item.call}/>{/key}
         {#if scene}
           <button class="text-btn" onclick={()=>explore(scene!.id)}>{lab.guided?"Return to":"Open"} {scene.title}<ArrowRight size={13}/></button>
         {/if}
