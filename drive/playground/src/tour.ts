@@ -22,20 +22,40 @@ export const chapters:Chapter[]=[
     commands:[{op:"live",on:true},{op:"wait-live"},{op:"live",on:false}],table:"session"}
 ];
 
+export const captionCommands=(index:number):Command[]=>[
+  ...Array.from({length:8},()=>({op:"ref-feed-captions",index})),{op:"ref-feed-sync"}
+];
+
+export const extensionChapters:Chapter[]=[
+  chapters[0],
+  {title:"Grouped transfers",summary:"Upload five short files in one atomic batch. Let overlapping phone reads share requests.",table:"medge",commands:[
+    {op:"put-many",files:Array.from({length:5},(_,i)=>({path:"/Field "+i+".bin",sample:64000,variant:i}))},
+    {op:"sync"},{op:"sync",device:1},{op:"read-many",device:1,paths:Array.from({length:5},(_,i)=>"/Field "+i+".bin"),overlap:true}
+  ]},
+  {title:"One file, two albums",summary:"Enroll a library, publish one file to two audiences and let Sam read a range through Family.",table:"reference",commands:[
+    {op:"ref-open",title:"Morning light",sample:19531},{op:"ref-read",index:0,start:128,end:256},{op:"ref-feed-sync"}]},
+  {title:"Compact a subscription",summary:"Apply 64 caption changes and let the SDK replace its page journal with a new snapshot.",table:"reference",commands:captionCommands(0)},
+  {title:"Import & withdraw",summary:"Import three notes with one batch of link deliveries, acknowledge the guest page and cancel a separate staged grant.",table:"reference",commands:cmd("ref-feed-import","ref-feed-sync","ref-feed-ack","ref-feed-cancel")},
+  {title:"Attest a checkpoint",summary:"Update one title for both albums, publish the owner’s checkpoint and let Sam verify the catalog.",table:"reference",
+    commands:[{op:"ref-title",text:"Alpenglow"},...cmd("ref-checkpoint","ref-feed-sync")]},
+  {title:"Recover a library",summary:"Retire a temporary audience. Rebuild the publisher’s history on the phone from enrollment and archived membership evidence.",table:"reference",commands:cmd("ref-feed-archive")},
+  {title:"Revoke a reader",summary:"Remove Sam from Family, inspect key delivery and rebuild the guest catalog for Vacation.",table:"member",commands:cmd("ref-remove-member","ref-feed-sync")}
+];
 export async function guide(lab:Lab){
   lab.pane="api";lab.guided=true;
-  for(const stage of chapters.slice(1)){
-    lab.scene=stage.table==="member"?"sharing":"files";
+  for(const stage of (lab.tourExtensions?extensionChapters:chapters).slice(1)){
+    lab.scene=stage.table==="member"?"sharing":stage.table==="reference"?"references":"files";
     lab.selectedTable=stage.table;
     if(!await lab.run(stage.title,stage.commands,false))break;
   }
   lab.finished=true;
-  if(!lab.error&&Object.keys(lab.counts).length!==calls.length){
+  if(!lab.error&&lab.covered!==lab.referenceSet.length){
     lab.error="Some calls did not complete. Filter by remaining calls to investigate.";
   }
 }
 
 export function destination(path:string){
+  if(path.startsWith("/v1/references/"))return "references";
   if(path.includes("/invites")||path.endsWith("/lease"))return "sharing";
   if(path.includes("/sessions")||path.includes("/enrollments")||path.includes("/accounts")||path.includes("reset")||path.endsWith("/me")||path.includes("master-blob"))return "devices";
   if(path.includes("/checkpoints"))return "maintenance";

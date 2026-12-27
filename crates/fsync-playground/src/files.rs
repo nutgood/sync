@@ -114,8 +114,17 @@ impl Playground {
             }
             "read-many" => {
                 let mut nodes = Vec::new();
-                for id in c["nodes"].as_array().ok_or("Choose files to read")? {
-                    nodes.push(node(&space, &json!({"node":id})).await?);
+                let targets = c["nodes"]
+                    .as_array()
+                    .or_else(|| c["paths"].as_array())
+                    .ok_or("Choose files to read")?;
+                for id in targets {
+                    let item = if c["nodes"].is_array() {
+                        json!({"node":id})
+                    } else {
+                        json!({"path":id})
+                    };
+                    nodes.push(node(&space, &item).await?);
                 }
                 let jobs = nodes.iter().map(|n| async move {
                     let bytes = n.read_all().await?;

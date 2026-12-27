@@ -13,14 +13,14 @@
   import Clients from "./Clients.svelte";
   import Traffic from "./Traffic.svelte";
   import Playback from "./Playback.svelte";
-  import {Lab,calls,type Pane} from "./lab.svelte";
+  import {Lab,type Pane} from "./lab.svelte";
   import {scenes} from "./scenes";
   import {bytes,fullPath,space,quantity} from "./model";
   const primary=new Lab();
   let guided=$state<Lab>();
   let starting=$state(false);
   let lab=$derived(guided??primary);
-  async function tour(){
+  async function tour(extensions:boolean){
     if(starting||primary.busy)return;
     starting=true;
     primary.pause();
@@ -28,6 +28,8 @@
     await run.start();
     starting=false;
     if(!run.ready){primary.error=run.failure;return}
+    run.tourExtensions=extensions;
+    run.apiExtensions=extensions;
     guided=run;
     window.scrollTo({top:0});
     await guide(run);
@@ -40,7 +42,8 @@
     closeTour();primary.navigate(id)
   }
   let scene=$derived(scenes.find(x=>x.id===lab.scene)??scenes[0]);
-  let covered=$derived(Object.keys(lab.counts).length);
+  let covered=$derived(lab.covered);
+  let calls=$derived(lab.referenceSet);
   let tabs=[["database","Database",Database],["traffic","Network",NetworkIcon],["objects","Object store",HardDrive],["clients","Clients",Laptop],["api","API explorer",Code2]] as const;
   let file=$state("hello.txt");
   let text=$state("Hello from my laptop!");
@@ -112,7 +115,7 @@
     <button class="coverage" onclick={()=>lab.go("api")} title="See which reference calls have succeeded">
       <span class="coverage-heading"><Code2 size={16}/> API coverage <ChevronRight size={14}/></span>
       <span class="bar"><span style:width={covered/calls.length*100+"%"}></span></span>
-      <span><strong>{covered} of {calls.length}</strong> calls exercised</span>
+      <span><strong>{covered} of {calls.length}</strong> {lab.tourExtensions?"optional":"core"} calls</span>
     </button>
   </aside>
 
@@ -123,7 +126,7 @@
       <div class="workspace">
         <div class="intro">
           {#if guided}
-          <div><h1>Protocol tour</h1><p>{lab.finished?"Review the requests on a separate server.":"Running all "+calls.length+" reference calls on a separate server."} Your workspace is preserved.</p></div>
+          <div><h1>{lab.tourExtensions?"Extension tour":"Protocol tour"}</h1><p>{lab.finished?"Review the requests on a separate server.":"Running all "+calls.length+(lab.tourExtensions?" optional":" core")+" calls on a separate server."} Your workspace is preserved.</p></div>
           <button class="btn" onclick={closeTour}>Back to workspace</button>
           {:else}
           <div><h1>{scene.title}</h1><p>{scene.description}</p></div>
@@ -213,7 +216,12 @@
   <div class="modal-body">
     {#if lab.modal==="guide"}
       <p>A real Rust Sync server and separate SDK clients run in a WebAssembly worker inside this tab. Each client has its own store. The server uses an in-memory SQLite database and a separate object store.</p>
-      <ol><li>Send a file from the laptop, then open it on the phone.</li><li>Disconnect a device with its switch to queue edits. Reconnect and choose <strong>Sync now</strong>.</li><li>Replay the trace to see exactly which tables changed. Pausing playback only changes the inspector.</li></ol>
+      <ol>
+        <li>Send a file from the laptop, then open it on the phone.</li>
+        <li>Use a device switch to queue offline edits. Reconnect and choose <strong>Sync now</strong>.</li>
+        <li>In <strong>Database → Transactions</strong>, pick a cell to see row changes. Playback affects the inspector, while new actions use the live state.</li>
+        <li>Use <strong>API explorer</strong> to run all 40 core or 19 optional calls on a separate server. Your current instance stays here.</li>
+      </ol>
       <p>All identities are disposable. Use sample data. Closing or reloading the tab clears the entire instance.</p>
     {:else if lab.modal==="reset"}
       <p>This removes every demo file, account and trace in this tab and creates a new server and devices.</p>

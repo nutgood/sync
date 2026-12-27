@@ -1,16 +1,21 @@
 
 <script lang="ts">
   import { ArrowRight, ArrowUpRight, Check, Circle, Code2, Search, Play, ChevronRight, Database } from "@lucide/svelte";
-  import { calls, match, type Lab } from "./lab.svelte";
+  import { calls as core,extensions,match,type Lab } from "./lab.svelte";
   import { scenes } from "./scenes";
   import { destination, groups } from "./tour";
   import { type Entry, type Run } from "./model";
-  let {lab,onTour,explore}:{lab:Lab;onTour:()=>void;explore:(id:string)=>void}=$props();
+  let {lab,onTour,explore}:{lab:Lab;onTour:(extended:boolean)=>void;explore:(id:string)=>void}=$props();
   let filter=$state("all");
   let search=$state("");
   let active=$state("");
-  let covered=$derived(Object.keys(lab.counts).length);
-  let items=$derived(calls.map((c,i)=>({...c,group:groups.find(g=>g.last>=i)!.name,n:lab.counts[c.call]??0})));
+  let calls=$derived(lab.apiExtensions?extensions:core);
+  let covered=$derived(calls.filter(c=>lab.counts[c.call]).length);
+  function switchSet(extended:boolean){
+    lab.apiExtensions=extended;
+    search="";filter="all";active="";
+  }
+  let items=$derived(calls.map((c,i)=>({...c,group:lab.apiExtensions?(i<2?"Small file transfers":"Shared object references"):groups.find(g=>g.last>=i)!.name,n:lab.counts[c.call]??0})));
   let filtered=$derived(items.filter(c=>(filter==="all"||(filter==="done"?c.n>0:!c.n))&&(c.call+" "+c.sdk+" "+c.group).toLowerCase().includes(search.trim().toLowerCase())));
   let item=$derived(filtered.find(c=>c.call===active)??filtered.find(c=>c.path.endsWith("/lease"))??filtered[0]);
   let scene=$derived(scenes.find(s=>s.id===destination(item?.path??"")));
@@ -34,6 +39,13 @@
   }
 </script>
 
+<div class="api-select row">
+  <div class="segments">
+    <button aria-pressed={!lab.apiExtensions} onclick={()=>switchSet(false)}>Core API · {core.length}</button>
+    <button aria-pressed={lab.apiExtensions} onclick={()=>switchSet(true)}>Extensions · {extensions.length}</button>
+  </div>
+  <span class="hint">{lab.apiExtensions?"Optional grouped transfers and sharing across audiences.":"The 40 HTTP and realtime calls in the protocol reference."}</span>
+</div>
 <div class="explorer">
   <section class="endpoints">
     <div class="row filters">
@@ -53,7 +65,7 @@
   </section>
   <section class="selected stack">
     <div class="row"><Code2 size={16}/><h3>{covered} of {calls.length} exercised</h3>
-      {#if !lab.guided}<button class="btn primary compact" onclick={onTour} disabled={!!lab.busy}><Play size={13} fill="currentColor"/>Run all {calls.length}</button>{/if}
+      {#if !lab.guided}<button class="btn primary compact" onclick={()=>onTour(lab.apiExtensions)} disabled={!!lab.busy}><Play size={13} fill="currentColor"/>Run all {calls.length}</button>{/if}
     </div>
     <div class="bars" title="Successful reference calls grouped by area">
       {#each items as c}<button title={c.call} aria-label={"Inspect "+c.call} class={{hit:!!c.n}} onclick={()=>{search="";filter="all";active=c.call}}></button>{/each}
@@ -63,7 +75,8 @@
       <hr class="rule"/>
       <div class="focus stack">
         <code>{item.call}</code>
-        <div class="row"><span class="muted">SDK</span><code>{item.sdk}</code></div>
+        {#if item.purpose}<p class="hint">{item.purpose}</p>{/if}
+        <div class="row"><span class="muted">{item.path.startsWith("/v1/references/")?"FS-CBOR":"SDK"}</span><code>{item.sdk}</code></div>
         {#if scene}
           <button class="text-btn" onclick={()=>explore(scene!.id)}>{lab.guided?"Return to":"Open"} {scene.title}<ArrowRight size={13}/></button>
         {/if}
@@ -86,6 +99,7 @@
 </div>
 
 <style>
+  .api-select{padding:11px 17px;border-bottom:1px solid var(--border)}
   .explorer{display:grid;grid-template-columns:minmax(0,1.32fr) minmax(305px,1fr);min-width:0}
   .endpoints,.selected{min-width:0;height:470px;padding:16px 17px;overflow:auto}
   .endpoints{display:flex;flex-direction:column;gap:12px}

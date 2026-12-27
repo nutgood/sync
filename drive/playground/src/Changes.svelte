@@ -21,9 +21,14 @@
       ??seen.findLast(e=>e.write&&e.ops?.some(c=>c.op==="put"||c.op==="delete"||c.op==="add"))??seen.at(-1);
   });
   let index=$derived(filtered.findIndex(e=>e===focus));
-  let columns=$derived(filtered.map(tx=>({tx,marks:summarize([tx])})));
+  // Long SDK compaction runs can include hundreds of transactions.
+  // Keep the interactive matrix bounded as playback moves through them.
+  const perPage=48;
+  let begin=$derived(Math.floor(Math.max(index,0)/perPage)*perPage);
+  let visible=$derived(filtered.slice(begin,begin+perPage));
+  let columns=$derived(visible.map(tx=>({tx,marks:summarize([tx])})));
   let tables=$derived.by(()=>{
-    const summary=summarize(filtered);
+    const summary=summarize(visible);
     const rank=(k:string)=>priority.indexOf(k)<0?priority.length:priority.indexOf(k);
     return Object.keys(summary).sort((a,b)=>Number(!!summary[b].aborted)-Number(!!summary[a].aborted)
       ||Number(!!summary[b].writes)-Number(!!summary[a].writes)||rank(a)-rank(b)||a.localeCompare(b));
@@ -72,11 +77,18 @@
     {:else if !filtered.length}
       <p>No matching transactions. Local edits can stay on the client until a sync.</p>
     {:else}
+      {#if filtered.length>perPage}
+        <div class="row pagination">
+          <button class="text-btn" aria-label="Earlier transactions" disabled={!begin} onclick={()=>position(filtered[begin-1])}><ChevronLeft size={13}/>Earlier</button>
+          <span>{begin+1}–{begin+visible.length} of {filtered.length}</span>
+          <button class="text-btn" aria-label="Later transactions" disabled={begin+visible.length>=filtered.length} onclick={()=>position(filtered[begin+visible.length])}>Later<ChevronRight size={13}/></button>
+        </div>
+      {/if}
       <div class="matrix" bind:this={matrix}>
         <table>
           <thead>
             <tr><th scope="col">Table <ArrowRight size={13}/> Tx</th>
-              {#each filtered as tx}
+              {#each visible as tx}
                 <th scope="col" class={{focus:focus===tx,future:tx.id>through}}>
                   <button data-column={tx.id} aria-pressed={focus===tx} aria-label={"Inspect transaction "+tx.id} title={columnTitle(tx)} onclick={()=>position(tx)}>{tx.id}</button>
                 </th>
@@ -164,6 +176,7 @@
   .filter span{color:var(--secondary)}
   select{border:1px solid var(--border);height:31px;min-width:0;color:#424b65;font-size:12px;padding:0 7px;border-radius:7px;background:white}
   .filter select{margin-left:auto}
+  .pagination{font-size:11px;color:var(--secondary);justify-content:space-between;margin-bottom:9px}
   .matrix{overflow:auto;max-height:385px;position:relative;scrollbar-width:thin}
   table{font:11px var(--mono);border-collapse:separate;border-spacing:0}
   th,td{min-width:28px;height:26px;padding:0;vertical-align:middle;text-align:center;color:#666e8a}

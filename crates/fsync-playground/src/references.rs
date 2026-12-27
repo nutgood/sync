@@ -1,11 +1,13 @@
 //! The publisher and the reader have separate reference libraries. Resolve
 //! the reader's actual access paths again after each change, even after unlink.
+mod delivery;
 use crate::{Playground, Result, files, identity::account, trace::digest};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fsync_client::{
     AccountStatus, Delivery, PutSource, Role, ShareOptions, SpaceId, Sync,
     references::{
         Approval, Endpoint, Library, LinkKey, Path, ReadState, Recipient, RefId, Sharing,
+        Subscription,
     },
 };
 use fsync_proto::ids::Hash32;
@@ -31,6 +33,8 @@ pub struct Albums {
     direct: Option<Path>,
     direct_active: bool,
     trashed: bool,
+    subscription: Option<Subscription>,
+    imported: usize,
 }
 
 async fn audience(owner: &Sync, guest: &Sync, name: &str) -> Result<SpaceId> {
@@ -117,6 +121,7 @@ impl Albums {
                 "member":album.member,"active":album.active,"link":album.link.id,"caption":caption,"reader":self.probe(&album.path()).await}));
         }
         let mut out = json!({"albums":items,"id":self.photo.id,"incarnation":self.photo.incarnation,
+            "feed":self.feed(),"published":self.publisher.position(),"imported":self.imported,
             "library":self.publisher.scope().library,"revision":self.revision,"policy":self.policy,"trashed":self.trashed});
         if !self.trashed {
             let ReadState::Available(file) = self
@@ -209,6 +214,8 @@ impl Playground {
             direct: None,
             direct_active: false,
             trashed: false,
+            subscription: None,
+            imported: 0,
         })
     }
 
@@ -237,6 +244,12 @@ impl Playground {
                 json!({"bytes":data.len(),"digest":digest(&data),"start":start,"end":end,
                 "base64":STANDARD.encode(&data),"hex":hex::encode(&data[..data.len().min(64)])}),
             );
+        }
+        if op.starts_with("ref-feed-") {
+            let note = store.delivery(self, c, op, i).await?;
+            let mut report = store.report().await?;
+            report["note"] = Value::String(note);
+            return Ok(report);
         }
         let publisher = &mut store.publisher;
         let object = &store.photo;
@@ -315,6 +328,7 @@ impl Playground {
                             .await?;
                         owner.flush().await?;
                         album.member = false;
+                        store.subscription = None;
                         publisher.refresh().await?;
                         while publisher.provision(album.space, 32).await?.more {}
                         sam.flush().await?;

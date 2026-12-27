@@ -4,14 +4,19 @@ import runtime from "./worker.js?raw";
 import { empty, steps, replay, objectsAt, space, type Command, type Snapshot, type Update, type Run, type Entry, type Grid, type Output } from "./model";
 
 declare const __REFERENCE_CALLS__:[string,string][];
-export const calls=__REFERENCE_CALLS__.map(([call,sdk])=>{
+declare const __EXTENSION_CALLS__:[string,string,string][];
+function endpoint([call,sdk,purpose]:[string,string,string?]){
   const [method,path]=call.split(" ");
   const pattern=new RegExp("^"+path.replaceAll(".","\\.").replace(/\{[^}]+\}/g,"[^/]+")+"$");
-  return {call,sdk,method,path,pattern};
-});
+  return {call,sdk,method,path,pattern,purpose};
+}
+export const calls=__REFERENCE_CALLS__.map(endpoint);
+export const extensions=__EXTENSION_CALLS__.map(endpoint);
+const endpoints=[...calls,...extensions];
 export function match(e:Entry){
   if(e.kind==="frame"&&e.frame==="WELCOME")return "GET /v1/realtime";
-  return calls.find(c=>c.method===e.method&&c.pattern.test(e.path??""))?.call;
+  if(e.kind!=="request")return;
+  return endpoints.find(c=>c.method===e.method&&c.pattern.test(e.path??""))?.call;
 }
 
 export type Pane="database"|"traffic"|"objects"|"clients"|"api";
@@ -21,6 +26,10 @@ const direction= (e:Entry)=>e.kind==="request"||e.direction==="up"?"up":"down";
 
 export class Lab {
   guided=$state(false);
+  tourExtensions=$state(false);
+  apiExtensions=$state(false);
+  referenceSet=$derived(this.tourExtensions?extensions:calls);
+  covered=$derived(this.referenceSet.filter(c=>this.counts[c.call]).length);
   finished=$state(false);
   ready=$state(false);
   fork(){
@@ -99,7 +108,7 @@ export class Lab {
     this.dispose();
     this.session++;
     this.failure="";this.error="";this.ready=false;this.history=[];this.current=undefined;
-    this.counts={};this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
+    this.counts={};this.apiExtensions=false;this.tourExtensions=false;this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
     this.dbView="map";this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.progress=[];
     this.modal=null;this.scene="files";this.pane="database";this.selectedTable="space_head";
     const flag=new AbortController();
@@ -260,8 +269,12 @@ export class Lab {
   }
   syncOrder(first=this.device){
     const ds=this.current?.devices??[];
-    return [first,...ds.map((_,i)=>i).filter(i=>i!==first)]
-      .filter(i=>ds[i]?.online&&ds[i]?.id).map(device=>({op:"sync",device}));
+    const order=[first,...ds.map((_,i)=>i).filter(i=>i!==first)].filter(i=>ds[i]?.online&&ds[i]?.id);
+    // Pull once more on each replica that ran before the last writer.
+    // A second pass is unnecessary when only the initiating client wrote.
+    const lastWriter=order.findLastIndex(i=>ds[i].pending>0);
+    if(lastWriter>0)order.push(...order.slice(0,lastWriter));
+    return order.map(device=>({op:"sync",device}));
   }
   // For two independent writers, let the first pull the second writer's
   // newly committed changes before presenting a converged view.
