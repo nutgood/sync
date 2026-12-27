@@ -30,6 +30,9 @@ The map explains which keys you need in a private space. A space holds data that
 | How does the server check who sent a change? | **Inside a change** shows the bytes. **Who signed a change?** shows what the signature covers. |
 | Which part of Sync ran each function? | **Follow the encryption** counts calls on the device and on the server. The counts exclude work the inspector does to draw the page. |
 | What if I lose a phone or share an old folder? | **A lost device** covers recovery. **Access to old drafts** shows how far back a new reader can go. |
+| When does a folder need a new key? | **When access ends** saves the same map three times. Compare what happens when you make Sam a reader and when you remove Sam. |
+
+To compare your own saves, open **Playground** and save two versions of a file. Choose **Keys & signatures** and then **Compare views**. Open **Compare stored versions**. Select a row to see the full values. Each value takes you to the database record it came from.
 
 To link to a lesson, copy the address from your browser. For example, the address for **Follow the encryption** ends in `#guide/one-save`. A link opens the start of the lesson. It leaves out your data and your answers.
 

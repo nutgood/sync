@@ -48,7 +48,7 @@ test("complete every chapter and replay every SQLite transaction offline", async
   const lessons = page.getByRole("navigation", { name: "Lessons" }).getByRole("button");
   await expect(button(page, "Open both copies")).toBeVisible();
   const count = await lessons.count();
-  expect(count).toBeGreaterThanOrEqual(36);
+  expect(count).toBeGreaterThanOrEqual(37);
   for (let i = 0; i < count; i++) {
     await test.step(await lessons.nth(i).innerText(), async () => {
       await expect(lessons.nth(i)).toHaveAttribute("aria-current", "page");
@@ -85,7 +85,7 @@ test("try the other choices on a narrow phone without clipping the instructions"
   await button(page, "Open lessons").click();
   const lessons = page.getByRole("navigation", { name: "Lessons" }).getByRole("button");
   const count = await lessons.count();
-  expect(count).toBeGreaterThanOrEqual(36);
+  expect(count).toBeGreaterThanOrEqual(37);
   await button(page, "Close lesson list").click();
   for (let i = 0; i < count; i++) {
     const heading = page.locator(".intro h1");

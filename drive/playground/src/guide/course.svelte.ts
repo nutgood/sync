@@ -15,6 +15,7 @@ import {inside} from "./inside";
 import {history as drafts} from "./history";
 import {invitation} from "./invitation";
 import {share} from "./share";
+import {rotation} from "./rotation";
 import {save} from "./save";
 import {signatures} from "./signatures";
 import {unlock} from "./unlock";
@@ -46,7 +47,7 @@ export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,previews,
   privacy,serverView,unlock,derivation,framing,envelope,signatures,save,session,devices,inside,recovery,homes,
-  share,drafts,invitation,links,machines,
+  share,drafts,rotation,invitation,links,machines,
   documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];
 

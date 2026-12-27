@@ -1,5 +1,6 @@
 <script lang="ts">
   import Visibility from "../Visibility.svelte";
+  import CompareSaves from "../CompareSaves.svelte";
   import KeyLayout from "../KeyLayout.svelte";
   import Framing from "../Framing.svelte";
   import Derivation from "../Derivation.svelte";
@@ -16,7 +17,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="visibility"}
+  {#if p.kind==="saves"}
+    <CompareSaves first={p.first} second={p.second} labels={p.labels} {open}/>
+  {:else if p.kind==="visibility"}
     <Visibility snapshot={p.snapshot} space={p.space} version={p.version} initial={p.initial} note={p.note} {open}/>
   {:else if p.kind==="derive"}
     <Derivation counts={p.counts} focus={p.focus}/>
