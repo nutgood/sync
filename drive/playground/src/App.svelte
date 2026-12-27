@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { BookOpen, FlaskConical, CircleHelp, RotateCcw, Menu, X, Laptop, ArrowRight, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
+  import Notices from "./Notices.svelte";
   import Tour from "./Tour.svelte";
   import {guide} from "./tour";
   import Files from "./Files.svelte";
@@ -199,6 +200,7 @@
       <span class="bar"><span style:width={covered/calls.length*100+"%"}></span></span>
       <span><strong>{covered} of {calls.length}</strong> {lab.tourSet==="apps"?"app":lab.tourSet==="extensions"?"optional":"core"} calls</span>
     </button>
+    <Notices/>
   </aside>
 
   <main inert={lab.menu}>

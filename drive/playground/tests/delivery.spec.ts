@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { unzipSync } from "fflate";
+import { strFromU8, unzipSync } from "fflate";
 import { button, dist, expect, offline, test } from "./browser";
 
 // Serve the exact contents of the distribution ZIP at a nested path using
@@ -32,13 +32,18 @@ test("the static ZIP runs from a subdirectory and works after the network goes a
   await page.context().setOffline(false);
   await page.goto(base + "#guide/start");
   await button(page, "Open both copies").click();
-  expect([...seen].sort()).toEqual(Object.keys(files).sort());
+  expect([...seen].sort()).toEqual(Object.keys(files).filter(name => name !== "NOTICES.txt").sort());
+  expect(strFromU8(files["NOTICES.txt"])).toContain("Source First License");
+  expect(strFromU8(files["NOTICES.txt"])).toContain("@fontsource-variable/inter");
   await page.context().setOffline(true);
   await page.unrouteAll({ behavior: "wait" });
   await page.route(/^https?:/, route => {
     unknown.push(route.request().url());
     return route.abort();
   });
+  const download = page.waitForEvent("download");
+  await button(page, "License and notices").click();
+  expect(readFileSync(await (await download).path()).equals(files["NOTICES.txt"])).toBe(true);
   await button(page, "12").click();
   await button(page, "Send change").click();
   await button(page, "Open on phone").click();
@@ -64,6 +69,12 @@ test("the standalone file has no external assets and starts with disposable data
     if (!/^(data|blob):/.test(url) && url.split("#")[0] !== offline) urls.push(url);
   });
   await page.goto(offline + "#playground");
+  const download = page.waitForEvent("download");
+  await button(page, "License and notices").click();
+  const notices = readFileSync(await (await download).path(), "utf8");
+  for (const name of ["Source First License", "svelte", "fflate", "rusqlite", "ml-kem", "ml-dsa"]) {
+    expect(notices.includes(name), name).toBe(true);
+  }
   await button(page, "Send & sync").click();
   await expect(button(page, /Inspect transaction/)).toBeVisible();
   await button(page, "Browse files").click();

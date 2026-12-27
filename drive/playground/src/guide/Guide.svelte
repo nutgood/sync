@@ -3,6 +3,7 @@
   import {useKeyMap} from "./dictionary";
   import {KeyRound,ArrowRight,ArrowUpRight,ArrowDown,ArrowLeft,Check,ChevronDown,ChevronUp,RotateCcw,Database,FileText,Lightbulb,CircleAlert,FlaskConical,BookOpen} from "@lucide/svelte";
   import {type Course,lessons} from "./course.svelte";
+  import Notices from "../Notices.svelte";
   import Network from "../Network.svelte";
   import Source from "../Source.svelte";
   import Picture from "./Picture.svelte";
@@ -110,6 +111,7 @@
       {/each}
     </nav>
     <p class="footnote">Each lesson starts with fresh data. Reloading the page clears your work.</p>
+    <Notices/>
   </aside>
   <main inert={c.menu}>
     <div class="workspace">
