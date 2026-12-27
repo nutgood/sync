@@ -35,9 +35,9 @@
   th,td{position:relative;padding:8px 11px;vertical-align:top;white-space:pre-wrap;min-width:60px;max-width:400px;overflow-wrap:anywhere}
   th{color:#535b74;background:#f5f6fa;position:sticky;top:0;z-index:1;white-space:nowrap;font-weight:580}
   th+th,td+td{border-left:1px solid #eef0f6}
-  td{border-top:1px solid #eef0f6}
+  td{white-space:normal;border-top:1px solid #eef0f6}
   td i{position:absolute;left:0;top:5px;bottom:5px;display:block;border-radius:0 4px 4px 0;background:#e5defe}
-  td span{position:relative;display:block;min-width:min(8ch,100%)}
+  td span{white-space:pre-wrap;position:relative;display:block;min-width:min(8ch,100%)}
   td.changed{background:#e0f8ef;color:#08795b}
   .missing,p{color:var(--secondary);font-size:11px}
   p{margin-top:5px}

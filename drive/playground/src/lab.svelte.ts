@@ -25,6 +25,13 @@ export class Lab {
   failure=$state("");
   error=$state("");
   scene=$state("files");
+  navigate(scene:string){
+    this.scene=scene;
+    this.menu=false;this.modal=null;
+    this.error="";this.last="";
+    this.device=0;this.chosen="";
+    window.scrollTo({top:0});
+  }
   pane=$state<Pane>("database");
   modal=$state<Modal>(null);
   device=$state(0);
@@ -220,6 +227,14 @@ export class Lab {
     const ds=this.current?.devices??[];
     return [first,...ds.map((_,i)=>i).filter(i=>i!==first)]
       .filter(i=>ds[i]?.online&&ds[i]?.id).map(device=>({op:"sync",device}));
+  }
+  // For two independent writers, let the first pull the second writer's
+  // newly committed changes before presenting a converged view.
+  reconcile(){
+    return [0,1,0].map(device=>({op:"sync",device}));
+  }
+  connections(on:boolean){
+    return [0,1].map(device=>({op:"online",device,on}));
   }
   async sync(){
     const cmds=this.syncOrder();

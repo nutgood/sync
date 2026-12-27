@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { CircleHelp, RotateCcw, Menu, X, CloudCheck, ArrowUpRight, Cable, Database, HardDrive, Laptop, Play, ArrowRight, Network as NetworkIcon, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, Box, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
+  import Experiments from "./Experiments.svelte";
+  import {encode} from "./save";
   import Network from "./Network.svelte";
   import DatabaseView from "./Database.svelte";
   import Objects from "./Objects.svelte";
@@ -16,32 +18,24 @@
   let tabs=[["database","Database",Database],["traffic","Network",NetworkIcon],["objects","Object store",HardDrive],["clients","Clients",Laptop],["api","API explorer",Code2]] as const;
   let file=$state("hello.txt");
   let text=$state("Hello from my laptop!");
-  let device=$state(0);
+
   let panel:HTMLDialogElement;
   let up=$derived(lab.current?.up);
-  let connected=$derived(lab.current?.devices[device].online&&up);
+  let connected=$derived(lab.current?.devices[lab.device].online&&up);
   let upload:HTMLInputElement=$state()!;
-  let source=$derived(lab.current?.devices[device]);
+
   let pending=$derived(lab.current?.devices.some(d=>d.pending>0));
-  function navigate(id:string){
-    lab.scene=id;
-    lab.menu=false;lab.modal=null;
-    window.scrollTo({top:0});
-  }
   async function write(){
     const name=file.trim();
     if(!name){lab.error="Give the file a name.";return}
     const path=name.startsWith("/")?name:"/"+name;
-    await lab.mutate((lab.auto&&connected?"Sync ":"Queue ")+name,{op:"put",device,path,text});
+    await lab.mutate((lab.auto&&connected?"Sync ":"Queue ")+name,{op:"put",device:lab.device,path,text,space:lab.sid});
   }
   async function uploadFile(){
     const f=upload.files?.[0];if(!f)return;
     upload.value="";
     if(f.size>8*1024*1024){lab.error="Choose a file smaller than 8 MiB for this in-memory demo.";return}
-    const data=new Uint8Array(await f.arrayBuffer());
-    let raw="";
-    for(let i=0;i<data.length;i+=32768)raw+=String.fromCharCode(...data.subarray(i,i+32768));
-    await lab.mutate("Upload "+f.name,{op:"put",device,path:"/"+f.name,base64:btoa(raw)});
+    await lab.mutate("Upload "+f.name,{op:"put",device:lab.device,space:lab.sid,path:"/"+f.name,base64:await encode(f)});
   }
   onMount(()=>{void lab.start();return ()=>lab.dispose()});
   $effect(()=>{
@@ -75,7 +69,7 @@
       <div class="kicker">Experiments</div>
       {#each scenes as item}
         {const Icon=$derived(item.icon)}
-        <button class={{active:lab.scene===item.id}} aria-current={lab.scene===item.id?"page":undefined} onclick={()=>navigate(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
+        <button class={{active:lab.scene===item.id}} aria-current={lab.scene===item.id?"page":undefined} onclick={()=>lab.navigate(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
       {/each}
     </nav>
     <button class="coverage" onclick={()=>lab.go("api")} title="See which reference calls have succeeded">
@@ -93,16 +87,17 @@
         <div class="intro">
           <div><h1>{scene.title}</h1><p>{scene.description}</p></div>
           <div class="intro-actions">
-            <button class="btn quiet" onclick={()=>{lab.device=device;lab.modal="files"}}><FolderOpen size={16}/>Browse files</button>
+            <button class="btn quiet" onclick={()=>{lab.modal="files"}}><FolderOpen size={16}/>Browse files</button>
             <button class={["btn",{attention:pending}]} disabled={!!lab.busy||!up} onclick={()=>lab.sync()}><RefreshCw size={15}/>Sync now</button>
           </div>
         </div>
         <section class="card experiment">
           <Network {lab}/>
+          {#if lab.scene==="files"}
           <form class="quick" onsubmit={e=>{e.preventDefault();void write()}}>
             <label class="control from"><span>Write from</span>
               <div class="input-icon"><Laptop size={16} />
-                <select aria-label="Write from" bind:value={device}>{#each lab.current.devices.slice(0,2) as d,i}<option value={i}>{d.label}</option>{/each}</select><ChevronDown size={14}/>
+                <select aria-label="Write from" bind:value={lab.device}>{#each lab.current.devices.slice(0,2) as d,i}<option value={i}>{d.label}</option>{/each}</select><ChevronDown size={14}/>
               </div>
             </label>
             <label class="control file"><span>File name</span>
@@ -115,8 +110,12 @@
               <input aria-label="File upload" type="file" hidden bind:this={upload} onchange={uploadFile}/>
             </div>
           </form>
+          {/if}
+          <Experiments {lab}/>
         </section>
-        {#if lab.error}
+        {#if lab.busy}
+          <div class="feedback" role="status"><span class="spinner"></span><span>{lab.busy}…</span></div>
+        {:else if lab.error}
           <div class="feedback error" role="alert"><AlertCircle size={16}/><span>{lab.error}</span><button class="icon" aria-label="Dismiss error" onclick={()=>lab.error=""}><X size={14}/></button></div>
         {:else if lab.last}
           <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{lab.activeRun.events.filter(e=>e.kind==="request").length} requests · {lab.activeRun.events.filter(e=>e.kind==="tx").length} transactions</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>

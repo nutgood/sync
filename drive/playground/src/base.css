@@ -164,3 +164,55 @@ dialog::backdrop{background:#0e142b66;backdrop-filter:blur(3px)}
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important;animation-iteration-count:1!important}
 }
+
+/* Shared controls for the protocol experiments. */
+.exercises{border:0;margin:0;padding:19px 21px 21px;min-width:0}
+.exercises[hidden]{display:none}
+.stack{display:flex;flex-direction:column;gap:13px;min-width:0}
+.split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.boxed{border:1px solid var(--border);border-radius:11px;padding:14px 15px;min-width:0;background:#fcfcfe}
+.captioned,.hint{font-size:12.5px;color:#5c6681;line-height:1.6;overflow-wrap:anywhere}
+.captioned{font-size:13px}
+.hint strong,.captioned strong{color:#37405b;font-weight:600}
+.spacer{flex:1}
+.row>.grow,.grow{flex:1;min-width:110px}
+.row.bottom{align-items:flex-end}
+.row.right{justify-content:flex-end}
+.row.between{justify-content:space-between}
+.row.small{gap:6px}
+.row>code,.row>.hint,.row>strong,.row>p{min-width:0;overflow-wrap:anywhere}
+.row.tight{gap:6px}
+.row.tight .btn,.btn.compact{height:32px;font-size:12px;padding:0 10px}
+.row label>input:not([type]),.row label>select,.control>input:not([type]),.control>textarea{width:100%}
+.control select{max-width:100%}
+.exercises input:not([type]),.exercises select{height:36px}
+.exercises input[type=number],.dialogue input[type=number]{width:100%;height:36px}
+.control .editor,textarea.editor{background:#fafbff;border:1px solid #d9deef;font:12px/1.6 var(--mono);width:100%;color:#343e62;resize:vertical;tab-size:2;min-height:65px;white-space:pre-wrap;overflow-wrap:normal}
+.fold>summary{font-weight:570;cursor:pointer;color:#505b77;padding:7px 0;font-size:12.5px}
+.fold[open]>summary{margin-bottom:5px}
+.fold>summary:hover{color:var(--primary)}
+.tip{background:#f3f1ff;border-radius:9px;color:#574594;padding:10px 13px;font-size:12.5px;line-height:1.65;overflow-wrap:anywhere}
+.tip.ok{background:#eafaf5;color:#086751}
+.tip.warn,.badge.warn{background:#fff3df;color:#91521c;box-shadow:none}
+.tip.invalid{background:#fff0ed;color:#ad3b2f}
+.btn.danger,.text-btn.danger{color:#b33a32}
+.segments{display:inline-flex;align-items:stretch;padding:3px;background:#f3f4f9;gap:2px;border-radius:9px;max-width:100%;overflow:auto}
+.segments button{flex-shrink:0;font-size:12px;font-weight:540;line-height:18px;text-align:center;color:#626982;padding:5px 11px;border-radius:7px;display:flex;align-items:center;justify-content:center;gap:5px}
+.segments button[aria-pressed=true]{background:white;color:var(--primary);box-shadow:0 1px 3px #3132581e}
+.segments button:hover{color:var(--primary)}
+.muted{font-size:12px;color:var(--secondary)}
+.chip{font-size:11px;color:#6557a8;border-radius:5px;padding:3px 7px;background:#f1eefe;line-height:1.5}
+button.chip:hover{background:#e5dffc}
+hr.rule{margin:2px 0;border:none;border-top:1px solid var(--border)}
+a{color:var(--primary)}
+@container workspace (max-width:785px){
+ .split{grid-template-columns:100%}
+ .exercises{padding:14px}
+}
+@container workspace (max-width:440px){
+ .exercises{padding:12px}
+ .boxed{padding:12px}
+ .exercises .btn{font-size:12px;padding:0 10px}
+ .segments button{padding-inline:8px}
+ .row>.grow{min-width:min(160px,100%)}
+}
