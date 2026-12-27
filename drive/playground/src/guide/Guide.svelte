@@ -3,6 +3,7 @@
   import {ArrowRight,ArrowUpRight,ArrowDown,ArrowLeft,Check,ChevronDown,ChevronUp,RotateCcw,Database,FileText,Lightbulb,CircleAlert,FlaskConical,BookOpen} from "@lucide/svelte";
   import {type Course,lessons} from "./course.svelte";
   import Network from "../Network.svelte";
+  import Picture from "./Picture.svelte";
   import Inspector from "../Inspector.svelte";
   import {client,table} from "./lesson";
   import {quantity} from "../model";
@@ -141,6 +142,7 @@
                 </div>
                 <h2>{result.title}</h2>
                 <p>{result.text}</p>
+                {#if result.picture}<Picture picture={result.picture} open={target=>c.inspect(target)}/>{/if}
                 {#each result.samples??[] as sample}
                   <div class={["sample",{hex:sample.hex}]}><span>{sample.label}</span>{sample.value}</div>
                 {/each}

@@ -10,7 +10,13 @@ export type Target =
   | {pane:"clients"|"api"};
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
+export type Illustration=
+  | {kind:"wire";peer:string;messages:{caption:string;right?:boolean;lost?:boolean;target?:Target}[]}
+  | {kind:"fork";base:number;branches:{label:string;seq:number}[];resolved?:number}
+  | {kind:"chunks";files:{name:string;parts:{id:string;read:boolean}[]}[]}
+  | {kind:"rows";columns:string[];rows:Value[][]};
 export type Evidence={
+  picture?:Illustration;
   title:string;
   text:string;
   facts?:Fact[];

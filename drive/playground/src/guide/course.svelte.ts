@@ -4,7 +4,12 @@ import type {Lesson, RecordStep, Target, Exercise} from "./lesson";
 import {note} from "./first-file";
 import {database} from "./database";
 
-export const lessons:Lesson[]=[note,database];
+import {retries} from "./retries";
+import {conflicts} from "./conflicts";
+
+import {chunks} from "./chunks";
+
+export const lessons:Lesson[]=[note,database,retries,conflicts,chunks];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";

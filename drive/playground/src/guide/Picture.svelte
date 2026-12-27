@@ -1,0 +1,94 @@
+<script lang="ts">
+  import {ArrowLeft,ArrowRight, XCircle} from "@lucide/svelte";
+  import {brief} from "../model";
+  import {object,type Target,type Illustration} from "./lesson";
+  let {picture:p,open}:{picture:Illustration;open:(t:Target)=>void}=$props();
+  let ids=$derived(p.kind==="chunks"?[...new Set(p.files.flatMap(f=>f.parts.map(part=>part.id)))]:[]);
+</script>
+
+<figure>
+  {#if p.kind==="wire"}
+    <div class="wire">
+      <div class="ends"><span>{p.peer}</span><span>Server</span></div>
+      {#each p.messages as msg}
+        <button class={{lost:msg.lost,reverse:!msg.right}} disabled={!msg.target} onclick={()=>msg.target&&open(msg.target)}>
+          <span class="line"></span>
+          {#if msg.right}<ArrowRight size={15}/>{:else}<ArrowLeft size={15}/>{/if}
+          <span class="words">{msg.caption}{#if msg.lost}<XCircle size={14}/>Lost{/if}</span>
+        </button>
+      {/each}
+    </div>
+  {:else if p.kind==="fork"}
+    <div class={["fork",{joined:!!p.resolved}]}>
+      <div class="version">Start<span>#{p.base}</span></div>
+      <svg viewBox="0 0 64 100" preserveAspectRatio="none" aria-hidden="true"><path d="M0 50 C34 50 30 19 64 19 M0 50 C34 50 30 81 64 81"/></svg>
+      <div class="branches">
+        {#each p.branches as item}<div class="version">{item.label}<span>#{item.seq}</span></div>{/each}
+      </div>
+      {#if p.resolved}
+        <svg viewBox="0 0 64 100" preserveAspectRatio="none" aria-hidden="true"><path d="M0 19 C36 19 30 50 64 50 M0 81 C36 81 30 50 64 50"/></svg>
+        <div class="version chosen">Choice<span>#{p.resolved}</span></div>
+      {/if}
+    </div>
+  {:else if p.kind==="chunks"}
+    {#each p.files as file}
+      <div class="chunks">
+        <span>{file.name}</span>
+        {#each file.parts as part,i}
+          {const n=$derived(ids.indexOf(part.id))}
+          <button title={"Part "+(i+1)+" · "+brief(part.id)+(part.read?" · Read by the phone":"")}
+            aria-label={"Inspect "+file.name+" part "+(i+1)+(part.read?" read by the phone":"")}
+            class={{hit:part.read}} style:--hue={(248+n*83)%360} onclick={()=>open(object(part.id))}>{n+1}</button>
+        {/each}
+      </div>
+    {/each}
+    <figcaption>Matching numbers mean the files use the same part. Click a part to see its bytes.</figcaption>
+  {:else if p.kind==="rows"}
+    <div class="table"><table>
+      <thead><tr>{#each p.columns as label}<th scope="col">{label}</th>{/each}</tr></thead>
+      <tbody>{#each p.rows as items}<tr>{#each items as v}<td>{v}</td>{/each}</tr>{/each}</tbody>
+    </table></div>
+  {/if}
+</figure>
+
+<style>
+  figure{margin:12px 0;padding:12px 13px;background:white;border:1px solid var(--border);border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums}
+  .wire{padding-bottom:2px}
+  .ends{display:flex;align-items:center;justify-content:space-between;font-weight:570;color:#495075}
+  .wire button{position:relative;display:flex;align-items:center;justify-content:center;width:calc(100% - 40px);margin:0 20px;min-height:28px;border-inline:1px dashed #d4d4eb;color:#6749de;opacity:1}
+  .wire button:enabled:hover{background:#f6f3ff}
+  .wire .reverse{color:#067669}
+  .wire .lost{color:#be4738}
+  .line{border-top:1.5px solid currentColor;position:absolute;inset:calc(50% - .5px) 10px auto}
+  .lost .line{border-top-style:dashed}
+  .words{z-index:1;display:inline-flex;align-items:center;gap:5px;font-weight:530;background:white;padding:3px 9px;border-radius:10px;max-width:80%}
+  .wire button> :global(svg){position:absolute;right:2px}
+  .wire button.reverse> :global(svg){left:2px}
+  .fork{display:grid;grid-template-columns:auto 1fr auto;align-items:center;max-width:370px;margin:auto}
+  .fork.joined{grid-template-columns:auto 1fr auto 1fr auto}
+  .fork svg{width:100%;height:94px;stroke:#a29ae4;fill:none;min-width:0}
+  .fork path{stroke-width:1.6;vector-effect:non-scaling-stroke}
+  .version{padding:3px 13px;display:grid;background:#eceaff;border-radius:9px;color:#5945af;text-align:center;line-height:1.4;font-weight:560}
+  .version span{font-size:11px}
+  .branches{display:grid;gap:17px}
+  .branches .version{background:#e6f2ff;color:#305c9f}
+  .chosen{background:#dff5ee;color:#075f56}
+  .chunks{display:flex;align-items:center;padding:5px 0;gap:4px}
+  .chunks span{font-size:12px;width:56px;color:#585f7e;font-weight:560}
+  .chunks button{min-width:0;flex:1;text-align:center;background:hsl(var(--hue) 70% 92%);color:hsl(var(--hue) 65% 31%);border-radius:6px;height:30px;font-weight:580}
+  .chunks button:hover,.chunks button.hit{box-shadow:0 0 0 2px currentColor}
+  figcaption{font-size:11.5px;line-height:1.55;color:var(--secondary);margin-top:7px}
+  .table{overflow:auto}
+  table{width:100%;border-collapse:collapse;text-align:left;color:#424a68}
+  th,td{padding:7px;overflow-wrap:anywhere;min-width:5em}
+  th{font-weight:560;font-size:11.5px;color:#666e85;padding-top:1px}
+  td{border-top:1px solid var(--border)}
+  tbody tr:last-child td{padding-bottom:1px}
+  @container workspace (max-width:450px){
+    .version{padding-inline:7px;font-size:11px}
+    .table th,.table td{padding-inline:3px;font-size:11px}
+    .chunks{gap:3px}
+    .chunks span{font-size:10px;width:44px}
+    .chunks button{font-size:10px}
+  }
+</style>
