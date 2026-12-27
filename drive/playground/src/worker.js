@@ -25,7 +25,7 @@ async function dispatch({id, wasm, commands}) {
   try {
     if (wasm) {
       await wasm_bindgen({module_or_path: wasm});
-      lab = await wasm_bindgen.Playground.create();
+      lab = await wasm_bindgen.Playground.create(commands[0]?.readableLogin===true);
     }
     let error;
     for (const command of commands) {

@@ -66,7 +66,7 @@ export class Course{
     this.expanded=false;
     this.lab.guided=true;
     this.seed=undefined;
-    const job=this.lab.start();
+    const job=this.lab.start(this.lesson.id==="homes");
     const session=this.lab.session;
     window.scrollTo({top:0});
     await job;

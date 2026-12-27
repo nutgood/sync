@@ -2,9 +2,9 @@
 <script lang="ts">
   import { Check, Database, Play, ChevronRight, Network, LoaderCircle } from "@lucide/svelte";
   import type { Lab } from "./lab.svelte";
-  import {chapters as core,extensionChapters} from "./tour";
+  import {tours} from "./tour";
   let {lab}:{lab:Lab}=$props();
-  let chapters=$derived(lab.tourExtensions?extensionChapters:core);
+  let chapters=$derived(tours[lab.tourSet]);
   let part=$derived(chapters.find(c=>c.title===lab.activeRun?.title));
   function display(title:string,table:string){
     const index=lab.history.findIndex(r=>r.title===title);

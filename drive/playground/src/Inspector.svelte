@@ -1,7 +1,7 @@
 <script lang="ts">
   import Keys from "./Keys.svelte";
   import {KeyRound,Database,HardDrive,Laptop,Network as NetworkIcon,Code2} from "@lucide/svelte";
-  import type {Lab} from "./lab.svelte";
+  import type {Lab,ApiSet} from "./lab.svelte";
   import Api from "./Api.svelte";
   import DatabaseView from "./Database.svelte";
   import Objects from "./Objects.svelte";
@@ -10,7 +10,7 @@
   import Playback from "./Playback.svelte";
   let tabs=[["database","Database",Database],["traffic","Network",NetworkIcon],["objects","Object store",HardDrive],["clients","Clients",Laptop],["keys","Keys & signatures",KeyRound],["api","API explorer",Code2]] as const;
   let {lab,onTour=()=>{},explore,learning=false,onFocus=()=>lab.show(0)}:{
-    lab:Lab;onTour?:(extended:boolean)=>void;explore:(id:string)=>void;learning?:boolean;onFocus?:()=>void
+    lab:Lab;onTour?:(set:ApiSet)=>void;explore:(id:string)=>void;learning?:boolean;onFocus?:()=>void
   }=$props();
 </script>
         <section class="card inspector" id="inspector">

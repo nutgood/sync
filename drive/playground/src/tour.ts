@@ -41,9 +41,23 @@ export const extensionChapters:Chapter[]=[
   {title:"Recover a library",summary:"Retire a temporary audience. Rebuild the publisher’s history on the phone from enrollment and archived membership evidence.",table:"reference",commands:cmd("ref-feed-archive")},
   {title:"Revoke a reader",summary:"Remove Sam from Family, inspect key delivery and rebuild the guest catalog for Vacation.",table:"member",commands:cmd("ref-remove-member","ref-feed-sync")}
 ];
+export const appChapters:Chapter[]=[
+  chapters[0],
+  {title:"Use an existing folder",summary:"Make Studio the home for this app. Check that the phone opens the same folder.",table:"space",
+    commands:[{op:"home",text:"Studio"},{op:"home",text:"Studio",device:1}]},
+  {title:"A separate account",summary:"Use a separate account to create a Library that the server can read. Add a private vault to the same account.",table:"account",
+    commands:cmd("id-homes")},
+  {title:"Sign in on another device",summary:"A new device can open the Library with just a sign-in. It gets no key to the private vault.",table:"keyring",
+    commands:cmd("id-home-open")},
+  {title:"Replace a preview",summary:"Save two previews of the same file in turn. The phone reads the latest one. The file keeps the same version.",table:"version",
+    commands:[{op:"preview-write",text:"First preview"},{op:"sync"},{op:"preview-write",text:"Updated preview"},{op:"sync"},{op:"sync",device:1},{op:"preview-read",device:1}]},
+  {title:"Empty the trash",summary:"Move the note to the trash. Ask the server to remove it for good. Check that the phone gets the change.",table:"log",
+    commands:[{op:"trash"},{op:"sync"},{op:"empty-trash"},{op:"sync"},{op:"sync",device:1}]}
+];
+export const tours={core:chapters,extensions:extensionChapters,apps:appChapters};
 export async function guide(lab:Lab){
   lab.pane="api";lab.guided=true;
-  for(const stage of (lab.tourExtensions?extensionChapters:chapters).slice(1)){
+  for(const stage of tours[lab.tourSet].slice(1)){
     lab.scene=stage.table==="member"?"sharing":stage.table==="reference"?"references":"files";
     lab.selectedTable=stage.table;
     if(!await lab.run(stage.title,stage.commands,false))break;
@@ -59,6 +73,7 @@ export function destination(path:string){
   if(path.includes("/invites")||path.endsWith("/lease"))return "sharing";
   if(path.includes("/sessions")||path.includes("/enrollments")||path.includes("/accounts")||path.includes("reset")||path.endsWith("/me")||path.includes("master-blob"))return "devices";
   if(path.includes("/checkpoints"))return "maintenance";
+  if(path.includes("/homes")||path.includes("/plaintext")||path.includes("/sign-in"))return "spaces";
   if(path.includes("/usage")||path.includes("/namespaces")||path==="/v1/spaces")return "spaces";
   if(path.endsWith("/realtime"))return "documents";
   return "files";

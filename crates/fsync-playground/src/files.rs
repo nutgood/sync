@@ -221,6 +221,28 @@ impl Playground {
             _ => {
                 let n = node(&space, c).await?;
                 match op {
+                    "preview-write" | "preview-read" => {
+                        let slot = if c["slot"] == 1 { 1 } else { 0 };
+                        let previews = space.derivative_stream(n.id(), slot)?;
+                        let reader = previews.reader().await?;
+                        if op == "preview-write" {
+                            let versions = n.conflicts().await?;
+                            let [version] = versions.as_slice() else {
+                                return Err("Choose a saved file with one current version".into());
+                            };
+                            if text.is_empty() || text.len() > 4096 {
+                                return Err("Enter a preview of 1 to 4096 bytes".into());
+                            }
+                            reader
+                                .replace_derivative(n.id(), version.id, slot, text.as_bytes())
+                                .await?;
+                            return Ok(json!({"node":n.id(),"slot":slot,"version":version.id}));
+                        }
+                        let latest = reader.latest(4096).await?;
+                        return Ok(
+                            json!({"slot":slot,"text":latest.map(|entry|String::from_utf8_lossy(&entry.data).into_owned())}),
+                        );
+                    }
                     "read" | "download" => {
                         let range = c["start"].as_u64().zip(c["end"].as_u64());
                         let mut r = if c["version"].is_string() {

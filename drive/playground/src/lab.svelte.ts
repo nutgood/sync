@@ -21,6 +21,8 @@ export function match(e:Entry){
   return endpoints.find(c=>c.method===e.method&&c.pattern.test(e.path??""))?.call;
 }
 
+export type ApiSet="core"|"extensions"|"apps";
+export const callSets={core:calls,extensions,apps:appCalls};
 export type Pane="keys"|"database"|"traffic"|"objects"|"clients"|"api";
 export type Modal="guide"|"reset"|"network"|"device"|"files"|"history"|"preferences"|null;
 type Resolver=(u:Update|undefined)=>void;
@@ -28,9 +30,9 @@ const direction= (e:Entry)=>e.kind==="request"||e.direction==="up"?"up":"down";
 
 export class Lab {
   guided=$state(false);
-  tourExtensions=$state(false);
-  apiExtensions=$state(false);
-  referenceSet=$derived(this.tourExtensions?extensions:calls);
+  tourSet=$state<ApiSet>("core");
+  apiSet=$state<ApiSet>("core");
+  referenceSet=$derived(callSets[this.tourSet]);
   covered=$derived(this.referenceSet.filter(c=>this.counts[c.call]).length);
   finished=$state(false);
   ready=$state(false);
@@ -112,11 +114,11 @@ export class Lab {
   private bootBytes?:ArrayBuffer;
   private abort?:AbortController;
 
-  async start(){
+  async start(readableLogin=false){
     this.dispose();
     this.session++;
     this.failure="";this.error="";this.ready=false;this.history=[];this.current=undefined;
-    this.counts={};this.apiExtensions=false;this.tourExtensions=false;this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
+    this.counts={};this.apiSet="core";this.tourSet="core";this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
     this.dbView="map";this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.keySpace="";this.keySeq=0;this.keyView="access";this.progress=[];
     this.modal=null;this.scene="files";this.pane="database";this.selectedTable="space_head";
     const flag=new AbortController();
@@ -155,7 +157,7 @@ export class Lab {
       }
       if(flag.signal.aborted)return;
       this.busy="Pairing your two client devices";
-      const result=await this.send([{op:"seed"}],this.bootBytes);
+      const result=await this.send([{op:"seed",readableLogin}],this.bootBytes);
       if(!result||flag.signal.aborted)return;
       if(result.error)throw Error(result.error);
       this.record(result,"Start and pair devices",false);

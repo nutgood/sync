@@ -73,12 +73,12 @@ fn js_error(error: impl std::fmt::Display) -> JsValue {
 
 #[wasm_bindgen]
 impl Playground {
-    pub async fn create() -> std::result::Result<Playground, JsValue> {
+    pub async fn create(readable_login: bool) -> std::result::Result<Playground, JsValue> {
         std::panic::set_hook(Box::new(|info| {
             let msg = info.to_string();
             wasm_bindgen::throw_str(&msg);
         }));
-        Self::open().await.map_err(js_error)
+        Self::open(readable_login).await.map_err(js_error)
     }
 
     pub fn query(&self, input: &str) -> std::result::Result<String, JsValue> {
@@ -100,7 +100,7 @@ impl Playground {
 }
 
 impl Playground {
-    async fn open() -> Result<Self> {
+    async fn open(readable_login: bool) -> Result<Self> {
         let trace = Trace::default();
         let db = Arc::new(Database::new(trace.clone())?);
         let blobs = Arc::new(Objects::new(trace.clone()));
@@ -113,6 +113,9 @@ impl Playground {
             ..Config::default()
         };
         config.spaces.allow_plaintext = true;
+        // Only the app-specific tour and the readable-home lesson opt in.
+        // The default for any new space stays encrypted.
+        config.spaces.plaintext_login = readable_login;
         config.oidc.dev_issuer = false;
         config.oidc.issuers = vec![OidcIssuer {
             issuer: ISSUER.into(),

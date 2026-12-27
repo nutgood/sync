@@ -10,7 +10,7 @@
   import Guide from "./guide/Guide.svelte";
   import {Course,lessons} from "./guide/course.svelte";
   import Inspector from "./Inspector.svelte";
-  import {Lab} from "./lab.svelte";
+  import {Lab,type ApiSet} from "./lab.svelte";
   import {scenes} from "./scenes";
   import {bytes,fullPath,space,quantity} from "./model";
   const primary=new Lab();
@@ -47,16 +47,16 @@
   let guided=$state<Lab>();
   let starting=$state(false);
   let lab=$derived(guided??primary);
-  async function tour(extensions:boolean){
+  async function tour(set:ApiSet){
     if(starting||primary.busy)return;
     starting=true;
     primary.pause();
     const run=primary.fork();
-    await run.start();
+    await run.start(set==="apps");
     starting=false;
     if(!run.ready){primary.error=run.failure;return}
-    run.tourExtensions=extensions;
-    run.apiExtensions=extensions;
+    run.tourSet=set;
+    run.apiSet=set;
     guided=run;
     window.scrollTo({top:0});
     await guide(run);
@@ -160,7 +160,7 @@
     <button class="coverage" onclick={()=>lab.go("api")} title="See which reference calls have succeeded">
       <span class="coverage-heading"><Code2 size={16}/> API coverage <ChevronRight size={14}/></span>
       <span class="bar"><span style:width={covered/calls.length*100+"%"}></span></span>
-      <span><strong>{covered} of {calls.length}</strong> {lab.tourExtensions?"optional":"core"} calls</span>
+      <span><strong>{covered} of {calls.length}</strong> {lab.tourSet==="apps"?"app":lab.tourSet==="extensions"?"optional":"core"} calls</span>
     </button>
   </aside>
 
@@ -171,7 +171,7 @@
       <div class="workspace">
         <div class="intro">
           {#if guided}
-          <div><h1>{lab.tourExtensions?"Extension tour":"Protocol tour"}</h1><p>{lab.finished?"Review the requests on a separate server.":"Running all "+calls.length+(lab.tourExtensions?" optional":" core")+" calls on a separate server."} Your workspace is preserved.</p></div>
+          <div><h1>{lab.tourSet==="apps"?"App tour":lab.tourSet==="extensions"?"Extension tour":"Protocol tour"}</h1><p>{lab.finished?"Review the requests on a separate server.":"Running all "+calls.length+(lab.tourSet==="apps"?" app":lab.tourSet==="extensions"?" optional":" core")+" calls on a separate server."} Your workspace is preserved.</p></div>
           <button class="btn" onclick={closeTour}>Back to workspace</button>
           {:else}
           <div><h1>{scene.title}</h1><p>{scene.description}</p></div>
@@ -243,7 +243,7 @@
         <li>Send a file from the laptop, then open it on the phone.</li>
         <li>Use a device switch to queue offline edits. Reconnect and choose <strong>Sync now</strong>.</li>
         <li>In <strong>Database → Transactions</strong>, pick a cell to see row changes. Playback affects the inspector, while new actions use the live state.</li>
-        <li>Use <strong>API explorer</strong> to run all 40 core or 19 optional calls on a separate server. Your current instance stays here.</li>
+        <li>Use <strong>API explorer</strong> to run the 40 core, 19 optional or 7 app calls on a separate server. Your current instance stays here.</li>
       </ol>
       <p>All identities are disposable. Use sample data. Closing or reloading the tab clears the entire instance.</p>
     {:else if lab.modal==="reset"}

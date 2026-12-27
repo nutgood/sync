@@ -2,21 +2,21 @@
 <script lang="ts">
   import Source from "./Source.svelte";
   import { ArrowRight, ArrowUpRight, Check, Circle, Code2, Search, Play, ChevronRight, Database } from "@lucide/svelte";
-  import { calls as core,extensions,match,type Lab } from "./lab.svelte";
+  import { calls as core,extensions,appCalls,callSets,match,type Lab,type ApiSet } from "./lab.svelte";
   import { scenes } from "./scenes";
   import { destination, groups } from "./tour";
   import { type Entry, type Run } from "./model";
-  let {lab,onTour,explore}:{lab:Lab;onTour:(extended:boolean)=>void;explore:(id:string)=>void}=$props();
+  let {lab,onTour,explore}:{lab:Lab;onTour:(set:ApiSet)=>void;explore:(id:string)=>void}=$props();
   let filter=$state("all");
   let search=$state("");
   let active=$state("");
-  let calls=$derived(lab.apiExtensions?extensions:core);
+  let calls=$derived(callSets[lab.apiSet]);
   let covered=$derived(calls.filter(c=>lab.counts[c.call]).length);
-  function switchSet(extended:boolean){
-    lab.apiExtensions=extended;
+  function switchSet(set:ApiSet){
+    lab.apiSet=set;
     search="";filter="all";active="";
   }
-  let items=$derived(calls.map((c,i)=>({...c,group:lab.apiExtensions?(i<2?"Small file transfers":"Shared object references"):groups.find(g=>g.last>=i)!.name,n:lab.counts[c.call]??0})));
+  let items=$derived(calls.map((c,i)=>({...c,group:lab.apiSet==="apps"?(i<5?"Home and sign-in":"File history"):lab.apiSet==="extensions"?(i<2?"Small file transfers":"Shared object references"):groups.find(g=>g.last>=i)!.name,n:lab.counts[c.call]??0})));
   let filtered=$derived(items.filter(c=>(filter==="all"||(filter==="done"?c.n>0:!c.n))&&(c.call+" "+c.sdk+" "+c.group).toLowerCase().includes(search.trim().toLowerCase())));
   let item=$derived(filtered.find(c=>c.call===active)??filtered.find(c=>c.path.endsWith("/lease"))??filtered[0]);
   let scene=$derived(scenes.find(s=>s.id===destination(item?.path??"")));
@@ -42,10 +42,11 @@
 
 <div class="api-select row">
   <div class="segments">
-    <button aria-pressed={!lab.apiExtensions} onclick={()=>switchSet(false)}>Core API · {core.length}</button>
-    <button aria-pressed={lab.apiExtensions} onclick={()=>switchSet(true)}>Extensions · {extensions.length}</button>
+    <button aria-pressed={lab.apiSet==="core"} onclick={()=>switchSet("core")}>Core API · {core.length}</button>
+    <button aria-pressed={lab.apiSet==="extensions"} onclick={()=>switchSet("extensions")}>Extensions · {extensions.length}</button>
+    <button aria-pressed={lab.apiSet==="apps"} onclick={()=>switchSet("apps")}>Apps · {appCalls.length}</button>
   </div>
-  <span class="hint">{lab.apiExtensions?"Optional grouped transfers and sharing across audiences.":"The 40 HTTP and realtime calls in the protocol reference."}</span>
+  <span class="hint">{lab.apiSet==="apps"?"Extra calls for sign-in, home folders, previews and trash.":lab.apiSet==="extensions"?"Optional grouped transfers and sharing across audiences.":"The 40 HTTP and realtime calls in the protocol reference."}</span>
 </div>
 <div class="explorer">
   <section class="endpoints">
@@ -66,7 +67,7 @@
   </section>
   <section class="selected stack">
     <div class="row"><Code2 size={16}/><h3>{covered} of {calls.length} exercised</h3>
-      {#if !lab.guided}<button class="btn primary compact" onclick={()=>onTour(lab.apiExtensions)} disabled={!!lab.busy}><Play size={13} fill="currentColor"/>Run all {calls.length}</button>{/if}
+      {#if !lab.guided}<button class="btn primary compact" onclick={()=>onTour(lab.apiSet)} disabled={!!lab.busy}><Play size={13} fill="currentColor"/>Run all {calls.length}</button>{/if}
     </div>
     <div class="bars" title="Successful reference calls grouped by area">
       {#each items as c}<button title={c.call} aria-label={"Inspect "+c.call} class={{hit:!!c.n}} onclick={()=>{search="";filter="all";active=c.call}}></button>{/each}

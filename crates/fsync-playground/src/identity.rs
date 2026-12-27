@@ -2,7 +2,8 @@
 //! and outcomes leave it. Recovery uses a separate, disposable identity.
 use crate::{Device, Playground, Result};
 use fsync_client::{
-    AccountId, AccountStatus, EnrollmentOutcome, EnrollmentRequest, KeyChoice, SignUpOutcome, Sync,
+    AccountId, AccountStatus, Confidentiality, EnrollmentOutcome, EnrollmentRequest, KeyChoice,
+    PutSource, SignUpOutcome, SpaceId, Sync,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -16,7 +17,15 @@ struct Backup {
     name: String,
     client: Device,
     key: fsync_client::MasterKeyCeremony,
-    space: fsync_client::SpaceId,
+    space: SpaceId,
+}
+
+struct Homes {
+    name: String,
+    account: AccountId,
+    home: SpaceId,
+    vault: SpaceId,
+    _owner: Device,
 }
 
 const NOTE: &str = "/lunch.txt";
@@ -27,6 +36,7 @@ const LOCAL: &str = "Lunch at 1.";
 pub struct Identities {
     tablet: Mutex<Option<Tablet>>,
     backup: Mutex<Option<Backup>>,
+    homes: Mutex<Option<Homes>>,
 }
 pub(crate) fn account(s: &Sync) -> Result<AccountId> {
     if let AccountStatus::Ready { account_id, .. } = s.account_status() {
@@ -41,6 +51,70 @@ impl Playground {
         let owner = &self.devices[0].sync;
         let devices = owner.devices();
         match op {
+            "id-homes" => {
+                let name = format!(
+                    "homes-{}",
+                    hex::encode(fsync_server::ids::random_bytes::<4>()?)
+                );
+                let device = self.device("Owner", &name).await?;
+                let sync = &device.sync;
+                let account = sync.sign_in_plaintext().await?;
+                let home = sync.home("Library", Confidentiality::Plaintext).await?;
+                home.put(
+                    "/hours.txt",
+                    PutSource::Bytes(b"Open at 9.".to_vec()),
+                    Default::default(),
+                )
+                .await?;
+                home.flush().await?;
+                // An explicitly confirmed primary device can also create
+                // encrypted spaces. A later sign-in grants no such key.
+                Self::confirm(sync).await?;
+                let vault = sync.create_space("Vault").await?;
+                vault
+                    .put(
+                        "/diary.txt",
+                        PutSource::Bytes(b"Private note.".to_vec()),
+                        Default::default(),
+                    )
+                    .await?;
+                vault.flush().await?;
+                let (home, vault) = (home.id(), vault.id());
+                *self.identities.homes.lock().await = Some(Homes {
+                    name,
+                    account,
+                    home,
+                    vault,
+                    _owner: device,
+                });
+                Ok(json!({"account":account,"home":home,"vault":vault}))
+            }
+            "id-home-open" => {
+                let slot = self.identities.homes.lock().await;
+                let homes = slot.as_ref().ok_or("Create the Library first")?;
+                let device = self.device("New device", &homes.name).await?;
+                let sync = &device.sync;
+                if !sync.offer_plaintext_sign_in().await?
+                    || sync.sign_in_plaintext().await? != homes.account
+                {
+                    return Err("This account does not offer a readable home".into());
+                }
+                let library = sync.home("Library", Confidentiality::Plaintext).await?;
+                sync.flush().await?;
+                let hours = library
+                    .node("/hours.txt")
+                    .await?
+                    .ok_or("The new device could not find the hours")?
+                    .read_all()
+                    .await?;
+                let private = sync.space_by_id(homes.vault).await.is_ok();
+                if !sync.plaintext_only() || library.id() != homes.home || private {
+                    return Err("Unexpected access on the new device".into());
+                }
+                Ok(
+                    json!({"account":homes.account,"home":library.id(),"text":String::from_utf8(hours)?,"private":private}),
+                )
+            }
             "id-devices" => Ok(
                 json!({"devices":devices.list().await?.iter().map(|d|json!({"id":d.device_id,"label":d.label,
                     "enrolled":d.enrolled_at_n,"keys":d.keys.len(),"current":d.this_device})).collect::<Vec<_>>()}),
