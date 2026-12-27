@@ -156,7 +156,7 @@ impl Shared {
 }
 
 /// Capacity held by one upload.
-pub(super) struct Permit {
+pub(crate) struct Permit {
     shared: Arc<Shared>,
     account: [u8; 32],
     bytes: u64,
@@ -291,7 +291,7 @@ impl Uploads {
     }
 
     /// Reserves `bytes` of scratch space for one upload of `account`.
-    pub(super) async fn admit(&self, account: [u8; 32], bytes: u64) -> ApiResult<Permit> {
+    pub(crate) async fn admit(&self, account: [u8; 32], bytes: u64) -> ApiResult<Permit> {
         if bytes > self.0.limits.bytes {
             return Err(ApiError::with_detail(
                 ErrorCode::BatchTooLarge,

@@ -9,7 +9,7 @@ use crate::{
     ApiError, ApiResult, AppState, BlobKey, DAY, Ms, Principal, StoreError, WriteTx, run_write,
 };
 use std::time::Duration;
-mod upload;
+pub(crate) mod upload;
 pub(crate) use upload::{Upload, authorize_upload, upload};
 
 const UPLOAD_WINDOW: Ms = DAY;

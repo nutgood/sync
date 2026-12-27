@@ -1,6 +1,7 @@
 //! Authenticated uploads through the generation-based object lifecycle.
 mod common;
 mod storage_util;
+mod support;
 
 use bytes::Bytes;
 use common::H;
@@ -207,5 +208,79 @@ async fn replicas_race_duplicate_groups_and_preserve_one_mapping() {
                 .unwrap(),
             v
         );
+    }
+}
+
+#[tokio::test]
+async fn compact_upload_does_not_hold_the_space_across_io_and_rechecks_session_and_head() {
+    use fsync_proto::api::{CommitFile, CommitRequest};
+    use fsync_proto::ids::edges_hash;
+    use fsync_proto::{Bytes as Body, Encode};
+    use support::{Sp, space_create, tree_op, version_op};
+
+    for revoke in [false, true] {
+        let (h, control) = server().await;
+        let owner = h.create_person("owner@example.org").await;
+        let s = h.session(&owner).await;
+        let other = h.session(&owner).await;
+        let (mut sp, g) = Sp::genesis(&owner, &[]);
+        let epoch = sp.epoch(&owner, false);
+        h.scbor(&s, "/v1/spaces", space_create(&g, &epoch))
+            .await
+            .ok();
+        let path = format!("/v1/spaces/{}/commit", sp.hex());
+        let start = used(&h, &other).await;
+        let make = |size| {
+            let (data, mid) = chunk(13, size);
+            let op = version_op(9, mid, edges_hash(&[]).0, vec![], sp.cur_epoch());
+            let batch = sp.batch_with(&owner, 1, sp.len(), (sp.seq, sp.head), vec![op]);
+            CommitRequest {
+                batch: Body(batch),
+                files: vec![CommitFile {
+                    manifest: Body(data),
+                    parts: vec![],
+                }],
+            }
+            .to_cbor()
+        };
+        // A reported failure can leave a remote object behind. It must
+        // have a cleanup intent and no live metadata or permanent charge.
+        let failure = h.scbor(&s, &path, make(200)).await;
+        assert_eq!(failure.status, 503);
+        assert_eq!(h.srv.blob_count().await, 0);
+        assert_eq!(used(&h, &other).await, start);
+        assert_eq!(me_usage(&h, &other).await["account"]["reserved"], 0);
+        let extra = sp.batch_with(
+            &owner,
+            1,
+            sp.len(),
+            (sp.seq, sp.head),
+            vec![tree_op(8, sp.cur_epoch())],
+        );
+        let run = async {
+            tokio::join!(h.scbor(&s, &path, make(100)), async {
+                control.started.notified().await;
+                if revoke {
+                    assert_eq!(h.sdelete(&s, "/v1/sessions/current").await.status, 204);
+                } else {
+                    let append = format!("/v1/spaces/{}/log", sp.hex());
+                    h.scbor(&other, &append, extra.clone()).await.ok();
+                }
+                control.resume.notify_one();
+            })
+        };
+        let (reply, _) = timeout(Duration::from_secs(5), run).await.unwrap();
+        if revoke {
+            reply.expect(401, "unauthorized");
+            // A fresh generation can now publish successfully.
+            h.scbor(&other, &path, make(99)).await.ok();
+            assert_eq!(h.srv.blob_count().await, 1);
+        } else {
+            // The same device consumed this slot while the store was busy.
+            reply.expect(409, "bad_device_seq");
+            assert_eq!(used(&h, &other).await, start + extra.len() as u64);
+            assert_eq!(h.srv.blob_count().await, 0);
+        }
+        assert_eq!(me_usage(&h, &other).await["account"]["reserved"], 0);
     }
 }

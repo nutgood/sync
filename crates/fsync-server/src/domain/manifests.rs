@@ -961,7 +961,7 @@ pub fn register_edges_tx(
 /// Perform the same authorization, reachability and accounting checks as
 /// individual registrations. Only complete requests are allowed here. A
 /// rejected group rolls back as one unit, including any pending drop intents.
-fn register_batch_tx(
+pub(crate) fn register_batch_tx(
     tx: &mut (impl WriteTx + ?Sized),
     owner: &[u8; 32],
     space: &[u8; 16],

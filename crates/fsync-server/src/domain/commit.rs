@@ -6,6 +6,8 @@
 //! S-16.1). The caller holds the space's sequencer (S-2.3) and runs it inside one
 //! `run_write`; effects are published after the commit, before the sequencer is released.
 
+pub(crate) mod compact;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -244,6 +246,61 @@ pub fn commit_batch_tx(
     fx: &mut CommitEffects,
     now: Ms,
 ) -> ApiResult<Committed> {
+    let checked = check_batch_tx(
+        state,
+        tx,
+        caller,
+        space,
+        batch_bytes,
+        keyring,
+        expected_len,
+        matches!(pruning, Pruning::Discard),
+        false,
+        now,
+    )?;
+    match checked {
+        Checked::Replay(c) => Ok(c),
+        Checked::New(batch) => apply_batch_tx(
+            state,
+            tx,
+            caller,
+            space,
+            batch_bytes,
+            batch,
+            pruning,
+            fx,
+            now,
+        ),
+    }
+}
+
+struct NewBatch {
+    auth: super::state::SpaceAuth,
+    head: tables::HeadRow,
+    verified: Batch,
+    batch_hash: [u8; 32],
+}
+
+enum Checked {
+    Replay(Committed),
+    New(Box<NewBatch>),
+}
+
+// Steps 1–10. The compact route runs these before writing any object and
+// again in the publication transaction. No authorization survives file I/O.
+#[allow(clippy::too_many_arguments)]
+fn check_batch_tx(
+    state: &AppState,
+    tx: &mut (impl WriteTx + ?Sized),
+    caller: &Caller,
+    space: [u8; 16],
+    batch_bytes: &Bytes,
+    keyring: &KeyringState,
+    expected_len: u32,
+    discard: bool,
+    at_head: bool,
+    now: Ms,
+) -> ApiResult<Checked> {
     let session = caller.ctx()?;
     // Step 1.
     if batch_bytes.len() > MAX_BATCH_BYTES {
@@ -261,7 +318,6 @@ pub fn commit_batch_tx(
             ApiError::unauthorized().detail("a batch must be signed by the session's account")
         );
     }
-    let discard = matches!(pruning, Pruning::Discard);
     if discard {
         check_discard(&batch, session)?;
     }
@@ -275,12 +331,12 @@ pub fn commit_batch_tx(
         // visible to the caller.
         let need = if discard { Need::Owner } else { Need::Read };
         authorize_space(&state.chains, tx, &caller.principal, space, need, now)?;
-        return Ok(Committed {
+        return Ok(Checked::Replay(Committed {
             space,
             seq: prev.seq,
             head: prev.head,
             replay: true,
-        });
+        }));
     }
     // Step 4.
     let auth = authorize_space(
@@ -291,7 +347,7 @@ pub fn commit_batch_tx(
         if discard { Need::Owner } else { Need::Write },
         now,
     )?;
-    let mut head_row = auth
+    let head_row = auth
         .head
         .clone()
         .ok_or_else(|| ApiError::internal("space without head row"))?;
@@ -366,9 +422,41 @@ pub fn commit_batch_tx(
     // Never rebase a destructive decision over a concurrent restore or move.
     // The head and sequence are part of the signed batch. Replays returned
     // above before this check, even if the response was lost.
-    if discard && (verified.seen_seq != head_row.seq || verified.seen_head.0 != head_row.head) {
+    if (discard || at_head)
+        && (verified.seen_seq != head_row.seq || verified.seen_head.0 != head_row.head)
+    {
         return Err(ApiError::new(ErrorCode::HeadConflict).seq(head_row.seq));
     }
+    Ok(Checked::New(Box::new(NewBatch {
+        auth,
+        head: head_row,
+        verified,
+        batch_hash,
+    })))
+}
+
+// Steps 11–16 must run in the transaction that returned this checked batch.
+#[allow(clippy::too_many_arguments)]
+fn apply_batch_tx(
+    state: &AppState,
+    tx: &mut (impl WriteTx + ?Sized),
+    caller: &Caller,
+    space: [u8; 16],
+    batch_bytes: &Bytes,
+    batch: Box<NewBatch>,
+    pruning: Pruning<'_>,
+    fx: &mut CommitEffects,
+    now: Ms,
+) -> ApiResult<Committed> {
+    let session = caller.ctx()?;
+    let NewBatch {
+        auth,
+        head: mut head_row,
+        verified,
+        batch_hash,
+    } = *batch;
+    let dk = tables::devseq::key(&space, &verified.device_id.0);
+    let discard = matches!(pruning, Pruning::Discard);
     // Step 11 (S-9.5.4, spec 11.4).
     let owner = auth.space.owner;
     let ns = auth.space.namespace.clone();

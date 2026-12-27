@@ -15,6 +15,7 @@
 //! Streaming uploads use [`authenticate_session_headers`] + [`PendingSession::finish`]
 //! instead (S-10.6.3).
 
+pub(crate) mod commit;
 #[cfg_attr(target_arch = "wasm32", path = "identity.rs")]
 pub mod idtoken;
 pub mod request_mac;

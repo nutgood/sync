@@ -23,6 +23,7 @@ pub fn routes() -> Router<AppState> {
             post(attach),
         )
         .route_layer(Extension(BodyLimit::batch()))
+        .route("/v1/spaces/{space_id}/commit", post(compact))
         .route("/v1/spaces/{space_id}/lease", post(lease))
         .route("/v1/spaces/{space_id}/checkpoints", get(checkpoints))
 }
@@ -72,6 +73,28 @@ async fn append(
     let space = super::parse_hex::<16>(&space, "space_id")?;
     let body = a.cbor()?.clone();
     Ok(super::json(&commit::append(&st, c, space, body).await?))
+}
+
+/// A conditional signed append with optional complete small files.
+async fn compact(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    req: axum::extract::Request,
+) -> ApiResult<Response> {
+    let (proof, (space, input)) = crate::auth::commit::CommitAuth::read(&st, req, |body| {
+        let space = super::parse_hex::<16>(&space, "space_id")?;
+        let input =
+            fsync_proto::from_slice(body).map_err(|e| ApiError::invalid(format!("commit: {e}")))?;
+        Ok((space, commit::compact::Input::new(input)?))
+    })
+    .await?;
+    let result = commit::compact::submit(st, proof, space, input).await?;
+    let mut response = super::json(&result);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    Ok(response)
 }
 
 /// An owner-confirmed, conditional deletion. Use a distinct endpoint so an

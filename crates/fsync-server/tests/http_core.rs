@@ -33,7 +33,7 @@ async fn discovery_document() {
         v["limits"],
         json!({"max_batch_bytes": 1048576, "max_chunk_bytes": 4326434,
                "max_manifest_bytes": 4194304, "edge_slice": 5000, "edge_batch": 24,
-               "read_batch": 24, "min_pack_bytes": 0})
+               "read_batch": 24, "min_pack_bytes": 0, "commit_bytes": 262144})
     );
     assert_eq!(v["metering_keys"][0]["key_id"], "fsync-test");
     assert_eq!(v["metering_keys"][0]["suite"], 1);

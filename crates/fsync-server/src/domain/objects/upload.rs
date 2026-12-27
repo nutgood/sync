@@ -16,7 +16,7 @@ pub(crate) struct Upload {
 }
 
 #[derive(Clone, Copy)]
-struct Plan {
+pub(crate) struct Plan {
     id: [u8; 32],
     size: u64,
     intent: Option<Intent>,
@@ -50,11 +50,26 @@ async fn prepare(
     items: &[Upload],
 ) -> ApiResult<Vec<Plan>> {
     let (state, sc, caller) = (st.clone(), ctx.clone(), principal.clone());
-    let candidates = items
+    let candidates = candidates(items, st.now_ms(), ctx.placement)?;
+    run_write(st.meta.clone(), move |tx| {
+        authorize_upload(&state, tx, &caller, &sc, state.now_ms())?;
+        let mut plan = candidates.clone();
+        prepare_tx(tx, &sc, &mut plan)?;
+        Ok(plan)
+    })
+    .await
+}
+
+pub(crate) fn candidates(
+    items: &[Upload],
+    now: Ms,
+    placement: Option<crate::pools::Target>,
+) -> ApiResult<Vec<Plan>> {
+    items
         .iter()
         .map(|item| {
             let intent = if item.data.is_some() {
-                Some(Intent::new(st.now_ms(), ctx.placement)?)
+                Some(Intent::new(now, placement)?)
             } else {
                 None
             };
@@ -64,31 +79,29 @@ async fn prepare(
                 intent,
             })
         })
-        .collect::<ApiResult<Vec<_>>>()?;
-    run_write(st.meta.clone(), move |tx| {
-        authorize_upload(&state, tx, &caller, &sc, state.now_ms())?;
-        let mut plan = candidates.clone();
-        tx.prefetch(
-            &mut plan
-                .iter()
-                .map(|item| (crate::Table::Blob, tables::blob::key(&item.id))),
-        )?;
-        prefetch_intents(tx, &plan)?;
-        for item in &mut plan {
-            if let Some(intent) = item.intent {
-                if existing(tx, &item.id, &sc)? {
-                    item.intent = None;
-                } else {
-                    intent.save(tx)?;
-                }
-            }
-        }
-        Ok(plan)
-    })
-    .await
+        .collect()
 }
 
-fn prefetch_intents(tx: &mut dyn WriteTx, plan: &[Plan]) -> Result<(), StoreError> {
+pub(crate) fn prepare_tx(tx: &mut dyn WriteTx, ctx: &StageCtx, plan: &mut [Plan]) -> ApiResult<()> {
+    tx.prefetch(
+        &mut plan
+            .iter()
+            .map(|item| (crate::Table::Blob, tables::blob::key(&item.id))),
+    )?;
+    prefetch_intents(tx, plan)?;
+    for item in plan {
+        if let Some(intent) = item.intent {
+            if existing(tx, &item.id, ctx)? {
+                item.intent = None;
+            } else {
+                intent.save(tx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prefetch_intents(tx: &mut dyn WriteTx, plan: &[Plan]) -> Result<(), StoreError> {
     tx.prefetch_for_update(&mut plan.iter().filter_map(|item| {
         item.intent.map(|intent| {
             (
@@ -100,7 +113,11 @@ fn prefetch_intents(tx: &mut dyn WriteTx, plan: &[Plan]) -> Result<(), StoreErro
 }
 
 impl Plan {
-    fn stage(&self, tx: &mut dyn WriteTx, ctx: &StageCtx, now: Ms) -> ApiResult<()> {
+    pub(crate) fn key(&self) -> Option<BlobKey> {
+        self.intent.map(|intent| BlobKey(intent.object))
+    }
+
+    pub(crate) fn stage(&self, tx: &mut dyn WriteTx, ctx: &StageCtx, now: Ms) -> ApiResult<()> {
         if let Some(intent) = self.intent {
             return intent.publish(tx, ctx, &self.id, self.size, now);
         }

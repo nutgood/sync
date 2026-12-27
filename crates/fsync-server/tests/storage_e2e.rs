@@ -163,3 +163,127 @@ async fn cross_space_reference_needs_membership_of_both() {
     append(&h, &s, &mut s2, ab).await.ok();
     assert_eq!(read_chunk(&h, &s, s2.id, m, ci).await.status, 200);
 }
+
+fn small_file(batch: Vec<u8>, manifest: Vec<u8>, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    use fsync_proto::api::{CommitFile, CommitRequest};
+    use fsync_proto::{Bytes, Encode};
+    CommitRequest {
+        batch: Bytes(batch),
+        files: vec![CommitFile {
+            manifest: Bytes(manifest),
+            parts: parts.into_iter().map(Bytes).collect(),
+        }],
+    }
+    .to_cbor()
+}
+
+#[tokio::test]
+async fn compact_commit_checks_files_and_charges_once_across_retries() {
+    use fsync_proto::api::CommitResponse;
+    use fsync_proto::ids::{ChunkId, edges_hash};
+
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let mut sp = create(&h, &a, &s, &[]).await;
+    let path = format!("/v1/spaces/{}/commit", sp.hex());
+    let (part1, id1) = su::chunk(1, 123);
+    let (part2, id2) = su::chunk(2, 132);
+    let (m, mid) = su::chunk(3, 69);
+    let eh = edges_hash(&[ChunkId(id1), ChunkId(id2)]).0;
+    let batch = sp.batch(&a, vec![version_op(7, mid, eh, vec![], sp.cur_epoch())]);
+    let valid = small_file(batch.clone(), m.clone(), vec![part1.clone(), part2.clone()]);
+    let before = su::used(&h, &s).await;
+
+    // The session MAC covers all files, and the device signature binds
+    // both their contents and edge ordering. Neither check can be omitted.
+    let invalid = small_file(batch.clone(), m.clone(), vec![part2, part1.clone()]);
+    let rb = h.signed_at(
+        &s,
+        reqwest::Method::POST,
+        &path,
+        valid.clone(),
+        Some("application/cbor"),
+        h.ts(),
+    );
+    h.send(rb.body(invalid.clone()))
+        .await
+        .expect(401, "unauthorized");
+    h.scbor(&s, &path, invalid)
+        .await
+        .expect(400, "invalid_request");
+    h.srv.set_account_quota(a.id, before + 123).await;
+    h.scbor(&s, &path, valid.clone())
+        .await
+        .expect(403, "quota_exceeded");
+    assert_eq!(h.srv.blob_count().await, 0);
+    assert_eq!(blob_len(&h, mid).await, None);
+    assert_eq!(su::used(&h, &s).await, before);
+
+    h.srv.set_account_quota(a.id, 1 << 30).await;
+    let result = h.scbor(&s, &path, valid.clone()).await;
+    assert_eq!(
+        result.header("cache-control").as_deref(),
+        Some("private, no-store")
+    );
+    let ack: CommitResponse = serde_json::from_value(result.ok()).unwrap();
+    sp.committed(&batch);
+    assert_eq!(ack.seq, sp.seq);
+    assert_eq!(ack.head.0, sp.head);
+    assert_eq!(ack.record.as_ref().unwrap().0, batch);
+    assert_eq!(
+        ack.account.used,
+        before + 123 + 132 + 69 + batch.len() as u64
+    );
+    assert_eq!(ack.account.reserved, 0);
+    let again: CommitResponse =
+        serde_json::from_value(h.scbor(&s, &path, valid.clone()).await.ok()).unwrap();
+    assert_eq!(again, ack);
+    assert_eq!(su::used(&h, &s).await, ack.account.used);
+    let read = read_chunk(&h, &s, sp.id, mid, id1).await;
+    assert_eq!(su::decode_reads(&read.body)[0].1, part1);
+    // The original reply can be lost and a later append can win the
+    // head before retry. Replaying must not emit or append another record.
+    let next = sp.batch(&a, vec![tree_op(8, sp.cur_epoch())]);
+    append(&h, &s, &mut sp, next).await.ok();
+    let replay: CommitResponse =
+        serde_json::from_value(h.scbor(&s, &path, valid).await.ok()).unwrap();
+    assert_eq!(
+        (replay.seq, replay.head, replay.record),
+        (ack.seq, ack.head, ack.record)
+    );
+    assert_eq!(replay.account.used, su::used(&h, &s).await);
+}
+
+#[tokio::test]
+async fn compact_commit_checks_access_and_advancing_head_before_put() {
+    let h = H::start().await;
+    let (a, sa) = person(&h, "owner@example.org").await;
+    let (b, sb) = person(&h, "writer@example.org").await;
+    let (c, sc) = person(&h, "reader@example.org").await;
+    let mut sp = create(&h, &a, &sa, &[(&b, Role::Writer), (&c, Role::Reader)]).await;
+    let path = format!("/v1/spaces/{}/commit", sp.hex());
+    let (m, mid) = su::chunk(1, 177);
+    let v = version_op(
+        1,
+        mid,
+        fsync_proto::ids::edges_hash(&[]).0,
+        vec![],
+        sp.cur_epoch(),
+    );
+    let denied = small_file(sp.batch(&c, vec![v.clone()]), m.clone(), vec![]);
+    h.scbor(&sc, &path, denied).await.expect(403, "not_writer");
+    let bytes = sp.batch(&b, vec![v.clone()]);
+    let old = small_file(bytes, m.clone(), vec![]);
+    h.scbor(&sa, &path, old.clone())
+        .await
+        .expect(401, "unauthorized");
+    let update = sp.batch(&a, vec![tree_op(4, sp.cur_epoch())]);
+    append(&h, &sa, &mut sp, update).await.ok();
+    h.scbor(&sb, &path, old).await.expect(409, "head_conflict");
+    assert_eq!(blob_len(&h, mid).await, None);
+    // No rejected request used the writer's device sequence or its quota.
+    let retry = sp.batch_with(&b, 1, sp.len(), (sp.seq, sp.head), vec![v]);
+    let receipt = h.scbor(&sb, &path, small_file(retry, m, vec![])).await.ok();
+    assert_eq!(receipt["account"], su::me_usage(&h, &sb).await["account"]);
+    assert_ne!(receipt["account"], su::me_usage(&h, &sa).await["account"]);
+}
