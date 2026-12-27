@@ -26,6 +26,7 @@ import {previews} from "./previews";
 import {folders} from "./folders";
 import {trash} from "./trash";
 
+import {derivation} from "./derivation";
 import {framing} from "./framing";
 import {envelope} from "./envelope";
 
@@ -43,7 +44,7 @@ import {checkpoints} from "./checkpoints";
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,previews,
-  privacy,unlock,framing,envelope,signatures,save,session,devices,inside,recovery,homes,
+  privacy,unlock,derivation,framing,envelope,signatures,save,session,devices,inside,recovery,homes,
   share,drafts,invitation,links,machines,
   documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];

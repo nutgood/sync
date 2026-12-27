@@ -158,3 +158,35 @@ test("measure the rounding boundary and check a range against the server's objec
     if (last) await button(page, "Restart lesson").click();
   }
 });
+
+test("show every key derivation and check the limits of reuse", async ({ page }) => {
+  await page.goto(offline + "#guide/key-jobs");
+  await button(page, "Save west.bin").click();
+  const proof = page.locator(".proof");
+  const diagram = proof.locator(".derive");
+  await expect(diagram).toContainText("fsync op key v1");
+  await diagram.getByRole("button", { name: /^A file / }).click();
+  await expect(diagram).toContainText("fsync file key wrap v1");
+  await expect(diagram).toContainText("File ID");
+  const choices = diagram.getByLabel("Starting secret");
+  const labels = new Set<string>();
+  for (const name of await choices.locator("option").evaluateAll(list => list.map(o => (o as HTMLOptionElement).value))) {
+    await choices.selectOption(name);
+    const jobs = diagram.getByRole("group", { name: "Jobs for this secret" }).getByRole("button");
+    for (const job of await jobs.all()) {
+      await job.click();
+      await expect(job).toHaveAttribute("aria-pressed", "true");
+      labels.add(await diagram.locator(".recipe code").innerText());
+      await expect(diagram.locator(".output")).toContainText("bytes");
+      await expect(diagram.locator(".source")).toBeVisible();
+    }
+  }
+  expect(labels.size).toBe(30);
+  await button(page, "Keep every byte").click();
+  await button(page, "Save east.bin").click();
+  await expect(proof.locator(".facts .measure")).toHaveText(["2", "0"]);
+  await button(page, "Save in Archive").click();
+  await expect(diagram).toContainText("fsync chunk key v1");
+  await button(page, "Compare the files").click();
+  await expect(proof).toContainText("The phone got the same 65,536 bytes twice");
+});

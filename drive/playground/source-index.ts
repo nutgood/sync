@@ -5,6 +5,11 @@ import {deflateRawSync} from "node:zlib";
 // leaves the browser, even when a reader opens the standalone HTML file.
 const root=new URL("../../",import.meta.url);
 const read=(file:string)=>readFileSync(new URL(file,root),"utf8");
+// The registry marks each key derivation with "Mode K". Make a new
+// purpose an explicit addition to the guide when the library grows.
+export const derivations=[...read("crates/fsync-crypto/src/ctx.rs").matchAll(
+  /^\/\/\/ .*Mode K\b.*\npub const (\w+): &str = "([^"]+)";/gm
+)].map(m=>({name:m[1],context:m[2]}));
 const reference=read("docs/impl/api-coverage.md");
 const protocol=read("PROTOCOL.md");
 const files=Object.fromEntries([...reference.matchAll(/^\[([^\]]+)\]: \.\.\/\.\.\/(crates\/[^\s#]+\.rs)$/gm)].map(m=>[m[1],m[2]]));
@@ -125,6 +130,9 @@ code("envelope","Protocol","proto/op","encode_fields ad pad_payload padding_for 
 code("envelope","Demo","playground/envelopes","op_layout");
 code("hashes","Protocol","proto/log","merkle_leaf merkle_root signed_body next_head verify_batch_static");
 code("hashes","Demo","playground/envelopes","verify_saved_change");
+code("generation","Crypto","crypto/kem","from_seed encaps_inner");
+code("generation","Crypto","crypto/sig","from_seed");
+code("generation","Crypto","crypto/p384util","p384_scalar");
 code("signatures","Crypto","crypto/sig","verify sign sign_with_rnd protocol_ph");
 code("documents","Client","client/document/mod","edit_at restore");
 code("documents","Client","client/document/text","edit_text_at");
@@ -166,8 +174,8 @@ code("sql-history","SQLite","sqlite/history","at");
 code("sqlite","Demo","playground/sql","sql");
 code("selections","Client","client/live/cursor","update encode read decode");
 code("live","Crypto","crypto/live","enc_key mac_key seal open verify_mac");
-code("recovery","Crypto","crypto/master","to_display_string signing_key_pair kem_key_pair seal_blob open_blob");
-code("links","Crypto","crypto/link","kem_key_pair bearer bearer_hash");
+code("recovery","Crypto","crypto/master","to_display_string signing_key_pair kem_key_pair signing_seed kem_seed seal_blob open_blob");
+code("links","Crypto","crypto/link","kem_key_pair sig_key_pair bearer bearer_hash");
 code("services","Client","client/machine","prepare_machine register revoke");
 code("trash","Client","client/trash","preview_trash discard_trash");
 code("invitation","Client","client/invites","create build_acceptance check complete finish");

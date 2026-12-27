@@ -2,8 +2,9 @@
   import {ArrowUpRight,BookOpen,Info} from "@lucide/svelte";
   import {match, type Lab} from "./lab.svelte";
   import {label, quantity} from "./model";
-  import {contextLabel,countCalls,operations,primitives} from "./calls";
+  import {byPurpose,contextLabel,countCalls,operations,primitives} from "./calls";
   import {useDictionary} from "./guide/dictionary";
+  import Derivation from "./Derivation.svelte";
   import CallBars from "./CallBars.svelte";
   import Source from "./Source.svelte";
 
@@ -78,6 +79,13 @@
         </div>
       </article>
     </div>
+    {#if selected==="derive"}
+      <details class="fold">
+        <summary>How did Sync make these keys?</summary>
+        <p>Pick a starting secret to see which jobs use it. The page shows the names of the inputs. Each count tells you how often the function ran. A device can make the same key more than once.</p>
+        <Derivation counts={byPurpose(result)}/>
+      </details>
+    {/if}
   {/if}
   <details>
     <summary><Info size={14}/>What do the counts leave out?</summary>

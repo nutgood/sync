@@ -1,6 +1,7 @@
 <script lang="ts">
   import KeyLayout from "../KeyLayout.svelte";
   import Framing from "../Framing.svelte";
+  import Derivation from "../Derivation.svelte";
   import Safety from "../Safety.svelte";
   import CallBars from "../CallBars.svelte";
   import Rich from "../Rich.svelte";
@@ -14,7 +15,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="frame"}
+  {#if p.kind==="derive"}
+    <Derivation counts={p.counts} focus={p.focus}/>
+  {:else if p.kind==="frame"}
     <Framing items={p.items} segment={p.segment}/>
   {:else if p.kind==="safety"}
     <Safety first={p.first} second={p.second} labels={p.labels}/>

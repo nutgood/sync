@@ -2,9 +2,10 @@ import { defineConfig } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { fileURLToPath } from "node:url";
 
-import { calls,extensions,appCalls,sources } from "./source-index.ts";
+import { calls,extensions,appCalls,sources,derivations } from "./source-index.ts";
 
-import {terms} from "./src/guide/terms/index.ts";
+import {purposes} from "./src/purposes.ts";
+import {terms,named} from "./src/guide/terms/index.ts";
 
 for(const term of terms) {
   if(term.source && !Object.hasOwn(sources.index,term.source)) {
@@ -12,6 +13,16 @@ for(const term of terms) {
   }
 }
 
+const jobs=new Set(purposes.map(p=>p.context));
+if(jobs.size!==purposes.length || jobs.size!==derivations.length){
+  throw new Error("Each registered key derivation needs one entry in the guide.");
+}
+for(const {name,context} of derivations){
+  const p=purposes.find(job=>job.context===context);
+  if(!p || !Object.hasOwn(sources.index,p.source) || !named.has(p.term)){
+    throw new Error("No explanation, glossary entry or Rust source for "+name);
+  }
+}
 export default defineConfig({
   define: { __REFERENCE_CALLS__:JSON.stringify(calls), __EXTENSION_CALLS__:JSON.stringify(extensions),
     __APP_CALLS__:JSON.stringify(appCalls), __RUST_SOURCES__:JSON.stringify(sources) },

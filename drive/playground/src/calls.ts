@@ -71,6 +71,11 @@ export function countCalls(events:Entry[], through=Infinity) {
   }
   return result;
 }
+export function byPurpose(report:CallReport) {
+  const counts:Record<string,number>={};
+  for(const call of report.calls)counts[call.context]=(counts[call.context]??0)+call.count;
+  return counts;
+}
 export function contextLabel(context:string){
   return context==="other"?"Other purpose":context.replace(/^fsync (.+) v[0-9]+$/,"$1");
 }
