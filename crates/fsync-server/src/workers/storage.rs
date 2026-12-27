@@ -286,7 +286,7 @@ async fn delete_files(
     // thread. Keep the stripe guards alive until all unlinks complete,
     // even if the worker is dropped and a new upload arrives.
     let state = state.clone();
-    tokio::spawn(async move { delete_locked(&state, ids).await })
+    crate::runtime::spawn(async move { delete_locked(&state, ids).await })
         .await
         .map_err(|_| ApiError::unavailable())?
 }

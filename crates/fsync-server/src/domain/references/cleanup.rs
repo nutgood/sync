@@ -327,8 +327,9 @@ fn choose(
 /// Give the cursor backlog and cascade queue independent wall-clock budgets.
 /// Each page commits separately. A failed job stays queued for the next pass.
 pub(crate) async fn maintain(state: &AppState) -> ApiResult<u64> {
+    use crate::runtime::Instant;
     use crate::store::run_write;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     if !state.cfg.shared_refs {
         return Ok(0);
     }
