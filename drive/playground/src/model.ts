@@ -20,7 +20,14 @@ export interface RichDoc{
   space:string;node:string;text:string;content:RichText;tags:string[];
   peers:{device:string;anchor:number|null;focus:number|null}[];
 }
+export interface ViewRow { id:string;name:string;stars:number;place:string;version?:string }
+export interface ViewResult {rows:ViewRow[];source:string;seq:number;total:number;matching:number;next?:string;pages:number;published?:number}
+export interface RecordingApp {
+  space:string;count:number;verified:number;index:ViewResult;
+  entries:{id:string;value:number;device:string;seq:number;through:number;pending:boolean}[];
+}
 export interface Device {
+  application?:RecordingApp;applicationError?:string;
   document?:RichDoc;documentError?:string;
   label:string; account?:string; id?:string; online:boolean; latency:number;
   pending:number; bytes:number; listening:boolean; realtime:boolean; blocked:number; faults:number;

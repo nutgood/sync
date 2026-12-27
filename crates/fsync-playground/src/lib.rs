@@ -3,6 +3,7 @@
 #![cfg(target_arch = "wasm32")]
 #![forbid(unsafe_code)]
 
+mod application;
 mod controls;
 mod documents;
 mod events;
@@ -56,6 +57,7 @@ pub struct Playground {
     manifests: Arc<StaticManifestFetcher>,
     devices: Vec<Device>,
     home: Cell<SpaceId>,
+    recordings: Cell<Option<SpaceId>>,
     albums: tokio::sync::Mutex<Option<references::Albums>>,
     watch: Cell<Option<(SpaceId, fsync_client::NodeId)>>,
     service: tokio::sync::Mutex<Option<machine::Service>>,
@@ -143,6 +145,7 @@ impl Playground {
             trace,
             devices: vec![],
             home: Cell::default(),
+            recordings: Default::default(),
             albums: Default::default(),
             watch: Default::default(),
             service: Default::default(),
@@ -319,6 +322,14 @@ impl Playground {
                     Err(e) => device["documentError"] = json!(e.to_string()),
                 }
             }
+            if let Some(id) = self.recordings.get()
+                && spaces.iter().any(|space| space["id"] == id.to_hex())
+            {
+                match application::read(s, id).await {
+                    Ok(data) => device["application"] = data,
+                    Err(e) => device["applicationError"] = json!(e.to_string()),
+                }
+            }
             device["spaces"] = json!(spaces);
             device["store"] = replica::snapshot(&d.store).await?;
             devices.push(device);
@@ -438,6 +449,7 @@ impl Playground {
             op if op.starts_with("machine-") => return self.machine(c, op).await,
             op if op.starts_with("doc-") => return self.document(d, c, op).await,
             op if op.starts_with("ref-") => return self.references(c, op).await,
+            op if op.starts_with("app-") => return self.application(d, c, op).await,
             _ => return self.files(d, c, op).await,
         }
         Ok(json!({}))
