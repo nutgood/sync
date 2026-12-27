@@ -1,4 +1,9 @@
+export interface ChunkFrame {
+  file:number; length:number; padding:number; header:number;
+  segments:number; limit:number; tag:number; total:number;
+}
 export interface NodeRecord {
+  frame?:ChunkFrame|null;
   id:string; parent:string|null; name:string; kind:string; size:number|null;
   deleted:boolean; version:string|null; conflict:boolean; mount:string|null;
   pinned:boolean; metadata:Record<string,string>;

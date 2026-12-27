@@ -1,9 +1,9 @@
-import {brief, type Snapshot,type Entry,type Row,type Run} from "./model";
+import {brief, type Snapshot,type ChunkFrame,type Entry,type Row,type Run} from "./model";
 import {decodeKey} from "./records";
 
 type Part={id:string;edge:string;index:number};
 export type FileLink={
-  name:string;size?:number|null;space:string;node?:string;version:Row;manifest:string;parts:Part[];
+  name:string;size?:number|null;frame?:ChunkFrame|null;space:string;node?:string;version:Row;manifest:string;parts:Part[];
 };
 
 // Join client-side names only by public version ID. Never infer links from
@@ -29,7 +29,7 @@ export function fileLinks(snapshot:Snapshot):FileLink[]{
     const file=files.get(String(v.fields?.version_id));
     return [{
       name:file?.name??"Revision "+brief(String(v.fields?.version_id),7),
-      size:file?.size,node:file?.id,space,version:v,manifest,
+      size:file?.size,frame:file?.frame,node:file?.id,space,version:v,manifest,
       parts:chunks.get(String(owners.get(space))+manifest)??[]
     }];
   });

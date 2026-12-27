@@ -132,3 +132,29 @@ test("check both invitation paths and compare the accounts before releasing the 
     }
   }
 });
+
+test("measure the rounding boundary and check a range against the server's object reads", async ({ page }) => {
+  await page.goto(offline + "#guide/padding");
+  const proof = page.locator(".proof");
+  for (const last of [true, false]) {
+    await button(page, "Compare two sizes").click();
+    const breakdown = proof.locator(".framing");
+    await expect(breakdown).toContainText("65,554 bytes");
+    await expect(breakdown).toContainText("1 byte of padding");
+    await button(page, /B.bin 65/).click();
+    await expect(breakdown).toContainText("65,554 bytes");
+    await expect(breakdown).not.toContainText("of padding");
+    await button(page, "Save file C").click();
+    await expect(breakdown).toContainText("1 byte from the file and 2,047 bytes of padding");
+    await button(page, /Segment 1 65/).click();
+    await expect(breakdown).toContainText("65,532 bytes from the file and 4 bytes for the length");
+    await button(page, last ? "The last byte" : "The first byte").click();
+    await button(page, "Read one byte").click();
+    await expect(proof.locator(".facts .measure")).toHaveText(["162 bytes", last ? "2,064 bytes" : "65,554 bytes"]);
+    await page.getByRole("group", { name: "Lesson steps" }).getByRole("button").last().click();
+    await button(page, "Find file C on the server").click();
+    await page.getByText("How the laptop packed this file part").click();
+    await expect(page.locator(".connections .framing")).toContainText("67,618 bytes");
+    if (last) await button(page, "Restart lesson").click();
+  }
+});

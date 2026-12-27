@@ -1,6 +1,8 @@
 
 <script lang="ts">
   import { HardDrive, Box, ArrowUpRight, ListTree, Database, ArrowRight, FileKey2, Layers, CornerDownRight, Search } from "@lucide/svelte";
+  import Framing from "./Framing.svelte";
+  import Source from "./Source.svelte";
   import StorageGraph from "./StorageGraph.svelte";
   import {fileLinks} from "./storage";
   import type { Lab } from "./lab.svelte";
@@ -21,6 +23,7 @@
     r.key.slice(64,128)===object?.key?[{id:r.key.slice(128),name:"Manifest"}]:[]));
   let versions=$derived(t.version.rows.filter(r=>r.fields?.manifest_id===object?.key));
   let relationships=$derived(fileLinks(snapshot).filter(f=>f.manifest===object?.key||f.parts.some(p=>p.id===object?.key)));
+  let frame=$derived(relationships.find(f=>f.frame&&f.parts.length===1&&f.parts[0].id===object?.key&&f.frame.total===object.bytes));
   let selection=$state(0);
   let page=$derived(Math.min(selection,Math.max(0,Math.ceil(relationships.length/5)-1)));
   let jobs=$derived(lab.activeRun.events.filter(e=>e.kind==="object"&&e.key===object?.key));
@@ -110,6 +113,14 @@
         <button class="text-btn" disabled={(page+1)*5>=relationships.length} onclick={()=>selection=page+1}>Next</button>
       {/if}
     </div>
+    {#if frame?.frame}
+      <details class="fold">
+        <summary>How the laptop packed this file part</summary>
+        <p class="hint">The file size comes from a client. The server can see the total length of the stored part.</p>
+        <Framing items={[{name:frame.name,frame:frame.frame}]}/>
+        <Source topic="framing" title="How Sync pads and splits a file part"/>
+      </details>
+    {/if}
     <StorageGraph {lab} links={relationships.slice(page*5,page*5+5)} {snapshot} run={lab.activeRun}/>
   </div>
 {/if}

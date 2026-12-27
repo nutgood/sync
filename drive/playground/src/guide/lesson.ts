@@ -2,7 +2,7 @@ import type {Encoding} from "../key-layout";
 import type {CallReport} from "../calls";
 import type {Primitive} from "../model";
 import type {HashNode,Operation} from "../security";
-import {space, type RichDoc, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
+import {space, type ChunkFrame, type RichDoc, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
 
 // A lesson operates on the same command interface as the playground. The
 // evidence below comes from the worker's results, never from a second model.
@@ -17,6 +17,7 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"frame";items:{name:string;frame:ChunkFrame}[];segment?:number}
   | {kind:"safety";first:string;second:string;labels:[string,string]}
   | {kind:"key-layout";items:Encoding[]}
   | {kind:"timeline";items:{n:number;checkpoint:boolean;available:boolean;target:Target}[]}

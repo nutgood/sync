@@ -17,6 +17,32 @@ pub async fn node(space: &Space, c: &Value) -> Result<Node> {
     node.ok_or_else(|| "No such node in this replica".into())
 }
 
+/// A single-chunk file gives us an exact data length from the client's
+/// directory. Keep this on the device side. Only show the breakdown when
+/// the stored part and the container length match.
+pub fn frame(profile: Option<Confidentiality>, size: Option<u64>) -> Option<Value> {
+    use fsync_chunk::{consts, container};
+    let size = size?;
+    if profile != Some(Confidentiality::E2ee)
+        || size <= consts::INLINE_MAX
+        || size > consts::MIN_CHUNK
+    {
+        return None;
+    }
+    let total = container::container_len(size);
+    let shape = container::shape(total).ok()?;
+    Some(json!({
+        "file":size,
+        "length":consts::FRAME_LEN_PREFIX,
+        "padding":shape.frame_len - consts::FRAME_LEN_PREFIX - size,
+        "header":consts::HEADER,
+        "segments":shape.nseg,
+        "limit":consts::SEGMENT,
+        "tag":consts::TAG,
+        "total":total
+    }))
+}
+
 pub fn bytes(c: &Value) -> Result<Vec<u8>> {
     const LIMIT: usize = 8 * 1024 * 1024;
     let bytes = if let Some(b) = c["base64"].as_str() {

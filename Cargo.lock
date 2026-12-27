@@ -1653,6 +1653,7 @@ dependencies = [
  "blake3",
  "bytes",
  "ciborium",
+ "fsync-chunk",
  "fsync-client",
  "fsync-crypto",
  "fsync-document",

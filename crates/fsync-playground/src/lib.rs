@@ -299,7 +299,7 @@ impl Playground {
                                 }
 
                                 nodes.push(json!({"id":node.id,"parent":node.parent,"name":node.name,"kind":format!("{:?}",node.kind),
-                                "deleted":trash.contains(&node.id),"size":node.size,"version":node.version,"conflict":node.conflict,"mount":node.mount,
+                                "deleted":trash.contains(&node.id),"size":node.size,"frame":files::frame(info.confidentiality,node.size),"version":node.version,"conflict":node.conflict,"mount":node.mount,
                                 "metadata":node.meta.iter().map(|(k,v)|(k.clone(),format!("{v:?}"))).collect::<std::collections::BTreeMap<_,_>>(),"pinned":s.pin_status(info.space_id,node.id).is_some()}));
                             }
                             if !more {

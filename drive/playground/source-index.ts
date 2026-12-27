@@ -155,6 +155,9 @@ code("truncation","Server","server/workers/storage/truncation","truncation_point
 code("cleanup","Server","server/workers/storage/retention","run_retention");
 code("cleanup","Server","server/workers/storage/sweep","sweep_chunks");
 code("chunking","Files","chunk/chunker","chunk_lengths");
+code("framing","Files","chunk/container","seal container_len frame_len shape segments_for");
+code("framing","Crypto","crypto/pad","padme");
+code("framing","Crypto","crypto/stream","segment_nonce seal open_segment");
 code("padding","Protocol","proto/op","padding_for pad_payload");
 code("padding","Crypto","crypto/pad","padme");
 code("manifest","Files","chunk/manifest","seal_root open_root");
