@@ -49,8 +49,8 @@ async function dispatch({id, wasm, commands}) {
       }
       drain();
       if (commands.length > 1) {
-        const {devices,objects,up} = JSON.parse(await lab.state());
-        checkpoints.push({through: events.at(-1)?.id,devices,objects,up});
+        const {devices,objects,up,now,home} = JSON.parse(await lab.state());
+        checkpoints.push({through: events.at(-1)?.id ?? 0,devices,objects,up,now,home});
       }
     }
     const state = JSON.parse(await lab.state());

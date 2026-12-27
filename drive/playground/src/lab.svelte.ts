@@ -126,7 +126,7 @@ export class Lab {
     const mark=r.checkpoints.findLast(c=>c.through<=through);
     const state=mark??r.start;
     const tables=replay(r.start.tables,r.events,through);
-    return {...r.start,devices:state.devices,objects:objectsAt(r,through),up:state.up,tables};
+    return {...r.start,...state,objects:objectsAt(r,through),tables};
   });
   traffic=$derived.by(()=>{
     if(!this.playing&&!this.busy)return undefined;
@@ -154,6 +154,8 @@ export class Lab {
     this.session++;
     this.failure="";this.error="";this.ready=false;this.history=[];this.current=undefined;
     this.counts={};this.apiSet="core";this.tourSet="core";this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
+    this.countEvent=undefined;this.primitive=undefined;this.selectedRequest=undefined;
+    this.speed=1;this.menu=false;this.finished=false;
     this.dbView="map";this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.keySpace="";this.keySeq=0;this.keyView="access";this.progress=[];
     this.modal=null;this.scene="files";this.pane="database";this.selectedTable="space_head";
     const flag=new AbortController();

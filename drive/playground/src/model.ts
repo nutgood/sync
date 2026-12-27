@@ -66,7 +66,7 @@ export interface Entry {
   key?:string; offset?:number; existing?:boolean;
   frame?:string; seq?:number; direction?:string;
 }
-export interface Checkpoint {through:number;devices:Device[]; objects:BlobRow[]; up:boolean}
+export type Checkpoint = Pick<Snapshot, "devices" | "objects" | "up" | "home" | "now"> & {through:number};
 export type Command={op:string; device?:number; [field:string]:unknown};
 export type Output=Record<string,unknown>;
 export interface Update {

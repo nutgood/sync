@@ -90,8 +90,17 @@
   let scene=$derived(scenes.find(x=>x.id===lab.scene)??scenes[0]);
   let covered=$derived(lab.covered);
   let calls=$derived(lab.referenceSet);
-  let file=$state("hello.txt");
-  let text=$state("Hello from my laptop!");
+  const initialFile="hello.txt";
+  const initialText="Hello from my laptop!";
+  let file=$state(initialFile);
+  let text=$state(initialText);
+  async function reset(){
+    file=initialFile;
+    text=initialText;
+    history.replaceState(null,"","#playground");
+    window.scrollTo({top:0});
+    await primary.start();
+  }
 
   let panel:HTMLDialogElement;
   let up=$derived(lab.current?.up);
@@ -271,8 +280,8 @@
       </ol>
       <p>All identities are disposable. Use sample data. Closing or reloading the tab clears the entire instance.</p>
     {:else if lab.modal==="reset"}
-      <p>This removes every demo file, account and trace in this tab and creates a new server and devices.</p>
-      <div class="row"><button class="btn" onclick={()=>lab.modal=null}>Cancel</button><button class="btn primary" onclick={()=>lab.start()}>Reset everything</button></div>
+      <p>This clears the files, accounts and history in your playground. You get a fresh server and two devices. Your lesson stays open.</p>
+      <div class="row"><button class="btn" onclick={()=>lab.modal=null}>Cancel</button><button class="btn primary" onclick={reset}>Reset playground</button></div>
     {:else if lab.modal==="network"&&lab.current}
       {#each lab.current.devices.slice(0,2) as d,i}
         <div class="row"><strong>{d.label}</strong><button class="btn" onclick={()=>lab.toggle(i)}>{d.online?"Disconnect":"Reconnect"}</button>

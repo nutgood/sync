@@ -3,7 +3,7 @@
   import {onMount} from "svelte";
   import { Terminal, Play, Table2, Database, Search } from "@lucide/svelte";
   import type { Lab } from "./lab.svelte";
-  import type { Grid as Rows } from "./model";
+  import type { Grid as Rows, Run } from "./model";
   import Grid from "./Grid.svelte";
   let {lab}:{lab:Lab}=$props();
   let presets=[
@@ -18,13 +18,22 @@
   let running=$state(false);
   let search=$state("");
   let frame=$state<number>();
-  let id=$state<number>();
-  let runId=$derived(lab.activeRun.id);
+  let run=$state.raw<Run>();
+  let submitted=$state("");
+  let ticket=0;
+  let changed=$derived(run!==lab.activeRun||frame!==(lab.frame?.end??0));
+  let edited=$derived(submitted!==lab.queryText);
   async function execute(sql=lab.queryText){
+    const request=++ticket;
     running=true;
+    result=undefined;
+    problem="";
+    run=lab.activeRun;
+    submitted=sql;
     lab.queryText=sql;
-    frame=lab.frame?.end??0;id=runId;
+    frame=lab.frame?.end??0;
     const response=await lab.query(sql);
+    if(request!==ticket)return;
     result=response.result;
     problem=response.error??"";
     running=false;
@@ -45,7 +54,7 @@
   <section class="console">
     <div class="row"><h3><Terminal size={16}/>Query this step</h3><span class="badge gray">Read only</span>
 </div>
-    <p>Run SQLite on a copy of the visible rows. Every table exposes <code>key</code>, <code>bytes</code>, <code>digest</code>, <code>n</code> and redacted JSON <code>fields</code>. Events and operations cover this trace through the selected step.</p>
+    <p>This query reads a copy of the rows at this step. Each server table has <code>key</code>, <code>bytes</code>, <code>digest</code>, <code>n</code> and a list of public <code>fields</code> in JSON. You can also read events and operations up to this step.</p>
     <div class="presets">
       {#each presets as [title,sql]}<button aria-pressed={lab.queryText===sql} onclick={()=>execute(sql)}>{title}</button>{/each}
     </div>
@@ -53,11 +62,13 @@
       onkeydown={e=>{if(e.key==="Enter"&&(e.metaKey||e.ctrlKey)){e.preventDefault();void execute()}}}></textarea>
     <div class="row run">
       <button class="btn primary" disabled={running} onclick={()=>execute()}><Play size={13} fill="currentColor"/>Run query</button>
-      {#if frame!==(lab.frame?.end??0)||id!==runId}<span>Step changed. Run again to refresh.</span>
+      {#if changed}<span>You moved to another step. Run the query again to see its rows.</span>
+      {:else if edited}<span>You changed the query. Run it to see the new result.</span>
+      {:else if running}<span role="status">Reading this step…</span>
       {:else if problem}<span class="problem" role="alert">{problem}</span>
       {:else if result}<span>{result.rows.length} rows · step {lab.cursor}</span>{/if}
     </div>
-    {#if result}<Grid data={result} bars/>{/if}
+    {#if result&&!changed&&!edited}<Grid data={result} bars/>{/if}
   </section>
 </div>
 <style>
