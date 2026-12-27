@@ -11,6 +11,7 @@ import {chunks} from "./chunks";
 import {privacy} from "./privacy";
 import {devices} from "./devices";
 import {share} from "./share";
+import {save} from "./save";
 import {signatures} from "./signatures";
 import {unlock} from "./unlock";
 import {recovery} from "./recovery";
@@ -38,7 +39,7 @@ import {checkpoints} from "./checkpoints";
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,previews,
-  privacy,unlock,envelope,signatures,session,devices,recovery,homes,
+  privacy,unlock,envelope,signatures,save,session,devices,recovery,homes,
   share,links,machines,
   documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];
@@ -138,6 +139,7 @@ export class Course{
     this.focus();
     const lab=this.lab;
     switch(target.pane){
+      case "calls":lab.calls(target.op);break;
       case "keys":lab.keys(target.space,target.view,target.seq);break;
       case "changes":lab.changes(target.event);break;
       case "database":lab.inspect(target.table,target.key);break;

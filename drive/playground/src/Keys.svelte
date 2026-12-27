@@ -1,6 +1,7 @@
 <script lang="ts">
   import {ArrowRight, ArrowUpRight, CircleCheck, Database, FileKey, Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
   import Envelope from "./Envelope.svelte";
+  import Calls from "./Calls.svelte";
   import Source from "./Source.svelte";
   import SignatureTree from "./SignatureTree.svelte";
   import type {HashNode} from "./security";
@@ -9,7 +10,7 @@
   import type {Lab} from "./lab.svelte";
   let {lab}:{lab:Lab}=$props();
 
-  const tabs=[["access","Who can read"],["signature","Who signed"],["envelope","Inside a change"],["secrets","What each key does"]] as const;
+  const tabs=[["access","Who can read"],["signature","Who signed"],["envelope","Inside a change"],["secrets","What each key does"],["calls","Encryption calls"]] as const;
   let snapshot=$derived(lab.shown!);
   let tables=$derived(snapshot.tables);
   let spaces=$derived(tables.space.rows);
@@ -56,9 +57,9 @@
 <div class="stack inspector-keys">
   <div class="row between">
     <div class="segments" role="group" aria-label="Keys and signatures">
-      {#each tabs as [tab,title]}<button aria-pressed={lab.keyView===tab} onclick={()=>lab.keyView=tab}>{title}</button>{/each}
+      {#each tabs as [tab,title]}<button aria-pressed={lab.keyView===tab} onclick={()=>{if(tab==="calls")lab.calls();else lab.keyView=tab}}>{title}</button>{/each}
     </div>
-    {#if chosen}
+    {#if chosen&&lab.keyView!=="calls"}
       <label class="row small">Space
         <select aria-label="Space for keys" value={sid} onchange={e=>lab.keys(e.currentTarget.value,lab.keyView)}>
           {#each spaces as s}
@@ -72,7 +73,9 @@
     {/if}
   </div>
 
-  {#if lab.keyView==="secrets"}
+  {#if lab.keyView==="calls"}
+    <Calls {lab}/>
+  {:else if lab.keyView==="secrets"}
     <p class="captioned">In an encrypted space, a device uses a different key for each job. Select a key to see its role. The short names come from the protocol.</p>
     <div class="directory">
       <div class="key-list">

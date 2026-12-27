@@ -1,6 +1,7 @@
 import loader from "../wasm/engine.js?raw";
 import engineUrl from "../wasm/engine_bg.wasm?url";
 import runtime from "./worker.js?raw";
+import type {Primitive} from "./model";
 import { empty, steps, replay, objectsAt, space, type Command, type Snapshot, type Update, type Run, type Entry, type Grid, type Output } from "./model";
 
 declare const __APP_CALLS__:[string,string][];
@@ -69,8 +70,19 @@ export class Lab {
   last=$state("");
   selectedRequest=$state<number>();
   objectKey=$state("");
+  primitive=$state<Primitive>();
+  countEvent=$state<number>();
+  calls(primitive?:Primitive,event?:Entry){
+    if(event?.crypto){
+      const n=this.frames.findIndex(f=>f.end>=event.crypto!.through);
+      if(n>this.cursor-1)this.seek(n+1);
+    }
+    this.countEvent=event?.id;
+    this.primitive=primitive;
+    this.keys("","calls");
+  }
   keySpace=$state("");
-  keyView=$state<"access"|"signature"|"secrets"|"envelope">("access");
+  keyView=$state<"access"|"signature"|"secrets"|"envelope"|"calls">("access");
   keySeq=$state(0);
   keys(space="",view:Lab["keyView"]="access",seq=0){
     this.keySpace=space;this.keyView=view;this.keySeq=seq;this.pane="keys";
@@ -221,6 +233,7 @@ export class Lab {
     // exports can contain entire files and belong to the caller.
     const run={...u,title,start,values:u.values.filter(v=>v?.verified===true&&typeof v.signature==="number"&&typeof v.head==="string")};
     this.current=u.state;
+    if(!keepPosition)this.countEvent=undefined;
     this.count(u.events);
     this.history=[run,...this.history].slice(0,32);
     if(keepPosition&&this.index<this.history.length-1){this.index++;return}
@@ -309,7 +322,7 @@ export class Lab {
     return this.one(this.current?.up?"Pause server":"Resume server",{op:"server",on:!this.current?.up},false);
   }
   show(index:number){
-    this.pause();this.index=index;this.cursor=this.frames.length;this.selectedRequest=undefined;
+    this.pause();this.countEvent=undefined;this.index=index;this.cursor=this.frames.length;this.selectedRequest=undefined;
   }
   seek(n:number){
     this.pause();this.cursor=Math.min(this.frames.length,Math.max(0,n));this.selectedRequest=undefined;

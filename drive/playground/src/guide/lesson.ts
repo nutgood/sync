@@ -1,3 +1,5 @@
+import type {CallReport} from "../calls";
+import type {Primitive} from "../model";
 import type {HashNode,Operation} from "../security";
 import {space, type RichDoc, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
 
@@ -6,14 +8,16 @@ import {space, type RichDoc, type Run, type Snapshot, type Output, type Command,
 export type Target =
   | {pane:"database";table:string;key?:string}
   | {pane:"changes";event:number}
+  | {pane:"calls";op:Primitive}
   | {pane:"traffic";event?:number}
-  | {pane:"keys";space:string;view:"access"|"signature"|"secrets"|"envelope";seq?:number}
+  | {pane:"keys";space:string;view:"access"|"signature"|"secrets"|"envelope"|"calls";seq?:number}
   | {pane:"objects";key?:string}
   | {pane:"clients"|"api"};
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
   | {kind:"timeline";items:{n:number;checkpoint:boolean;available:boolean;target:Target}[]}
+  | {kind:"calls";rows:CallReport[];labels:[string,string]}
   | {kind:"albums";id:string;image:string;links:{name:string;caption:string;open:boolean;target:Target}[]}
   | {kind:"documents";copies:{label:string;doc:RichDoc;peer?:RichDoc["peers"][number]}[];vector?:boolean}
   | {kind:"envelope";op:Operation;readable:boolean}
@@ -80,7 +84,7 @@ export const position=(s:Snapshot)=>Number(s.tables.space_head.rows.find(r=>r.ke
 export const client:Target={pane:"clients"};
 export const table=(table:string,key?:string):Target=>({pane:"database",table,key});
 export const tx=(event:Entry):Target=>({pane:"changes",event:event.id});
-export const keys=(space:string,view:"access"|"signature"|"secrets"|"envelope"="access",seq=0):Target=>({pane:"keys",space,view,seq});
+export const keys=(space:string,view:"access"|"signature"|"secrets"|"envelope"|"calls"="access",seq=0):Target=>({pane:"keys",space,view,seq});
 export const object=(key?:string):Target=>({pane:"objects",key});
 export const request=(e?:Entry):Target=>({pane:"traffic",event:e?.request??e?.id});
 export const fact=(label:string,value:Value,target?:Target):Fact=>({label,value,target});

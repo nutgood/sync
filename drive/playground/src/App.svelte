@@ -8,12 +8,15 @@
   import {encode} from "./save";
   import Network from "./Network.svelte";
   import Terms from "./guide/Terms.svelte";
+  import {registerDictionary} from "./guide/dictionary";
   import Guide from "./guide/Guide.svelte";
   import {Course,lessons} from "./guide/course.svelte";
   import Inspector from "./Inspector.svelte";
   import {Lab,type ApiSet} from "./lab.svelte";
   import {scenes} from "./scenes";
   import {bytes,fullPath,space,quantity} from "./model";
+  let dictionary:{show(name?:string):Promise<void>}|undefined;
+  registerDictionary(name=>void dictionary?.show(name));
   const primary=new Lab();
   const course=new Course();
   let learning=$state(!location.hash.startsWith("#playground"));
@@ -135,7 +138,7 @@
   </div>
   <div class="header-tools">
     <span class="local"><span class="led"></span>Running in your browser</span>
-    <Terms course={learning?course:undefined} lab={learning?course.lab:lab} next={openGuide}/>
+    <Terms bind:this={dictionary} course={learning?course:undefined} lab={learning?course.lab:lab} next={openGuide}/>
     {#if learning}
     <button class="btn" aria-label="Restart lesson" onclick={()=>course.start(course.lesson.id)} disabled={!!course.lab.busy}><RotateCcw size={15}/><span>Restart lesson</span></button>
     {:else}

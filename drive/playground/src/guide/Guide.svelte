@@ -19,6 +19,7 @@
     envelope:["envelope","envelope","encryption","labels"],
     encryption:["keys","encrypted-changes","file-parts","signatures"],
     signatures:["signatures","POST /v1/spaces/{space_id}/log","hashes","signatures","hashes"],
+    "one-save":["counter","manifest","signatures","keys","file-parts"],
     sessions:["authentication","POST /v1/sessions/{session_id}/prove","authentication","GET /v1/realtime"],
     "file-keys":["key-agreement","wrapping","keys","encrypted-changes","file-parts"],
     sharing:["POST /v1/keyring","POST /v1/spaces/{space_id}/invites/{invite_id}/send","POST /v1/invites/{invite_id}/accept","keys","POST /v1/keyring"],

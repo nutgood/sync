@@ -122,6 +122,9 @@
           {#if start.frame}<p>{bytes(start.bytes)} · Frame ID {start.seq} · {start.direction==="up"?"sent by client":"received from server"}</p>{/if}
         {/if}
         <Source topic={start.frame?"GET /v1/realtime":match(start)??""}/>
+        {#if start.crypto}
+          <button class="text-btn" onclick={()=>lab.calls(undefined,start)}>See encryption calls <ChevronRight size={14}/></button>
+        {/if}
         {#if group.error}
           <div class="notice">{response?.lost?"The server replied but the client did not receive it.":response?.error??response?.code??start.error??"Transaction rolled back"}</div>
         {/if}

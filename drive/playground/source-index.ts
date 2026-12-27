@@ -108,11 +108,13 @@ code("POST /v1/spaces/{space_id}/log","Protocol","proto/log","verify_batch_stati
 code("POST /v1/sessions/{session_id}/prove","Protocol","crypto/session","verify_session session_key");
 code("GET /v1/realtime","Protocol","crypto/session","connect_mac");
 code("authentication","Protocol","crypto/session","body sign_session session_key request_mac_input request_mac timestamp_in_window connect_mac");
-code("encryption","Crypto","crypto/aead","seal open random_nonce");
+code("counter","Demo","playground/trace","measured");
+code("counter","Crypto","crypto/meter","during count");
+code("encryption","Crypto","crypto/aead","seal open seal_raw open_raw random_nonce");
 code("labels","Crypto","crypto/space","node_tag view_name_tag tree_state_key tree_boundary_key tree_locality");
 code("reuse","Crypto","crypto/space","chunk_mac chunk_key chunker_hash_key_a chunker_hash_key_b chunker_aes_key");
 code("primitives","Crypto","crypto/hash","hash mac kdf kdf_xof_bytes");
-code("key-agreement","Crypto","crypto/kem","encapsulate decapsulate combiner");
+code("key-agreement","Crypto","crypto/kem","encapsulate encaps_inner decapsulate combiner");
 code("keys","Crypto","crypto/space","op_key file_key_wrap_key meta_key history_key view_key live_root checkpoint_key");
 code("wrapping","Crypto","crypto/wrap","kem_wrap kem_unwrap sym_wrap sym_unwrap");
 code("file-parts","Crypto","crypto/space","chunk_mac chunk_key node_tag");
@@ -123,7 +125,7 @@ code("envelope","Protocol","proto/op","encode_fields ad pad_payload padding_for 
 code("envelope","Demo","playground/envelopes","op_layout");
 code("hashes","Protocol","proto/log","merkle_leaf merkle_root signed_body next_head verify_batch_static");
 code("hashes","Demo","playground/envelopes","verify_saved_change");
-code("signatures","Crypto","crypto/sig","verify sign protocol_ph");
+code("signatures","Crypto","crypto/sig","verify sign sign_with_rnd protocol_ph");
 code("documents","Client","client/document/mod","edit_at restore");
 code("documents","Client","client/document/text","edit_text_at");
 code("documents","Document","document/lib","edit apply apply_edit");

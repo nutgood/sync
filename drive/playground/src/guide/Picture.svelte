@@ -1,4 +1,5 @@
 <script lang="ts">
+  import CallBars from "../CallBars.svelte";
   import Rich from "../Rich.svelte";
   import Envelope from "../Envelope.svelte";
   import SignatureTree from "../SignatureTree.svelte";
@@ -10,7 +11,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="albums"}
+  {#if p.kind==="calls"}
+    <CallBars rows={p.rows} labels={p.labels} choose={op=>open({pane:"calls",op})}/>
+  {:else if p.kind==="albums"}
     <div class="shared-photo">
       <div>
         <img src={"data:image/png;base64,"+p.image} alt="A lake between mountains"/>
