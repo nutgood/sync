@@ -51,6 +51,9 @@
     if(n.mount){choice=n.mount;reset()}
     else reset(n.id);
   }
+  async function editDocument(node:string){
+    if(await lab.one("Open document",{...base,op:"doc-open",node},false))lab.navigate("documents");
+  }
   function begin(type:"new"|"folder"){
     reset(directory);files=type;name=type==="new"?"note.txt":"Projects";text="";
   }
@@ -160,6 +163,8 @@
             <div class="row tight">
               {#if item.mount||item.kind==="Folder"}
                 <button class="btn primary" onclick={()=>open(item!)}>Open folder<ChevronRight size={14}/></button>
+              {:else if item.kind==="Document"}
+                <button class="btn primary" onclick={()=>editDocument(item!.id)}>Edit document</button>
               {:else if item.kind==="File"}
                 <button class="btn primary" onclick={()=>read()}><Eye size={14}/>Read file</button>
                 <button class="btn" onclick={get}><ArrowDownToLine size={14}/>Download</button>

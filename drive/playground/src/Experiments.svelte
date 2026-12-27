@@ -7,9 +7,10 @@
   import Sharing from "./Sharing.svelte";
   import Spaces from "./Spaces.svelte";
   import Maintenance from "./Maintenance.svelte";
+  import Documents from "./Documents.svelte";
   import Sql from "./Sql.svelte";
   let {lab}:{lab:Lab}=$props();
-  const experiments=[["maintenance",Maintenance],["spaces",Spaces],["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
+  const experiments=[["documents",Documents],["maintenance",Maintenance],["spaces",Spaces],["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
 </script>
 
 {#each experiments as [name,Experiment]}

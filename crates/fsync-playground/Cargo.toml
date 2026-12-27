@@ -21,6 +21,7 @@ fsync-proto.workspace = true
 fsync-sqlite.workspace = true
 rusqlite = { workspace = true, features = ["hooks", "limits", "wasm-bindgen"] }
 fsync-document.workspace = true
+sha2.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 tokio = { version = "1.54.2", features = ["sync", "macros", "io-util"] }

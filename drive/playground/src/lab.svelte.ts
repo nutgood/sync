@@ -211,6 +211,26 @@ export class Lab {
       this.cursor=0;this.play();
     }
   }
+  private sendingCursor=false;
+  private nextCursor?:Command;
+  // Cursor updates do not disable the editor or steal keyboard focus. Keep
+  // only the most recent selection while a previous update is in flight.
+  async cursorUpdate(cmd:Command){
+    if(!this.ready||this.busy)return;
+    this.nextCursor=cmd;
+    if(this.sendingCursor)return;
+    this.sendingCursor=true;
+    try{
+      while(this.nextCursor&&this.ready&&!this.busy){
+        const next:Command=this.nextCursor;
+        this.nextCursor=undefined;
+        const u=await this.send([next]);
+        if(!u)return;
+        if(u.error)this.error=u.error;
+        this.record(u,"Share "+u.state.devices[next.device??0].label+" cursor",false,this.index>0||!this.end);
+      }
+    }finally{this.sendingCursor=false;this.nextCursor=undefined}
+  }
   async run(title:string,operations:Command|Command[],animate=true):Promise<Output[]|undefined>{
     if(this.busy||!this.ready)return;
     this.error="";

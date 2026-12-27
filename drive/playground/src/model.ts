@@ -14,7 +14,14 @@ export interface Pending {
 export interface Version {
   id:string;head:boolean;seq:number;device:string;author:string;parents:string[];size:number|null;
 }
+export type Vector=Record<string,number>;
+export type RichText={runs:{text:string;styles:string[]}[];fields:Record<string,string>;items:string[];frontier:Vector};
+export interface RichDoc{
+  space:string;node:string;text:string;content:RichText;tags:string[];
+  peers:{device:string;anchor:number|null;focus:number|null}[];
+}
 export interface Device {
+  document?:RichDoc;documentError?:string;
   label:string; account?:string; id?:string; online:boolean; latency:number;
   pending:number; bytes:number; listening:boolean; realtime:boolean; blocked:number; faults:number;
   outbox?:Pending[];spaces:Space[];store:Record<string,number>;
@@ -35,7 +42,7 @@ export interface Change {
 }
 export type Bound = {key:string;inclusive:boolean}|null;
 export interface Entry {
-  id:number; at:number; kind:"action"|"request"|"response"|"tx"|"object"|"local"|"frame"|"error"|"sql";
+  id:number; at:number; kind:"action"|"request"|"response"|"tx"|"object"|"local"|"frame"|"error"|"sql"|"sdk";data?:Output;
   device?:string; request?:number; method?:string; path?:string; bytes?:number;
   auth?:string; signed?:boolean; idempotent?:boolean;
   status?:number; lost?:boolean; error?:string; code?:string;
@@ -115,6 +122,7 @@ export function label(e:Entry){
   switch(e.kind){
     case "request":return e.method+" "+route(e.path);
     case "response":return e.lost?"Reply lost":e.error??String(e.status);
+    case "sdk":return e.op??"SDK event";
     case "tx":return !e.ok?"Rollback":e.write?"Write transaction":"Read snapshot";
     case "sql":return "SQLite · "+e.op?.replace("sql-","");
     case "frame":return (e.direction==="up"?"↑ ":"↓ ")+e.frame;
@@ -132,7 +140,7 @@ export function steps(events:Entry[],fine=false):Step[]{
   for(const e of events){
     const last=out.at(-1);
     if(!fine && last && ((e.request && last.entries[0].id===e.request)
-      || (e.kind==="local"&&last.kind==="local"&&e.device===last.device))) {
+      || (["sdk","local"].includes(e.kind)&&last.kind===e.kind&&e.device===last.device))) {
       last.entries.push(e);
       last.end=e.id;
     } else out.push({title:label(e),kind:e.kind,entries:[e],device:e.device,end:e.id});

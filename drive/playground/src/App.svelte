@@ -158,8 +158,8 @@
           <div class="feedback error" role="alert"><AlertCircle size={16}/><span>{lab.error}</span><button class="icon" aria-label="Dismiss error" onclick={()=>lab.error=""}><X size={14}/></button></div>
         {:else if guided&&lab.finished}
           <div class="feedback" role="status"><Check size={16}/><strong>{covered} of {calls.length} calls verified</strong>Choose a chapter or a call to review the trace.</div>
-        {:else if lab.last&&lab.index===0}
-          <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{lab.activeRun.events.filter(e=>e.kind==="request").length} requests · {lab.activeRun.events.filter(e=>e.kind==="tx").length} transactions</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
+        {:else if lab.last&&lab.index===0&&lab.activeRun.title===lab.last}
+          <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{lab.activeRun.events.filter(e=>e.kind==="request").length} requests · {lab.activeRun.events.filter(e=>e.kind==="tx").length} transactions{#if lab.activeRun.events.some(e=>e.kind==="frame")} · {lab.activeRun.events.filter(e=>e.kind==="frame").length} frames{/if}</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
         {/if}
         {#key lab}
         <section class="card inspector" id="inspector">

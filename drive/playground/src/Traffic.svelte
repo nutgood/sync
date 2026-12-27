@@ -64,7 +64,7 @@
       <label><Search size={14}/><input aria-label="Search events" type="search" placeholder="Path, table or device" bind:value={q}/></label>
       <select aria-label="Filter events" bind:value={kind}>
         <option value="all">All events</option><option value="request">HTTP</option><option value="frame">Realtime</option>
-        <option value="sql">Database</option><option value="local">Local commits</option><option value="failed">Failures</option>
+        <option value="sql">Database</option><option value="local">Local commits</option><option value="sdk">SDK events</option><option value="failed">Failures</option>
       </select>
       <button class="icon" title="Download redacted trace" aria-label="Download trace" onclick={exportTrace}><Download size={15}/></button>
     </div>
@@ -105,7 +105,7 @@
       {#key group.id}
         <div class="flow"><strong>{start.device??"Server"}</strong>
           {#if start.direction==="down"}<ArrowLeft size={15}/>{:else}<ArrowRight size={15}/>{/if}
-          <strong>{start.kind==="local"?"Device store":start.kind==="frame"?"WebSocket":start.kind==="tx"?"SQLite":start.kind==="action"?"SDK":"Sync server"}</strong>
+          <strong>{start.kind==="local"?"Device store":start.kind==="frame"?"WebSocket":start.kind==="tx"?"SQLite":start.kind==="action"?"SDK":start.kind==="sdk"?"Application":"Sync server"}</strong>
           <span>#{group.id} · {group.end.at-start.at} ms</span></div>
         {#if start.path}
           <details class="path"><summary>{match(start)??label(start)}</summary><code>{start.path}</code></details>
@@ -126,7 +126,11 @@
         {#each actions as entry (entry.id)}
           <Transaction {lab} event={entry} expanded={expanded?.id===entry.id}/>
         {/each}
-        {#if !actions.length}
+        {#if start.kind==="sdk"}
+          <p>The SDK delivered this event to the application.</p>
+          {#if Object.keys(start.data??{}).length}<pre class="sdk-data">{JSON.stringify(start.data,null,2)}</pre>{/if}
+          <button class="text-btn" onclick={()=>lab.pane="clients"}>View clients at this step</button>
+        {:else if !actions.length}
           <p>{start.frame?"WebSocket messages are logged individually. Related server work appears in the timeline.":start.kind==="action"?"This is the application command. Follow the next steps to see its local changes and network traffic.":"No server storage operations were observed in this request."}</p>
         {/if}
       {/key}
@@ -135,6 +139,7 @@
 </div>
 
 <style>
+  .sdk-data{font:12px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0;padding:10px;border-radius:8px;background:#f3f4fa;}
   .traffic{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(335px,1fr);min-width:0}
   .rail,.detail{height:445px;min-width:0;overflow:auto;display:flex;flex-direction:column;font-size:12px}
   .rail{padding:15px 0 0}

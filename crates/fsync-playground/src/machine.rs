@@ -30,6 +30,7 @@ impl Playground {
             let host = Host::new(self.wire(label), store, Time(self.clock.clone()));
             let client =
                 Sync::open(SyncConfig::new(ORIGIN, NAMESPACE, CLIENT, label), host).await?;
+            crate::events::observe(client.events(), label.to_owned(), self.trace.clone());
             let request = client.prepare_machine(account(owner)?).await?;
             let id = registry.register(&request, label).await?;
             let profile = client.me().await?;

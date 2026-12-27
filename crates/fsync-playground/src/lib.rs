@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 mod controls;
+mod documents;
+mod events;
 mod files;
 mod identity;
 mod inspect;
@@ -53,6 +55,7 @@ pub struct Playground {
     manifests: Arc<StaticManifestFetcher>,
     devices: Vec<Device>,
     home: Cell<SpaceId>,
+    watch: Cell<Option<(SpaceId, fsync_client::NodeId)>>,
     service: tokio::sync::Mutex<Option<machine::Service>>,
 
     sharing: sharing::Sharing,
@@ -138,6 +141,7 @@ impl Playground {
             trace,
             devices: vec![],
             home: Cell::default(),
+            watch: Default::default(),
             service: Default::default(),
 
             sharing: Default::default(),
@@ -173,6 +177,7 @@ impl Playground {
         let mut config = SyncConfig::new(ORIGIN, NAMESPACE, CLIENT, label);
         config.policy.auto_complete_invites = AutoComplete::Never;
         let sync = Sync::open(config, host).await?;
+        events::observe(sync.events(), label.to_owned(), self.trace.clone());
         Ok(Device {
             sync,
             wire,
@@ -296,6 +301,21 @@ impl Playground {
                         "mode":info.confidentiality.map(|v|format!("{v:?}"))}));
                 }
             }
+            if let Some((scope, node)) = self.watch.get()
+                && spaces.iter().any(|space| {
+                    space["id"] == scope.to_hex()
+                        && space["nodes"].as_array().is_some_and(|nodes| {
+                            nodes
+                                .iter()
+                                .any(|item| item["id"] == node.to_hex() && item["deleted"] == false)
+                        })
+                })
+            {
+                match documents::read(s, scope, node).await {
+                    Ok(doc) => device["document"] = doc,
+                    Err(e) => device["documentError"] = json!(e.to_string()),
+                }
+            }
             device["spaces"] = json!(spaces);
             device["store"] = replica::snapshot(&d.store).await?;
             devices.push(device);
@@ -413,6 +433,7 @@ impl Playground {
             op if op.starts_with("share-") => return self.share(c, op).await,
             op if op.starts_with("admin-") => return self.operator(c, op).await,
             op if op.starts_with("machine-") => return self.machine(c, op).await,
+            op if op.starts_with("doc-") => return self.document(d, c, op).await,
             _ => return self.files(d, c, op).await,
         }
         Ok(json!({}))
