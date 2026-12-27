@@ -376,3 +376,31 @@ fn cbor_bodies() {
     assert_eq!(b64_str_fixed::<2>("AQI"), Some([1, 2]));
     assert_eq!(b64_fixed::<2>(&B64(vec![1])), None);
 }
+
+#[test]
+fn compact_commit_keeps_signed_bytes_and_bounds_work() {
+    let file = CommitFile {
+        manifest: Bytes(vec![1, 2, 3]),
+        parts: vec![Bytes(vec![0xff, 0])],
+    };
+    let mut request = CommitRequest {
+        batch: Bytes(vec![7, 0, 0xfe]),
+        files: vec![],
+    };
+    for n in [0, 1, usize::from(EDGE_BATCH)] {
+        request.files = vec![file.clone(); n];
+        let encoded = request.to_cbor();
+        assert_eq!(from_slice::<CommitRequest>(&encoded).unwrap(), request);
+        assert!(from_slice::<CommitRequest>(&encoded[..encoded.len() - 1]).is_err());
+    }
+    request.files.push(file);
+    assert!(from_slice::<CommitRequest>(&request.to_cbor()).is_err());
+    request.files.truncate(2);
+    request.files[1].parts = vec![Bytes(vec![0]); COMMIT_OBJECTS - 2];
+    assert!(from_slice::<CommitRequest>(&request.to_cbor()).is_err());
+    let mut encoded = Encoder::new();
+    encoded.array(2);
+    encoded.bytes(&[1]);
+    encoded.array(usize::MAX);
+    assert!(from_slice::<CommitRequest>(&encoded.into_vec()).is_err());
+}

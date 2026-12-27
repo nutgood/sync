@@ -479,6 +479,10 @@ pub struct Limits {
     /// Absence selects the original single-manifest endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edge_batch: Option<u16>,
+    /// Optional bound on the entire CBOR body of a conditional small commit.
+    /// Absence selects the staged upload and ordinary log append.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_bytes: Option<u32>,
     /// Optional number of independently authorized whole chunks per read.
     /// Older peers omit this limit and continue to use single-manifest reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1393,6 +1397,85 @@ pub struct HaveRequest {
 pub struct HaveResponse {
     /// Already held.
     pub have: Vec<ChunkId>,
+}
+
+/// Upper bound on a small commit, including the signed batch, manifest
+/// ciphertexts, data and CBOR framing. Larger writes use the streaming API.
+pub const COMMIT_BYTES: u32 = 256 * 1024;
+/// Limit the number of storage operations independently of total bytes.
+pub const COMMIT_OBJECTS: usize = 48;
+
+/// One manifest followed by the distinct objects in its complete edge list,
+/// in first occurrence order. Inline files need only the manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitFile {
+    /// Stored manifest bytes.
+    pub manifest: Bytes,
+    /// Stored parts, in edge order.
+    pub parts: Vec<Bytes>,
+}
+
+/// POST /v1/spaces/{id}/commit. The server computes IDs and edge hashes
+/// from the supplied bytes and checks them against the signed operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRequest {
+    /// Exact canonical batch, including its signature and seen position.
+    pub batch: Bytes,
+    /// New files only. An event or counter can use an empty list.
+    pub files: Vec<CommitFile>,
+}
+
+impl Encode for CommitRequest {
+    fn encode(&self, e: &mut Encoder) {
+        e.array(2);
+        self.batch.encode(e);
+        e.array(self.files.len());
+        for file in &self.files {
+            e.array(2);
+            file.manifest.encode(e);
+            file.parts.encode(e);
+        }
+    }
+}
+
+impl Decode for CommitRequest {
+    fn decode(d: &mut Decoder<'_>) -> DResult<Self> {
+        d.array_of(2)?;
+        let batch = d.decode()?;
+        let count = d.array()?;
+        ensure(count <= usize::from(EDGE_BATCH), "too many commit files")?;
+        let mut left = COMMIT_OBJECTS - count;
+        let mut files = Vec::with_capacity(count);
+        for _ in 0..count {
+            d.array_of(2)?;
+            let manifest = d.decode()?;
+            let n = d.array()?;
+            ensure(n <= left, "too many commit objects")?;
+            left -= n;
+            let mut parts = Vec::with_capacity(n);
+            for _ in 0..n {
+                parts.push(d.decode()?);
+            }
+            files.push(CommitFile { manifest, parts });
+        }
+        Ok(Self { batch, files })
+    }
+}
+
+/// One committed log record and a fresh account total for the caller.
+/// The client verifies the record as it would a log pull before retiring
+/// any pending write. A replay may refer to an already compacted record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitResponse {
+    /// Position in the log.
+    pub seq: u64,
+    /// Log head at this position.
+    pub head: Head,
+    /// Exact batch at this position, if it is still in the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<B64>,
+    /// Never disclose the space owner's totals to another writer.
+    pub account: AccountUsage,
 }
 
 /// The chunk that stopped an upload stream.
