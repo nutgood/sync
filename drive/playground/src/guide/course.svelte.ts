@@ -10,7 +10,11 @@ import {conflicts} from "./conflicts";
 
 import {chunks} from "./chunks";
 
-export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks];
+import {privacy} from "./privacy";
+import {devices} from "./devices";
+import {share} from "./share";
+
+export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";

@@ -77,7 +77,44 @@
               {#if i<lesson.steps.length-1}<i class={{passed:i<c.page}}></i>{/if}
             {/each}
           </div>
-          <div class={["board",{first:!!lesson.opening&&!c.page}]} bind:this={board}>
+          <div class="board" bind:this={board}>
+            <section class="proof" aria-live="polite" aria-atomic="true">
+              {#key result}
+                <div class="eyebrow">
+                  {#if c.page}<span class="tick"><Check size={12} strokeWidth={3}/></span> What happened · {lesson.steps[c.page-1].label}
+                  {:else}<Lightbulb size={15}/> Before you start{/if}
+                </div>
+                <h2>{result.title}</h2>
+                {#each result.text.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
+                {#if result.picture}<Picture picture={result.picture} open={target=>c.inspect(target)}/>{/if}
+                {#each result.samples??[] as sample}
+                  <div class={["sample",{hex:sample.hex}]}><span>{sample.label}</span>{sample.value}</div>
+                {/each}
+                {#if result.facts?.length}
+                  <div class="facts">
+                    {#each result.facts as f}
+                      {#snippet details()}
+                        <span>{f.label}</span><div class="measure">{#if f.before!=null}<span>{f.before}</span><ArrowRight size={13}/>{/if}{f.value}</div>
+                      {/snippet}
+                      {#if f.target}
+                        <button onclick={()=>c.inspect(f.target!)}>{@render details()}<ArrowUpRight size={13}/></button>
+                      {:else}
+                        <div>{@render details()}</div>
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+                {#if result.more}
+                  <details class="fold detail">
+                    <summary>{result.more[0]}</summary>
+                    {#each result.more[1].split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
+                  </details>
+                {/if}
+                {#if result.links?.length}
+                  <div class="row links">{#each result.links as [label,target]}<button class="text-btn" onclick={()=>c.inspect(target)}>{label}<ArrowDown size={13}/></button>{/each}</div>
+                {/if}
+              {/key}
+            </section>
             <section class="task">
               {#if c.issue}
                 <div role="alert" class="stack">
@@ -90,7 +127,7 @@
                 <div class="eyebrow">Review · Step {c.page+1}</div>
                 <h2>{step.title}</h2>
                 {#each step.prompt.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
-                {#if c.records[c.page].input}<div class="sample"><span>Your answer</span>{c.records[c.page].input}</div>{/if}
+                {#if c.records[c.page].input}<div class="sample"><span>Your choice</span>{c.records[c.page].input}</div>{/if}
                 <div class="row actions">
                   <button class="btn primary" onclick={()=>c.review(c.page+1)}>See what happened<ArrowRight size={15}/></button>
                   {#if c.records.length>c.page+1}<button class="text-btn" onclick={()=>c.review(c.records.length)}>Skip to latest step</button>{/if}
@@ -135,44 +172,13 @@
                 {#if c.following}<div class="muted">Up next · {c.following.title}</div>{/if}
               {/if}
             </section>
-            <section class="proof" aria-live="polite" aria-atomic="true">
-              {#key result}
-                <div class="eyebrow">
-                  {#if c.page}<span class="tick"><Check size={12} strokeWidth={3}/></span> What happened · {lesson.steps[c.page-1].label}
-                  {:else}<Lightbulb size={15}/> Before you start{/if}
-                </div>
-                <h2>{result.title}</h2>
-                {#each result.text.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
-                {#if result.picture}<Picture picture={result.picture} open={target=>c.inspect(target)}/>{/if}
-                {#each result.samples??[] as sample}
-                  <div class={["sample",{hex:sample.hex}]}><span>{sample.label}</span>{sample.value}</div>
-                {/each}
-                {#if result.facts?.length}
-                  <div class="facts">
-                    {#each result.facts as f}
-                      {#snippet details()}
-                        <span>{f.label}</span><div class="measure">{#if f.before!=null}<span>{f.before}</span><ArrowRight size={13}/>{/if}{f.value}</div>
-                      {/snippet}
-                      {#if f.target}
-                        <button onclick={()=>c.inspect(f.target!)}>{@render details()}<ArrowUpRight size={13}/></button>
-                      {:else}
-                        <div>{@render details()}</div>
-                      {/if}
-                    {/each}
-                  </div>
-                {/if}
-                {#if result.links?.length}
-                  <div class="row links">{#each result.links as [label,target]}<button class="text-btn" onclick={()=>c.inspect(target)}>{label}<ArrowDown size={13}/></button>{/each}</div>
-                {/if}
-              {/key}
-            </section>
           </div>
         </section>
         <div bind:this={inspector} class="tools">
           <button aria-expanded={c.expanded} class="card inspect" onclick={toggle}>
             <Database size={17}/>
             <span>{c.expanded?"Hide details":"See the database and requests"}</span>
-            <span class="muted">{c.page?stats:"How the devices got ready"}</span>
+            <span class="muted">{c.expanded?stats:c.page?"Step "+c.page:"How the devices got ready"}</span>
             {#if c.expanded}<ChevronUp size={16}/>{:else}<ChevronDown size={16}/>{/if}
           </button>
           {#if c.expanded}
@@ -215,9 +221,7 @@
  .path button:enabled:hover{text-decoration:underline;text-underline-offset:4px}
  .path i{flex:1;height:2px;background:#ebeef5;border-radius:3px}
  .path i.passed{background:#ade5d6}
- .board{display:grid;grid-template-columns:1fr 1.07fr}
- .first .task{order:2}
- .first .proof{order:1;border-left:0;border-right:1px solid var(--border);border-bottom-left-radius:15px;border-bottom-right-radius:0}
+ .board{display:grid;grid-template-columns:1.07fr 1fr}
  .board>section{padding:clamp(20px,2.6cqw,32px);min-width:0}
  h2{font-size:21px;line-height:1.3;text-wrap:pretty}
  .board p{font-size:14px;color:#515b76;line-height:1.63;margin-top:8px;max-width:61ch;text-wrap:pretty}
@@ -234,7 +238,7 @@
  .actions .btn.primary{height:41px;padding:0 16px;font-size:14px;gap:13px}
  .actions .text-btn{color:#58627e;font-size:13px}
  .task .muted{margin-top:12px}
- .proof{background:#fbfbff;border-left:1px solid var(--border);border-bottom-right-radius:15px}
+ .proof{background:#fbfbff;border-right:1px solid var(--border);border-bottom-left-radius:15px}
  .proof .eyebrow{color:#616b89}
  .tick{width:17px;height:17px}
  .complete{color:#067b5a}
@@ -247,6 +251,7 @@
  .sample{background:white;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;border:1px solid var(--border);border-radius:9px;padding:11px 13px;color:#272e51;margin:13px 0;max-height:142px;overflow:auto}
  .sample span{display:block;font:510 12px/1.5 var(--font);color:#606b82;margin-bottom:4px}
  .sample.hex{font:13px/1.6 var(--mono);background:#f1f0fb;color:#483e86}
+ .detail{margin-top:10px}.detail p{font-size:13px}.detail summary{color:#4e4290}
  .links{margin-top:9px;gap:10px 19px}
  .tools{margin-top:17px}
  .inspect{display:flex;align-items:center;gap:10px;padding:16px 22px;border-radius:12px;width:100%;color:#414964;font-size:13px;font-weight:560}
@@ -257,8 +262,7 @@
  @media(max-width:1100px){.learning{--nav:217px}.learning nav button{font-size:12.5px;padding-inline:9px}}
  @container workspace (max-width:770px){
    .intro{gap:12px;flex-wrap:wrap}.board{grid-template-columns:1fr}.board>section{padding:20px}
-   .first .proof{border:0;border-bottom:1px solid var(--border);border-radius:0}
-   .proof{border-top:1px solid var(--border);border-left:0;border-radius:0 0 15px 15px}
+   .proof{border:0;border-bottom:1px solid var(--border);border-radius:0}
    .path{gap:8px}.path button{font-size:12px;gap:6px}
  }
  @container workspace (max-width:535px){
