@@ -7,6 +7,7 @@
   import Experiments from "./Experiments.svelte";
   import {encode} from "./save";
   import Network from "./Network.svelte";
+  import Terms from "./guide/Terms.svelte";
   import Guide from "./guide/Guide.svelte";
   import {Course,lessons} from "./guide/course.svelte";
   import Inspector from "./Inspector.svelte";
@@ -134,6 +135,7 @@
   </div>
   <div class="header-tools">
     <span class="local"><span class="led"></span>Running in your browser</span>
+    <Terms course={learning?course:undefined} lab={learning?course.lab:lab} next={openGuide}/>
     {#if learning}
     <button class="btn" aria-label="Restart lesson" onclick={()=>course.start(course.lesson.id)} disabled={!!course.lab.busy}><RotateCcw size={15}/><span>Restart lesson</span></button>
     {:else}

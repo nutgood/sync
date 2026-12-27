@@ -146,7 +146,7 @@ dialog::backdrop{background:#0e142b66;backdrop-filter:blur(3px)}
   .appbar{padding:0 16px 0 10px}
   main{padding:18px}
 }
-@media(max-width:735px){
+@media(max-width:925px){
   .local{display:none}
 }
 @media(max-width:535px){

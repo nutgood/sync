@@ -239,12 +239,14 @@
  .progress span+span{font-size:12px;color:var(--secondary);font-weight:480}
  .bar{height:5px;background:#eaeaf3;border-radius:10px;margin-top:11px}
  .kicker{padding:9px 11px 5px;color:#717a94;font-size:10px;letter-spacing:.08em}
- aside{overscroll-behavior:contain;scrollbar-width:thin;gap:21px}\n nav button{font-size:13px;padding:9px 11px;gap:10px}
- nav .kicker:not(:first-child){margin-top:18px}\n .number,.tick{border-radius:50%;display:inline-grid;place-items:center;flex-shrink:0}
+ aside{overscroll-behavior:contain;scrollbar-width:thin;gap:21px}
+ nav button{font-size:13px;padding:9px 11px;gap:10px}
+ nav .kicker:not(:first-child){margin-top:18px}
+ .number,.tick{border-radius:50%;display:inline-grid;place-items:center;flex-shrink:0}
  .number{height:22px;width:22px;background:#f1f2f8;font-size:11.5px;color:#65708c;font-weight:590;font-variant-numeric:tabular-nums}
  .footnote{margin-top:auto;font-size:12px;line-height:1.6;color:var(--secondary);padding:0 10px}
  .active .number,.current .number{background:var(--primary);color:#fff}
- .passed .number,.done nav .kicker:not(:first-child){margin-top:18px}\n .number,.tick{background:#d9f6eb;color:#067e59}
+ .passed .number,.done .number,.tick{background:#d9f6eb;color:#067e59}
  .done .number :global(svg){color:inherit}
  .workspace{max-width:1160px}
  .intro,.board,.tools{scroll-margin-top:calc(var(--top) + 14px)}
