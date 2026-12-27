@@ -69,3 +69,24 @@ test("switch from server records to a paired phone and try the corresponding les
   await expect(page).toHaveURL(offline + "#guide/padding");
   await expect(button(page, "Compare two sizes")).toBeVisible();
 });
+
+test("keep the key map and the current lesson in reach at the end of the guide", async ({ page }) => {
+  await page.setViewportSize({ width: 1180, height: 665 });
+  await page.goto(offline + "#guide/checkpoints");
+  const map = button(page, "Key map");
+  const current = page.getByRole("navigation", { name: "Lessons" }).locator("[aria-current=page]");
+  await expect(current).toBeInViewport({ ratio: 1 });
+  await expect(map).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize({ width: 690, height: 320 });
+  await button(page, "Open lessons").click();
+  await expect(current).toBeInViewport({ ratio: 1 });
+  await expect(map).toBeInViewport({ ratio: 1 });
+  await map.click();
+  await expect(page.getByRole("dialog", { name: "Key map" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("main")).toHaveJSProperty("inert", false);
+  await expect(button(page, "Open lessons")).toBeFocused();
+  // The map can open while Rust is still loading. The selected lesson
+  // must become usable even if we closed the map before its first snapshot.
+  await expect(button(page, "Send three edits")).toBeEnabled();
+});

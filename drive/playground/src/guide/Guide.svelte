@@ -95,7 +95,7 @@
 
 <div class="body learning">
   {#if c.menu}<button class="shade" aria-label="Close lesson list" onclick={()=>c.menu=false}></button>{/if}
-  <aside bind:this={contents} class={{visible:c.menu}}>
+  <aside class={{visible:c.menu}}>
     <div class="progress">
       <div class="row between"><span>Lessons</span><span>{c.completed.length} of {lessons.length} done</span></div>
       <div class="bar"><span style:width={100*c.completed.length/lessons.length+"%"}></span></div>
@@ -103,16 +103,18 @@
     <button class="map-link" onclick={openMap}>
       <KeyRound size={16}/>Key map<ArrowUpRight size={14}/>
     </button>
-    <nav aria-label="Lessons">
-      {#each lessons as item,i}
-        {#if item.group}<div class="kicker">{item.group}</div>{/if}
-        <button aria-current={item===lesson?"page":undefined} class={{active:item===lesson,done:c.completed.includes(item.id)}} onclick={()=>next(item.id)}>
-          <span class="number">{#if c.completed.includes(item.id)}<Check size={13} strokeWidth={2.5}/>{:else}{i+1}{/if}</span>{item.short}
-        </button>
-      {/each}
-    </nav>
-    <p class="footnote">Each lesson starts with fresh data. Reloading the page clears your work.</p>
-    <Notices/>
+    <div class="contents" bind:this={contents}>
+      <nav aria-label="Lessons">
+        {#each lessons as item,i}
+          {#if item.group}<div class="kicker">{item.group}</div>{/if}
+          <button aria-current={item===lesson?"page":undefined} class={{active:item===lesson,done:c.completed.includes(item.id)}} onclick={()=>next(item.id)}>
+            <span class="number">{#if c.completed.includes(item.id)}<Check size={13} strokeWidth={2.5}/>{:else}{i+1}{/if}</span>{item.short}
+          </button>
+        {/each}
+      </nav>
+      <p class="footnote">Each lesson starts with fresh data. Reloading the page clears your work.</p>
+      <Notices/>
+    </div>
   </aside>
   <main inert={c.menu}>
     <div class="workspace">
@@ -263,7 +265,15 @@
  .map-link{display:flex;align-items:center;gap:10px;color:#5739c0;background:#f5f3ff;border:1px solid #e7e2ff;font-weight:575;font-size:13px;border-radius:9px;padding:10px 12px;margin:-5px 3px 1px}
  .map-link:hover{background:#ede9ff}
  .map-link :global(svg:last-child){margin-left:auto}
- .learning aside{gap:14px;padding-top:25px}
+ .learning aside{gap:14px;padding-bottom:0;padding-top:25px}
+ .contents{min-height:96px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;display:flex;flex-direction:column;gap:14px;margin:0 -14px;padding:0 14px 18px}
+ .contents nav{flex:none;padding:3px 0}
+ .progress,.map-link{flex:none}
+ @media(max-height:460px){
+   .learning aside{gap:6px;padding-top:12px}
+   .bar{display:none}
+   .map-link{padding-block:6px}
+ }
  .progress{padding:1px 12px 8px;font-size:13px;font-weight:610}
  .progress span+span{font-size:12px;color:var(--secondary);font-weight:480}
  .bar{height:5px;background:#eaeaf3;border-radius:10px;margin-top:11px}

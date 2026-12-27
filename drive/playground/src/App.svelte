@@ -19,7 +19,13 @@
   import {bytes,fullPath,space,quantity} from "./model";
   let dictionary:{show(name?:string):Promise<void>}|undefined;
   let keyMap:{show():Promise<void>}|undefined;
-  registerKeyMap(()=>{closeMenu();void keyMap?.show()});
+  registerKeyMap(()=>{
+    // The key map button disappears with the narrow menu. Give the dialog
+    // a visible control to return focus to when the reader closes it.
+    if(course.menu||lab.menu)menuButton.focus();
+    closeMenu();
+    void keyMap?.show();
+  });
   registerDictionary(name=>void dictionary?.show(name));
   const primary=new Lab();
   const course=new Course();
