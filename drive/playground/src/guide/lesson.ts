@@ -57,6 +57,8 @@ export type Lesson={
   short:string;
   title:string;
   lead:string;
+  opening?:string;
+  conclusion?:string;
   scene:string;
   intro:(s:Snapshot)=>Evidence;
   steps:Exercise[];

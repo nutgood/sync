@@ -4,7 +4,7 @@ import {client, counters, delta, expect, fact, home, object, online, position, p
 
 const path="/plan.txt";
 export const note:Lesson={
-  id:"first-file",group:"How Sync works",short:"Your first note",title:"Send a note to your phone",
+  id:"first-file",short:"Your first note",title:"Send a note to your phone",
   lead:"Start on a train with no signal. Save a note on your laptop. Then follow it to your phone.",
   scene:"files",
   intro:s=>({

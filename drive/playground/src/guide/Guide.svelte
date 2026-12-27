@@ -57,6 +57,7 @@
       <div class="intro" bind:this={lessonTop}>
         <div><div class="eyebrow">Lesson {c.which+1} of {lessons.length}</div>
           <h1>{lesson.title}</h1><p>{lesson.lead}</p>
+          {#if lesson.opening}<p>{lesson.opening}</p>{/if}
         </div>
         <button class="btn" onclick={()=>explore(lesson.scene)}><FlaskConical size={15}/>Try in playground</button>
       </div>
@@ -76,7 +77,7 @@
               {#if i<lesson.steps.length-1}<i class={{passed:i<c.page}}></i>{/if}
             {/each}
           </div>
-          <div class="board" bind:this={board}>
+          <div class={["board",{first:!!lesson.opening&&!c.page}]} bind:this={board}>
             <section class="task">
               {#if c.issue}
                 <div role="alert" class="stack">
@@ -88,7 +89,7 @@
               {:else if c.reviewing}
                 <div class="eyebrow">Review · Step {c.page+1}</div>
                 <h2>{step.title}</h2>
-                <p>{step.prompt}</p>
+                {#each step.prompt.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
                 {#if c.records[c.page].input}<div class="sample"><span>Your answer</span>{c.records[c.page].input}</div>{/if}
                 <div class="row actions">
                   <button class="btn primary" onclick={()=>c.review(c.page+1)}>See what happened<ArrowRight size={15}/></button>
@@ -98,7 +99,7 @@
                 <form onsubmit={e=>{e.preventDefault();void act()}}>
                   <div class="eyebrow">Step {c.page+1} of {lesson.steps.length}</div>
                   <h2>{step.title}</h2>
-                  <p>{step.prompt}</p>
+                  {#each step.prompt.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
                   {#if step.field}
                     <label class="control">
                       <span class="row small"><FileText size={14}/>{step.field.label}</span>
@@ -120,7 +121,7 @@
                 </form>
               {:else}
                 <div class="eyebrow complete"><Check size={14} strokeWidth={3}/> Lesson complete</div>
-                <h2>{lesson.title}</h2>
+                <h2>{lesson.conclusion??lesson.title}</h2>
                 <p>{lesson.takeaway}</p>
                 <div class="row actions">
                   {#if c.following}<button class="btn primary" onclick={()=>next(c.following.id)}>Next lesson<ArrowRight size={16}/></button>
@@ -141,7 +142,7 @@
                   {:else}<Lightbulb size={15}/> Before you start{/if}
                 </div>
                 <h2>{result.title}</h2>
-                <p>{result.text}</p>
+                {#each result.text.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
                 {#if result.picture}<Picture picture={result.picture} open={target=>c.inspect(target)}/>{/if}
                 {#each result.samples??[] as sample}
                   <div class={["sample",{hex:sample.hex}]}><span>{sample.label}</span>{sample.value}</div>
@@ -204,7 +205,7 @@
  .done .number :global(svg){color:inherit}
  .workspace{max-width:1160px}
  .intro,.board,.tools{scroll-margin-top:calc(var(--top) + 14px)}
- .intro{gap:18px}.intro p{max-width:71ch;font-size:14px;line-height:1.55}
+ .intro{gap:18px}.intro p{max-width:90ch;font-size:14px;line-height:1.55}
  .eyebrow{display:flex;align-items:center;gap:6px;color:var(--primary);font-size:12px;font-weight:620;margin-bottom:6px}
  .path,.path button{display:flex;align-items:center;gap:8px}
  .path{padding:14px clamp(16px,3cqw,40px);border-bottom:1px solid var(--border);justify-content:space-between;gap:14px}
@@ -215,6 +216,8 @@
  .path i{flex:1;height:2px;background:#ebeef5;border-radius:3px}
  .path i.passed{background:#ade5d6}
  .board{display:grid;grid-template-columns:1fr 1.07fr}
+ .first .task{order:2}
+ .first .proof{order:1;border-left:0;border-right:1px solid var(--border);border-bottom-left-radius:15px;border-bottom-right-radius:0}
  .board>section{padding:clamp(20px,2.6cqw,32px);min-width:0}
  h2{font-size:21px;line-height:1.3;text-wrap:pretty}
  .board p{font-size:14px;color:#515b76;line-height:1.63;margin-top:8px;max-width:61ch;text-wrap:pretty}
@@ -254,6 +257,7 @@
  @media(max-width:1100px){.learning{--nav:217px}.learning nav button{font-size:12.5px;padding-inline:9px}}
  @container workspace (max-width:770px){
    .intro{gap:12px;flex-wrap:wrap}.board{grid-template-columns:1fr}.board>section{padding:20px}
+   .first .proof{border:0;border-bottom:1px solid var(--border);border-radius:0}
    .proof{border-top:1px solid var(--border);border-left:0;border-radius:0 0 15px 15px}
    .path{gap:8px}.path button{font-size:12px;gap:6px}
  }
