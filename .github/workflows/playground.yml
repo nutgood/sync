@@ -57,6 +57,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install the WebAssembly toolchain for SQLite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm
       - name: Check the Rust client, server and trace counters
         run: |
           cargo test --locked -p fsync-crypto --features playground-meter
@@ -81,3 +85,29 @@ jobs:
             dist/sync-playground.html
             dist/sync-playground.zip
           if-no-files-found: error
+      - name: Include the offline guide and static site downloads
+        if: &publish-site github.repository == 'nutgood/sync' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          mkdir dist/playground/downloads
+          cp dist/sync-playground.{html,zip} dist/playground/downloads/
+      - name: Package the tested site for GitHub Pages
+        if: *publish-site
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist/playground
+
+  deploy:
+    name: Publish Sync playground
+    if: *publish-site
+    needs: playground
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

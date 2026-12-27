@@ -2,7 +2,7 @@
 
 **Sync** is a portable Rust client and self-hosted server for [Draft 0.3](PROTOCOL.md). It supports files and versions, collaborative documents, typed metadata, indexes, application event streams, blobs and end-to-end encrypted SQLite data.
 
-[Try Sync in your browser](docs/impl/playground.md). Run `./drive.sh playground` and open `dist/sync-playground.html`. Change a note on a laptop, see what the server saves and follow the keys a phone uses to read it. Both clients and the server run in the same tab. You can use the guide offline.
+[Try Sync in your browser](https://nutgood.github.io/sync/). Change a note on a laptop, see what the server saves and follow the keys a phone uses to read it. Both clients and the server run in the same tab. You can also [use the guide offline or host it yourself](docs/impl/playground.md).
 
 **Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. End-to-end encryption is the default. The [space storage guide](docs/space-storage.md) covers the optional server-readable profile and its compatibility checks.
 

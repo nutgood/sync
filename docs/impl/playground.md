@@ -2,7 +2,7 @@
 
 Suppose you change a meeting time on your laptop and turn it off. How does your phone get the new time? The first lesson lets you try this with two copies of one note. You can then see what the server saved and how the phone read it.
 
-If you have `sync-playground.html`, open it in a browser. You can use the file offline. You can start without an account or a server of your own.
+[Open the interactive guide](https://nutgood.github.io/sync/). You can start without an account or a server of your own. To use it offline, save the [single HTML file](https://nutgood.github.io/sync/downloads/sync-playground.html) to your computer and open it in a browser.
 
 ## Start with a note
 
@@ -86,6 +86,8 @@ The demo uses a test sign-in service and mailbox. It can show you what each devi
 The playground keeps 32 recent actions. If a trace fills its buffer of 4,096 events, you can still see the final state. For a file upload, choose up to 12 files. Keep each file at or below 8 MiB and the total at or below 16 MiB.
 
 ## Build and test
+
+To host the tested version, [download the static site](https://nutgood.github.io/sync/downloads/sync-playground.zip) and unpack it into one directory. To build your own copy, follow the steps below.
 
 Install [the build tools for Drive](../../drive/INSTALL.md#host-prerequisites-and-commands) and Python 3. You need Bash, stable Rust with rustup, a C and C++ compiler, Clang with WebAssembly support, `llvm-ar` and Node.js 24 with npm. The first build downloads dependencies. The script checks the WebAssembly target and installs a matching copy of `wasm-bindgen` under the build directory if needed.
 
