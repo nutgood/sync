@@ -111,7 +111,7 @@ export async function relay() {
       // The browser does not pipeline HTTP/1.1. Count complete request
       // lines only and discard query strings, identifiers and bodies.
       if (calls) {
-        for (const m of text.matchAll(/(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) (\/v1\/[^?\s]*)(?:\?[^\s]*)? HTTP\/1\.1\r\n/g)) {
+        for (const m of text.matchAll(/(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) (\/v1\/[^?\s]*|\/\.well-known\/fsync\.json)(?:\?[^\s]*)? HTTP\/1\.1\r\n/g)) {
           calls.push(m[1]+" "+m[2].replace(/[a-f0-9]{32,}/g, ":id"));
         }
       }

@@ -1,0 +1,65 @@
+name: Small write budgets
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/write-budget.yml'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'drive/**'
+      - 'drive.sh'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/write-budget.yml'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'drive/**'
+      - 'drive.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: write-budget-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install PostgreSQL 19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          if ! apt-cache show postgresql-19 >/dev/null 2>&1; then
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          fi
+          sudo apt-get install -y postgresql-19
+          echo "/usr/lib/postgresql/19/bin" >> "$GITHUB_PATH"
+      - name: Install the browser
+        working-directory: drive
+        run: |
+          npm ci --include=dev --no-audit --no-fund
+          node_modules/.bin/playwright install --with-deps chromium
+      - name: Count browser calls and database work
+        env:
+          DRIVE_WRITE_REPORT: ${{ runner.temp }}/write-budget.jsonl
+        run: ./drive.sh test-writes
+      - name: Save the per-write counts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: write-budget
+          path: ${{ runner.temp }}/write-budget.jsonl
+          if-no-files-found: warn

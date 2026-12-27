@@ -29,15 +29,34 @@ export function writeDatabase() {
       observe() {
         const start = statSync(log).size;
         return () => {
-          const sql = readFileSync(log).subarray(start).toString().split("\n").flatMap(line=>{
-            const match = /^fsync-v5 \d+ LOG:\s+(?:statement|execute [^:]+):\s+(.+)$/i.exec(line);
-            return match ? [match[1]] : [];
-          });
-          const tx = sql.filter(q=>/^(BEGIN|START TRANSACTION)\b/i.test(q));
-          const writes = tx.filter(q=>!/\bREAD ONLY\b/i.test(q));
-          const statements = sql.filter(q=>!/^(BEGIN|START TRANSACTION|COMMIT|ROLLBACK)\b/i.test(q));
-          return {transactions:tx.length,writers:writes.length,statements:statements.length};
+          return countDatabaseWork(readFileSync(log).subarray(start).toString());
         };
       }};
   } catch(error) {close(); throw error;}
+}
+
+export function countDatabaseWork(log:string) {
+  const active = new Set<string>();
+  let transactions = 0, writers = 0, statements = 0;
+  for (const line of log.split("\n")) {
+    const match = /^fsync-v\d+ (\d+) LOG:\s+(?:statement|execute [^:]+):\s+(.+)$/i.exec(line);
+    if (!match) continue;
+    const [,pid,sql] = match;
+    if (/^(BEGIN|START TRANSACTION)\b/i.test(sql)) {
+      active.add(pid);
+      transactions++;
+      if (!/\bREAD ONLY\b/i.test(sql)) writers++;
+    } else if (/^(COMMIT|ROLLBACK)\b/i.test(sql)) {
+      active.delete(pid);
+    } else {
+      statements++;
+      // A statement outside an explicit transaction still costs
+      // a transaction. Track connections separately under load.
+      if (!active.has(pid)) {
+        transactions++;
+        if (!/^SELECT\b/i.test(sql)) writers++;
+      }
+    }
+  }
+  return {transactions,writers,statements};
 }

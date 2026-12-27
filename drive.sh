@@ -214,6 +214,24 @@ case "${1:-}" in
         build_sdk
         exit 0
         ;;
+    test-writes)
+        shift
+        check_rust
+        if ! command -v postgres >/dev/null && command -v pg_config >/dev/null; then export PATH="$(pg_config --bindir):$PATH"; fi
+        for tool in postgres pg_ctl initdb; do
+            command -v "$tool" >/dev/null || die "Install PostgreSQL 19 or put its bin directory on PATH."
+        done
+        cargo build --locked --release -p drive -p drive-web
+        build_example
+        ./crates/fsync-web/build.sh --drive
+        cd drive
+        npm run build:drive
+        npm run build:admin
+        ensure_browser
+        unset DRIVE_TEST_BUNDLE DRIVE_BENCH_WEB DRIVE_BENCH_LAYOUT
+        export DRIVE_BIN="$server" DRIVE_BENCH_WEB_BIN="$DRIVE_WEB_BIN" DRIVE_WRITE_BUDGET=1
+        exec npm test -- --workers=1 tests/write-budget.spec.ts "$@"
+        ;;
     test-sdk|bench-sdk)
         command=$1
         shift
