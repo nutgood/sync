@@ -975,7 +975,7 @@ Assumes 1 MiB average chunks and one version op per object.
 
 # API reference
 
-The API is HTTP under `/v1` plus one realtime channel: 40 calls in eight areas. This page is the map; each area has its own page with every call’s purpose, caller, request body, response body, example and errors.
+The API uses HTTP under `/v1` and one realtime channel. The draft defines 40 core calls in eight areas. This map also lists optional calls that clients discover from the server's limits.
 
 ## Pages
 
@@ -1050,6 +1050,7 @@ The API is HTTP under `/v1` plus one realtime channel: 40 calls in eight areas. 
 | `POST /v1/keyring` | Appends keyring entries to one or more spaces, atomically |
 | `GET /v1/spaces/{space_id}/log` | Reads a log |
 | `POST /v1/spaces/{space_id}/log` | Appends one batch |
+| `POST /v1/spaces/{space_id}/commit` | Optionally appends a batch at a specific log head with any small files it needs |
 | `POST /v1/spaces/{space_id}/lease` | Takes a short write lease |
 | `GET /v1/spaces/{space_id}/checkpoints` | Lists retained checkpoints and objections |
 | `DELETE /v1/spaces/{space_id}` | Deletes a space |
@@ -1198,6 +1199,7 @@ interface Limits {
   max_chunk_bytes: Bytes
   max_manifest_bytes: Bytes
   edge_slice: number
+  commit_bytes?: number
   edge_batch?: number
   read_batch?: number
   min_pack_bytes: Bytes
@@ -1227,6 +1229,7 @@ interface MeteringKey { key_id: string; suite: number; public_key: B64 }
 | `max_chunk_bytes` | Largest chunk ciphertext accepted on upload: a 4 MiB chunk after framing, padding and segment tags (specification 5.2) | `invalid_request` |
 | `max_manifest_bytes` | Largest manifest; larger objects use a root manifest that lists sub-manifests (specification 5.3) | `invalid_request` |
 | `edge_slice` | Most chunk IDs in one slice of an edge list (Storage page) | `invalid_request` |
+| `commit_bytes` | Optional upper bound on the entire CBOR body for a conditional commit | `invalid_request` |
 | `edge_batch` | Optional upper bound on complete manifests per grouped registration | `invalid_request` |
 | `read_batch` | Optional upper bound on whole containers per grouped read | `invalid_request` |
 | `min_pack_bytes` | Smallest pack the instance seals; `0` when it stores each chunk as a file. Informative: clients never build packs (specification 10.2) | — |
@@ -1756,6 +1759,7 @@ A space is one log and one keyring (specification 6 and 7). These calls create s
 | `POST /v1/keyring` | Appends keyring entries to one or more spaces, atomically |
 | `GET /v1/spaces/{space_id}/log` | Reads a log |
 | `POST /v1/spaces/{space_id}/log` | Appends one batch |
+| `POST /v1/spaces/{space_id}/commit` | Optionally appends a batch at a specific log head with any small files it needs |
 | `POST /v1/spaces/{space_id}/lease` | Takes a short write lease |
 | `GET /v1/spaces/{space_id}/checkpoints` | Lists retained checkpoints and objections |
 | `DELETE /v1/spaces/{space_id}` | Deletes a space |
@@ -1915,6 +1919,40 @@ interface LogAppendResponse { seq: number; head: Hex }
 ```
 
 **Errors:** `not_writer`, `stale_keyring`, `bad_device_seq`, `batch_too_large`, `lease_held`, `quota_exceeded`, `missing_chunk` (an op references a manifest whose edges are not ready).
+
+## `POST /v1/spaces/{space_id}/commit`
+
+This optional extension lets a writer send a signed change and its files in one request. It also works for a change without a file, such as a row update in a database. A client can use this route when discovery returns a positive `limits.commit_bytes`. If the field is absent or the request does not fit, use the ordinary upload and log calls.
+
+A writer needs a session. Send the normal session headers and compute the request MAC over the complete body. The content type is `application/cbor`. The request uses the following CBOR layout.
+
+```cddl
+CommitRequest = [batch: bstr, files: [* CommitFile]]
+CommitFile = [manifest: bstr, parts: [* bstr]]
+```
+
+The first byte string holds one complete signed `Batch` in its original encoding. Each file holds a manifest and its parts in the order of the manifest’s complete edge list. For a file that fits inside its manifest, send an empty list of parts. Use the same container bytes as for the ordinary chunk upload. The space's confidentiality mode still applies.
+
+The entire body, with CBOR headers, must fit in the smaller of `commit_bytes` and 262144 bytes. Send at most 24 manifests. Each manifest ID must be unique in the request. The total count of manifests and parts cannot exceed 48, even when a part occurs twice. Containers must be nonempty. For each new file the server computes the manifest ID, the part IDs and the hash of the ordered list of part IDs. The signed batch must refer to the same manifest and list. A batch can also refer to a manifest that the writer already staged.
+
+The ordinary log rules apply. The signed `seen_seq` and `seen_head` must also match the current log position for a new write. The server reserves space for any missing objects before it writes them. Before it adds the log entry, it makes sure that the session, permissions, storage location and log position still allow the write. Readers see all the changes in the batch together. If the write stops before publication, the server can reclaim any objects that it saved.
+
+On success the server returns HTTP 200 with the following JSON fields.
+
+```ts
+interface CommitResponse {
+  seq: number
+  head: Hex
+  record?: B64
+  account: Usage["account"]
+}
+```
+
+The position and head identify this batch. The `record` field holds the exact signed batch bytes if the server still has them. The `account` field gives the caller's usage, reserved bytes, quota and plan at the time of the transaction. A guest writer sees their own totals.
+
+Before the client accepts a receipt, it must make sure that the record matches what it sent and that it follows the client's last verified head. Apply the same signature, log and membership rules as for a log read. If the record is missing or inconsistent, read the log and use the normal checkpoint rules. The account totals alone cannot confirm a write.
+
+If the reply is lost, retry the same signed bytes and files. For an authorized replay, the server returns the original position and current usage without another charge for storage. If another change advances the log first, the server can return `head_conflict`. Read and verify the log before you reconsider the pending changes. Never send a new signature for a write that might already have succeeded. Normal log and storage errors also apply.
 
 ## `POST /v1/spaces/{space_id}/lease`
 

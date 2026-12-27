@@ -1,5 +1,13 @@
 # Performance samples
 
+See [Small writes](../small-writes.md) for browser calls, PostgreSQL
+work and the time to save one file, eight files or a SQLite change.
+In the offline report, open API and choose Small writes or Write load.
+To open on Small writes, run `npm run report:writes` in `drive`. Run
+`npm run report:writes:pdf` to include a printable copy. Both editions
+use [150 browser samples](small-writes.csv) and
+[36 server runs](write-load.csv).
+
 See [Space transfers](space-transfers.md) for the managed and native
 storage comparison, raw folder timings and reproduction steps.
 [Shared albums](references.md) covers an interrupted reconnect, the

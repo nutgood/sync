@@ -53,6 +53,13 @@ sync and call `await sync.close()` when finished. For a selection, use
 passed to `open` while the destination opens. A download closes its
 writable stream on success and requests an abort on failure.
 
+For independent files, start several `space.put` calls with `Promise.all`.
+The SDK can send small writes together. Each keeps its own receipt.
+Use `putMany` if the selection must succeed as a unit. When the server
+confirms a small commit, `onEvent` can receive a `usage` event for
+the same space and sequence. It carries the account plan and byte
+counts as decimal strings, so an app can refresh its storage meter.
+
 See `docs/impl/transfers.md` in the Sync source tree for enrollment,
 progress, offline use, immutable blobs, SQLite and native apps.
 The file-only build omits SQLite. Review `LICENSE.md` before distribution.

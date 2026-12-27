@@ -53,6 +53,7 @@ The native launcher uses SQLite by default. Existing installations can [migrate 
 
 - [Run multiple Sync API servers](docs/replicas.md) with shared S3 storage. Use the [PostgreSQL cluster profile](charts/sync/README.md#run-multiple-api-replicas) or [FoundationDB for a new distributed installation](docs/foundationdb.md).
 - [Compare hosting options](docs/impl/benchmarks/README.md#hosting) in the offline report. Explore browser transfers, signed API requests, database recovery and storage estimates.
+- [Measure small writes](docs/impl/small-writes.md) in Drive and the browser SDK. Compare API requests, database transactions and time to save.
 - [Measure metadata and test throughput](docs/scale.md) with real uploads, retention and object deletion.
 - [Monitor Sync with Prometheus](docs/monitoring.md) for transfer rates, interrupted responses, storage pressure and replica health.
 - [Use PostgreSQL with an NFS export](docs/nfs.md) for an existing file server.
@@ -155,6 +156,7 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh test` | Builds the standalone executable, runs native and WebAssembly tests, then exercises fresh instances in Chromium. |
 | `./drive.sh test-wasm` | Runs portable Rust tests under Node.js without a browser. |
 | `./drive.sh test-playground` | Builds the [interactive guide](docs/impl/playground.md) and tests the lessons, database replay, API tours and both packages in Chromium. |
+| `./drive.sh test-writes` | Checks the [small write budgets](docs/impl/small-writes.md) on a temporary PostgreSQL instance. |
 | `./drive.sh test-sdk` | Builds and tests a separate browser app against Sync, including an offline restart and interrupted transfers. |
 | `DRIVE_BROWSER=firefox ./drive.sh test` | Runs the same browser scenarios in Firefox. Use `webkit` for WebKit. |
 | `./drive.sh test-compose` | Checks container replacement, HTTP and HTTPS, PostgreSQL 19, operator key rotation and backup recovery. |

@@ -36,6 +36,19 @@ To compare your own saves, open **Playground** and save two versions of a file. 
 
 To link to a lesson, copy the address from your browser. For example, the address for **Follow the encryption** ends in `#guide/one-save`. A link opens the start of the lesson. It leaves out your data and your answers.
 
+## Follow a small upload
+
+Open **Your first note** at `#guide/first-file`. Choose **Save on laptop**
+and then **Send to server**. The laptop sends one request. Follow the three
+steps in the picture. The first transaction sets aside space. The server
+saves the encrypted bytes. The second transaction adds the change to the
+log. Select a step to see the database rows or the file bytes.
+
+Choose **See the upload request** to inspect the request and reply.
+For timings from real browsers and PostgreSQL, see
+[Small writes](small-writes.md). The playground keeps its own database
+in the browser.
+
 ## Read the server database
 
 1. Open **Playground**. Start with a fresh workspace and choose **Send & sync**.

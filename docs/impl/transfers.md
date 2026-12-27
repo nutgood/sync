@@ -193,6 +193,13 @@ devices may still make concurrent edits. Check `stat().conflict`.
 * `write.space` and `write.intent` identify a durable operation. Treat
   IDs and log sequences as opaque strings. `write.bytes` counts input
   bytes. `write.pendingBytes` is a snapshot of queued encrypted bytes.
+* For a small commit, `onEvent` can also receive `{type: "usage", space,
+  seq, account}`. Match it to `committed` by space and sequence. The
+  account includes the plan and decimal strings for `used`, `reserved`
+  and `quota` in bytes. Rust emits `Event::AccountUsageUpdated` with
+  numeric byte counts. Use these server totals for display. A log
+  sequence orders changes within one space only. An older host or a
+  staged upload can finish without this event.
 * `onProgress` counts prepared input or delivered output. `onActivity`
   reports aggregate device rates in bytes per second. Browser uploads
   count completed requests, so their rate changes in steps.
@@ -357,6 +364,29 @@ writer for `read_to`. Flush your own writer afterwards.
 
 ## What Sync does automatically
 
+When the server advertises `limits.commit_bytes`, the SDK can send
+a small change and all its files in one request. It also uses this path
+for a small SQLite change. See [small writes](small-writes.md) for the
+size limits, retry rules and measurements.
+
+You can start independent saves together. The SDK can group adjacent
+file writes to different nodes in one space. Each save keeps its own
+local receipt. You can cancel it until the SDK signs the group.
+
+```js
+const saves = await Promise.all([
+  space.put("/intro.txt", new Blob(["First song"])),
+  space.put("/outro.txt", new Blob(["Last song"])),
+]);
+await space.flush();
+```
+
+Rust callers can start several `Space::put` futures together. If your
+host must read the files one at a time, hold `sync.group_file_writes()`
+while you queue a short selection. Drop the guard to wake the sender.
+An explicit flush can still send the files at any time. If your app
+needs all files to succeed together, use `putMany` or `Space::put_many`.
+
 A connected client can send **durably staged encrypted chunks**
 while reading a large input. This can consume bandwidth and leave
 unreferenced ciphertext on the server if a save is cancelled. The
@@ -378,7 +408,9 @@ Reads fetch ahead within a bounded window and deliver verified bytes to
 the sink in order. A temporary network interruption can resume at an
 undelivered range of the same version. If the read ultimately fails,
 reopen a fresh destination or request the remaining range of that exact
-version. Drive handles the conflict UI and assembles ZIP archives. No new server route is required.
+version. Drive handles the conflict UI and assembles ZIP archives.
+If a server lacks the optional commit route, the SDK still uses the
+ordinary storage and log calls.
 
 ## Run the checks
 

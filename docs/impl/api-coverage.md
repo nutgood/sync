@@ -92,6 +92,11 @@ Server links point to the Rust handlers. The last column names one
 
 ## Optional storage extensions
 
+The optional [conditional commit](../../PROTOCOL.md#post-v1spacesspace_idcommit)
+lets the SDK send a signed change and small files in one request. It still
+uses the same space log as the 40 draft calls. See the [write budgets](small-writes.md)
+and the [recovery tests](../../crates/fsync-e2e/tests/e2e/compact.rs).
+
 The [small file transfer extensions](../../PROTOCOL.md#optional-small-file-transfers)
 are negotiated separately from the 40 draft calls. The SDK automatically groups
 eligible uploads and overlapping small downloads. A single reader starts

@@ -97,7 +97,7 @@ The benchmark authenticates each client and checks signed commits, log freshness
 | `FSYNC_BENCH_REPLICAS` | 1. Only `cluster` and `foundationdb-cluster` allow more, up to 32. |
 | `FSYNC_BENCH_CLIENTS` | `1,8,32` simultaneous users in successive runs. |
 | `FSYNC_BENCH_SECONDS`, `FSYNC_BENCH_TRIALS` | Five seconds per workload and three trials. Latency includes outstanding requests that finish after the time window. |
-| `FSYNC_BENCH_WORK` | `append,read,upload,download`. Use a subset to focus a test, or `mixed` for alternating upload and download clients with at least two users. The mixed test reports the directions separately. |
+| `FSYNC_BENCH_WORK` | `append,read,upload,download`. Use a subset to focus a test, or `mixed` for alternating upload and download clients with at least two users. The mixed test reports the directions separately. Use `inline,commit-inline,append,commit-append` for small writes. |
 | `FSYNC_BENCH_BYTES`, `FSYNC_BENCH_CHUNKS` | 262144 bytes in one data chunk. Each upload also has a 512-byte manifest, a reservation, edge registration and a signed commit. |
 | `FSYNC_BENCH_POOL`, `FSYNC_BENCH_PARTITIONS` | 12 database connections per instance and automatic layout detection. Set a partition count for an empty PostgreSQL database. |
 
@@ -116,6 +116,14 @@ The API test uses opaque random bytes. Repeated downloads read the most recent u
 
 
 The JSONL fields `pool_per_replica` and `requested_partitions` record the requested SQL settings. A null partition count means automatic detection. The client retains up to 1 GiB of test data, plus request buffers and the server's working set. A sustained upload run can create many times that amount in the bucket. The test deliberately leaves remote storage in place for inspection.
+
+### Compare small writes
+
+Set `FSYNC_BENCH_WORK=inline,commit-inline,append,commit-append` for the command above. The first two workloads each create a new file. The test client signs three operations and sends one 512-byte manifest with no separate data parts. The manifest holds random bytes. The first workload sends four requests to reserve space, upload the manifest, register its empty list of parts and append the change. The second sends one request to `/commit`.
+
+The other two workloads send the same kind of change to the log without a file. Both send one request. The first uses `/log`. The second uses `/commit` and makes sure that the reply contains the signed record and the expected log head. After each timed run of the new workloads, the test reads back the last log record and any inline file for each user.
+
+The server test includes the time to sign each change and save it to disk. For a test that also measures encryption, the browser and the requests that follow a save, see [small writes](impl/small-writes.md).
 
 ### Measure a default account burst
 
