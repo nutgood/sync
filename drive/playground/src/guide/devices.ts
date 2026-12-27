@@ -31,7 +31,7 @@ export const devices:Lesson={
       }
     },
     {
-      label:"Ask",title:"Choose what the tablet can open",prompt:"Studio holds your private files. The main account key opens Studio. A separate key lets the tablet start with its own files.",
+      label:"Ask",title:"Choose what the tablet can open",prompt:"The main account key opens Studio, where you keep your private files. If you give the tablet a separate key, it can start with its own files.",
       choices:["Give access to Studio","Use a separate key"],button:"Ask to join",
       commands:({input})=>({op:"id-request",own:input==="Use a separate key"}),
       explain:({values,state})=>{

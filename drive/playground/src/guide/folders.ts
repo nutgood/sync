@@ -44,7 +44,7 @@ export const folders:Lesson={
       }
     },
     {
-      label:"Move",title:"Move and rename the note",prompt:"Move welcome.txt into Trip. Rename it time.txt. Predict what happens to the two IDs.",
+      label:"Move",title:"Move and rename the note",prompt:"The laptop will move welcome.txt into Trip and rename it time.txt. What will happen to the two IDs?",
       choices:["Both stay the same","The version ID changes","Both change"],button:"Move the note",
       commands:({state})=>[{op:"move",node:note(state).id,text:"/Trip"},{op:"rename",node:note(state).id,text:"time.txt"},...sync(0,1)],
       explain:({input,state,run,past})=>{

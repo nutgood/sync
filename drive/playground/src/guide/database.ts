@@ -5,7 +5,7 @@ import {delta, expect, fact, object, online, position, sync, table, tx, type Les
 const mb=1024*1024;
 export const database:Lesson={
   id:"database",group:"How changes travel",short:"Inside the database",title:"What counts as a saved change?",
-  lead:"Follow one upload into the server. Then stop a database change halfway through.",
+  lead:"Follow a file as the laptop sends it to the server. Then stop a change to the database halfway through.",
   scene:"spaces",
   intro:s=>({
     title:"Two places to look",
@@ -62,7 +62,7 @@ export const database:Lesson={
         expect(abort&&values[0].rolledBack&&quota===parseInt(past[1].input)*mb,"The database did not keep the previous limit.");
         return {
           title:input==="2 MiB"?"The old limit still applies":"You got it. The old limit stayed.",
-          text:"The database undid the unfinished edits. This is a rollback. The same rule protects an upload. If a transaction stops, the phone cannot see half of its database changes.",
+          text:"The database undid the unfinished edits because the server stopped the transaction. We call this a rollback. The same rule protects an upload, so the phone cannot see half of its database changes.",
           facts:[fact("Limit the server tried to set",bytes(2*mb),tx(abort)),fact("Limit the server read",bytes(quota),table("account",String(values[0].id)))],
           links:[["Compare the saved and canceled edits",tx(abort)]]
         };

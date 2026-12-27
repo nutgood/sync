@@ -40,7 +40,7 @@ export const delivery:Lesson={
       }
     },
     {
-      label:"Resume",title:"Resume from the saved page",prompt:"Reopen the subscription on Sam’s device. Get the rest of the list. Send a receipt for the last page.",
+      label:"Resume",title:"Resume from the saved page",prompt:"Reopen the subscription on Sam’s device to get the rest of the list. When the last page arrives, send a receipt for it.",
       button:"Resume and read the rest",commands:()=>[open,follow,{op:"ref-feed-ack"}],
       explain:({values})=>{
         const before=graph(values[0]),g=graph(values[2]);
@@ -48,7 +48,7 @@ export const delivery:Lesson={
         expect(before.feed.pages===1&&g.feed.complete&&catalog?.objects.length===6&&catalog.links===7&&!g.feed.verified,"The list did not include all six items and seven links.");
         return {
           title:"Six items, seven links",
-          text:"Five notes each have one link. The photo has two. Sam got the last page. Your device still needs to sign a record of the whole list so that Sam can check if anything is missing.",
+          text:"The five notes each have one link, but the photo has two. Sam got the last page. Your device still needs to sign a record of the whole list so that Sam can check if anything is missing.",
           picture:{kind:"rows",columns:["Sam’s app","Result"],rows:[["Pages saved",g.feed.pages],["Albums",catalog.collections],["Items",catalog.objects.length],["Links",catalog.links],["Groups checked",catalog.verified]]},
           more:["Why send a receipt?","The receipt tells the server which part the app saved. The same receipt can arrive twice. It says how far the device got. It gives no new access to a file."],
           status:["List ready","Sent the last page","Waiting for a check"]

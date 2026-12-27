@@ -23,7 +23,7 @@ export const limits:Lesson={
         expect(changed&&before.quota===after.quota&&values[1].rolledBack,"The server did not cancel the change to the limit.");
         return {
           title:"The old limit stayed in place",
-          text:"The database let the server try a new value. The server then canceled the transaction. The database threw away that write. This is a rollback.",
+          text:"The database let the server try a new value. The database threw away the write because the server canceled the transaction. Sync calls this a rollback.",
           picture:{kind:"rows",columns:["Before","Tried to set","After"],rows:[[bytes(before.quota),bytes(limit),bytes(after.quota)]]},
           links:[["See the canceled write",tx(changed)]]
         };
@@ -55,7 +55,7 @@ export const limits:Lesson={
         expect(answer&&item?.blocked==="quota_exceeded"&&!writes.length&&meter.reserved===0&&position(state)===position(past[1].run.state),"The server did not stop the upload at the space check.");
         return {
           title:"The server turned down the request for room",
-          text:"The laptop asked the server to set some space aside. This is a reservation. The server refused. The file is still on the laptop. It will wait there until you try again.",
+          text:"The laptop asked the server to set some space aside for the file. This is a reservation. The server refused, so the file will stay on the laptop until you try again.",
           facts:[fact("Server reply",answer.code!,request(answer)),fact("Requests to send parts",writes.length),fact("Room set aside",bytes(meter.reserved),table("reservation"))],
           links:[["See the request",request(answer)],["Find the file in the outbox",client]]
         };

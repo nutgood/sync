@@ -22,7 +22,7 @@ export const documents:Lesson={
   }),
   steps:[
     {
-      label:"Open",title:"Open the plan on both devices",prompt:"Make a plan on the laptop. Give this draft the name “Itinerary”. Send it to the phone.",
+      label:"Open",title:"Open the plan on both devices",prompt:"Make a plan on the laptop. The laptop will name this draft “Itinerary” and send it to the phone.",
       button:"Share the first draft",commands:setup,
       explain:({state})=>{
         const a=content(state),b=content(state,1);
@@ -48,7 +48,7 @@ export const documents:Lesson={
           title:"Each device knows about a different edit",
           text:"The laptop only knows about the new word. The phone only knows about the new time. Look at the small numbers under each copy. Each pair shows the end of a writer’s ID and a count of the changes it made that this copy knows about.",
           picture:copies(state,true),
-          more:["What do these counts mean?","The document gives each writer an ID. It counts small changes from each writer. Adding several letters can use several numbers. Together the counts describe a particular draft. Sync calls this set of counts a version vector. The code calls it a frontier."],
+          more:["What do these counts mean?","The document gives each writer an ID so that it can count each writer’s changes separately. A writer can use several numbers to add several letters. Together the counts describe a particular draft. Sync calls this set of counts a version vector. The code calls it a frontier."],
           status:["Added a word","Still has the first draft","Added the time"],
           links:[["See the waiting edits",client]]
         };
@@ -63,7 +63,7 @@ export const documents:Lesson={
         expect(same&&a.text==="Watch "+original+" "+past[1].input&&b.content.runs.some(r=>r.text==="Sunrise"&&r.styles.includes("bold")),"The two copies did not agree on the edited text and style.");
         return {
           title:"Both edits fit",
-          text:"Each device applied the edit it lacked. Both copies now have the same words, the same style and the same counts. The server stored the encrypted changes. The devices put the words together.",
+          text:"Each device applied the edit it lacked. Both copies now have the same words, the same style and the same counts. The server stored the encrypted changes, but the devices put the words together.",
           picture:copies(state,true),
           facts:[fact("Writers",Object.keys(a.content.frontier).length),fact("Place",a.content.fields.location),fact("Pack",a.content.items[0])],
           more:["How do the devices agree?","Each device keeps its own copy. Both follow the same rules for combining edits. When they know the same edits, they get the same result. A data type that does this is a conflict-free replicated data type, or CRDT. Sync uses a library called Loro for this document.\n\nThis rule gives both devices the same text. You may still need to read it to make sure it says what you meant."],

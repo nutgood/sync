@@ -64,7 +64,7 @@ export const share:Lesson={
       }
     },
     {
-      label:"Remove",title:"Stop sharing with Sam",prompt:"Remove Sam from the folder. The laptop will write a new plan. See what each person can open.",
+      label:"Remove",title:"Stop sharing with Sam",prompt:"Once you remove Sam from the folder, the laptop will write a new plan. See what each person can open.",
       button:"Remove Sam and edit",
       commands:({past})=>{
         const space=past[0].values[0].space;

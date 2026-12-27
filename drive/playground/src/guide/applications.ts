@@ -112,7 +112,7 @@ export const views:Lesson={
       }
     },
     {
-      label:"Rate",title:"Change the rating for Boats",prompt:"Read the attached note. Try to save “five” as the rating. Then save a number instead.",
+      label:"Rate",title:"Change the rating for Boats",prompt:"After you read the attached note, try to save “five” as the rating. Then save a number instead.",
       choices:["3 stars","5 stars"],button:"Try both ratings",
       commands:({state,input})=>[{op:"app-note",device:1,node:boats(state).id},{op:"app-invalid",node:boats(state).id},{op:"app-rate",node:boats(state).id,stars:parseInt(input)},...sync(0,1)],
       explain:({state,input,values})=>{
@@ -120,7 +120,7 @@ export const views:Lesson={
         expect(values[1].rejected&&values[0].text&&rating.stars===parseInt(input),"The app did not check the rating or load the note.");
         return {
           title:"The app accepted the number",
-          text:"The app says a rating must be a whole number. A word cannot go in that field. The new rating changed the list. The recording kept its ID.",
+          text:"The app refused the word because a rating must be a whole number. The new rating changed the list, but the recording kept its ID.",
           picture:recordings(app(state,1).index),
           samples:[{label:"Note for Boats",value:String(values[0].text)}],
           more:["Where does the note live?","The app can attach a small file to the item. Here it uses a separate text file. The place and the stars stay in the fields that the list reads."]

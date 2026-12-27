@@ -37,7 +37,7 @@ export const conflicts:Lesson={
       }
     },
     {
-      label:"Edit",title:"Pick a time on the phone",prompt:"The laptop moves the meeting to 11. Pick a different time on the phone. Each device will save its own edit.",
+      label:"Edit",title:"Pick a time on the phone",prompt:"The laptop moves the meeting to 11. Pick a different time on the phone so that each device saves its own edit.",
       choices:["Noon","2 pm"],button:"Save both edits",
       commands:({input})=>[
         {op:"put",path,text:"Meet at the studio at 11."},

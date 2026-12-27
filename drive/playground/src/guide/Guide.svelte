@@ -318,7 +318,7 @@
    .path{gap:8px}.path button{font-size:12px;gap:6px}
  }
  @container workspace (max-width:535px){
-   .path{gap:5px;padding:11px 10px}.path button{flex-direction:column;gap:3px;flex:1;min-width:0;font-size:11px;text-align:center}.path i{flex:.4;align-self:flex-start;margin-top:10px}
+   .path{gap:3px;padding:11px 8px}.path button{flex-direction:column;gap:4px;flex:1;min-width:0;font-size:11px;text-align:center;min-height:43px}.path i{flex:.32;align-self:flex-start;margin-top:10px}
    .intro .btn{display:none}.intro p{font-size:13px}
    .board>section{padding:17px}
    .control,.options,.actions{margin-top:14px}
@@ -328,5 +328,9 @@
    .actions .btn.primary{font-size:13px;gap:6px;padding-inline:12px}
    .options button{font-size:12px;padding:9px}
    .board p{font-size:13.5px}
+ }
+ @container workspace (max-width:345px){
+   .path:has(button:nth-of-type(5)) i{display:none}
+   .path{align-items:flex-start}
  }
 </style>

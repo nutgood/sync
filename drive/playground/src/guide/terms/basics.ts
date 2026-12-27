@@ -10,7 +10,7 @@ export const basics=[
       "A client keeps its keys and the last changes it checked. It can work with a local copy of a file or ask for the contents when you open it.",{see:["Device","Outbox","Local copy"]}),
     term("Server","Instance",
       "The laptop can send a change to a third program that keeps it for the phone. That program is the server.",
-      "One running Sync service with its own accounts and storage is an instance. This guide runs one inside your browser. The playground runs a separate one. Reloading the page clears both.",{table:"space",see:["Database","Object store","Space"]}),
+      "One running Sync service with its own accounts and storage is an instance. The guide and the playground each run their own instance in your browser. If you reload the page, you clear both.",{table:"space",see:["Database","Object store","Space"]}),
     term("App library","SDK · fsync-client",
       "An app can call one function to read a file. The library takes care of requests, local storage and keys.",
       "A software development kit, or SDK, gives an app code it can reuse. The Rust client uses a host to get a clock, a way to send messages, a place to keep data and a way to sign in.",{lesson:"first-file",source:"POST /v1/spaces/{space_id}/chunks/read"}),
@@ -28,7 +28,7 @@ export const basics=[
       "The namespace identifies the app. A server can keep a home folder and storage limits for each account and namespace. It can see the namespace even for an encrypted space.",{lesson:"homes",table:"space",source:"GET /v1/namespaces/{namespace}"}),
     term("App manifest","Application manifest",
       "A server can look up an app’s name and how it counts storage.",
-      "The app publishes these settings in a public file. The server gets it from the domain for the namespace. The guide uses a local copy. A file manifest has a different job. It lists the parts of a file.",{lesson:"homes",source:"GET /v1/namespaces/{namespace}",see:["Namespace","File manifest"]}),
+      "The app publishes these settings in a public file. The server gets it from the domain for the namespace. The guide uses a local copy. You will also see the word manifest in “file manifest”, which lists the parts of a file.",{lesson:"homes",source:"GET /v1/namespaces/{namespace}",see:["Namespace","File manifest"]}),
     term("Home folder","Sync::home · HomeRoot",
       "Your laptop opens Studio when you start an app. Your phone can open the same space when it starts.",
       "The server remembers which root belongs to your account and app. The client checks the space ID, access and storage rules before it uses that answer. A change to the server’s default does not replace an existing home.",{lesson:"homes",source:"home"})

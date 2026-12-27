@@ -48,7 +48,7 @@ export const machines:Lesson={
           text:"The laptop put Team in a space of its own. It gave Indexer a copy of the key for that space. Indexer tried to open the folder above Team. It could not.",
           picture:{kind:"rows",columns:["What can Indexer do?","Team","Folder above"],rows:[["Read files","Yes","No"],["Write files",writer?"Yes":"No","No"]]},
           facts:[fact("Role",writer?"Writer":"Reader",table("member",member.key)),fact("Time limit","15 minutes",table("member",member.key))],
-          more:["What can I limit?","You can grant access to one space and set a time for it to end. For a writer, you can also set a limit on how much data it can store. This example gives a writer 1 MiB. A reader can only read. Neither can invite more people."],
+          more:["What can I limit?","You can grant access to one space and set a time for it to end. For a writer, you can also set a limit on how much data it can store. In this example a writer can store 1 MiB, but a reader can only read. Neither can invite more people."],
           links:[["See the folder keys",keys(id)]],
           status:["Private note","Team only",writer?"Writer":"Reader"]
         };

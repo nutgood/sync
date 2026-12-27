@@ -38,7 +38,7 @@ export const sqlite:Lesson={
   }),
   steps:[
     {
-      label:"Table",title:"Save the first eight birds",prompt:"Create the same table on both devices. Add the walk on the laptop. Let the phone get the change.",
+      label:"Table",title:"Save the first eight birds",prompt:"Both devices need the same table. Once the laptop adds the walk, the phone can get the change.",
       button:"Open both tables",
       commands:()=>[{op:"sql-open",name,schema,view,seed},...sync(0,1,0),{op:"sql-open",name,schema,view,device:1},...refresh()],
       explain:({state,values})=>{
@@ -71,7 +71,7 @@ export const sqlite:Lesson={
       }
     },
     {
-      label:"Sync",title:"Let the apps compare their changes",prompt:"Pick the total you expect. Then bring both devices online.",
+      label:"Sync",title:"Let the apps compare their changes",prompt:"Pick the total you expect to see when the two devices come back online.",
       choices:["13 birds","14 birds","Add both totals"],button:"Sync the counts",
       commands:()=>[online(0,true),online(1,true),...refresh()],
       explain:({state,past,input,values})=>{
@@ -85,13 +85,13 @@ export const sqlite:Lesson={
           text:(parseInt(input)===count?"Your count matches. ":"")+"The app added the new birds to the first count. It kept both new labels and both edits to the note. The devices still need you to choose a place.",
           picture:compare(values,true),
           facts:[fact("Starting count",8),fact("Gulls",2),fact("Ducks",added),fact("Groups of changes on the server",ops.length,keys(state.home,"envelope",ops.at(-1)!.seq))],
-          more:["Why do the columns behave differently?","The birds column is a counter. It adds the differences. The labels form a set. It keeps each label once. The notes use a text document. It can keep edits to different words.\n\nThe place uses a register. It remembers different choices that people made without seeing each other’s change. A query can show one name while the app still has both choices."],
+          more:["Why do the columns behave differently?","The birds column adds the differences because it is a counter. The labels form a set, so each label appears only once. The notes use a text document so that they can keep edits to different words.\n\nThe place uses a register. It remembers different choices that people made without seeing each other’s change. A query can show one name while the app still has both choices."],
           links:[["See an encrypted row change",keys(state.home,"envelope",ops.at(-1)!.seq)]]
         };
       }
     },
     {
-      label:"Pick",title:"Choose a name for the walk",prompt:"The app can count the birds. It cannot decide which place you meant. Choose one name on the laptop.",
+      label:"Pick",title:"Choose a name for the walk",prompt:"The app can count the birds, but it cannot decide which place you meant. Choose one name on the laptop.",
       choices:["East bank","North pier"],button:"Keep this name",
       commands:({past,input})=>{
         const {a}=pair(past[2].values);
@@ -104,7 +104,7 @@ export const sqlite:Lesson={
         expect(a.status.conflicts===0&&b.status.conflicts===0&&phone.place===input&&phone.birds===pair(past[2].values).laptop.birds,"The devices did not agree on a place.");
         return {
           title:"Both devices show "+input,
-          text:"Your choice changed just the place. The count stayed at "+phone.birds+". You can still ask the app to show the walk as it was before you added the gulls or ducks.",
+          text:"Your choice changed only the place, so the count stayed at "+phone.birds+". You can still ask the app to show the walk as it was before you added the gulls or ducks.",
           picture:compare(values),facts:[delta("Choices left to make",1,a.status.conflicts),fact("Last change",a.status.seq,table("log"))],
           links:[["Check who sent your choice",keys(state.home,"signature",a.status.seq)]]
         };

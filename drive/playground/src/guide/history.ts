@@ -23,12 +23,12 @@ export const history:Lesson={
   lead:"You wrote two drafts in the same folder. Sam can join the folder today. Can you keep yesterday’s draft private without uploading today’s file again?",
   intro:()=>({
     title:"Each draft has a key",
-    text:"A space has a key that its members share. Each version of a file also has its own key. That lets you give Sam access to one version at a time.\n\nWhen the group gets a new space key, a new period starts. Sync calls each period an epoch. The first epoch is number 0.",
+    text:"A space has a key that its members share. Each version of a file also has its own key. That lets you give Sam access to one version at a time.\n\nWhen the group gets a new space key, a new period starts. Sync calls each period an epoch and numbers the first one 0.",
     status:["Writes the plan","Keeps the drafts","Waits to join"]
   }),
   steps:[
     {
-      label:"Drafts",title:"Choose what Sam can read",prompt:"The first draft says “Day one”. The second says “Day two”. Pick which drafts to share. The guide will let Sam accept the invitation before you give Sam a key.",
+      label:"Drafts",title:"Choose what Sam can read",prompt:"The first draft says “Day one” and the second says “Day two”. Pick which drafts to share. The guide will let Sam accept the invitation before you give Sam a key.",
       choices:["Just day two","Both days"],button:"Prepare the drafts",
       commands:({input})=>[{op:"share-invite",role:"reader",history:input==="Both days"},{op:"share-accept"}],
       explain:({state,values})=>{
@@ -50,7 +50,7 @@ export const history:Lesson={
       }
     },
     {
-      label:"Edit",title:"Save the second draft",prompt:"Change the plan to “Day two”. Compare the two version IDs. The guide shows the first few characters of each ID.",
+      label:"Edit",title:"Save the second draft",prompt:"After you change the plan to “Day two”, compare the two version IDs. The guide shows the first few characters of each ID.",
       button:"Save day two",
       commands:({past})=>[{op:"put",...file(past),text:"Day two"},...sync(0,1),{op:"versions",...file(past)}],
       explain:({state,past,values})=>{

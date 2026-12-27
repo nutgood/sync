@@ -91,7 +91,7 @@ export const signatures:Lesson={
           title:"The phone signed a link to the earlier plan",
           text:"The list of changes has a hash too. It covers the list up to one point. Sync calls this hash the head. The phone included the last head it saw in its signature. Compare the first two values below.",
           facts:[fact("Head after change "+previous.seq,brief(previous.fields.head,12),table("log",previous.row.key)),fact("Head the phone saw",brief(b.seen_head,12),keys(state.home,"signature",seq)),fact("Head after change "+seq,brief(b.head,12),table("space_head",state.home))],
-          more:["Can the server hide a change?","Yes. A server can delay a new change. A device remembers its last head and checks that the list continues from there. To get the next head, the device combines the last head with the ID of the next signed batch and takes a hash.\n\nTwo devices can see different lists for a time. When they compare heads at the same position, a difference tells them the lists disagree. A device can also sign an older head if it missed someone else’s recent change."],
+          more:["Can the server hide a change?","Yes, the server can delay a new change. Each device remembers the last head it saw so that it can make sure that the list continues from there. To get the next head, the device combines the last head with the ID of the next signed batch and takes a hash.\n\nTwo devices can see different lists for a time. When they compare heads at the same position, a difference tells them the lists disagree. A device can also sign an older head if it missed someone else’s recent change."],
           status:["New plan","Links match","Signed"]
         };
       }

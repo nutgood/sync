@@ -70,7 +70,7 @@ export const save:Lesson={
         expect(node&&opens&&totalFor(r.verify,batch,"command")&&!missingKey,"The phone could not read the name separately from the file.");
         return {
           title:"The phone knows the name",
-          text:"The phone checked the signature too. Then it opened the changes. They gave it the file name and the key for this version.\n\nThe phone can show the name before you ask for the file. It still needs to open the manifest to read your shopping list.",
+          text:"Once the phone checked the signature, it opened the changes. They gave it the file name and the key for this version.\n\nThe phone can show the name before you ask for the file. It still needs to open the manifest to read your shopping list.",
           picture:chart(run,"Phone","verify","open","derive"),
           facts:[fact("Name on phone",node.name),fact("Calls to make the manifest key",missingKey,{pane:"calls",op:"derive"})],
           more:["How can the phone open the changes?","The laptop and the phone both have the secret for this space. They use it and a name for the job to make a key. Making a key this way is called key derivation. The name for a job is a purpose label.\n\nSelect “Make a key” to see the labels. The label “fsync op key v1” gives both devices the key that opens changes."],

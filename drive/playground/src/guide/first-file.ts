@@ -5,11 +5,11 @@ import {client, counters, delta, expect, fact, home, object, online, position, p
 const path="/plan.txt";
 export const note:Lesson={
   id:"first-file",short:"Your first note",title:"Send a note to your phone",
-  lead:"Start on a train with no signal. Save a note on your laptop. Then follow it to your phone.",
+  lead:"Imagine you’re on a train with no signal. Save a note on your laptop so that you can read it on your phone later.",
   scene:"files",
   intro:s=>({
     title:"Meet the two devices",
-    text:"Both devices use the same account. They share a folder called Studio. The server keeps a list of changes to that folder. Each device remembers the last change it saw.",
+    text:"Both devices use the same account and share a folder called Studio. The server keeps a list of changes to that folder. Each device remembers the last change it saw.",
     facts:[
       fact("Last change on the server",position(s),table("space_head",s.home)),
       fact("Last change on the phone",home(s,1).seq,client),
@@ -37,7 +37,7 @@ export const note:Lesson={
       }
     },
     {
-      label:"Send",title:"Get back online",prompt:"Reconnect the laptop. Send the note to the server. Watch the change number on each device.",
+      label:"Send",title:"Get back online",prompt:"When you reconnect the laptop, it will send the note to the server. Watch the change number on each device.",
       button:"Send to server",
       commands:()=>[online(0,true),...sync(0)],
       explain:({run,state})=>{
@@ -97,5 +97,5 @@ export const note:Lesson={
       }
     }
   ],
-  takeaway:"Sync can show a file on both devices before the second device downloads it. Next, look inside the database when the server saves a change."
+  takeaway:"Sync can show the name of a file on both devices before the second device downloads the file."
 };

@@ -67,5 +67,5 @@ export const trash:Lesson={
       }
     }
   ],
-  takeaway:"Moving a file to the trash leaves a way back. Emptying the trash removes that way back. Removing unused bytes is a separate job."
+  takeaway:"You can restore a file from the trash, but you lose that choice when you empty the trash. The server removes unused bytes in a separate step."
 };

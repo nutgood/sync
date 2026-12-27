@@ -12,7 +12,7 @@ export const logs=[
       "The phone asks for changes after number 6. The server replies with the next few changes.",
       "A request says what to do and where. For example, GET asks for data and POST can send a change. The list of calls an app can make is the application programming interface, or API. In the playground you can open each call and see the Rust functions on both sides.",{lesson:"database",source:"GET /v1/spaces/{space_id}/log",see:["Session","Request check","Open connection"]}),
     term("Retry","Idempotency · Idempotency-Key",
-      "The laptop loses the reply. Did the server save the note? The laptop can ask again.",
+      "If the laptop loses the reply, how can it tell if the server saved the note? It can ask again.",
       "Sync can recognize the same signed batch or the same uploaded part. Repeating the request can give the same result without saving a second copy. Some other requests use an extra ID so the server can give the earlier reply again.",{lesson:"lost-reply",table:"devbatch",source:"outbox",see:["Acknowledgment","Outbox","Batch"]}),
     term("Acknowledgment","ACK · seq and head",
       "The server saved your edit at number 7. It sends that number and a short value for the history through 7 to the laptop.",
