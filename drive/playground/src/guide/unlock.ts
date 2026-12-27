@@ -28,11 +28,11 @@ function saved(s:Snapshot){
 
 export const unlock:Lesson={
   id:"file-keys",short:"How the keys fit",title:"How does the phone open a file?",
-  lead:"You add a file to Studio on the laptop. The phone can read the file. The server keeps the file and some keys for it. Why can’t the server read it too?",
+  lead:"You add a file to Studio on the laptop. The phone can read the file. The server keeps the file and protected copies of the keys. Why can’t it read the file too?",
   scene:"devices",
   intro:()=>({
     title:"Start with the key on the phone",
-    text:"The phone made a pair of keys when it joined your account. Anyone can use the public key to send a secret to the phone. Only the phone keeps the private key that opens its copy.\n\nThe laptop used the public key to send another key to the phone. Let’s follow the copies one at a time.",
+    text:"When the phone joined your account, it made a pair of keys to receive secrets. Anyone can use the public key to send a secret to the phone. Only the phone keeps the private key that opens its copy.\n\nThe laptop used the public key to send another key to the phone. Let’s follow the copies one at a time.",
     more:["Why does one key open another?","Imagine you add a second phone. You can give that phone a copy of one account key. You do not have to send a new copy of each file. Sync calls an encrypted copy of a key a wrap."],
     status:["Gives access","Keeps copies","Has a private key"]
   }),
@@ -82,14 +82,14 @@ export const unlock:Lesson={
         const {file,record,action}=saved(state);
         return {
           title:"This version has its own key",
-          text:"The laptop made a new key for this version. It protected that key with a key for this file. The phone can make the same file key from the space key and the file’s ID.",
+          text:"The laptop chose a file key at random for this version. To send the file key to the phone, it protected a copy with a second key. Both devices can make this wrapping key from the space key and the file’s ID.",
           picture:{kind:"path",items:[
             {title:"Space key "+action.epoch,name:"SEK",detail:"The phone uses it to make a key for each job.",target:keys(state.home,"secrets")},
-            {title:"Key for this file",name:"K_fk",detail:"Opens the key for one version.",target:table("log",record.row.key)},
-            {title:"Key for this version",name:"FK",detail:"Gives the phone a key to open the list of parts.",target:table("version",file.version.key)},
+            {title:"Wrapping key",name:"K_fk",detail:"Opens the protected copy of the file key.",target:table("log",record.row.key)},
+            {title:"File key",name:"FK",detail:"It gives the phone a key to open this version’s list of parts.",target:table("version",file.version.key)},
             {title:"List of parts",name:"Manifest",detail:"Lists "+quantity(file.parts.length,"part")+" in order and gives a key for each one.",target:object(file.manifest)}
           ]},
-          more:["Where does the phone get the file’s ID?","The laptop includes the ID in the private part of a change. The phone uses a key called K_op to open it. It makes K_op from the space key. It uses a different label in the same calculation to make K_fk for this file.\n\nSync calls this way of making keys key derivation. A public label tells the calculation which job the key will do. BLAKE3 is the function Sync uses for this calculation."],
+          more:["Where does the phone get the file’s ID?","The laptop includes the ID in the private part of a change. To read it, the phone makes a key called K_op from the space key. The phone then uses the file’s ID and a different label in the same calculation to make the wrapping key K_fk.\n\nSync calls this way of making keys key derivation. A public label tells the calculation which job the key will do. BLAKE3 is the function Sync uses for this calculation."],
           links:[["See the list on the server",table("medge",file.parts[0].edge)]],
           status:["File sent","Encrypted parts","Knows the file"]
         };

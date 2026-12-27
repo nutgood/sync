@@ -78,12 +78,12 @@ export const steps = {
     term: "Change key", lesson: "envelope", source: "encrypted-changes", purpose: ["op key"],
   },
   wrap: {
-    title: "Make a key for this file",
-    detail: "A saved version has a file key of its own. The reader finds a protected copy in the change that saved the version. It uses the space key and the file’s ID to make the key that opens this copy.",
+    title: "Make the wrapping key",
+    detail: "The reader finds a protected copy of the file key in the change that saved this version. To open that copy, the reader makes a wrapping key from the space key and the file’s ID.",
     term: "Wrapping key for a file", lesson: "key-jobs", source: "keys", purpose: ["file key wrap"],
   },
   file: {
-    title: "Open the key for one version",
+    title: "Open the file key",
     detail: "The reader now has the file key for the version it wants. The writer chose this key at random. A new version gets another key even when the file keeps the same name.",
     term: "File key", lesson: "file-keys", source: "wrapping",
   },

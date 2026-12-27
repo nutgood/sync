@@ -50,7 +50,7 @@ export const keysInUse=[
   ["Recovery key","Master","A person can save this key away from the device. It can restore the main account key. Signing in alone does not give a new device that key."],
   ["Space key","SEK","A space is a group of files and changes with the same access rules. Its members use a shared secret to make separate keys for different jobs. A new generation of that secret starts an epoch."],
   ["Changes","K_op","This key hides the contents of changes. The server still sees the type of change and its place in the list."],
-  ["File versions","K_fk · FK","Each version gets a new file key. A key for that file protects the version key. The version key protects the list of file parts or the contents of a small file."],
+  ["File versions","K_fk · FK","The client makes a wrapping key (K_fk) from the space key and the file’s ID. It uses that key to protect a new file key (FK) for each version. The file key lets the reader open the list of parts. A small file can fit inside the list."],
   ["File parts","DK · CK","A space has a secret for finding repeated data. The client uses it and the contents of a part to make a key for that part. The encrypted list of parts includes those keys."],
   ["File labels","STK","The client gives the server a label for a file. The server can group versions with the same label without learning the file name."],
   ["Folder access","Mount key","A folder that has its own members can also let members of its parent folder read it. The child space can send its key to the parent through this key pair."],
