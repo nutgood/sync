@@ -523,6 +523,29 @@ fn interrupt_before(device: &TestDevice, path: &'static str) {
     });
 }
 
+// Stop a key request, never the admission. A readable library must
+// finish without sending a key or leaving a delivery to retry.
+async fn interrupt_delivery(
+    owner: &TestDevice,
+    db: &mut Binding,
+    lib: &mut Library,
+    endpoint: &'static str,
+) {
+    interrupt_before(owner, endpoint);
+    let keys = encrypted(lib);
+    let result = db.flush(lib, 1).await;
+    if keys {
+        assert!(matches!(
+            result,
+            Err(Error::Sync(fsync_client::Error::Offline))
+        ));
+    } else {
+        assert_eq!(result.unwrap().accepted, 1);
+    }
+    let status = db.status().unwrap();
+    assert_eq!((status.pending, status.deliveries), (0, usize::from(keys)));
+}
+
 #[test]
 fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
     use fsync_sqlite::references::PreparingKind;
@@ -543,24 +566,30 @@ fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
         .unwrap();
         db.flush(&mut lib, 1).await.unwrap();
         let third = db.object(&[0x30]).unwrap();
-        interrupt_before(&owner, "/v1/references/deliver");
-        assert!(db.flush(&mut lib, 1).await.is_err());
-        let accepted = db.status().unwrap();
-        assert_eq!((accepted.pending, accepted.deliveries), (0, 1));
+        interrupt_delivery(&owner, &mut db, &mut lib, "/v1/references/deliver").await;
         let cut = lib.position();
         consume(&mut view, &reader).await;
         let status = view.status().unwrap();
         assert!(status.ready && !status.verified);
-        assert_eq!(status.preparing, 2);
-        let pending = view.preparing(0, 1).unwrap()[0];
-        assert_eq!(pending.kind, PreparingKind::Object);
-        assert_eq!(pending.alias, third.id);
-        assert_eq!(
-            view.preparing(pending.sequence, 1).unwrap()[0].kind,
-            PreparingKind::Link
-        );
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
-        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(2));
+        if encrypted(&lib) {
+            assert_eq!(status.preparing, 2);
+            let pending = view.preparing(0, 1).unwrap()[0];
+            assert_eq!(pending.kind, PreparingKind::Object);
+            assert_eq!(pending.alias, third.id);
+            assert_eq!(
+                view.preparing(pending.sequence, 1).unwrap()[0].kind,
+                PreparingKind::Link
+            );
+            assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
+            assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(2));
+        } else {
+            assert_eq!(status.preparing, 0);
+            assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(5));
+            assert_eq!(
+                scalar(&view, "SELECT count(*) FROM assets WHERE title='Evening'"),
+                V::Integer(1)
+            );
+        }
         // Crash-retry releases the same committed approval.
         let finished = db.flush(&mut lib, 1).await.unwrap();
         assert_eq!(
@@ -600,8 +629,9 @@ fn rejected_draft_is_rechecked_and_an_unrelated_album_can_advance() {
             (report.accepted, report.pending, report.conflicts),
             (1, 0, 0)
         );
-        // One replacement certificate and exactly one accepted edit.
-        assert_eq!(lib.position(), base + 2);
+        // Both logs contain one edit. Only an encrypted library needs
+        // a replacement certificate for the new membership.
+        assert_eq!(lib.position(), base + 1 + u64::from(encrypted(&lib)));
         assert!(
             lib.staged(attempt.operation.unwrap())
                 .await
@@ -662,22 +692,34 @@ fn rejected_draft_is_rechecked_and_an_unrelated_album_can_advance() {
         consume(&mut view, &reader).await;
         view.retry(&conflict).unwrap();
         assert!(view.retry(&conflict).is_err());
-        // Membership rotation has replaced the signed caption. The old
-        // revision cannot overwrite it without inspecting the current value.
-        assert_eq!(view.flush(&mut reader, 1).await.unwrap().conflicts, 1);
-        let changed = view.drafts(0, 1).unwrap().pop().unwrap();
-        assert_eq!(changed.conflict, Some(Conflict::Changed));
-        assert!(view.discard_drafts(&mut reader, &[conflict]).await.is_err());
-        view.discard_drafts(&mut reader, &[changed]).await.unwrap();
-        assert_eq!(
-            scalar(
-                &view,
-                "SELECT count(*) FROM album_assets WHERE caption='Save my work'"
-            ),
-            V::Integer(0)
-        );
-        edit(&mut view, "Family", "Save my work");
-        assert_eq!(view.flush(&mut reader, 1).await.unwrap().pending, 0);
+        let retried = view.flush(&mut reader, 1).await.unwrap();
+        if encrypted(&lib) {
+            // Membership rotation has replaced the signed caption. The old
+            // revision cannot overwrite it without inspecting the current value.
+            assert_eq!(
+                (retried.accepted, retried.pending, retried.conflicts),
+                (0, 1, 1)
+            );
+            let changed = view.drafts(0, 1).unwrap().pop().unwrap();
+            assert_eq!(changed.conflict, Some(Conflict::Changed));
+            assert!(view.discard_drafts(&mut reader, &[conflict]).await.is_err());
+            view.discard_drafts(&mut reader, &[changed]).await.unwrap();
+            assert_eq!(
+                scalar(
+                    &view,
+                    "SELECT count(*) FROM album_assets WHERE caption='Save my work'"
+                ),
+                V::Integer(0)
+            );
+            edit(&mut view, "Family", "Save my work");
+            assert_eq!(view.flush(&mut reader, 1).await.unwrap().pending, 0);
+        } else {
+            // Restoring permission did not change the readable caption.
+            assert_eq!(
+                (retried.accepted, retried.pending, retried.conflicts),
+                (1, 0, 0)
+            );
+        }
         db.refresh(&mut lib).await.unwrap();
         assert_eq!(
             scalar(
@@ -1077,17 +1119,28 @@ fn preparing_a_revision_keeps_private_columns_but_hides_stale_values() {
         assert_eq!(view.status().unwrap().pending, 0);
         db.transaction(|t| t.execute("UPDATE assets SET title='Noon' WHERE title='Morning'", []))
             .unwrap();
-        interrupt_before(&owner, "/v1/references/deliver-batch");
-        assert!(db.flush(&mut lib, 1).await.is_err());
-        assert_eq!(db.status().unwrap().deliveries, 1);
+        interrupt_delivery(&owner, &mut db, &mut lib, "/v1/references/deliver-batch").await;
         // Several polls during an outage must not overwrite private values.
         for _ in 0..2 {
             consume(&mut view, &reader).await;
             assert_eq!(
-                scalar(&view, "SELECT count(*) FROM assets WHERE title!='Snow'"),
+                scalar(&view, "SELECT count(*) FROM assets WHERE title='Morning'"),
                 V::Integer(0)
             );
-            assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+            if encrypted(&lib) {
+                assert_eq!(
+                    scalar(&view, "SELECT count(*) FROM assets WHERE title!='Snow'"),
+                    V::Integer(0)
+                );
+                assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
+            } else {
+                assert_eq!(view.status().unwrap().preparing, 0);
+                assert_eq!(
+                    scalar(&view, "SELECT starred FROM assets WHERE title='Noon'"),
+                    V::Integer(1)
+                );
+                assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
+            }
             assert!(view.query("SELECT * FROM __fsync_ref_private", []).is_err());
         }
         assert_eq!(db.flush(&mut lib, 1).await.unwrap().deliveries, 0);
@@ -1300,7 +1353,18 @@ fn undo_a_grant_before_admission_after_a_lost_receipt_and_before_key_delivery() 
                     None
                 }
             };
-            assert!(db.flush(&mut lib, 1).await.is_err());
+            let result = db.flush(&mut lib, 1).await;
+            if scenario == 2 && !encrypted(&lib) {
+                // There is no key to hold back. Undo must revoke a live grant.
+                assert_eq!(result.unwrap().accepted, 1);
+                consume(&mut view, &reader).await;
+                assert_eq!(
+                    scalar(&view, "SELECT count(*) FROM assets WHERE title='Morning'"),
+                    V::Integer(1)
+                );
+            } else {
+                assert!(result.is_err());
+            }
             if let Some(rule) = lost {
                 owner.net.remove(rule);
             }
@@ -1456,7 +1520,9 @@ fn interrupted_compaction_keeps_offline_views_only_while_authority_is_unchanged(
         ];
         let mut sdk = reader.subscribe(None, expected).await.unwrap();
         let big = 1_048_576;
-        let small = 32_768;
+        // A readable snapshot lacks key envelopes. Keep both snapshots
+        // large enough to interrupt, including after the final unlink.
+        let small = if encrypted(&lib) { 32_768 } else { 16_384 };
         assert!(reader.follow(&mut sdk, big).await.unwrap().complete);
         let value = |v: &Binding| scalar(v, "SELECT max(position) FROM album_assets");
         for n in 0..64 {
@@ -2021,16 +2087,24 @@ fn lost_group_reply_defers_repair_until_the_cancelled_share_is_gone() {
         // With only one row of budget the first operation can be
         // confirmed but must not repair both missing envelopes.
         let partial = db.flush(&mut lib, 1).await.unwrap();
-        assert_eq!((partial.accepted, partial.deliveries), (1, 1));
+        let keys = encrypted(&lib);
+        assert_eq!(
+            (partial.accepted, partial.deliveries),
+            (1, usize::from(keys))
+        );
         assert_eq!(owner.net.take_traffic().deliveries, 0);
         consume(&mut view, &reader).await;
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+        // Both readable grants took effect even though the reply was lost.
+        assert_eq!(
+            scalar(&view, ALBUM_ROWS),
+            V::Integer(if keys { 0 } else { 2 })
+        );
         let result = db.flush(&mut lib, 4).await.unwrap();
         assert_eq!(
             (result.pending, result.deliveries, result.conflicts),
             (0, 0, 0)
         );
-        assert_eq!(owner.net.take_traffic().deliveries, 1);
+        assert_eq!(owner.net.take_traffic().deliveries, u64::from(keys));
         consume(&mut view, &reader).await;
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(1));
         assert_eq!(
@@ -2062,31 +2136,43 @@ async fn grouped_delivery_with_concurrent_unlink(before_refresh: bool) {
     let obj = db.object(&target).unwrap();
     let album = db.collection(&[1]).unwrap();
     let mut other = owner.sync.reference_library(lib.scope()).unwrap();
-    let mut gate = owner.net.hold(Matcher::any(if before_refresh {
-        "/v1/references/commit-batch"
+    let keys = encrypted(&lib);
+    let mut gate = if before_refresh {
+        owner.net.hold(Matcher::any("/v1/references/commit-batch"))
+    } else if keys {
+        owner.net.hold(Matcher::any("/v1/references/deliver-links"))
     } else {
-        "/v1/references/deliver-links"
-    }));
-    let (published, ()) = tokio::join!(db.flush(&mut lib, 2), async {
-        gate.arrived().await;
-        if before_refresh {
-            let mut history = owner.net.hold(Matcher::any("/v1/references/history"));
+        // A readable publication ends at admission. Race the next read.
+        guest.net.hold(Matcher::any("/v1/references/follow"))
+    };
+    let (result, ()) = tokio::join!(
+        async {
+            let result = db.flush(&mut lib, 2).await.unwrap();
+            consume(&mut view, &reader).await;
+            result
+        },
+        async {
+            gate.arrived().await;
+            if before_refresh {
+                let mut history = owner.net.hold(Matcher::any("/v1/references/history"));
+                gate.release();
+                history.arrived().await;
+                gate = history;
+            }
+            other.refresh().await.unwrap();
+            let key = other.association(policy, &album, &obj).unwrap().clone();
+            other.unlink(&key).await.unwrap();
             gate.release();
-            history.arrived().await;
-            gate = history;
         }
-        other.refresh().await.unwrap();
-        let key = other.association(policy, &album, &obj).unwrap().clone();
-        other.unlink(&key).await.unwrap();
-        gate.release();
-    });
-    let result = published.unwrap();
+    );
     assert_eq!(
         (result.accepted, result.pending, result.deliveries),
-        (2, 0, 2)
+        (2, 0, if keys { 2 } else { 0 })
     );
-    consume(&mut view, &reader).await;
-    assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(0));
+    assert_eq!(
+        scalar(&view, ALBUM_ROWS),
+        V::Integer(if keys { 0 } else { 1 })
+    );
     let result = db.flush(&mut lib, 2).await.unwrap();
     assert_eq!(result.deliveries, 0);
     consume(&mut view, &reader).await;
@@ -2297,9 +2383,7 @@ fn deletion_holds_repair_of_an_album_link_created_on_another_owner_device() {
             "INSERT INTO album_assets SELECT albums.id,assets.id,1,'Family' FROM albums,assets
             WHERE albums.name='Family' AND assets.title='Morning'",
         );
-        interrupt_before(&second, "/v1/references/deliver");
-        assert!(replica.flush(&mut other, 1).await.is_err());
-        assert_eq!(replica.status().unwrap().deliveries, 1);
+        interrupt_delivery(&second, &mut replica, &mut other, "/v1/references/deliver").await;
         change(&mut db, "DELETE FROM albums WHERE id=x'01'");
         // The stale receipt triggers repair from the owner journal, which
         // knows about Family even though it has never reached the SQL view.
@@ -2308,7 +2392,7 @@ fn deletion_holds_repair_of_an_album_link_created_on_another_owner_device() {
         consume(&mut view, &reader).await;
         assert_eq!(
             scalar(&view, &format!("{ALBUM_ROWS} WHERE {FAMILY}")),
-            V::Integer(0)
+            V::Integer(if encrypted(&lib) { 0 } else { 1 })
         );
         let result = db.flush(&mut lib, 4).await.unwrap();
         assert_eq!(
@@ -2362,15 +2446,20 @@ fn only_verified_reencryption_preserves_owner_caption_and_label_drafts() {
         assert!(db.flush(&mut lib, 1).await.is_err());
         invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
         let work = lib.provision(family.id(), 32).await.unwrap();
-        assert_eq!(work.collections, 1);
+        assert_eq!(work.collections, usize::from(encrypted(&lib)));
         let mut lib = owner.sync.reference_library(lib.scope()).unwrap();
         lib.refresh().await.unwrap();
         let after = (
             lib.collection_revision(&collection).unwrap(),
             lib.link_revision(&key).unwrap(),
         );
-        assert_ne!(before.0, after.0);
-        assert_ne!(before.1, after.1);
+        if encrypted(&lib) {
+            assert_ne!(before.0, after.0);
+            assert_ne!(before.1, after.1);
+        } else {
+            assert_eq!(work, Default::default());
+            assert_eq!(before, after);
+        }
         assert!(lib.unchanged_metadata(before.0, after.0));
         assert!(lib.unchanged_metadata(before.1, after.1));
         assert!(!lib.unchanged_metadata(before.0, after.1));
@@ -2575,40 +2664,47 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool, concurr
     let family = owner.sync.space("Family").await.unwrap();
     invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
     guest.flush().await;
+    let keys = encrypted(&lib);
     if !uncertain_dispatch {
+        let check_visibility = |v: &Binding| {
+            assert_eq!(v.status().unwrap().preparing > 0, keys);
+            assert_eq!(scalar(v, ALBUM_ROWS), V::Integer(if keys { 2 } else { 3 }));
+            assert_eq!(
+                scalar(v, &format!("{ALBUM_ROWS} WHERE {MORNING}")),
+                V::Integer(if keys { 0 } else { 1 })
+            );
+        };
         consume(&mut view, &reader).await;
-        assert!(view.status().unwrap().preparing > 0);
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
-        assert_eq!(
-            scalar(&view, &format!("{ALBUM_ROWS} WHERE {MORNING}")),
-            V::Integer(0)
-        );
+        check_visibility(&view);
         change(
             &mut view,
             "UPDATE album_assets SET caption='Unrelated' WHERE album_id IN (SELECT id FROM albums WHERE name='Vacation')",
         );
-        let waiting = view.flush(&mut reader, 1).await.unwrap();
-        assert_eq!(
-            (waiting.accepted, waiting.conflicts, waiting.pending),
-            (1, 0, 1)
-        );
+        if keys {
+            // The blocked caption must not stall the unrelated album.
+            let waiting = view.flush(&mut reader, 1).await.unwrap();
+            assert_eq!(
+                (waiting.accepted, waiting.conflicts, waiting.pending),
+                (1, 0, 1)
+            );
+        } else {
+            // Both drafts can be sent immediately. Restart before sending either.
+            assert_eq!(view.status().unwrap().pending, 2);
+        }
         assert!(view.drafts(0, 1).unwrap().first() == Some(&pending));
         drop(view);
         view = Binding::resume(Connection::open(&file).unwrap(), &reader).unwrap();
         view.replay(&reader).await.unwrap();
-        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(2));
-        assert_eq!(
-            scalar(&view, &format!("{ALBUM_ROWS} WHERE {MORNING}")),
-            V::Integer(0)
-        );
+        check_visibility(&view);
     }
+    let unrelated_pending = !uncertain_dispatch && !keys;
     lib.provision(family.id(), 32).await.unwrap();
     consume(&mut view, &reader).await;
     if concurrent_edit {
         let status = view.flush(&mut reader, 2).await.unwrap();
         assert_eq!(
             (status.accepted, status.pending, status.conflicts),
-            (0, 1, 1)
+            (usize::from(unrelated_pending), 1, 1)
         );
         let held = view.drafts(0, 1).unwrap().pop().unwrap();
         assert_eq!(
@@ -2617,6 +2713,12 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool, concurr
         );
         assert_eq!(held.caption.as_deref(), Some("Keep this"));
         db.refresh(&mut lib).await.unwrap();
+        if !uncertain_dispatch {
+            assert_eq!(
+                scalar(&db, "SELECT caption FROM album_assets WHERE album_id=x'02'"),
+                V::Text("Unrelated".into())
+            );
+        }
         assert_eq!(
             scalar(
                 &db,
@@ -2644,7 +2746,11 @@ async fn contributor_renewal_with_interruption(uncertain_dispatch: bool, concurr
     let status = view.flush(&mut reader, 2).await.unwrap();
     assert_eq!(
         (status.accepted, status.conflicts, status.pending),
-        (if uncertain_dispatch { 2 } else { 1 }, 0, 0)
+        (
+            1 + usize::from(uncertain_dispatch || unrelated_pending),
+            0,
+            0
+        )
     );
     db.refresh(&mut lib).await.unwrap();
     if uncertain_dispatch {
@@ -2852,7 +2958,12 @@ fn blocked_captions_share_one_feed_check_per_flush() {
         invite_and_join(&owner, &family, "/", &cousin, Role::Reader, "/probe").await;
         guest.flush().await;
         consume(&mut view, &reader).await;
-        assert!(view.status().unwrap().preparing >= 2);
+        let keys = encrypted(&lib);
+        if keys {
+            assert!(view.status().unwrap().preparing >= 2);
+        } else {
+            assert_eq!(view.status().unwrap().preparing, 0);
+        }
         let calls = Rc::new(Cell::new(0u32));
         let count = calls.clone();
         let rule = guest
@@ -2870,14 +2981,15 @@ fn blocked_captions_share_one_feed_check_per_flush() {
         let waiting = view.flush(&mut reader, 1).await.unwrap();
         assert_eq!(
             (waiting.accepted, waiting.conflicts, waiting.pending),
-            (0, 0, 2)
+            if keys { (0, 0, 2) } else { (1, 0, 1) }
         );
         assert_eq!(calls.get(), 1);
         guest.net.remove(rule);
         lib.provision(family.id(), 32).await.unwrap();
-        for _ in 0..2 {
+        for _ in 0..waiting.pending {
             assert_eq!(view.flush(&mut reader, 1).await.unwrap().accepted, 1);
         }
+        assert_eq!(view.status().unwrap().pending, 0);
         db.refresh(&mut lib).await.unwrap();
         assert_eq!(
             scalar(
