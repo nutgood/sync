@@ -361,13 +361,17 @@ impl Playground {
             .ok_or("Unknown device")?;
         let op = c["op"].as_str().ok_or("Missing command")?;
 
-        let text = c["text"].as_str().unwrap_or_default();
         let actor = if op.starts_with("admin-") || matches!(op, "advance" | "server") {
             "Server"
         } else {
             &d.wire.link.device
         };
-        self.trace.record("action", json!({"device":actor,"op":op}));
+        let id = self.trace.record("action", json!({"device":actor,"op":op}));
+        self.trace.measured(id, self.perform(c, d, op)).await
+    }
+
+    async fn perform(&self, c: &Value, d: &Device, op: &str) -> Result<Value> {
+        let text = c["text"].as_str().unwrap_or_default();
         match op {
             "seed" => {
                 self.seed().await?;

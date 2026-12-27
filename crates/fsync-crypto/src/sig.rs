@@ -99,6 +99,8 @@ impl SigPublicKey {
         body: &[&[u8]],
         sig: &Signature,
     ) -> Result<(), CryptoError> {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("verify", ctx);
         let (ml, ec) = sig.components()?;
         let mp = m_prime(&[], &protocol_ph(ctx, body));
         let ml_ok = self.vk.verify_with_context(&mp, LABEL, &ml);
@@ -244,6 +246,8 @@ impl SigKeyPair {
     }
 
     fn sign_with_rnd(&self, ctx: &'static str, body: &[&[u8]], rnd: &[u8; 32]) -> Signature {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("sign", ctx);
         let mp = m_prime(&[], &protocol_ph(ctx, body));
         let mut rnd_arr = ml_dsa::B32::default();
         rnd_arr.copy_from_slice(rnd);

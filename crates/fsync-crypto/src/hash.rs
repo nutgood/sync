@@ -36,6 +36,8 @@ pub fn kdf_xof(key: &[u8; 32], ctx: &'static str, info: &[&[u8]], out: &mut [u8]
 
 /// KDF-XOF over arbitrary key material (used by C-5.1 / C-5.2 where the input is a seed).
 pub(crate) fn kdf_xof_bytes(key: &[u8], ctx: &'static str, info: &[&[u8]], out: &mut [u8]) {
+    #[cfg(feature = "playground-meter")]
+    crate::meter::count("derive", ctx);
     let mut h = blake3::Hasher::new_derive_key(ctx);
     h.update(key);
     for i in info {
@@ -49,6 +51,8 @@ pub(crate) fn kdf_xof_bytes(key: &[u8], ctx: &'static str, info: &[&[u8]], out: 
 
 /// Plain BLAKE3 with no context. Only for the request-MAC `body_hash` (C-17.3, S-11).
 pub fn plain_hash(data: &[u8]) -> [u8; 32] {
+    #[cfg(feature = "playground-meter")]
+    crate::meter::count("hash", "");
     *blake3::hash(data).as_bytes()
 }
 
@@ -65,6 +69,8 @@ pub struct Hasher(blake3::Hasher);
 impl Hasher {
     /// Starts `H(ctx, ·)`.
     pub fn new(ctx: &'static str) -> Self {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("hash", ctx);
         let mut h = blake3::Hasher::new();
         h.update(ctx.as_bytes());
         Hasher(h)
@@ -72,6 +78,8 @@ impl Hasher {
 
     /// Plain BLAKE3 with no context (request body hash, C-17.3).
     pub fn new_plain() -> Self {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("hash", "");
         Hasher(blake3::Hasher::new())
     }
 
@@ -98,6 +106,8 @@ pub struct MacHasher(blake3::Hasher);
 impl MacHasher {
     /// Starts `MAC(key, ctx, ·)`.
     pub fn new(key: &[u8; 32], ctx: &'static str) -> Self {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("mac", ctx);
         let mut h = blake3::Hasher::new_keyed(key);
         h.update(ctx.as_bytes());
         MacHasher(h)

@@ -18,6 +18,7 @@ struct Inner {
     id: u32,
     events: VecDeque<Value>,
     dropped: usize,
+    counts: Vec<Value>,
 }
 
 #[derive(Clone, Default)]
@@ -41,9 +42,29 @@ impl Trace {
         t.id
     }
 
+    /// Count a command and each nested HTTP dispatch separately. Limit the
+    /// scope to individual polls: unrelated work can run during an await.
+    pub async fn measured<F: Future>(&self, id: u32, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut counts = fsync_crypto::meter::Counts::default();
+        let result = std::future::poll_fn(|cx| counts.during(|| future.as_mut().poll(cx))).await;
+        let calls: Vec<_> = counts.entries().collect();
+        if !calls.is_empty() {
+            let mut t = self.0.lock().unwrap();
+            let through = t.id;
+            // The browser can already have drained the beginning of a
+            // long request. Match its counters by ID when the poll ends.
+            if t.counts.len() < 4096 {
+                t.counts
+                    .push(json!({"id":id, "through":through, "counts":calls}));
+            }
+        }
+        result
+    }
+
     pub fn drain(&self) -> Value {
         let mut t = self.0.lock().unwrap();
-        json!({"events": std::mem::take(&mut t.events), "dropped": std::mem::take(&mut t.dropped)})
+        json!({"events": std::mem::take(&mut t.events), "dropped": std::mem::take(&mut t.dropped), "counts":std::mem::take(&mut t.counts)})
     }
 }
 
@@ -239,7 +260,7 @@ fn map_row(table: Table, key: &[u8], value: &[u8]) -> Value {
             row["fields"]["confidentiality"] = json!("e2ee (default)");
         }
     }
-    crate::envelopes::summarize(table, value, &mut row);
+    fsync_crypto::meter::pause(|| crate::envelopes::summarize(table, value, &mut row));
     row
 }
 

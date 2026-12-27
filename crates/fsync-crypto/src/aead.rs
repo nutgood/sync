@@ -18,6 +18,8 @@ pub(crate) fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
 }
 
 pub(crate) fn seal_raw(c: &XChaCha20Poly1305, nonce: &[u8; 24], ad: &[u8], pt: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "playground-meter")]
+    crate::meter::count("seal", "");
     assert!(
         (pt.len() as u64) <= MAX_PLAINTEXT_LEN,
         "plaintext longer than XChaCha20-Poly1305 P_MAX"
@@ -35,6 +37,8 @@ pub(crate) fn open_raw(
     ad: &[u8],
     ct: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
+    #[cfg(feature = "playground-meter")]
+    crate::meter::count("open", "");
     if ct.len() < TAG_LEN {
         return Err(CryptoError::DecryptFailed);
     }

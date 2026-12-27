@@ -16,7 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 fsync-server.workspace = true
 fsync-client.workspace = true
-fsync-crypto.workspace = true
+fsync-crypto = { workspace = true, features = ["playground-meter"] }
 fsync-proto.workspace = true
 fsync-sqlite.workspace = true
 rusqlite = { workspace = true, features = ["hooks", "limits", "wasm-bindgen"] }

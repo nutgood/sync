@@ -11,6 +11,8 @@ description = "Sync suite-1 cryptography (crypto.md)"
 workspace = true
 
 [features]
+# Opt-in counts of suite calls for the offline guide. Off in normal builds.
+playground-meter = []
 # Derandomized functions for generating test vectors (crypto.md C-26). Never enable in
 # release builds of a client or server.
 test-vectors = []

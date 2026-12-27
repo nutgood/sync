@@ -5,13 +5,24 @@ let running = false;
 let live = false;
 let queued = Promise.resolve();
 
+// A request can outlive one progress message. Match its final counts to
+// the original event even when we first saw that event in an earlier drain.
+function attachCounts(events, totals) {
+  const byId = new Map(events.map(event => [event.id, event]));
+  for (const {id, through, counts} of totals) {
+    const event = byId.get(id);
+    if (event) event.crypto = {through, counts};
+  }
+}
+
 async function dispatch({id, wasm, commands}) {
   running = true;
-  const events = [], values = [], checkpoints = [];
+  const events = [], values = [], checkpoints = [], totals = [];
   let dropped = 0;
   function drain() {
     const part = JSON.parse(lab.drain());
     events.push(...part.events);
+    totals.push(...part.counts);
     dropped += part.dropped;
   }
   // Drain long requests on worker timer ticks too. Keep the complete event
@@ -44,6 +55,7 @@ async function dispatch({id, wasm, commands}) {
     }
     const state = JSON.parse(await lab.state());
     drain();
+    attachCounts(events, totals);
     live=state.devices.some(d=>d.listening);
     postMessage({id,values,state,events,checkpoints,dropped,error});
   } catch (e) {
@@ -68,7 +80,8 @@ self.onmessage = event => {
 // command drains its own trace, so this cannot split a transaction in two.
 async function background(){
   if (!lab || running || !live) return;
-  const {events,dropped} = JSON.parse(lab.drain());
+  const {events,dropped,counts} = JSON.parse(lab.drain());
+  attachCounts(events, counts);
   if (!events.length) return;
   running = true;
   try {

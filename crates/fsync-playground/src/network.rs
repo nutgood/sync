@@ -232,7 +232,10 @@ impl Transport for Wire {
             "path":endpoint, "bytes":req.body.len(),"auth":auth,"signed":req.header("fsync-mac").is_some(),
             "idempotent":req.header("idempotency-key").is_some()}));
         let submit = req.method.as_str() == "POST" && endpoint.ends_with("/log");
-        let result = REQUEST.scope(id, self.dispatch(req, &path)).await;
+        let result = self
+            .trace
+            .measured(id, REQUEST.scope(id, self.dispatch(req, &path)))
+            .await;
         let mut e = json!({"device":self.link.device,"request":id});
         let result = match result {
             Ok(res) => {

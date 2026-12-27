@@ -22,6 +22,8 @@ pub mod kem;
 pub mod link;
 pub mod live;
 pub mod master;
+#[cfg(feature = "playground-meter")]
+pub mod meter;
 pub mod pad;
 pub mod rng;
 pub mod secret;

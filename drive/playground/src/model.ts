@@ -49,7 +49,10 @@ export interface Change {
   bytes?:number;from?:Bound;to?:Bound;limit?:number;direction?:string;
 }
 export type Bound = {key:string;inclusive:boolean}|null;
+export type Primitive = "hash" | "mac" | "derive" | "sign" | "verify" | "encapsulate" | "decapsulate" | "seal" | "open";
+export type CallCount = [Primitive, string, number];
 export interface Entry {
+  crypto?: {through: number; counts: CallCount[]};
   id:number; at:number; kind:"action"|"request"|"response"|"tx"|"object"|"local"|"frame"|"error"|"sql"|"sdk";data?:Output;
   device?:string; request?:number; method?:string; path?:string; bytes?:number;
   auth?:string; signed?:boolean; idempotent?:boolean;

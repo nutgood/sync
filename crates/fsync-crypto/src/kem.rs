@@ -88,6 +88,8 @@ impl KemPublicKey {
         m: &[u8; 32],
         e: &[u8; 32],
     ) -> (KemCiphertext, KemSharedSecret) {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("encapsulate", "");
         let mut m_arr = ml_kem::B32::default();
         m_arr.copy_from_slice(m);
         let (ml_ct, mut ml_ss) = self.ek.encapsulate_deterministic(&m_arr);
@@ -223,6 +225,8 @@ impl KemKeyPair {
     /// C-6.3: ML-KEM decaps (implicit rejection), ECDH with the ephemeral point, combiner with
     /// the own P-384 point. Every failure is [`CryptoError::InvalidCiphertext`].
     pub fn decapsulate(&self, ct: &KemCiphertext) -> Result<KemSharedSecret, CryptoError> {
+        #[cfg(feature = "playground-meter")]
+        crate::meter::count("decapsulate", "");
         let b = ct.as_bytes();
         if b[0] != self.public.bytes[0] {
             return Err(CryptoError::InvalidCiphertext);
