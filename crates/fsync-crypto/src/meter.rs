@@ -67,6 +67,26 @@ mod tests {
     use crate::{ctx, hash};
 
     #[test]
+    fn key_generation_counts_both_derivations_with_public_labels() {
+        let mut scope = Counts::default();
+        let seed = crate::secret::KeySeed::from_bytes([7; 32]);
+        let pair = scope.during(|| crate::kem::KemKeyPair::from_seed(&seed));
+        assert_eq!(
+            pair.public_key().as_bytes(),
+            crate::kem::KemKeyPair::from_seed(&seed)
+                .public_key()
+                .as_bytes()
+        );
+        assert_eq!(
+            scope.entries().collect::<Vec<_>>(),
+            [
+                ("derive", ctx::KEM_KEYGEN_MLKEM, 1),
+                ("derive", ctx::KEM_KEYGEN_P384, 1)
+            ]
+        );
+    }
+
+    #[test]
     fn counters_are_scoped_and_never_include_caller_labels() {
         let mut app = Counts::default();
         let mut server = Counts::default();

@@ -10,6 +10,9 @@ pub(crate) const POINT_LEN: usize = 97;
 /// `p384_scalar(ctx, input)` (C-5.1): 48-byte blocks from one derive-key XOF stream until one
 /// is in `[1, n-1]`. No iteration cap; the first block is rejected with probability < 2^-190.
 pub(crate) fn p384_scalar(ctx: &'static str, input: &[u8]) -> SecretKey {
+    // This derivation reads a BLAKE3 stream directly, outside hash::kdf.
+    #[cfg(feature = "playground-meter")]
+    crate::meter::count("derive", ctx);
     let mut h = blake3::Hasher::new_derive_key(ctx);
     h.update(input);
     let mut r = h.finalize_xof();
