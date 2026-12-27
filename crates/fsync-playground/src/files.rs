@@ -22,11 +22,22 @@ pub fn bytes(c: &Value) -> Result<Vec<u8>> {
     let bytes = if let Some(b) = c["base64"].as_str() {
         STANDARD.decode(b)?
     } else if let Some(n) = c["sample"].as_u64() {
-        let mut b = vec![0; usize::try_from(n)?.min(LIMIT)];
-        blake3::Hasher::new()
-            .update(b"playground sample")
-            .finalize_xof()
-            .fill(&mut b);
+        let len = usize::try_from(n)?;
+        if len > LIMIT {
+            return Err("Choose samples of at most 8 MiB".into());
+        }
+        let mut b = vec![0; len];
+        let mut generator = blake3::Hasher::new();
+        generator.update(b"playground sample");
+        if let Some(variant) = c["variant"].as_u64().filter(|v| *v != 0) {
+            generator.update(&variant.to_le_bytes());
+        }
+        generator.finalize_xof().fill(&mut b);
+        if let Some(edit) = c["edit"].as_u64().filter(|v| *v != 0)
+            && let Some(byte) = b.get_mut(len / 2)
+        {
+            *byte ^= u8::try_from(edit)?;
+        }
         b
     } else {
         c["text"].as_str().unwrap_or_default().as_bytes().to_vec()
@@ -86,6 +97,43 @@ impl Playground {
                     .put(path, PutSource::Bytes(bytes(c)?), Default::default())
                     .await?;
                 return Ok(json!({"node":n.id()}));
+            }
+            "put-many" => {
+                let mut items = Vec::new();
+                for item in c["files"].as_array().ok_or("Choose files to upload")? {
+                    let path = item["path"].as_str().ok_or("A path is required")?;
+                    items.push((
+                        path.to_owned(),
+                        PutSource::Bytes(bytes(item)?),
+                        Default::default(),
+                    ));
+                }
+                let items = space.put_many(items).await?;
+                let ids: Vec<_> = items.iter().map(Node::id).collect();
+                return Ok(json!({"nodes":ids}));
+            }
+            "read-many" => {
+                let mut nodes = Vec::new();
+                for id in c["nodes"].as_array().ok_or("Choose files to read")? {
+                    nodes.push(node(&space, &json!({"node":id})).await?);
+                }
+                let jobs = nodes.iter().map(|n| async move {
+                    let bytes = n.read_all().await?;
+                    Ok::<_,fsync_client::Error>(json!({"node":n.id(),"bytes":bytes.len(),"digest":crate::trace::digest(&bytes)}))
+                });
+                // With zero latency the in-process router can finish an
+                // entire HTTP call in the first poll. Opt into a link delay
+                // so the SDK can observe overlapping reads and group them.
+                let previous = d.wire.link.latency.get();
+                let latency = if c["overlap"] == true {
+                    previous.max(20)
+                } else {
+                    previous
+                };
+                d.wire.link.latency.set(latency);
+                let results = futures::future::try_join_all(jobs).await;
+                d.wire.link.latency.set(previous);
+                return Ok(json!({"files":results?, "latency":latency}));
             }
             "batch" => {
                 let mut tx = space.tx();

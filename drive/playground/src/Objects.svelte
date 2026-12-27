@@ -1,6 +1,8 @@
 
 <script lang="ts">
   import { HardDrive, Box, ArrowUpRight, ListTree, Database, ArrowRight, FileKey2, Layers, CornerDownRight, Search } from "@lucide/svelte";
+  import StorageGraph from "./StorageGraph.svelte";
+  import {fileLinks} from "./storage";
   import type { Lab } from "./lab.svelte";
   import { bytes,brief,type Row } from "./model";
   let {lab}:{lab:Lab}=$props();
@@ -18,6 +20,9 @@
   let refs=$derived(t.medge_rev.rows.flatMap(r=>r.key.slice(128)===object?.key?[{id:r.key.slice(64,128),name:"Chunk"}]:
     r.key.slice(64,128)===object?.key?[{id:r.key.slice(128),name:"Manifest"}]:[]));
   let versions=$derived(t.version.rows.filter(r=>r.fields?.manifest_id===object?.key));
+  let relationships=$derived(fileLinks(snapshot).filter(f=>f.manifest===object?.key||f.parts.some(p=>p.id===object?.key)));
+  let selection=$state(0);
+  let page=$derived(Math.min(selection,Math.max(0,Math.ceil(relationships.length/5)-1)));
   let jobs=$derived(lab.activeRun.events.filter(e=>e.kind==="object"&&e.key===object?.key));
   let related=$derived(object?["blob","owner_chunk","chunk_ref","mstate","mroot","space_chunk","space_manifest","medge_rev"].flatMap(k=>{
     const rows=t[k].rows.filter(r=>r.key.includes(object.key));
@@ -37,7 +42,7 @@
     <label class="filter"><Search size={13}/><input aria-label="Filter objects" type="search" placeholder="Filter by key" bind:value={filter}/></label>
     <div class="list">
       {#each objects as o}
-        <button class={{chosen:o===object}} onclick={()=>lab.objectKey=o.key} aria-pressed={o===object} title={o.key}>
+        <button class={{chosen:o===object}} onclick={()=>{lab.pause();lab.objectKey=o.key;selection=0}} aria-pressed={o===object} title={o.key}>
           {#if manifests.has(o.key)}<Layers size={15}/>{:else}<Box size={15}/>{/if}
           <code>{brief(o.key,11)}</code><span>{bytes(o.bytes)}</span>
           <div class="meter"><i style:width={o.bytes/(serverBytes||1)*100+"%"}></i></div>
@@ -93,7 +98,23 @@
   {/if}
 </div>
 
+{#if relationships.length}
+  <div class="connections stack">
+    <div class="row">
+      <h3><ListTree size={15}/>File references</h3>
+      <span class="hint">{relationships.length} {relationships.length===1?"version":"versions"} using this object</span>
+      {#if relationships.length>5}
+        <span class="spacer"></span>
+        <button class="text-btn" disabled={!page} onclick={()=>selection=page-1}>Previous</button>
+        <span class="hint">{page+1} / {Math.ceil(relationships.length/5)}</span>
+        <button class="text-btn" disabled={(page+1)*5>=relationships.length} onclick={()=>selection=page+1}>Next</button>
+      {/if}
+    </div>
+    <StorageGraph {lab} links={relationships.slice(page*5,page*5+5)} {snapshot} run={lab.activeRun}/>
+  </div>
+{/if}
 <style>
+  .connections{border-top:1px solid var(--border);padding:16px 18px;font-size:12px}
   .objects{display:grid;grid-template-columns:minmax(200px,.72fr) minmax(250px,1fr) minmax(320px,1.42fr);font-size:12px}
   section{padding:18px;min-width:0;overflow:auto;height:415px}
   .selector{display:flex;flex-direction:column;gap:13px;padding:18px 12px}

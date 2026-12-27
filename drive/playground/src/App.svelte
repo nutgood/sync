@@ -58,10 +58,21 @@
     await lab.mutate((lab.auto&&connected?"Sync ":"Queue ")+name,{op:"put",device:lab.device,path,text,space:lab.sid});
   }
   async function uploadFile(){
-    const f=upload.files?.[0];if(!f)return;
+    const files=Array.from(upload.files??[]);
     upload.value="";
-    if(f.size>8*1024*1024){lab.error="Choose a file smaller than 8 MiB for this in-memory demo.";return}
-    await lab.mutate("Upload "+f.name,{op:"put",device:lab.device,space:lab.sid,path:"/"+f.name,base64:await encode(f)});
+    if(!files.length)return;
+    if(files.some(f=>f.size>8*1024*1024)||files.length>12||files.reduce((n,f)=>n+f.size,0)>16*1024*1024){
+      lab.error="Choose up to 12 files of at most 8 MiB each and 16 MiB combined.";return;
+    }
+    const session=lab.session;
+    const instance=lab;
+    const target={device:lab.device,space:lab.sid};
+    try{
+      const items=await Promise.all(files.map(async f=>({path:"/"+f.name,base64:await encode(f)})));
+      if(instance!==lab||session!==lab.session)return;
+      if(items.length===1)await lab.mutate("Upload "+files[0].name,{op:"put",...target,...items[0]});
+      else await lab.mutate("Upload "+quantity(files.length,"file"),{op:"put-many",...target,files:items});
+    }catch(e){if(instance===lab&&session===lab.session)lab.error=String(e)}
   }
   onMount(()=>{void primary.start();return ()=>{primary.dispose();guided?.dispose()}});
   $effect(()=>{
@@ -145,8 +156,8 @@
             <label class="control contents"><span>Contents</span><input aria-label="Contents" bind:value={text} maxlength={16000}/></label>
             <div class="action-pair">
               <button class="btn primary" disabled={!!lab.busy}>{#if lab.busy}<span class="spinner"></span>Working…{:else}{connected&&lab.auto?"Send & sync":"Save locally"}<ArrowRight size={16}/>{/if}</button>
-              <button type="button" class="btn" aria-label="Upload a file" title="Upload a local file" disabled={!!lab.busy} onclick={()=>upload.click()}><Upload size={16}/></button>
-              <input aria-label="File upload" type="file" hidden bind:this={upload} onchange={uploadFile}/>
+              <button type="button" class="btn" aria-label="Upload a file" title="Upload one or more local files" disabled={!!lab.busy} onclick={()=>upload.click()}><Upload size={16}/></button>
+              <input aria-label="File upload" type="file" multiple hidden bind:this={upload} onchange={uploadFile}/>
             </div>
           </form>
           {/if}

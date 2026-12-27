@@ -171,7 +171,7 @@
   th:first-child{position:sticky;left:0;z-index:1;background:white;text-align:left;box-shadow:2px 0 #fff}
   thead th{position:sticky;top:0;z-index:2;background:white}
   thead th:first-child{white-space:nowrap;min-width:92px;z-index:3;font:540 11px var(--font)}
-  thead :global(svg){vertical-align:middle;margin-left:4px}
+  thead :global(svg){display:inline-block;vertical-align:middle;margin-left:4px}
   th button{padding:0 3px;min-width:28px;height:26px;text-align:center;border-radius:5px}
   th:first-child button{padding:0 8px 0 0;text-align:left;max-width:136px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
   th button:hover{color:var(--primary);text-decoration:underline}

@@ -10,9 +10,10 @@
   import Documents from "./Documents.svelte";
   import References from "./References.svelte";
   import Streams from "./Streams.svelte";
+  import Transfers from "./Transfers.svelte";
   import Sql from "./Sql.svelte";
   let {lab}:{lab:Lab}=$props();
-  const experiments=[["streams",Streams],["references",References],["documents",Documents],["maintenance",Maintenance],["spaces",Spaces],["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
+  const experiments=[["files",Transfers],["streams",Streams],["references",References],["documents",Documents],["maintenance",Maintenance],["spaces",Spaces],["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
 </script>
 
 {#each experiments as [name,Experiment]}
