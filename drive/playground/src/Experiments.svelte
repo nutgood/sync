@@ -4,9 +4,10 @@
   import Offline from "./Offline.svelte";
   import Conflict from "./Conflict.svelte";
   import Devices from "./Devices.svelte";
+  import Sharing from "./Sharing.svelte";
   import Sql from "./Sql.svelte";
   let {lab}:{lab:Lab}=$props();
-  const experiments=[["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
+  const experiments=[["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
 </script>
 
 {#each experiments as [name,Experiment]}
