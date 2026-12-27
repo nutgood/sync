@@ -106,7 +106,7 @@ export class Lab {
     this.keys("","calls");
   }
   keySpace=$state("");
-  keyView=$state<"access"|"signature"|"secrets"|"envelope"|"calls">("access");
+  keyView=$state<"visibility"|"access"|"signature"|"secrets"|"envelope"|"calls">("access");
   keySeq=$state(0);
   keys(space="",view:Lab["keyView"]="access",seq=0){
     this.keySpace=space;this.keyView=view;this.keySeq=seq;this.pane="keys";

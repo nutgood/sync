@@ -1,3 +1,4 @@
+import type {NoteRead} from "../visibility";
 import type {Encoding} from "../key-layout";
 import type {CallReport} from "../calls";
 import type {Primitive} from "../model";
@@ -17,6 +18,7 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"visibility";snapshot:Snapshot;space:string;version:string;initial:number;note?:NoteRead}
   | {kind:"derive";counts:Record<string,number>;focus:string}
   | {kind:"frame";items:{name:string;frame:ChunkFrame}[];segment?:number}
   | {kind:"safety";first:string;second:string;labels:[string,string]}

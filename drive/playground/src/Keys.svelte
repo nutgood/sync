@@ -1,5 +1,6 @@
 <script lang="ts">
   import {ArrowRight, ArrowUpRight, CircleCheck, Database,  Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
+  import Visibility from "./Visibility.svelte";
   import Envelope from "./Envelope.svelte";
   import KeyLayout from "./KeyLayout.svelte";
   import {publicKeys,deviceCopy,spaceCopies,signature} from "./key-layout";
@@ -13,7 +14,7 @@
   import type {Lab} from "./lab.svelte";
   let {lab}:{lab:Lab}=$props();
 
-  const tabs=[["access","Who can read"],["signature","Who signed"],["envelope","Inside a change"],["secrets","What each key does"],["calls","Encryption calls"]] as const;
+  const tabs=[["access","Who can read"],["visibility","Compare views"],["signature","Who signed"],["envelope","Inside a change"],["secrets","What each key does"],["calls","Encryption calls"]] as const;
   let snapshot=$derived(lab.shown!);
   let tables=$derived(snapshot.tables);
   let spaces=$derived(tables.space.rows);
@@ -84,6 +85,15 @@
 
   {#if lab.keyView==="calls"}
     <Calls {lab}/>
+  {:else if lab.keyView==="visibility"}
+    <p class="captioned">Pick a version and switch between devices and the server. The guide gets names from the devices. Select a value to find its source.</p>
+    {#key sid}
+      <Visibility snapshot={snapshot} space={sid} open={target=>{
+        if(target.pane==="database")lab.inspect(target.table,target.key);
+        if(target.pane==="clients")lab.pane="clients";
+        if(target.pane==="objects"){lab.objectKey=target.key??"";lab.pane="objects"}
+      }}/>
+    {/key}
   {:else if lab.keyView==="secrets"}
     <p class="captioned">In an encrypted space, a device uses a different key for each job. Select a key to see its role. The short names come from the protocol.</p>
     <div class="directory">

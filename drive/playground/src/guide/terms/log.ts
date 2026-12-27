@@ -2,6 +2,9 @@ import {section,term} from "./term.ts";
 
 export const logs=[
   section("How a change travels",{lesson:"first-file",source:"client"},[
+    term("Pin","Keep offline · Node::pin · Space::pin_node",
+      "Before you board a train, ask the app to keep a copy of the trip plan. You can open that copy even if you lose your signal.",
+      "A pin tells the app to keep the file data on this device. You can also pin a folder. When the device goes online again, it can get changes. This guide uses temporary storage, so the copy lasts only until you restart the lesson or close the page.",{lesson:"server-view",source:"pin",see:["Local copy","Access pattern"]}),
     term("Local copy","Replica · local store · cache",
       "You open the meeting note on a train. The phone can show an earlier copy even if the signal drops.",
       "A device remembers the changes it has seen. It can also keep the contents of some or all of the files. If it only has the name of a file, it needs to get the contents before you can read them. This guide keeps the device stores in memory.",{see:["Outbox","Change log","Client"]}),

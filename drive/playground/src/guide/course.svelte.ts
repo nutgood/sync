@@ -8,6 +8,7 @@ import {database} from "./database";
 import {retries} from "./retries";
 import {conflicts} from "./conflicts";
 import {chunks} from "./chunks";
+import {serverView} from "./server-view";
 import {privacy} from "./privacy";
 import {devices} from "./devices";
 import {inside} from "./inside";
@@ -44,7 +45,7 @@ import {checkpoints} from "./checkpoints";
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,previews,
-  privacy,unlock,derivation,framing,envelope,signatures,save,session,devices,inside,recovery,homes,
+  privacy,serverView,unlock,derivation,framing,envelope,signatures,save,session,devices,inside,recovery,homes,
   share,drafts,invitation,links,machines,
   documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];

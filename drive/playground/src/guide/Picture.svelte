@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Visibility from "../Visibility.svelte";
   import KeyLayout from "../KeyLayout.svelte";
   import Framing from "../Framing.svelte";
   import Derivation from "../Derivation.svelte";
@@ -15,7 +16,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="derive"}
+  {#if p.kind==="visibility"}
+    <Visibility snapshot={p.snapshot} space={p.space} version={p.version} initial={p.initial} note={p.note} {open}/>
+  {:else if p.kind==="derive"}
     <Derivation counts={p.counts} focus={p.focus}/>
   {:else if p.kind==="frame"}
     <Framing items={p.items} segment={p.segment}/>

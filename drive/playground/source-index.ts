@@ -116,6 +116,7 @@ code("authentication","Protocol","crypto/session","body sign_session session_key
 code("counter","Demo","playground/trace","measured");
 code("counter","Crypto","crypto/meter","during count");
 code("encryption","Crypto","crypto/aead","seal open seal_raw open_raw random_nonce");
+code("pin","Client","client/pins","pin_node pin pin_status");
 code("labels","Crypto","crypto/space","node_tag view_name_tag tree_state_key tree_boundary_key tree_locality");
 code("reuse","Crypto","crypto/space","chunk_mac chunk_key chunker_hash_key_a chunker_hash_key_b chunker_aes_key");
 code("primitives","Crypto","crypto/hash","hash mac kdf kdf_xof_bytes");

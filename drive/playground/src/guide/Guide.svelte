@@ -19,6 +19,7 @@
     "key-jobs":["primitives","keys","reuse","reuse","file-parts"],
     padding:["framing","padding","framing","framing"],
     envelope:["envelope","envelope","encryption","labels"],
+    "server-view":["labels","labels","labels","POST /v1/spaces/{space_id}/chunks/read","pin"],
     encryption:["keys","encrypted-changes","file-parts","signatures"],
     signatures:["signatures","POST /v1/spaces/{space_id}/log","hashes","signatures","hashes"],
     "one-save":["counter","manifest","signatures","keys","file-parts"],
@@ -278,6 +279,9 @@
  .path i{flex:1;height:2px;background:#ebeef5;border-radius:3px}
  .path i.passed{background:#ade5d6}
  .board{display:grid;grid-template-columns:1.07fr 1fr}
+ @container workspace (min-width:771px){
+   .task{align-self:start;position:sticky;top:calc(var(--top) + 4px)}
+ }
  .board>section{padding:clamp(20px,2.6cqw,32px);min-width:0}
  h2{font-size:21px;line-height:1.3;text-wrap:pretty}
  .board p{font-size:14px;color:#515b76;line-height:1.63;margin-top:8px;max-width:61ch;text-wrap:pretty}
@@ -323,7 +327,7 @@
  }
  @container workspace (max-width:535px){
    .path{gap:3px;padding:11px 8px}.path button{flex-direction:column;gap:4px;flex:1;min-width:0;font-size:11px;text-align:center;min-height:43px}.path i{flex:.32;align-self:flex-start;margin-top:10px}
-   .intro .btn{display:none}.intro p{font-size:13px}
+   .intro .btn{font-size:12px;min-height:35px}.intro p{font-size:13px}
    .board>section{padding:17px}
    .control,.options,.actions{margin-top:14px}
    h2{font-size:19px}
