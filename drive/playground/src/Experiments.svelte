@@ -8,9 +8,10 @@
   import Spaces from "./Spaces.svelte";
   import Maintenance from "./Maintenance.svelte";
   import Documents from "./Documents.svelte";
+  import References from "./References.svelte";
   import Sql from "./Sql.svelte";
   let {lab}:{lab:Lab}=$props();
-  const experiments=[["documents",Documents],["maintenance",Maintenance],["spaces",Spaces],["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
+  const experiments=[["references",References],["documents",Documents],["maintenance",Maintenance],["spaces",Spaces],["sharing",Sharing],["devices",Devices],["offline",Offline],["history",Conflict],["sql",Sql]] as const;
 </script>
 
 {#each experiments as [name,Experiment]}

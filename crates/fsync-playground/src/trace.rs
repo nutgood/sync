@@ -119,6 +119,22 @@ fn map_row(table: Table, key: &[u8], value: &[u8]) -> Value {
             "keyring_n",
         ],
         Idem => &["status", "content_type", "expires_ms"],
+        Reference if matches!(key.first(), Some(1 | 5 | 6 | 7 | 8 | 16)) => &[
+            "sequence",
+            "revision",
+            "generation",
+            "event",
+            "cut",
+            "checkpoint",
+            "published",
+            "trashed",
+            "purged",
+            "audience",
+            "closed",
+            "grants",
+            "epoch",
+            "distributed_at",
+        ],
         _ => &[],
     };
     if !fields.is_empty()
@@ -132,6 +148,57 @@ fn map_row(table: Table, key: &[u8], value: &[u8]) -> Value {
             }
         }
         row["fields"] = Value::Object(public);
+    }
+    if table == Reference
+        && let Some(&kind) = key.first()
+    {
+        // Discriminators in server/domain/references/db.rs. Origin and
+        // deadline indexes don't start with the library ID.
+        const NAMES: [&str; 36] = [
+            "cursor",
+            "library",
+            "event",
+            "receipt",
+            "origin",
+            "object",
+            "album",
+            "policy",
+            "link",
+            "by_object",
+            "by_album",
+            "by_policy",
+            "by_audience",
+            "media",
+            "cleanup",
+            "certificate",
+            "direct",
+            "direct_object",
+            "direct_audience",
+            "generation",
+            "delivery",
+            "wrap",
+            "audiences",
+            "paths",
+            "proof",
+            "publication",
+            "deadline",
+            "deadline_by_space",
+            "closed",
+            "archive",
+            "generation_delivery",
+            "last_publication",
+            "control_change",
+            "last_control",
+            "last_annotation",
+            "audience_cut",
+        ];
+        row["fields"]["record"] = json!(NAMES.get(kind as usize).unwrap_or(&"other"));
+        if key.len() >= 17 && !matches!(kind, 0 | 4 | 26 | 27) {
+            row["fields"]["library_id"] = json!(hex::encode(&key[1..17]));
+            if matches!(kind, 5 | 6 | 7 | 8 | 16) && key.len() == 33 {
+                row["fields"]["entity_id"] = json!(hex::encode(&key[17..]));
+            }
+        }
     }
     // Project only metadata with a known, non-secret schema. Credentials,
     // invitations and idempotency responses may contain bearer secrets.

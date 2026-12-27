@@ -6,7 +6,7 @@
   let {lab}:{lab:Lab}=$props();
   let current=$derived(lab.current!);
   let state=$derived(lab.shown!);
-  let second=$derived(lab.scene==="sharing"&&current.devices[2].id?2:1);
+  let second=$derived(["sharing","references"].includes(lab.scene)&&current.devices[2].id?2:1);
   let up=$derived(current.up);
   let bytesInServer=$derived(state.objects.reduce((n,r)=>n+r.bytes,0));
   function count(i:number){

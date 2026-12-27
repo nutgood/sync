@@ -12,6 +12,7 @@ mod inspect;
 mod machine;
 mod network;
 mod objects;
+mod references;
 mod replica;
 mod sharing;
 mod sql;
@@ -55,6 +56,7 @@ pub struct Playground {
     manifests: Arc<StaticManifestFetcher>,
     devices: Vec<Device>,
     home: Cell<SpaceId>,
+    albums: tokio::sync::Mutex<Option<references::Albums>>,
     watch: Cell<Option<(SpaceId, fsync_client::NodeId)>>,
     service: tokio::sync::Mutex<Option<machine::Service>>,
 
@@ -141,6 +143,7 @@ impl Playground {
             trace,
             devices: vec![],
             home: Cell::default(),
+            albums: Default::default(),
             watch: Default::default(),
             service: Default::default(),
 
@@ -434,6 +437,7 @@ impl Playground {
             op if op.starts_with("admin-") => return self.operator(c, op).await,
             op if op.starts_with("machine-") => return self.machine(c, op).await,
             op if op.starts_with("doc-") => return self.document(d, c, op).await,
+            op if op.starts_with("ref-") => return self.references(c, op).await,
             _ => return self.files(d, c, op).await,
         }
         Ok(json!({}))
