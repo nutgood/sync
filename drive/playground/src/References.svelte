@@ -4,10 +4,7 @@
   import {postcard} from "./postcard";
   import {download,encode} from "./save";
   import type {Lab} from "./lab.svelte";
-  interface CheckResult{state:"available"|"preparing"|"unavailable";title?:string;manifest?:string;reason?:string;}
-  interface Album{name:string;id:string;link:string;space:string;member:boolean;active:boolean;links:number;caption?:string;reader:CheckResult}
-  interface Graph{library:string;revision:string;id:string;incarnation:number;title?:string;bytes?:number;manifest?:string;
-    trashed:boolean;albums:Album[];direct?:{id:string;active:boolean;reader:CheckResult};}
+  import type {Graph} from "./references";
   let {lab}:{lab:Lab}=$props();
   let file:HTMLInputElement;
   let data=$state.raw<Graph>();

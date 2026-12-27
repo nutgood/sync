@@ -10,7 +10,23 @@
 </script>
 
 <figure>
-  {#if p.kind==="timeline"}
+  {#if p.kind==="albums"}
+    <div class="shared-photo">
+      <div>
+        <img src={"data:image/png;base64,"+p.image} alt="A lake and mountains at sunrise"/>
+        <code>{p.id}</code>
+      </div>
+      <div class="paths">
+        {#each p.links as link}
+          <button class={{denied:!link.open}} onclick={()=>open(link.target)}>
+            <span>{link.name} <ArrowUpRight size={12}/></span>
+            <small>{link.caption}</small>
+            <b>{link.open?"Sam can open it":"No access here"}</b>
+          </button>
+        {/each}
+      </div>
+    </div>
+  {:else if p.kind==="timeline"}
     <div class="history-line" role="group" aria-label="Saved log entries">
       {#each p.items as item}
         <button class={{point:item.checkpoint,pruned:!item.available}} onclick={()=>open(item.target)} aria-label={(item.available?"Open change ":"See stored hashes for change ")+item.n}>
@@ -99,6 +115,21 @@
 </figure>
 
 <style>
+  .shared-photo{display:grid;grid-template-columns:minmax(70px,42%) minmax(122px,1fr);gap:clamp(14px,2.2vw,40px);align-items:center;text-align:center}
+  .shared-photo img{display:block;border-radius:9px;width:100%;margin-bottom:4px}
+  .shared-photo code{font-size:11px;color:var(--secondary);overflow-wrap:anywhere}
+  .paths{display:grid;gap:11px}
+  .paths button{display:grid;gap:3px;text-align:left;border:1px solid #cfd5ec;border-radius:9px;padding:9px 12px;position:relative;background:white}
+  .paths button:hover{border-color:#705ade}
+  .paths button:before{position:absolute;content:"";height:55%;width:clamp(8px,1vw,17px);right:100%;border:solid #7c65de;border-width:2px 0 0 2px;border-radius:6px 0 0;top:50%}
+  .paths button+button:before{transform:scaleY(-1);top:-5%}
+  .paths button.denied:before{border-style:dashed;border-color:#c2c7d6}
+  .paths span{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:620}
+  .paths small{color:#616a81;font-size:12px}
+  .paths b{font-size:11px;color:#057551;font-weight:590}
+  .paths .denied b{color:#965627}
+  @media(max-width:520px){.paths button{padding:7px}.shared-photo code{font-size:9px}}
+
   .history-line{display:flex;align-items:flex-start;gap:clamp(3px,.65vw,9px);padding:4px 0}
   .history-line button{min-width:0;flex:1;display:flex;flex-direction:column;align-items:center;gap:3px}
   .history-line b{width:100%;height:40px;font-size:14px;border-radius:7px;background:#ebe7ff;color:#6245d6;display:grid;place-items:center;border:1px solid #cbc2fb}

@@ -27,6 +27,8 @@ import {documents,cursors} from "./documents";
 
 import {sqlite} from "./sqlite";
 
+import {streams,views} from "./applications";
+import {albums} from "./albums";
 import {limits} from "./limits";
 
 import {checkpoints} from "./checkpoints";
@@ -36,7 +38,8 @@ export const lessons:Lesson[]=[
   database,retries,conflicts,chunks,
   privacy,unlock,envelope,signatures,session,devices,recovery,homes,
   share,links,machines,
-  documents,cursors,sqlite,limits,checkpoints];
+  documents,cursors,sqlite,streams,views,albums,
+  limits,checkpoints];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";
