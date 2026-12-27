@@ -3,6 +3,7 @@
   import type { Lab } from "./lab.svelte";
   import { type Command, type Grid as Rows, brief, bytes } from "./model";
   import { download,encode } from "./save";
+  import {walk,walkEdits} from "./walk";
   import Grid from "./Grid.svelte";
   let {lab}:{lab:Lab}=$props();
 
@@ -37,6 +38,16 @@
   let same=$derived(!!replicas[0]?.view&&JSON.stringify(replicas[0]?.view)===JSON.stringify(replicas[1]?.view));
   let pending=$derived(replicas.reduce((n,r)=>n+r.status.pending,0));
   let peers=$derived(lab.current!.devices.slice(0,2));
+  let bird=$derived(ddl===walk.schema.ddl&&!image);
+  function birdExample(){
+    name=walk.name;
+    ddl=walk.schema.ddl;
+    rules=walk.schema.rules.map(r=>({...r}));
+    view=walk.view;
+    seed=walk.seed;
+    scripts=walkEdits();
+    image=undefined;
+  }
   const fresh=()=>[0,1].map(device=>({op:"sql-refresh",device,view}));
   function show(v:unknown[]){
     previous=replicas;
@@ -102,16 +113,19 @@
       {:else}<span class="badge gray">Check the local results</span>{/if}
     {/if}
     <div class="spacer"></div>
+    {#if !initialized&&sample}<button class="btn compact" onclick={birdExample}>Bird count</button>{/if}
     <button class="btn compact" aria-expanded={schemaOpen} onclick={()=>schemaOpen=!schemaOpen}>{schemaOpen?"Hide schema":"Schema & merge rules"}</button>
     {#if !initialized||schemaOpen}<button class="btn primary" disabled={!lab.current?.up||peers.some(d=>!d.online)} onclick={setup}>Open on both devices<ChevronRight size={14}/></button>{/if}
   </div>
   {#if !initialized}
-    <p class="captioned">Use the sample library or define a database. Both clients run SQL locally. Sync sends encrypted logical changes to the Studio space.</p>
+    <p class="captioned">{bird?"The walk starts with eight birds. Count two gulls on the laptop and three ducks on the phone.":"Open a sample database or define your own."} Each device runs SQL on its own copy. Sync sends encrypted changes to Studio.</p>
+    {#if sample||bird}
     <div class="rules">
-      {#each [["plays","Counter","Add both increments"],["tags","Set","Keep concurrent additions"],["notes","Text","Merge character edits"],["title","Register","Preserve both choices"]] as [column,policy,help]}
+      {#each [[bird?"birds":"plays","Counter","Add both increments"],["tags","Set","Keep concurrent additions"],["notes","Text","Merge character edits"],[bird?"place":"title","Register","Preserve both choices"]] as [column,policy,help]}
         <div><code>{column}</code><strong>{policy}</strong><span>{help}</span></div>
       {/each}
     </div>
+    {/if}
     {#if !lab.current?.up||peers.some(d=>!d.online)}<p class="tip warn">Switch on the server and both devices for initial setup.</p>{/if}
   {/if}
 
@@ -145,7 +159,7 @@
       <button class="btn" onclick={both}><Unplug size={15}/>Run both offline</button>
       <button class="btn primary" onclick={()=>merge()} disabled={!lab.current?.up}><GitMerge size={15}/>Reconnect & merge</button>
       <button class="btn quiet" onclick={changes}><History size={15}/>History</button>
-      {#if sample}<p class="hint">The sample adds 2 and 3 plays. Sync keeps both title edits until you choose one.</p>{/if}
+      {#if bird}<p class="hint">Both counts start at eight. The app keeps the two place names until you choose one.</p>{:else if sample}<p class="hint">The sample adds 2 and 3 plays. Sync keeps both title edits until you choose one.</p>{/if}
     </div>
     <div class="split">
       {#each replicas as r,i}

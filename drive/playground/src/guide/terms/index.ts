@@ -1,8 +1,9 @@
 import {basics} from "./basics";
+import {accessTerms} from "./access";
 import {privacy} from "./privacy";
 
 const normalize=(s:string)=>s.toLowerCase().replace(/[^a-z0-9]/g,"");
-const topics=[...basics,...privacy];
+const topics=[...basics,...privacy,...accessTerms];
 export const terms=topics.flatMap(section=>section.terms.map(t=>{
   const names=[t.name,...t.also.split(" · "),t.table??""].map(normalize);
   return {...t,group:section.title,names,text:normalize(section.title+" "+t.example+" "+t.detail)};

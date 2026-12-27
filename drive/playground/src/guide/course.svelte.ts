@@ -25,12 +25,14 @@ import {envelope} from "./envelope";
 
 import {documents,cursors} from "./documents";
 
+import {sqlite} from "./sqlite";
+
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,
   privacy,unlock,envelope,signatures,session,devices,recovery,homes,
   share,links,machines,
-  documents,cursors];
+  documents,cursors,sqlite];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";
