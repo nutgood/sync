@@ -13,7 +13,7 @@
   {#if p.kind==="albums"}
     <div class="shared-photo">
       <div>
-        <img src={"data:image/png;base64,"+p.image} alt="A lake and mountains at sunrise"/>
+        <img src={"data:image/png;base64,"+p.image} alt="A lake between mountains"/>
         <code>{p.id}</code>
       </div>
       <div class="paths">

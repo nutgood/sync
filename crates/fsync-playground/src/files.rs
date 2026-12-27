@@ -225,23 +225,45 @@ impl Playground {
                         let slot = if c["slot"] == 1 { 1 } else { 0 };
                         let previews = space.derivative_stream(n.id(), slot)?;
                         let reader = previews.reader().await?;
+                        // Like Drive, prefix a derivative with the version it
+                        // describes. A stream can retain the earlier preview
+                        // while a new version waits for one of its own.
+                        let versions = n.conflicts().await?;
+                        let [version] = versions.as_slice() else {
+                            if op == "preview-read" {
+                                return Ok(json!({"slot":slot,"text":null}));
+                            }
+                            return Err("Choose a saved file with one current version".into());
+                        };
+                        let id = &version.id.0;
                         if op == "preview-write" {
-                            let versions = n.conflicts().await?;
-                            let [version] = versions.as_slice() else {
-                                return Err("Choose a saved file with one current version".into());
-                            };
                             if text.is_empty() || text.len() > 4096 {
                                 return Err("Enter a preview of 1 to 4096 bytes".into());
                             }
+                            if version.author != crate::identity::account(&d.sync)?
+                                || !matches!(version.kind, VersionKind::Content { .. })
+                            {
+                                return Err("Choose a file version saved by this account.".into());
+                            }
+                            let mut data = id.to_vec();
+                            data.extend_from_slice(text.as_bytes());
                             reader
-                                .replace_derivative(n.id(), version.id, slot, text.as_bytes())
+                                .replace_derivative(n.id(), version.id, slot, &data)
                                 .await?;
                             return Ok(json!({"node":n.id(),"slot":slot,"version":version.id}));
                         }
-                        let latest = reader.latest(4096).await?;
-                        return Ok(
-                            json!({"slot":slot,"text":latest.map(|entry|String::from_utf8_lossy(&entry.data).into_owned())}),
-                        );
+                        let latest = reader.latest(id.len() + 4096).await?;
+                        let preview = latest
+                            .as_ref()
+                            .filter(|e| {
+                                !version.author.is_zero()
+                                    && e.account == version.author
+                                    && matches!(version.kind, VersionKind::Content { .. })
+                            })
+                            .and_then(|entry| entry.data.strip_prefix(id.as_slice()))
+                            .filter(|b| !b.is_empty())
+                            .and_then(|b| std::str::from_utf8(b).ok());
+                        return Ok(json!({"slot":slot,"version":version.id,"text":preview}));
                     }
                     "read" | "download" => {
                         let range = c["start"].as_u64().zip(c["end"].as_u64());

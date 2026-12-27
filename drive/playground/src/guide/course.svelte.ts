@@ -18,6 +18,7 @@ import {session} from "./session";
 import {links} from "./links";
 import {machines} from "./machines";
 import {homes} from "./homes";
+import {previews} from "./previews";
 import {folders} from "./folders";
 import {trash} from "./trash";
 
@@ -29,16 +30,17 @@ import {sqlite} from "./sqlite";
 
 import {streams,views} from "./applications";
 import {albums} from "./albums";
+import {delivery} from "./delivery";
 import {limits} from "./limits";
 
 import {checkpoints} from "./checkpoints";
 
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
-  database,retries,conflicts,chunks,
+  database,retries,conflicts,chunks,previews,
   privacy,unlock,envelope,signatures,session,devices,recovery,homes,
   share,links,machines,
-  documents,cursors,sqlite,streams,views,albums,
+  documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];
 
 function initial(step?:Exercise){

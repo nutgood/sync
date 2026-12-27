@@ -5,6 +5,9 @@
   import { brief,bytes,type Version,type Command } from "./model";
   let {lab,device,node,space,versions=$bindable()}:{lab:Lab;device:number;space:string;node:string;versions:Version[]}=$props();
   let preview=$state<{id:string;content:string}>();
+  let slot=$state(0);
+  let sample=$state("Short summary");
+  let derivative=$state<{id:string;slot:number;text:string}>();
   let heads=$derived(versions.filter(v=>v.head));
   let graph=$derived.by(()=>{
     const sorted=[...versions].reverse();
@@ -37,6 +40,17 @@
       versions=result.at(-1)!.versions as Version[];preview=undefined;
       lab.pane="database";lab.selectedTable="version";lab.dbView="map";
       lab.focusKey=lab.current!.tables.version.rows.find(r=>r.fields?.version_id===versions[0]?.id)?.key??"";
+    }
+  }
+  async function attachment(save:boolean){
+    const target={device,node,space,slot};
+    const result=await lab.run(save?"Replace a file preview":"Read a file preview",[
+      ...(save?[{op:"preview-write",...target,text:sample},...lab.syncOrder(device)]:[]),
+      {op:"preview-read",...target}
+    ],false);
+    if(result){
+      const value=result.at(-1)!;
+      derivative={id:String(value.version),slot:target.slot,text:value.text==null?"No preview for this version.":String(value.text)};
     }
   }
   function inspect(v:Version){
@@ -93,8 +107,27 @@
       </div>
     {:else}<p class="hint">There are no committed versions yet.</p>{/each}
   </div>
+  {#if !lab.guided&&heads.length===1&&heads[0].size!=null}
+    <details>
+      <summary>File previews</summary>
+      <p class="hint">Each version can have two previews. Try a short line of text. You can replace it without editing the file. A new file version needs new previews.</p>
+      <div class="row">
+        <label class="row small">Slot<select bind:value={slot}><option value={0}>0</option><option value={1}>1</option></select></label>
+        <input aria-label="Preview text" class="grow" maxlength="250" bind:value={sample}/>
+        <button class="btn compact" disabled={!lab.current?.up||!lab.current.devices[device].online||!sample||lab.current.devices[device].account!==heads[0].author} onclick={()=>attachment(true)}>Save preview</button>
+        <button class="btn compact" onclick={()=>attachment(false)}>Read preview</button>
+      </div>
+      {#if derivative&&derivative.id===heads[0].id&&slot===derivative.slot}
+        <pre>{derivative.text}</pre>
+      {/if}
+    </details>
+  {/if}
 </div>
 <style>
+  summary{color:var(--primary);font-size:13px;cursor:pointer}
+  details p{margin:9px 0}
+  details input{min-width:100px;width:160px}
+
   .versions{gap:11px}
   .plot{overflow-x:auto;background:radial-gradient(#d4d8ec .65px,transparent .9px) 0 0 / 12px 12px,#fafbff;border-radius:10px;border:1px solid var(--border)}
   .chart{position:relative;margin:auto}
