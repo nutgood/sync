@@ -4,6 +4,7 @@
   import {postcard} from "./postcard";
   import {download,encode} from "./save";
   import type {Lab} from "./lab.svelte";
+  import Feed from "./Feed.svelte";
   import type {Graph} from "./references";
   let {lab}:{lab:Lab}=$props();
   let file:HTMLInputElement;
@@ -54,6 +55,10 @@
     select(previous?choice:0);
     const album=data.albums[choice];
     lab.reveal("reference",["link","caption","unlink"].includes(op)?"08"+data.library+album.link:"05"+data.library+data.id);
+  }
+  function received(next:Graph){
+    data=next;
+    select(choice);
   }
   function another(){
     initial=true;choice=0;dusk=false;media=postcard();mime="image/png";title="Morning light";loaded=undefined;
@@ -214,6 +219,7 @@
         </div>
       {/if}
     {/if}
+    <Feed {lab} {graph} index={choice} {block} {received}/>
     <div class="row small">
       <Database size={14}/><span class="muted">Reference records</span>
       {#each indexes as k}<button class="chip" onclick={()=>lab.reveal("reference",k.key,true)}>{k.name} · {k.count}</button>{/each}

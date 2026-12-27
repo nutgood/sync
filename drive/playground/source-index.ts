@@ -128,6 +128,8 @@ code("documents","Client","client/document/mod","edit_at restore");
 code("documents","Client","client/document/text","edit_text_at");
 code("documents","Document","document/lib","edit apply apply_edit");
 code("tags","Client","client/document/tags","tag at_tag");
+code("feed","Client","client/references/feed","subscribe follow coverage acknowledge");
+code("feed","Client","client/references/checkpoint","checkpoint");
 code("albums","Client","client/references/publisher","collection link unlink grant revoke trash restore");
 code("albums","Client","client/references/reader","read");
 code("albums","Client","client/references/media","read_range");
