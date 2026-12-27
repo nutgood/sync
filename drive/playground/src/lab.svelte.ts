@@ -70,7 +70,7 @@ export class Lab {
   selectedRequest=$state<number>();
   objectKey=$state("");
   keySpace=$state("");
-  keyView=$state<"access"|"signature"|"secrets">("access");
+  keyView=$state<"access"|"signature"|"secrets"|"envelope">("access");
   keySeq=$state(0);
   keys(space="",view:Lab["keyView"]="access",seq=0){
     this.keySpace=space;this.keyView=view;this.keySeq=seq;this.pane="keys";

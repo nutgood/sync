@@ -4,7 +4,7 @@
 use crate::{Playground, Result};
 use fsync_proto::{
     chain::{ChainBody, ChainEntry, Signer, state::AccountState},
-    codec::{Encode, from_slice},
+    codec::{Decoder, Encode, from_slice},
     ids::{self, HEAD_0, Head, SpaceId},
     keyring::{History, KeyringBody, KeyringEntry},
     log::{self, Batch, BatchError},
@@ -13,6 +13,28 @@ use fsync_server::store::{MetaStore, StoreError, Table, tables};
 use serde_json::{Value, json};
 
 const OP_PREVIEW: usize = 16;
+
+// Read the boundaries from the canonical CBOR emitted by the library.
+// Each item has a field name, a value start (past any byte string length)
+// and an exclusive end. The reader can draw the layout without receiving
+// any of the contents. In particular, a plaintext space is not an excuse
+// to return unredacted application payloads to a trace.
+fn op_layout(encoded: &[u8]) -> Option<Vec<(&str, usize, usize)>> {
+    let mut d = Decoder::new(encoded);
+    let count = d.map().ok()?;
+    let mut fields = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = d.text().ok()?;
+        let size = match name {
+            "ct" | "node_tag" | "plain" | "nonce" => d.bytes().ok()?.len(),
+            _ => d.raw().ok()?.len(),
+        };
+        let end = d.position();
+        fields.push((name, end - size, end));
+    }
+    d.finish().ok()?;
+    Some(fields)
+}
 
 // Reuse the protocol's Merkle function on each subtree. The guide can
 // highlight a path without shipping any operation body to the page.
@@ -138,7 +160,9 @@ pub fn summarize(table: Table, value: &[u8], row: &mut Value) {
                             let encoded = o.to_cbor();
                             json!({
                                 "kind":format!("{:?}",o.kind()),
-                                "encoded_bytes":encoded.len(),
+                                "encoded_bytes":encoded.len(), "layout":op_layout(&encoded),
+                                "ad_bytes":o.ad(&batch.space_id).len(),"suite":o.suite,
+                                "version":o.version,"tag_bytes":fsync_crypto::aead::TAG_LEN,
                                 "epoch":o.epoch,"tag":hex::encode(o.node_tag.0),
                                 "version_id":o.plain.version_id().map(|id|hex::encode(id.0)),
                                 "payload_bytes":o.ct.len(),"nonce_bytes":o.nonce.len(),

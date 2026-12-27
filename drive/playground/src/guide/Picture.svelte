@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Envelope from "../Envelope.svelte";
   import SignatureTree from "../SignatureTree.svelte";
   import {ArrowLeft,ArrowRight,ArrowDown,ArrowUpRight,XCircle} from "@lucide/svelte";
   import {brief} from "../model";
@@ -8,7 +9,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="hashes"}
+  {#if p.kind==="envelope"}
+    <Envelope op={p.op} readable={p.readable}/>
+  {:else if p.kind==="hashes"}
     <SignatureTree tree={p.tree} ops={p.ops}/>
   {:else if p.kind==="path"}
     <ol>

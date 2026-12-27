@@ -21,10 +21,12 @@ import {homes} from "./homes";
 import {folders} from "./folders";
 import {trash} from "./trash";
 
+import {envelope} from "./envelope";
+
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,
-  privacy,unlock,signatures,session,devices,recovery,homes,
+  privacy,unlock,envelope,signatures,session,devices,recovery,homes,
   share,links,machines];
 
 function initial(step?:Exercise){

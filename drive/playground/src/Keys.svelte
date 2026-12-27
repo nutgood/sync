@@ -1,5 +1,7 @@
 <script lang="ts">
   import {ArrowRight, ArrowUpRight, CircleCheck, Database, FileKey, Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
+  import Envelope from "./Envelope.svelte";
+  import Source from "./Source.svelte";
   import SignatureTree from "./SignatureTree.svelte";
   import type {HashNode} from "./security";
   import {brief, quantity, type Row} from "./model";
@@ -7,7 +9,7 @@
   import type {Lab} from "./lab.svelte";
   let {lab}:{lab:Lab}=$props();
 
-  const tabs=[["access","Who can read"],["signature","Who signed"],["secrets","What each key does"]] as const;
+  const tabs=[["access","Who can read"],["signature","Who signed"],["envelope","Inside a change"],["secrets","What each key does"]] as const;
   let snapshot=$derived(lab.shown!);
   let tables=$derived(snapshot.tables);
   let spaces=$derived(tables.space.rows);
@@ -25,6 +27,7 @@
   let gen=$derived(epochs.at(-1));
   let proof=$derived(lab.history.flatMap(r=>r.values).find(v=>v.space===sid&&v.seq===current?.seq&&v.head===fields?.head));
   let tree=$derived(proof?.tree as HashNode|undefined);
+  let fieldIndex=$state(0);
   let rowSelected=$state(0);
   let sequence=$derived(batches.filter(b=>b.seq<=(current?.seq??0)).slice(-4));
   const id=(v:unknown,n=10)=>brief(String(v??""),n);
@@ -171,10 +174,23 @@
       </label>
       <button class="text-btn" onclick={()=>inspect("log",current?.row)}>Open the row <ArrowUpRight size={12}/></button>
       <div class="spacer"></div>
-      {#if !lab.guided}
+      {#if !lab.guided&&lab.keyView==="signature"}
         <button class="btn compact primary" disabled={!!lab.busy||!lab.end||!!lab.index} onclick={confirmSignature}><ShieldCheck size={15}/>Check the signature</button>
       {/if}
     </div>
+    {#if lab.keyView==="envelope"}
+      <p class="captioned">A saved change can have several parts. Each part is an operation. Choose one to see how the device sent it. Select a field to find its bytes. The first byte is number 0.</p>
+      <div class="selection" role="group" aria-label="Operations in the batch">
+        {#each fields.ops as op,i}
+          <button class="btn compact" aria-pressed={op===(fields.ops[fieldIndex]??fields.ops[0])} onclick={()=>fieldIndex=i}>{i+1} · {op.kind}</button>
+        {/each}
+      </div>
+      {#if fields.op_count>fields.ops.length}<p class="hint">This view shows the first {fields.ops.length} operations of {fields.op_count}.</p>{/if}
+      {#if fields.ops.length}
+        <div class="envelope-view"><Envelope op={fields.ops[fieldIndex]??fields.ops[0]} {readable}/></div>
+        <Source topic="envelope" title="How Sync writes and opens an operation"/>
+      {/if}
+    {:else}
     <p class="captioned">A change can include several actions, such as creating a file and saving its text. Sync calls each action an operation. The device signs the group of operations as one batch.</p>
     <div class="receipt">
       <section class="stack">
@@ -223,12 +239,17 @@
     {:else if !lab.guided&&(lab.index||!lab.end)}
       <p class="hint">Go back to the live server to check a saved signature.</p>
     {/if}
+    {/if}
     <p class="hint">This check covers the stored batch and its link to the previous record. Sync also checks membership and access when the devices sync. An old signature can still match after the writer loses access.</p>
   {:else}
     <p class="hint">The selected space has no saved changes at this point.</p>
   {/if}
 </div>
 <style>
+  .selection{display:flex;gap:6px;flex-wrap:wrap}
+  .selection [aria-pressed=true]{background:var(--tint);border-color:#c2b4ff;color:#5636ca}
+  .envelope-view{max-width:740px;border:1px solid var(--border);border-radius:11px;padding:16px}
+ 
  .inspector-keys{padding:18px;gap:15px;font-size:13px;color:#454e69}
  .segments{margin-right:auto}
  select{height:33px;max-width:min(51cqw,300px);font-size:12px}

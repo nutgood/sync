@@ -16,6 +16,7 @@
   let focus=$derived(c.focused);
   const sourcesByStep:Record<string,string[]>={
     trash:["trash"],homes:["home","POST /v1/me/homes","POST /v1/me/plaintext"],
+    envelope:["envelope","envelope","encryption","labels"],
     encryption:["keys","encrypted-changes","file-parts","signatures"],
     signatures:["signatures","POST /v1/spaces/{space_id}/log","hashes","signatures","hashes"],
     sessions:["authentication","POST /v1/sessions/{session_id}/prove","authentication","GET /v1/realtime"],

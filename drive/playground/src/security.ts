@@ -3,6 +3,7 @@ import {decodeKey} from "./records";
 
 export type HashNode = {start:number;end:number;hash:string;children?:[HashNode,HashNode]};
 export type Operation = {
+  layout:[string,number,number][];suite:number;version:number;ad_bytes:number;tag_bytes:number;
   kind:string;epoch:number;tag:string;version_id?:string;payload_bytes:number;nonce_bytes:number;encoded_bytes:number;leaf:string;
 };
 export type BatchInfo = {

@@ -118,7 +118,9 @@ code("wrapping","Crypto","crypto/wrap","kem_wrap kem_unwrap sym_wrap sym_unwrap"
 code("file-parts","Crypto","crypto/space","chunk_mac chunk_key node_tag");
 code("file-parts","Crypto","crypto/chunk","manifest_root_key manifest_sub_key chunk_id");
 code("file-parts","Crypto","crypto/stream","segment_nonce seal");
-code("encrypted-changes","Protocol","proto/op","seal_op open_op");
+code("encrypted-changes","Protocol","proto/op","seal_op seal_with open_op");
+code("envelope","Protocol","proto/op","encode_fields ad pad_payload padding_for seal_with open_op decode_plaintext_op");
+code("envelope","Demo","playground/envelopes","op_layout");
 code("hashes","Protocol","proto/log","merkle_leaf merkle_root signed_body next_head verify_batch_static");
 code("hashes","Demo","playground/envelopes","verify_saved_change");
 code("signatures","Crypto","crypto/sig","verify sign protocol_ph");

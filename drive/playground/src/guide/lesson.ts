@@ -7,12 +7,13 @@ export type Target =
   | {pane:"database";table:string;key?:string}
   | {pane:"changes";event:number}
   | {pane:"traffic";event?:number}
-  | {pane:"keys";space:string;view:"access"|"signature"|"secrets";seq?:number}
+  | {pane:"keys";space:string;view:"access"|"signature"|"secrets"|"envelope";seq?:number}
   | {pane:"objects";key?:string}
   | {pane:"clients"|"api"};
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"envelope";op:Operation;readable:boolean}
   | {kind:"hashes";tree:HashNode;ops:Operation[]}
   | {kind:"path";items:{title:string;name:string;detail:string;target?:Target}[]}
   | {kind:"wire";peer:string;messages:{caption:string;right?:boolean;lost?:boolean;target?:Target}[]}
@@ -76,7 +77,7 @@ export const position=(s:Snapshot)=>Number(s.tables.space_head.rows.find(r=>r.ke
 export const client:Target={pane:"clients"};
 export const table=(table:string,key?:string):Target=>({pane:"database",table,key});
 export const tx=(event:Entry):Target=>({pane:"changes",event:event.id});
-export const keys=(space:string,view:"access"|"signature"|"secrets"="access",seq=0):Target=>({pane:"keys",space,view,seq});
+export const keys=(space:string,view:"access"|"signature"|"secrets"|"envelope"="access",seq=0):Target=>({pane:"keys",space,view,seq});
 export const object=(key?:string):Target=>({pane:"objects",key});
 export const request=(e?:Entry):Target=>({pane:"traffic",event:e?.request??e?.id});
 export const fact=(label:string,value:Value,target?:Target):Fact=>({label,value,target});
