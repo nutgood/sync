@@ -1645,6 +1645,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsync-playground"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "ciborium",
+ "fsync-client",
+ "fsync-crypto",
+ "fsync-document",
+ "fsync-proto",
+ "fsync-server",
+ "fsync-sqlite",
+ "futures",
+ "futures-util",
+ "hex",
+ "http-body-util",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tower",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "fsync-prolly"
 version = "0.1.0"
 dependencies = [

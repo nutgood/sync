@@ -1,0 +1,206 @@
+//! Paths, snapshots, history, pins and atomic batches in the client SDK.
+use crate::{Device, Playground, Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use fsync_client::{Confidentiality, MetaValue, Node, PutSource, Space, VersionKind};
+use serde_json::{Value, json};
+
+pub async fn node(space: &Space, c: &Value) -> Result<Node> {
+    let node = if c["node"].is_string() {
+        space
+            .node_by_id(serde_json::from_value(c["node"].clone())?)
+            .await?
+    } else {
+        space
+            .node(c["path"].as_str().unwrap_or("/welcome.txt"))
+            .await?
+    };
+    node.ok_or_else(|| "No such node in this replica".into())
+}
+
+pub fn bytes(c: &Value) -> Result<Vec<u8>> {
+    const LIMIT: usize = 8 * 1024 * 1024;
+    let bytes = if let Some(b) = c["base64"].as_str() {
+        STANDARD.decode(b)?
+    } else if let Some(n) = c["sample"].as_u64() {
+        let mut b = vec![0; usize::try_from(n)?.min(LIMIT)];
+        blake3::Hasher::new()
+            .update(b"playground sample")
+            .finalize_xof()
+            .fill(&mut b);
+        b
+    } else {
+        c["text"].as_str().unwrap_or_default().as_bytes().to_vec()
+    };
+    if bytes.len() > LIMIT {
+        return Err("Try a file up to 8 MiB in this memory-only demo".into());
+    }
+    Ok(bytes)
+}
+
+impl Playground {
+    pub(super) async fn files(&self, d: &Device, c: &Value, op: &str) -> Result<Value> {
+        let path = c["path"].as_str().unwrap_or("/welcome.txt");
+        let text = c["text"].as_str().unwrap_or_default();
+        let profile = if c["profile"] == "plain" {
+            Confidentiality::Plaintext
+        } else {
+            Confidentiality::E2ee
+        };
+        if op == "new-space" || op == "home" {
+            let name = if text.is_empty() { "Library" } else { text };
+            let space = if op == "home" {
+                d.sync.home(name, profile).await?
+            } else {
+                d.sync
+                    .create_space_with_confidentiality(name, profile)
+                    .await?
+            };
+            return Ok(json!({"space":space.id()}));
+        }
+        let space = self.selected(d, c).await?;
+        match op {
+            "put" => {
+                let n = space
+                    .put(path, PutSource::Bytes(bytes(c)?), Default::default())
+                    .await?;
+                return Ok(json!({"node":n.id()}));
+            }
+            "batch" => {
+                let mut tx = space.tx();
+                let mut ids = vec![];
+                for item in c["files"]
+                    .as_array()
+                    .ok_or("Choose files for this transaction")?
+                {
+                    let path = item["path"].as_str().ok_or("A path is required")?;
+                    let n = tx
+                        .put(path, PutSource::Bytes(bytes(item)?), Default::default())
+                        .await?;
+                    ids.push(n.id());
+                }
+                tx.commit().await?;
+                return Ok(json!({"nodes":ids}));
+            }
+            "mkdir" => return Ok(json!({"node":space.mkdir(path).await?.id()})),
+            "empty-trash" => {
+                let roots = space
+                    .directory()
+                    .await?
+                    .trash_roots()
+                    .await?
+                    .into_iter()
+                    .map(|n| n.id)
+                    .collect::<Vec<_>>();
+                if !roots.is_empty() {
+                    let plan = space.plan_trash(&roots).await?;
+                    space.discard_trash(plan).await?;
+                }
+                return Ok(json!({"removed":roots.len()}));
+            }
+            "pending" => {
+                let p = space.pending().await?;
+                return Ok(
+                    json!({"writes":p.iter().map(|w|json!({"intent":w.intent,"blocked":w.blocked,
+                        "bytes":w.pending_bytes,"files":w.staged_files})).collect::<Vec<_>>()}),
+                );
+            }
+            "cancel" => {
+                space
+                    .cancel_pending(c["intent"].as_u64().ok_or("Pick an intent")?)
+                    .await?
+            }
+            "checkpoint" => {
+                let info = space.checkpoint_now().await?;
+                return Ok(
+                    json!({"seq":info.seq,"keyring":info.keyring_n,"objections":info.objections}),
+                );
+            }
+            "checkpoints" => {
+                let infos = space.checkpoints().await?;
+                return Ok(
+                    json!({"checkpoints":infos.iter().map(|i|json!({"seq":i.seq,"keyring":i.keyring_n,
+                    "signed":i.signed_at_ms,"objections":i.objections})).collect::<Vec<_>>()}),
+                );
+            }
+            "space-usage" => return Ok(serde_json::to_value(space.usage().await?)?),
+            "delete-space" => {
+                if space.id() == self.home.get() {
+                    return Err(
+                        "Keep the shared Studio workspace. Choose a space you created.".into(),
+                    );
+                }
+                space.delete().await?
+            }
+            "flush" => space.flush().await?,
+            _ => {
+                let n = node(&space, c).await?;
+                match op {
+                    "read" | "download" => {
+                        let range = c["start"].as_u64().zip(c["end"].as_u64());
+                        let mut r = if c["version"].is_string() {
+                            n.at(serde_json::from_value(c["version"].clone())?)
+                                .await?
+                                .read(range)
+                        } else {
+                            n.read(range)
+                        };
+                        let data = r.read_to_end().await?;
+                        let mut out =
+                            json!({"bytes":data.len(),"digest":crate::trace::digest(&data)});
+                        if op == "download" {
+                            out["base64"] = json!(STANDARD.encode(&data))
+                        } else {
+                            let preview = &data[..data.len().min(65536)];
+                            out["text"] = json!(String::from_utf8_lossy(preview));
+                            out["binary"] = json!(
+                                std::str::from_utf8(preview).is_err() || preview.contains(&0)
+                            );
+                            out["truncated"] = json!(preview.len() != data.len());
+                        }
+                        return Ok(out);
+                    }
+                    "pin" => {
+                        n.pin(c["on"] == true).await?;
+                    }
+                    "rename" => n.rename(text).await?,
+                    "move" => n.move_to(text).await?,
+                    "trash" => n.delete().await?,
+                    "untrash" => {
+                        n.restore_from_trash().await?;
+                    }
+                    "versions" => {
+                        let mut versions = Vec::new();
+                        for v in n.versions().await? {
+                            let size = match v.kind {
+                                VersionKind::Content { size, .. } => Some(size),
+                                _ => None,
+                            };
+                            versions.push(json!({"id":v.id,"seq":v.seq,"head":v.is_head,"parents":v.parents,"size":size,
+                                "author":v.author,"device":v.device}));
+                        }
+                        return Ok(json!({"versions":versions}));
+                    }
+                    "resolve" | "restore" => {
+                        let id = serde_json::from_value(c["version"].clone())?;
+                        let created = if op == "restore" {
+                            n.restore(id).await?
+                        } else {
+                            n.resolve(id).await?
+                        };
+                        return Ok(json!({"version":created}));
+                    }
+                    "meta" => {
+                        let field = c["field"].as_str().unwrap_or("playground.color");
+                        if c["remove"] == true {
+                            n.meta().remove(field).await?
+                        } else {
+                            n.meta().set(field, MetaValue::Text(text.into())).await?
+                        }
+                    }
+                    _ => return Err(format!("Unknown action {op}").into()),
+                }
+            }
+        }
+        Ok(json!({}))
+    }
+}

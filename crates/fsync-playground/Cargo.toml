@@ -1,0 +1,39 @@
+[package]
+name = "fsync-playground"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "One disposable Sync instance and independent SDK clients in a browser worker"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+fsync-server.workspace = true
+fsync-client.workspace = true
+fsync-crypto.workspace = true
+fsync-proto.workspace = true
+fsync-sqlite.workspace = true
+fsync-document.workspace = true
+futures.workspace = true
+futures-util.workspace = true
+tokio = { version = "1.54.2", features = ["sync", "macros", "io-util"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false }
+axum = { version = "0.8.9", default-features = false }
+tower = { workspace = true, features = ["util"] }
+http-body-util.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+base64.workspace = true
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
