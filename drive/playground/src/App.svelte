@@ -8,7 +8,8 @@
   import {encode} from "./save";
   import Network from "./Network.svelte";
   import Terms from "./guide/Terms.svelte";
-  import {registerDictionary} from "./guide/dictionary";
+  import KeyMap from "./guide/KeyMap.svelte";
+  import {registerDictionary, registerKeyMap} from "./guide/dictionary";
   import Guide from "./guide/Guide.svelte";
   import {Course,lessons} from "./guide/course.svelte";
   import Inspector from "./Inspector.svelte";
@@ -16,6 +17,8 @@
   import {scenes} from "./scenes";
   import {bytes,fullPath,space,quantity} from "./model";
   let dictionary:{show(name?:string):Promise<void>}|undefined;
+  let keyMap:{show():Promise<void>}|undefined;
+  registerKeyMap(()=>{closeMenu();void keyMap?.show()});
   registerDictionary(name=>void dictionary?.show(name));
   const primary=new Lab();
   const course=new Course();
@@ -149,6 +152,7 @@
 </script>
 
 <svelte:window onkeydown={escapeMenu}/>
+<KeyMap bind:this={keyMap} next={openGuide} current={learning?course.lesson.id:undefined}/>
 <header class="appbar">
   <div class="brand">
     <button bind:this={menuButton} class="icon mobile" aria-label={learning?"Open lessons":"Open experiments"} aria-expanded={learning?course.menu:lab.menu} onclick={menu}><Menu size={21}/></button>

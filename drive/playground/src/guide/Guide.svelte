@@ -1,6 +1,7 @@
 <script lang="ts">
   import {tick} from "svelte";
-  import {ArrowRight,ArrowUpRight,ArrowDown,ArrowLeft,Check,ChevronDown,ChevronUp,RotateCcw,Database,FileText,Lightbulb,CircleAlert,FlaskConical,BookOpen} from "@lucide/svelte";
+  import {useKeyMap} from "./dictionary";
+  import {KeyRound,ArrowRight,ArrowUpRight,ArrowDown,ArrowLeft,Check,ChevronDown,ChevronUp,RotateCcw,Database,FileText,Lightbulb,CircleAlert,FlaskConical,BookOpen} from "@lucide/svelte";
   import {type Course,lessons} from "./course.svelte";
   import Network from "../Network.svelte";
   import Source from "../Source.svelte";
@@ -9,6 +10,7 @@
   import {client,request,table} from "./lesson";
   import {quantity} from "../model";
   let {course:c,next,explore}:{course:Course;next:(id:string)=>void;explore:(id:string)=>void}=$props();
+  const openMap=useKeyMap();
   let lab=$derived(c.lab);
   let lesson=$derived(c.lesson);
   let step=$derived(c.step);
@@ -96,6 +98,9 @@
       <div class="row between"><span>Lessons</span><span>{c.completed.length} of {lessons.length} done</span></div>
       <div class="bar"><span style:width={100*c.completed.length/lessons.length+"%"}></span></div>
     </div>
+    <button class="map-link" onclick={openMap}>
+      <KeyRound size={16}/>Key map<ArrowUpRight size={14}/>
+    </button>
     <nav aria-label="Lessons">
       {#each lessons as item,i}
         {#if item.group}<div class="kicker">{item.group}</div>{/if}
@@ -252,6 +257,9 @@
 </div>
 <style>
  .learning{--nav:243px}
+ .map-link{display:flex;align-items:center;gap:10px;color:#5739c0;background:#f5f3ff;border:1px solid #e7e2ff;font-weight:575;font-size:13px;border-radius:9px;padding:10px 12px;margin:-5px 3px 1px}
+ .map-link:hover{background:#ede9ff}
+ .map-link :global(svg:last-child){margin-left:auto}
  .learning aside{gap:14px;padding-top:25px}
  .progress{padding:1px 12px 8px;font-size:13px;font-weight:610}
  .progress span+span{font-size:12px;color:var(--secondary);font-weight:480}

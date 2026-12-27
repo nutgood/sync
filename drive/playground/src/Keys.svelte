@@ -1,5 +1,6 @@
 <script lang="ts">
   import {ArrowRight, ArrowUpRight, CircleCheck, Database,  Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
+  import {useKeyMap} from "./guide/dictionary";
   import Visibility from "./Visibility.svelte";
   import Envelope from "./Envelope.svelte";
   import KeyLayout from "./KeyLayout.svelte";
@@ -14,6 +15,7 @@
   import type {Lab} from "./lab.svelte";
   let {lab}:{lab:Lab}=$props();
 
+  const openMap=useKeyMap();
   const tabs=[["access","Who can read"],["visibility","Compare views"],["signature","Who signed"],["envelope","Inside a change"],["secrets","What each key does"],["calls","Encryption calls"]] as const;
   let snapshot=$derived(lab.shown!);
   let tables=$derived(snapshot.tables);
@@ -95,6 +97,7 @@
       }}/>
     {/key}
   {:else if lab.keyView==="secrets"}
+    <div class="row"><button class="btn" onclick={openMap}><KeyRound size={15}/>Key map<ArrowUpRight size={14}/></button></div>
     <p class="captioned">In an encrypted space, a device uses a different key for each job. Select a key to see its role. The short names come from the protocol.</p>
     <div class="directory">
       <div class="key-list">
