@@ -193,3 +193,24 @@ test("show every key derivation and check the limits of reuse", async ({ page })
   await button(page, "Compare the files").click();
   await expect(proof).toContainText("The phone got the same 65,536 bytes twice");
 });
+
+test("show a signature result only after the corresponding check in replay", async ({ page }) => {
+  await page.goto(offline + "#playground");
+  await button(page, "Send & sync").click();
+  await button(page, "Keys & signatures").click();
+  await button(page, "Who signed").click();
+  const outcome = page.locator(".inspector-keys").getByRole("status");
+  await expect(outcome).toHaveCount(0);
+  await button(page, "Check the signature").click();
+  await expect(outcome).toContainText("The device signature matches.");
+  const position = page.getByRole("slider", { name: "Trace position" });
+  await position.press("Home");
+  await expect(position).toHaveValue("0");
+  await expect(outcome).toHaveCount(0);
+  await position.press("End");
+  await expect(outcome).toContainText("The device signature matches.");
+  await page.getByLabel("Action history").selectOption("1");
+  await expect(outcome).toHaveCount(0);
+  await button(page, "Jump to latest state").click();
+  await expect(outcome).toContainText("The device signature matches.");
+});

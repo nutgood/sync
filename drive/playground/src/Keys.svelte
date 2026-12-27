@@ -38,7 +38,15 @@
   let grant=$derived(enrollment&&deviceCopy(enrollment));
   let lastEpoch=$derived(epochs.at(-1));
   let spaceCopy=$derived(lastEpoch?.fields.wraps?.[0]);
-  let proof=$derived(lab.history.flatMap(r=>r.values).find(v=>v.space===sid&&v.seq===current?.seq&&v.head===fields?.head));
+  let proof=$derived.by(()=>{
+    // History is newest first. A result from a later action (or a later
+    // command in this action) cannot be part of this frame yet.
+    for (const run of lab.history.slice(lab.index)) {
+      const through=run===lab.activeRun&&!lab.end ? lab.frame?.end??0 : Infinity;
+      const match=run.values.find(v=>Number(v.through)<=through&&v.space===sid&&v.seq===current?.seq&&v.head===fields?.head);
+      if(match)return match;
+    }
+  });
   let tree=$derived(proof?.tree as HashNode|undefined);
   let fieldIndex=$state(0);
   let rowSelected=$state(0);
@@ -297,7 +305,7 @@
   .selection{display:flex;gap:6px;flex-wrap:wrap}
   .selection [aria-pressed=true]{background:var(--tint);border-color:#c2b4ff;color:#5636ca}
   .envelope-view{max-width:740px;border:1px solid var(--border);border-radius:11px;padding:16px}
- 
+
  .inspector-keys{padding:18px;gap:15px;font-size:13px;color:#454e69}
  .segments{margin-right:auto}
  select{height:33px;max-width:min(51cqw,300px);font-size:12px}

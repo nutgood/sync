@@ -246,7 +246,13 @@ export class Lab {
     const start=this.current??empty(u.state);
     // Keep only public receipts for the signature inspector. Reads and
     // exports can contain entire files and belong to the caller.
-    const run={...u,title,start,values:u.values.filter(v=>v?.verified===true&&typeof v.signature==="number"&&typeof v.head==="string")};
+    // Save the command boundary before filtering. Two checks can finish at
+    // different points in the same action.
+    const receipts=u.values.flatMap((v,i)=>{
+      if(v?.verified!==true||typeof v.signature!=="number"||typeof v.head!=="string")return [];
+      return [{...v,through:u.checkpoints[i]?.through??u.events.at(-1)?.id??0}];
+    });
+    const run={...u,title,start,values:receipts};
     this.current=u.state;
     if(!keepPosition)this.countEvent=undefined;
     this.count(u.events);
