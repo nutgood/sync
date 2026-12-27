@@ -35,7 +35,8 @@ fn promotion_blocks_offline_create_and_edit_before_signing() {
         let row = block_on(super::intents(&a.inner, &space.id()))
             .unwrap()
             .remove(0);
-        assert_eq!(row.blocked.as_deref(), Some("destination_unreachable"));
+        assert_eq!(row.blocked.as_deref(), Some("destination_moved"));
+        assert!(super::recovery_only(&row));
         assert!(row.signed.is_none());
         assert_eq!(
             block_on(a.export_pending_files(space.id(), row.id)).unwrap()[0].1,

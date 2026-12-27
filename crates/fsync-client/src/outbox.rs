@@ -1,6 +1,8 @@
 //! The durable offline queue (client.md C-16): records, lifecycle, ordering, blocking,
 //! cancelling, and sending with the retry rules of C-17.
 
+pub(crate) mod compact;
+
 use fsync_proto::ErrorCode;
 use fsync_proto::codec::Bytes;
 use fsync_proto::ids::{ManifestId, SpaceId};
@@ -16,6 +18,43 @@ use crate::store::{
     Intent, IntentState, OwnBatch, PlainOp, SignedBatch, outbox_key, own_batch_key, put_rec, table,
     version_key,
 };
+
+/// A short series of local file writes. Dropping the outermost guard wakes
+/// the sender once for all pending spaces. Each write remains separately
+/// durable and can still be flushed explicitly.
+#[must_use]
+pub struct FileWriteGroup(std::rc::Weak<Inner>);
+
+impl FileWriteGroup {
+    pub(crate) fn new(inner: &Inner) -> Self {
+        inner.file_groups.set(inner.file_groups.get() + 1);
+        Self(inner.me.clone())
+    }
+}
+
+impl Drop for FileWriteGroup {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0.upgrade() {
+            let left = inner.file_groups.get() - 1;
+            inner.file_groups.set(left);
+            if left == 0
+                && let Some(space) = inner.queued_file.take()
+            {
+                // Wake::Outbox always scans all spaces, including mounts.
+                inner.wake(Wake::Outbox(space));
+            }
+        }
+    }
+}
+
+impl crate::Sync {
+    /// Coalesce background notifications while a host stages a short
+    /// series of files. Useful for hosts that serialize access to a reader.
+    /// Does not make a transaction. Use Space::put_many for atomic changes.
+    pub fn group_file_writes(&self) -> FileWriteGroup {
+        FileWriteGroup::new(&self.inner)
+    }
+}
 
 /// A pending write as shown to the host (C-3.5 `Space::pending`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,7 +278,8 @@ async fn settle_pending(inner: &Inner, cell: &SpaceCell, discard: bool) -> Resul
                     "a blocked write must be retried or cancelled first".into(),
                 ));
             }
-            _ => crate::sync_loop::catch_up(inner, cell).await?,
+            Flushed::Empty => return Ok(()),
+            Flushed::Waiting => crate::sync_loop::catch_up(inner, cell).await?,
         }
     }
 }
@@ -258,8 +298,9 @@ fn needs_validation(intent: &Intent) -> bool {
         })
 }
 
-/// A soft delete or a move to another space leaves a record and may
-/// still be resolved. When there is no record, the creator is missing
+/// A soft delete may still be resolved by a restore. A promoted node
+/// lives in a different space, so a write to its old location needs
+/// recovery. When there is no record, the creator is missing
 /// even if its local recovery row has already been discarded.
 async fn unreachable(
     inner: &Inner,
@@ -271,6 +312,9 @@ async fn unreachable(
     use crate::tree::terr;
     use fsync_tree::{Input, TreeOp};
     if let Some(record) = tree.record(node).await.map_err(terr)? {
+        if record.moved_to.is_some() {
+            return Ok(DESTINATION_MOVED);
+        }
         if crate::trash::discarded(&record) {
             return Ok(DESTINATION_DISCARDED);
         }
@@ -280,14 +324,13 @@ async fn unreachable(
             .map_err(terr)?
             .unwrap_or_default()
         {
-            if tree
-                .record(parent)
-                .await
-                .map_err(terr)?
-                .as_ref()
-                .is_some_and(crate::trash::discarded)
-            {
-                return Ok(DESTINATION_DISCARDED);
+            if let Some(ancestor) = tree.record(parent).await.map_err(terr)? {
+                if ancestor.moved_to.is_some() {
+                    return Ok(DESTINATION_MOVED);
+                }
+                if crate::trash::discarded(&ancestor) {
+                    return Ok(DESTINATION_DISCARDED);
+                }
             }
         }
         return Ok(DESTINATION_UNREACHABLE);
@@ -408,7 +451,11 @@ pub(crate) fn put_recovery(b: &mut WriteBatch, s: &SpaceId, i: &mut Intent) {
     if i.blocked.as_deref().is_some_and(|r| {
         matches!(
             r,
-            CONFIRMATION_EXPIRED | DESTINATION_DISCARDED | RESTORE_EXPIRED | DEPENDENCY_UNAVAILABLE
+            CONFIRMATION_EXPIRED
+                | DESTINATION_DISCARDED
+                | DESTINATION_MOVED
+                | RESTORE_EXPIRED
+                | DEPENDENCY_UNAVAILABLE
         )
     }) && let Some(reason) = i.blocked.replace(WRITE_CONFLICT.into())
     {
@@ -477,6 +524,7 @@ pub(crate) const WRITE_CONFLICT: &str = "write_conflict";
 pub(crate) const CONFIRMATION_EXPIRED: &str = "confirmation_expired";
 const RESTORE_EXPIRED: &str = "restore_expired";
 const DEPENDENCY_UNAVAILABLE: &str = "dependency_unavailable";
+const DESTINATION_MOVED: &str = "destination_moved";
 const DESTINATION_DISCARDED: &str = "destination_discarded";
 const DESTINATION_UNREACHABLE: &str = "destination_unreachable";
 
@@ -493,6 +541,7 @@ fn recovery_only(i: &Intent) -> bool {
                     | DEPENDENCY_UNAVAILABLE
                     | RESTORE_EXPIRED
                     | DESTINATION_DISCARDED
+                    | DESTINATION_MOVED
                     | crate::document::CONFLICT
                     | crate::streams::HISTORY_CHANGED
             )
@@ -593,7 +642,11 @@ pub(crate) async fn enqueue_guarded(
         st.pending_batches += 1;
         st.pending_bytes += pending_bytes;
     });
-    inner.wake(Wake::Outbox(*s));
+    if intent.uploads.len() == 1 && inner.file_groups.get() > 0 {
+        inner.queued_file.set(Some(*s));
+    } else {
+        inner.wake(Wake::Outbox(*s));
+    }
     Ok(id)
 }
 
@@ -714,14 +767,40 @@ pub(crate) async fn block(
 /// C-9.5 steps 1–6: builds and signs the batch of intent `id` and commits the signed form,
 /// the `own_batch` row and `space.device_seq` (C-5.3 item 3) before anything is sent.
 pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(), Error> {
+    sign(inner, cell, id, None, &[]).await.map(|_| ())
+}
+
+/// With a budget, return false without consuming a sequence if this write
+/// needs the staged path or fresh state before signing.
+async fn sign(
+    inner: &Inner,
+    cell: &SpaceCell,
+    id: u64,
+    budget: Option<usize>,
+    tail: &[Intent],
+) -> Result<bool, Error> {
     let s = cell.id;
     let mut st = cell.state.lock().await;
     cell.check_not_faulted()?;
     let Some(mut intent) = load_intent(inner, &s, id).await? else {
-        return Ok(());
+        return Ok(true);
     };
     if intent.signed.is_some() || recovery_only(&intent) {
-        return Ok(());
+        return Ok(true);
+    }
+    if budget.is_some() && !compact::candidate(&intent) {
+        return Ok(false);
+    }
+    // Recheck queued rows under the space lock. A user can cancel an
+    // individual file after the queue scan but before signing.
+    let own_ops = intent.ops.len();
+    let own_uploads = intent.uploads.len();
+    for row in tail {
+        if load_intent(inner, &s, row.id).await?.as_ref() != Some(row) {
+            return Ok(false);
+        }
+        intent.ops.extend_from_slice(&row.ops);
+        intent.uploads.extend_from_slice(&row.uploads);
     }
     if intent
         .discard_base_head
@@ -732,9 +811,12 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
         return Err(crate::trash::changed());
     }
     if crate::streams::stale(cell, &intent)? {
+        if budget.is_some() {
+            return Ok(false);
+        }
         if intent.derivative.is_some() {
             drop(st);
-            return cancel(inner, cell, id).await;
+            return cancel(inner, cell, id).await.map(|_| true);
         }
         return block(
             inner,
@@ -742,7 +824,8 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
             intent,
             ErrorCode::Other(crate::streams::HISTORY_CHANGED.into()),
         )
-        .await;
+        .await
+        .map(|_| true);
     }
     if matches!(*cell.status.borrow(), SpaceStatus::KeyUnavailable) {
         // C-9.7 case 3: queued but not signed meanwhile.
@@ -756,6 +839,11 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
     };
     if invalid.is_some() || !crate::document::reapply(inner, cell, &st, &mut intent, &mut b).await?
     {
+        // A remote restore or history change might make this valid. Let
+        // the normal pre-sign pull run before deciding to block it.
+        if budget.is_some() {
+            return Ok(false);
+        }
         let reason = if crate::document::has_draft(&intent)
             || intent.ops.iter().any(crate::document::is_snapshot)
         {
@@ -763,7 +851,9 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
         } else {
             invalid.unwrap_or(DESTINATION_UNREACHABLE)
         };
-        return block(inner, &s, intent, ErrorCode::Other(reason.into())).await;
+        return block(inner, &s, intent, ErrorCode::Other(reason.into()))
+            .await
+            .map(|_| true);
     }
     let identity = inner.ready_identity()?;
     let view = cell
@@ -780,22 +870,36 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
     let max = inner.api.instance()?.limits.max_batch_bytes;
     let built = match build_batch(&s, &view, &keys, &identity, &rec, &intent.ops, max) {
         Ok(b) => b,
+        Err(Error::TxTooLarge) if !tail.is_empty() => return Ok(false),
         Err(Error::TxTooLarge) => {
             block(inner, &s, intent, ErrorCode::BatchTooLarge).await?;
             return Err(Error::TxTooLarge);
         }
         Err(e) => return Err(e),
     };
+    if let Some(limit) = budget
+        && !compact::fits(inner, &s, &intent, &built, limit).await?
+    {
+        return Ok(false);
+    }
     let device_seq = built.batch.device_seq;
     intent.signed = Some(SignedBatch {
         bytes: Bytes(built.bytes),
         epoch: built.epoch,
         device_seq,
         keyring_len: built.batch.keyring_len,
+        commit_after: budget.map(|_| built.batch.seen_seq),
+        commit_members: (!tail.is_empty()).then(|| tail.iter().map(|row| row.id).collect()),
     });
+    intent.ops.truncate(own_ops);
+    intent.uploads.truncate(own_uploads);
     intent.state = IntentState::Sent;
     rec.device_seq = device_seq;
     let reapplied = !b.ops.is_empty();
+    for mut row in tail.iter().cloned() {
+        row.state = IntentState::Sent;
+        put_rec(&mut b, table::OUTBOX, outbox_key(&s, row.id), &row);
+    }
     put_rec(&mut b, table::OUTBOX, outbox_key(&s, id), &intent);
     put_rec(
         &mut b,
@@ -812,7 +916,7 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
     if reapplied {
         crate::tree::invalidate(cell);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Re-signing (C-9.5): deletes the `own_batch` row, sets `space.device_seq` back to
@@ -841,9 +945,17 @@ async fn unsign(
         Some(f) => f,
         None => signed.device_seq.saturating_sub(1),
     };
-    intent.state = IntentState::Ready;
+    intent.state = if signed.commit_after.is_some() && !intent.uploads.is_empty() {
+        IntentState::Queued
+    } else {
+        IntentState::Ready
+    };
     let mut b = WriteBatch::default();
     b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
+    for mut row in compact::members(inner, &s, id, &signed).await? {
+        row.state = IntentState::Queued;
+        put_rec(&mut b, table::OUTBOX, outbox_key(&s, row.id), &row);
+    }
     put_rec(&mut b, table::OUTBOX, outbox_key(&s, id), &intent);
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
     inner.db.commit(b).await?;
@@ -1025,12 +1137,40 @@ async fn flush_locked(
             };
             list.swap(0, index);
         }
-        let Some(first) = list.into_iter().next() else {
+        let Some(first) = list.first() else {
             return Ok(Flushed::Empty);
         };
         if matches!(*cell.status.borrow(), SpaceStatus::KeyUnavailable) {
             return Err(Error::KeyUnavailable);
         }
+        // The commit endpoint checks the exact signed base under the same
+        // lock as the append. A stale base forces a verified pull and a
+        // new validation before signing again.
+        if !retries.legacy
+            && compact::candidate(first)
+            && !inner.api.host.transport.offline_hint()
+            && let Some(limit) = inner.api.instance()?.limits.commit_bytes
+            && first.pending_bytes < u64::from(limit)
+        {
+            let limit = limit.min(fsync_proto::api::COMMIT_BYTES) as usize;
+            let mut count = if retries.solo {
+                1
+            } else {
+                compact::prefix(&list, limit)
+            };
+            while count > 1 {
+                if sign(inner, cell, first.id, Some(limit), &list[1..count]).await? {
+                    break;
+                }
+                // Exact encoded size, a missing chunk or a cancelled row
+                // may shorten a group. A single large file still streams.
+                count /= 2;
+            }
+            if count > 1 || sign(inner, cell, first.id, Some(limit), &[]).await? {
+                continue;
+            }
+        }
+        let first = list.remove(0);
         // Background workers and promotion can flush without a preceding pull.
         // Check guarded objects before uploading chunks and again
         // before signing. A grant can occur during a long upload.
@@ -1088,6 +1228,7 @@ async fn flush_locked(
                         && needs_validation(&i)
                         && let Some(
                             code @ (DESTINATION_DISCARDED
+                            | DESTINATION_MOVED
                             | RESTORE_EXPIRED
                             | DEPENDENCY_UNAVAILABLE),
                         ) = invalid_destination(inner, cell, &mut st, &i).await?
@@ -1169,21 +1310,26 @@ async fn flush_locked(
         let Some(signed) = first.signed.clone() else {
             return Err(Error::Protocol("sent intent without a signed batch".into()));
         };
-        let r = inner
-            .api
-            .log_append(
-                &s,
-                signed.bytes.0.clone(),
-                cell.base(),
-                first.discard_base_head.is_some(),
-                first.derivative,
-            )
-            .await;
+        let r = if signed.commit_after.is_some() {
+            compact::send(inner, cell, &first, &signed).await
+        } else {
+            inner
+                .api
+                .log_append(
+                    &s,
+                    signed.bytes.0.clone(),
+                    cell.base(),
+                    first.discard_base_head.is_some(),
+                    first.derivative,
+                )
+                .await
+                .map(|_| false)
+        };
         match r {
-            Ok(_) => {
+            Ok(verified) => {
                 inner.set_online(true);
-                // C-9.6: the response is not trusted. Fetch and verify.
-                let covered = crate::sync_loop::catch_up_covered(inner, cell).await?;
+                // C-9.6: require either the verified next record or a pull.
+                let covered = verified || crate::sync_loop::catch_up_covered(inner, cell).await?;
                 if !covered {
                     return Ok(Flushed::RetryAfter(backoff.next_delay()));
                 }
@@ -1207,6 +1353,13 @@ async fn flush_locked(
 /// Per-flush retry counters of one space's outbox worker.
 #[derive(Default)]
 struct Retries {
+    /// A group was rejected. Retry its members on their own so a quota
+    /// or validation error affects only the appropriate queued write.
+    solo: bool,
+    /// An older region or intermediary did not accept the compact route.
+    legacy: bool,
+    /// Bound contention on the conditional log position.
+    conflicts: u32,
     /// `stale_keyring` re-signs.
     stale: u32,
     /// `wrong_region` redirects followed.
@@ -1306,6 +1459,53 @@ async fn handle_append_error(
             return Err(crate::trash::changed());
         }
         return Err(e);
+    }
+    if signed.commit_members.is_some()
+        && !matches!(
+            code,
+            ErrorCode::StaleKeyring
+                | ErrorCode::BadDeviceSeq
+                | ErrorCode::HeadConflict
+                | ErrorCode::LeaseHeld
+                | ErrorCode::WrongRegion
+                | ErrorCode::RateLimited
+                | ErrorCode::NotFound
+                | ErrorCode::BatchTooLarge
+        )
+    {
+        // Only a definitive rejection can split the group. The ordinary
+        // single-write path still owns all per-intent error handling.
+        retries.solo = true;
+        unsign(inner, cell, &intent, None).await?;
+        return Ok(None);
+    }
+    if let Some(after) = signed.commit_after
+        && matches!(
+            code,
+            ErrorCode::HeadConflict | ErrorCode::NotFound | ErrorCode::BatchTooLarge
+        )
+    {
+        // A lost response can be followed by compaction or a region
+        // downgrade. Rule out acceptance before changing the signed bytes.
+        if !crate::sync_loop::catch_up_covered(inner, cell).await? {
+            return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
+        }
+        if reconciled(inner, cell, intent.id, signed).await? {
+            return Ok(None);
+        }
+        if *code == ErrorCode::HeadConflict {
+            if cell.rec.borrow().seq <= after {
+                return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
+            }
+            retries.conflicts += 1;
+        } else {
+            retries.legacy = true;
+        }
+        unsign(inner, cell, &intent, None).await?;
+        if retries.conflicts >= 3 {
+            return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
+        }
+        return Ok(None);
     }
     match code {
         ErrorCode::StaleKeyring => {

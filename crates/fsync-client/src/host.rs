@@ -99,6 +99,13 @@ pub enum TransportError {
 
 /// HTTP and realtime transport (C-2.2).
 pub trait Transport {
+    /// True when the host already knows this device is offline. This
+    /// hint only avoids signing a conditional write before reconnecting.
+    /// A false result never establishes that a request was delivered.
+    fn offline_hint(&self) -> bool {
+        false
+    }
+
     /// One HTTP exchange. Any HTTP status is `Ok(response)`; only transport failures are
     /// `Err`. Transports MUST NOT follow redirects for anything but `GET` and MUST surface
     /// `307` to the core.
@@ -373,6 +380,7 @@ impl ByteSink for Vec<u8> {
 // ------------------------------------------------------------------ type erasure (C-2.8)
 
 pub(crate) trait DynTransport {
+    fn offline_hint(&self) -> bool;
     fn http<'a>(
         &'a self,
         req: HttpRequest,
@@ -384,6 +392,10 @@ pub(crate) trait DynTransport {
 }
 
 impl<T: Transport> DynTransport for T {
+    fn offline_hint(&self) -> bool {
+        Transport::offline_hint(self)
+    }
+
     fn http<'a>(
         &'a self,
         req: HttpRequest,

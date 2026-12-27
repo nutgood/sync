@@ -90,7 +90,7 @@ pub use host::{
 pub use inner::SpaceStatus;
 pub use live::{LiveOp, LiveOps, LiveUpdate, Presence};
 pub use meta::MetaValue;
-pub use outbox::PendingWrite;
+pub use outbox::{FileWriteGroup, PendingWrite};
 pub use pins::{PinInfo, PinState, PinStatus, StreamPin};
 pub use store::memory::MemoryStore;
 pub use transfer::{Transfer, TransferPhase, TransferProgress};
@@ -1560,6 +1560,10 @@ impl Space {
     /// Publication always follows commit. See [`UploadPolicy`].
     /// Paths below a mount are written in the child space.
     pub async fn put(&self, path: &str, data: PutSource, opts: PutOptions) -> Result<Node, Error> {
+        // Concurrent in-memory puts can share the next background wake.
+        // Never delay a ready file behind an arbitrary reader or large stream.
+        let _group = matches!(&data, PutSource::Bytes(b) if b.len() <= fsync_proto::api::COMMIT_BYTES as usize)
+            .then(|| FileWriteGroup::new(&self.inner));
         let (space, p) = self.write_path(path).await?;
         let label = format!("put {path}");
         // C-10.1 step 3 before the space mutex (the host stream may be slow).

@@ -882,12 +882,20 @@ pub struct SignedBatch {
     pub device_seq: u64,
     /// `keyring_len`.
     pub keyring_len: u32,
+    /// Conditional commit. The signed batch must follow this exact position.
+    /// The route and its precondition survive restart and capability changes.
+    pub commit_after: Option<u64>,
+    /// Additional local receipts in this conditional batch, in operation
+    /// order. Their rows stay separate for cancellation and recovery.
+    pub commit_members: Option<Vec<u64>>,
 }
 cbor_record!(SignedBatch {
     bytes: "bytes",
     epoch: "epoch",
     device_seq: "device_seq",
-    keyring_len: "keyring_len",
+    keyring_len: "keyring_len";
+    commit_after: "commit_after";
+    commit_members: "commit_members"
 });
 
 /// Intent state (C-16.2).
@@ -1448,6 +1456,8 @@ mod tests {
                 epoch: 0,
                 device_seq: 1,
                 keyring_len: 2,
+                commit_after: Some(1),
+                commit_members: Some(vec![8, 9]),
             }),
             blocked: None,
             uploads: vec![ManifestId([1; 32])],

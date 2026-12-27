@@ -461,7 +461,12 @@ impl OwnWrite {
     /// released. Only release staged files still provable at their exact
     /// positions in the new tree. A compacted document or a superseded
     /// upload stays exportable rather than assuming the edit took effect.
-    async fn visible(&self, tree: &VerifiedTree, intent: &Intent) -> Result<bool, Error> {
+    async fn visible(
+        &self,
+        tree: &VerifiedTree,
+        intent: &Intent,
+        offset: usize,
+    ) -> Result<bool, Error> {
         use crate::tree::terr;
         if crate::document::has_draft(intent) {
             return Ok(false);
@@ -473,10 +478,10 @@ impl OwnWrite {
             if local.kind != "version" {
                 continue;
             }
-            let index = i as u32;
+            let index = (offset + i) as u32;
             let Some(v) = self
                 .ops
-                .get(i)
+                .get(offset + i)
                 .filter(|op| op.index == index)
                 .and_then(|op| op.version.as_ref())
             else {
@@ -517,15 +522,17 @@ impl OwnWrite {
         for op in &self.ops {
             crate::log::receipts::record_version(b, &s, self.seq, op);
         }
-        let Some(intent) =
-            crate::log::receipts::matching_intent(inner, b, &s, self.device_seq, self.id).await?
-        else {
-            return Ok(());
-        };
-        if self.visible(tree, &intent).await? {
-            receipts.confirm(inner, b, s, &intent, self.seq).await?;
-        } else {
-            receipts.retain(b, s, intent, crate::outbox::WRITE_CONFLICT);
+        let intents =
+            crate::log::receipts::matching_intents(inner, b, &s, self.device_seq, self.id).await?;
+        let mut offset = 0;
+        for intent in intents {
+            let visible = self.visible(tree, &intent, offset).await?;
+            offset += intent.ops.len();
+            if visible {
+                receipts.confirm(inner, b, s, &intent, self.seq).await?;
+            } else {
+                receipts.retain(b, s, intent, crate::outbox::WRITE_CONFLICT);
+            }
         }
         Ok(())
     }

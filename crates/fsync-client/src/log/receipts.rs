@@ -28,27 +28,28 @@ pub(crate) struct Receipts {
 /// The verifier matched our signed batch at this device position. An
 /// orphan pointer must not prevent the rest of the log from advancing,
 /// or accidentally confirm a different write in a restored profile.
-pub(crate) async fn matching_intent(
+pub(crate) async fn matching_intents(
     inner: &Inner,
     b: &mut WriteBatch,
     s: &SpaceId,
     device_seq: u64,
     id: u64,
-) -> Result<Option<Intent>, Error> {
+) -> Result<Vec<Intent>, Error> {
     let row = inner
         .db
         .get_rec::<Intent>(table::OUTBOX, &outbox_key(s, id))
         .await?;
     if let Some(intent) = row
-        && intent
-            .signed
-            .as_ref()
-            .is_some_and(|sent| sent.device_seq == device_seq)
+        && let Some(sent) = &intent.signed
+        && sent.device_seq == device_seq
     {
-        return Ok(Some(intent));
+        let tail = crate::outbox::compact::members(inner, s, id, sent).await?;
+        let mut rows = vec![intent];
+        rows.extend(tail);
+        return Ok(rows);
     }
     b.delete(table::OWN_BATCH, own_batch_key(s, device_seq));
-    Ok(None)
+    Ok(Vec::new())
 }
 
 pub(crate) fn record_version(b: &mut WriteBatch, s: &SpaceId, seq: u64, op: &DecodedOp) {
@@ -138,6 +139,9 @@ impl Receipts {
                     return Ok(());
                 }
             }
+        }
+        for member in crate::outbox::compact::members(inner, &s, intent.id, signed).await? {
+            self.retain(b, s, member, crate::outbox::CONFIRMATION_EXPIRED);
         }
         self.retain(b, s, intent, crate::outbox::CONFIRMATION_EXPIRED);
         Ok(())

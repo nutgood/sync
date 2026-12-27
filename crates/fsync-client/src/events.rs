@@ -68,6 +68,15 @@ pub enum Event {
         /// Verified seq.
         seq: u64,
     },
+    /// Fresh totals for this account at a verified write position.
+    AccountUsageUpdated {
+        /// Space containing this write.
+        space: SpaceId,
+        /// Position confirmed by the receipt.
+        seq: u64,
+        /// Usage across this account's namespaces.
+        account: fsync_proto::api::AccountUsage,
+    },
     /// A space is now followed.
     SpaceAdded {
         /// Space.

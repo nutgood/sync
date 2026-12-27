@@ -207,7 +207,7 @@ pub(crate) async fn register_edges(
 }
 
 /// The ciphertext of a chunk this client wrote: `Pending` blob, else `Cache` blob.
-async fn local_chunk(inner: &Inner, id: &ChunkId) -> Result<Vec<u8>, Error> {
+pub(crate) async fn local_chunk(inner: &Inner, id: &ChunkId) -> Result<Vec<u8>, Error> {
     if let Some(b) = inner.db.blob_get(BlobKind::Pending, &id.0).await? {
         return Ok(b);
     }

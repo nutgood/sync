@@ -783,6 +783,23 @@ impl Api {
         Ok(self.send(req).await?.body)
     }
 
+    pub(crate) async fn commit(
+        &self,
+        s: &SpaceId,
+        body: Vec<u8>,
+        base: Option<String>,
+    ) -> Result<Option<fsync_proto::api::CommitResponse>, Error> {
+        let response = self
+            .send(
+                Req::new(Method::Post, format!("/v1/spaces/{}/commit", s.to_hex()))
+                    .cbor(body)
+                    .base(base),
+            )
+            .await?;
+        // A damaged or missing receipt can still be reconciled by a pull.
+        Ok(serde_json::from_slice(&response.body).ok())
+    }
+
     pub(crate) async fn log_append(
         &self,
         s: &SpaceId,

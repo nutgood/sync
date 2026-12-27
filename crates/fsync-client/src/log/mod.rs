@@ -18,7 +18,7 @@ use crate::host::WriteBatch;
 use crate::inner::{Inner, SpaceCell, SpaceState, SpaceStatus};
 use crate::keyring::keys::Deriver;
 use crate::log::verify::{GroupCtx, Outcome, Stop, VerifiedRecord, verify_record};
-use crate::store::{Intent, SpaceRecord, dev_seq_key, put_rec, seq_key, table};
+use crate::store::{SpaceRecord, dev_seq_key, put_rec, seq_key, table};
 
 /// What [`apply_records`] achieved.
 #[derive(Debug, PartialEq, Eq)]
@@ -240,13 +240,14 @@ async fn commit_group(
         documents
             .before_batch(inner, cell, &mut tree.state, v.seq, epoch)
             .await?;
-        let own_intent: Option<Intent> = match v.own_intent {
+        let intents = match v.own_intent {
             Some(id) => {
-                receipts::matching_intent(inner, &mut b, &s, v.batch.device_seq, id).await?
+                receipts::matching_intents(inner, &mut b, &s, v.batch.device_seq, id).await?
             }
-            None => None,
+            None => Vec::new(),
         };
-        let mut conflict = false;
+        let mut conflicts = vec![false; intents.len()];
+        let (mut member, mut offset) = (0, 0);
         for op in ops {
             if let fsync_tree::Input::Version(vi) = &op.input {
                 vnodes.insert(vi.node);
@@ -271,8 +272,13 @@ async fn commit_group(
             // The server acknowledges a signed batch, not its effect. A
             // concurrent promotion can hide a valid update in the old tree.
             // The engine may also reject a merge that exceeds its limits.
-            if let Some(intent) = &own_intent
-                && let Some(local) = intent.ops.get(op.index as usize)
+            let index = op.index as usize;
+            while member < intents.len() && index >= offset + intents[member].ops.len() {
+                offset += intents[member].ops.len();
+                member += 1;
+            }
+            if let Some(intent) = intents.get(member)
+                && let Some(local) = intent.ops.get(index - offset)
                 && (crate::document::has_draft(intent)
                     || (local.kind == "version" && !intent.uploads.is_empty()))
                 && let Some(node) = local.node_id
@@ -284,7 +290,7 @@ async fn commit_group(
                         .map_err(crate::tree::terr)?
                         .is_none())
             {
-                conflict = true;
+                conflicts[member] = true;
             }
             receipts::record_version(&mut b, &s, v.seq, op);
             if let Some(e) = &op.event {
@@ -300,7 +306,7 @@ async fn commit_group(
         for k in &v.anchors_done {
             b.delete(table::ANCHOR_CHECK, k.clone());
         }
-        if let Some(intent) = own_intent {
+        for (intent, conflict) in intents.into_iter().zip(conflicts) {
             if conflict {
                 receipts.retain(&mut b, s, intent, crate::outbox::WRITE_CONFLICT);
             } else {

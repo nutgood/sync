@@ -245,6 +245,8 @@ pub(crate) struct Inner {
     pub sek_cache: RefCell<HashMap<(SpaceId, u32), Rc<EpochKeys>>>,
     pub status: RefCell<Status>,
     pub shutdown: Cell<bool>,
+    pub file_groups: Cell<usize>,
+    pub queued_file: Cell<Option<SpaceId>>,
     pub wake_tx: mpsc::UnboundedSender<Wake>,
     pub wake_rx: RefCell<Option<mpsc::UnboundedReceiver<Wake>>>,
     /// Count of `seen_seq < base_seq` skips of C-9.2 step 6 (`debug_state`).
@@ -306,6 +308,8 @@ impl Inner {
             sek_cache: RefCell::new(HashMap::new()),
             status: RefCell::new(Status::default()),
             shutdown: Cell::new(false),
+            file_groups: Cell::default(),
+            queued_file: Cell::default(),
             wake_tx,
             wake_rx: RefCell::new(Some(wake_rx)),
             seen_skips: Cell::new(0),
