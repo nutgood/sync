@@ -16,7 +16,9 @@ import {share} from "./share";
 
 import {signatures} from "./signatures";
 
-export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share,signatures];
+import {unlock} from "./unlock";
+
+export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share,signatures,unlock];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";
