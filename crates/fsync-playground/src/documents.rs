@@ -103,6 +103,25 @@ impl Playground {
             }
             "doc-read-tag" => return Ok(serde_json::to_value(doc.at_tag(text).await?)?),
             "doc-read-at" => return Ok(serde_json::to_value(doc.read_at(&base()?).await?)?),
+            "doc-observe" => {
+                // Wait for delivery, not just the sender's successful return.
+                // As in the editor, only display a selection on matching text.
+                let channel = Channel::document(&doc.node().space(), node);
+                let expected = revision(&doc.read().await?.text());
+                for _ in 0..250 {
+                    for peer in channel.read()? {
+                        if let Some(sel) = peer.selection
+                            && sel.revision == expected
+                        {
+                            return Ok(
+                                json!({"device":peer.device,"anchor":sel.anchor,"focus":sel.focus}),
+                            );
+                        }
+                    }
+                    crate::network::sleep(20).await;
+                }
+                return Err("The other cursor did not arrive. Check that both devices have the same text and a live connection.".into());
+            }
             "doc-cursor" => {
                 let live = Channel::document(&doc.node().space(), node);
                 let update = if c["leave"] == true {

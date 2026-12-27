@@ -24,6 +24,8 @@
     sharing:["POST /v1/keyring","POST /v1/spaces/{space_id}/invites/{invite_id}/send","POST /v1/invites/{invite_id}/accept","keys","POST /v1/keyring"],
     pairing:["keys","authentication","POST /v1/enrollments","wrapping","POST /v1/accounts/{account_id}/chain"],
     "large-files":["file-parts","POST /v1/spaces/{space_id}/manifests/edges","POST /v1/spaces/{space_id}/chunks/read","file-parts"],
+    documents:["documents","documents","documents","documents","tags"],
+    cursors:["selections","selections","live","hashes"],
     recovery:["recovery"],services:["services"],links:["links"]
   };
   let topics=$derived(sourcesByStep[lesson.id]);

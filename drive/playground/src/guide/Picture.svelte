@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Rich from "../Rich.svelte";
   import Envelope from "../Envelope.svelte";
   import SignatureTree from "../SignatureTree.svelte";
   import {ArrowLeft,ArrowRight,ArrowDown,ArrowUpRight,XCircle} from "@lucide/svelte";
@@ -9,7 +10,23 @@
 </script>
 
 <figure>
-  {#if p.kind==="envelope"}
+  {#if p.kind==="documents"}
+    <div class="copies">
+      {#each p.copies as copy}
+        <div class="copy">
+          <small>{copy.label}</small>
+          <Rich content={copy.doc.content} peer={copy.peer} peerLabel="Laptop"/>
+          {#if p.vector}
+            <div class="vector">
+              {#each Object.entries(copy.doc.content.frontier) as [peer,count]}
+                <span title={peer}>…{peer.slice(-5)} <b>{count}</b></span>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {:else if p.kind==="envelope"}
     <Envelope op={p.op} readable={p.readable}/>
   {:else if p.kind==="hashes"}
     <SignatureTree tree={p.tree} ops={p.ops}/>
@@ -71,6 +88,14 @@
 </figure>
 
 <style>
+  .copies{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:10px;text-align:left}
+  .copy{display:flex;flex-direction:column;gap:8px;background:white;border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0}
+  .copy small{font-weight:570;font-size:12px;color:var(--secondary)}
+  .copy :global(.content){font-size:16px;min-height:0}
+  .vector{display:flex;flex-wrap:wrap;gap:6px;font:11px var(--mono);margin-top:auto}
+  .vector span{padding:4px 5px;border-radius:4px;background:#f0edff;color:#614caf}
+  .vector b{font-weight:650}
+
   figure{margin:12px 0;padding:12px 13px;background:white;border:1px solid var(--border);border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums}
   ol{margin:0;padding:0;list-style:none}
   li{display:grid;justify-items:center;gap:2px;color:#958dd6}

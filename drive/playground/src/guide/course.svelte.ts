@@ -23,11 +23,14 @@ import {trash} from "./trash";
 
 import {envelope} from "./envelope";
 
+import {documents,cursors} from "./documents";
+
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,
   privacy,unlock,envelope,signatures,session,devices,recovery,homes,
-  share,links,machines];
+  share,links,machines,
+  documents,cursors];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";

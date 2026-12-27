@@ -1,5 +1,5 @@
 import type {HashNode,Operation} from "../security";
-import {space, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
+import {space, type RichDoc, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
 
 // A lesson operates on the same command interface as the playground. The
 // evidence below comes from the worker's results, never from a second model.
@@ -13,6 +13,7 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"documents";copies:{label:string;doc:RichDoc;peer?:RichDoc["peers"][number]}[];vector?:boolean}
   | {kind:"envelope";op:Operation;readable:boolean}
   | {kind:"hashes";tree:HashNode;ops:Operation[]}
   | {kind:"path";items:{title:string;name:string;detail:string;target?:Target}[]}
