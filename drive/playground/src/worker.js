@@ -32,7 +32,6 @@ async function dispatch({id, wasm, commands}) {
       try {
         const value = JSON.parse(await lab.command(JSON.stringify(command)));
         values.push(value);
-        if (command.op === "live") live = true;
       } catch (e) {
         error = e.message || String(e);
         break;
@@ -45,7 +44,7 @@ async function dispatch({id, wasm, commands}) {
     }
     const state = JSON.parse(await lab.state());
     drain();
-    live=state.devices.some(d=>d.realtime)||live;
+    live=state.devices.some(d=>d.listening);
     postMessage({id,values,state,events,checkpoints,dropped,error});
   } catch (e) {
     postMessage({id,fatal:e.message||String(e)});

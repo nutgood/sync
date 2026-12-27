@@ -1,6 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { CircleHelp, RotateCcw, Menu, X, CloudCheck, ArrowUpRight, Cable, Database, HardDrive, Laptop, Play, ArrowRight, Network as NetworkIcon, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, Box, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
+  import Api from "./Api.svelte";
+  import Tour from "./Tour.svelte";
+  import {guide} from "./tour";
   import Files from "./Files.svelte";
   import Experiments from "./Experiments.svelte";
   import {encode} from "./save";
@@ -13,7 +16,29 @@
   import {Lab,calls,type Pane} from "./lab.svelte";
   import {scenes} from "./scenes";
   import {bytes,fullPath,space} from "./model";
-  const lab=new Lab();
+  const primary=new Lab();
+  let guided=$state<Lab>();
+  let starting=$state(false);
+  let lab=$derived(guided??primary);
+  async function tour(){
+    if(starting||primary.busy)return;
+    starting=true;
+    primary.pause();
+    const run=primary.fork();
+    await run.start();
+    starting=false;
+    if(!run.ready){primary.error=run.failure;return}
+    guided=run;
+    window.scrollTo({top:0});
+    await guide(run);
+  }
+  function closeTour(){
+    guided?.dispose();
+    guided=undefined;
+  }
+  function explore(id:string){
+    closeTour();primary.navigate(id)
+  }
   let scene=$derived(scenes.find(x=>x.id===lab.scene)??scenes[0]);
   let covered=$derived(Object.keys(lab.counts).length);
   let tabs=[["database","Database",Database],["traffic","Network",NetworkIcon],["objects","Object store",HardDrive],["clients","Clients",Laptop],["api","API explorer",Code2]] as const;
@@ -38,7 +63,7 @@
     if(f.size>8*1024*1024){lab.error="Choose a file smaller than 8 MiB for this in-memory demo.";return}
     await lab.mutate("Upload "+f.name,{op:"put",device:lab.device,space:lab.sid,path:"/"+f.name,base64:await encode(f)});
   }
-  onMount(()=>{void lab.start();return ()=>lab.dispose()});
+  onMount(()=>{void primary.start();return ()=>{primary.dispose();guided?.dispose()}});
   $effect(()=>{
     if(lab.modal)panel?.showModal();
     else panel?.close();
@@ -59,7 +84,7 @@
   <div class="header-tools">
     <span class="local"><span class="led"></span>Running in your browser</span>
     <button class="btn quiet" aria-label="How it works" onclick={()=>lab.modal="guide"}><CircleHelp size={16}/><span>How it works</span></button>
-    <button class="btn" aria-label="Reset playground" onclick={()=>lab.modal="reset"}><RotateCcw size={15}/><span>Reset</span></button>
+    <button class="btn" aria-label="Reset playground" disabled={starting} onclick={()=>{closeTour();primary.modal="reset"}}><RotateCcw size={15}/><span>Reset</span></button>
   </div>
 </header>
 
@@ -70,7 +95,7 @@
       <div class="kicker">Experiments</div>
       {#each scenes as item}
         {const Icon=$derived(item.icon)}
-        <button class={{active:lab.scene===item.id}} aria-current={lab.scene===item.id?"page":undefined} onclick={()=>lab.navigate(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
+        <button class={{active:!guided&&lab.scene===item.id}} aria-current={!guided&&lab.scene===item.id?"page":undefined} disabled={starting} onclick={()=>explore(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
       {/each}
     </nav>
     <button class="coverage" onclick={()=>lab.go("api")} title="See which reference calls have succeeded">
@@ -82,19 +107,25 @@
 
   <main>
     {#if lab.failure}
-      <div class="loader"><AlertCircle size={25}/><h2>Couldn’t start the sandbox</h2><p>{lab.failure}</p><button class="btn primary" onclick={()=>lab.start()}>Restart</button></div>
+      <div class="loader"><AlertCircle size={25}/><h2>Couldn’t start the sandbox</h2><p>{lab.failure}</p><button class="btn primary" onclick={()=>{if(guided)closeTour();else primary.start()}}>Restart</button></div>
     {:else if lab.ready&&lab.current&&lab.shown}
       <div class="workspace">
         <div class="intro">
+          {#if guided}
+          <div><h1>Protocol tour</h1><p>{lab.finished?"Review the requests on a separate server.":"Running all "+calls.length+" reference calls on a separate server."} Your workspace is preserved.</p></div>
+          <button class="btn" onclick={closeTour}>Back to workspace</button>
+          {:else}
           <div><h1>{scene.title}</h1><p>{scene.description}</p></div>
           <div class="intro-actions">
             <button class="btn quiet" onclick={()=>{lab.modal="files"}}><FolderOpen size={16}/>Browse files</button>
             <button class={["btn",{attention:pending}]} disabled={!!lab.busy||!up} onclick={()=>lab.sync()}><RefreshCw size={15}/>Sync now</button>
           </div>
+          {/if}
         </div>
         <section class="card experiment">
           <Network {lab}/>
-          {#if lab.scene==="files"}
+          {#if guided}<Tour {lab}/>
+          {:else if lab.scene==="files"}
           <form class="quick" onsubmit={e=>{e.preventDefault();void write()}}>
             <label class="control from"><span>Write from</span>
               <div class="input-icon"><Laptop size={16} />
@@ -119,15 +150,18 @@
             </div>
           </form>
           {/if}
-          <Experiments {lab}/>
+          <div hidden={!!guided}><Experiments lab={primary}/></div>
         </section>
-        {#if lab.busy}
-          <div class="feedback" role="status"><span class="spinner"></span><span>{lab.busy}…</span></div>
+        {#if lab.busy||starting}
+          <div class="feedback" role="status"><span class="spinner"></span><span>{starting?"Starting isolated tour":lab.busy}…</span></div>
         {:else if lab.error}
           <div class="feedback error" role="alert"><AlertCircle size={16}/><span>{lab.error}</span><button class="icon" aria-label="Dismiss error" onclick={()=>lab.error=""}><X size={14}/></button></div>
-        {:else if lab.last}
+        {:else if guided&&lab.finished}
+          <div class="feedback" role="status"><Check size={16}/><strong>{covered} of {calls.length} calls verified</strong>Choose a chapter or a call to review the trace.</div>
+        {:else if lab.last&&lab.index===0}
           <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{lab.activeRun.events.filter(e=>e.kind==="request").length} requests · {lab.activeRun.events.filter(e=>e.kind==="tx").length} transactions</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
         {/if}
+        {#key lab}
         <section class="card inspector" id="inspector">
           <div class="tabs" role="group" aria-label="Inspector">
             {#each tabs as [id,title,Icon]}
@@ -149,11 +183,10 @@
           {:else if lab.pane==="clients"}
             <Clients {lab}/>
           {:else}
-            <div class="readout"><h3>{tabs.find(t=>t[0]===lab.pane)?.[1]}</h3>
-              <pre>{JSON.stringify(lab.counts,null,2)}</pre>
-            </div>
+            <Api {lab} onTour={tour} {explore}/>
           {/if}
         </section>
+        {/key}
       </div>
     {:else}
       <div class="loader"><span class="spinner"></span><h2>{lab.busy||"Starting Sync"}…</h2><p>Loading the WebAssembly server, SQLite and local devices.</p></div>

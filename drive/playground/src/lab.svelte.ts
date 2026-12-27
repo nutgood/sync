@@ -16,11 +16,18 @@ export function match(e:Entry){
 
 export type Pane="database"|"traffic"|"objects"|"clients"|"api";
 export type Modal="guide"|"reset"|"network"|"device"|"files"|"history"|"preferences"|null;
-type Resolver=(u:Update)=>void;
+type Resolver=(u:Update|undefined)=>void;
 const direction= (e:Entry)=>e.kind==="request"||e.direction==="up"?"up":"down";
 
 export class Lab {
+  guided=$state(false);
+  finished=$state(false);
   ready=$state(false);
+  fork(){
+    const lab=new Lab();
+    lab.bootBytes=this.bootBytes;
+    return lab;
+  }
   busy=$state("");
   failure=$state("");
   error=$state("");
@@ -132,6 +139,7 @@ export class Lab {
       if(flag.signal.aborted)return;
       this.busy="Pairing your two client devices";
       const result=await this.send([{op:"seed"}],this.bootBytes);
+      if(!result||flag.signal.aborted)return;
       if(result.error)throw Error(result.error);
       this.record(result,"Start and pair devices",false);
       this.ready=true;
@@ -145,7 +153,9 @@ export class Lab {
     this.dispose();
   }
   dispose(){
-    this.pause();this.abort?.abort();this.worker?.terminate();this.worker=undefined;
+    this.ready=false;this.pause();this.abort?.abort();this.worker?.terminate();this.worker=undefined;
+    for(const resolve of this.pending.values())resolve(undefined);
+    for(const resolve of this.queries.values())resolve({error:'This instance was closed.'});
     this.pending.clear();
     this.queries.clear();
   }
@@ -159,7 +169,7 @@ export class Lab {
       this.worker?.postMessage({id,query:JSON.stringify({sql,tables:this.shown!.tables,events})});
     });
   }
-  private send(commands:Command[],wasm?:ArrayBuffer):Promise<Update>{
+  private send(commands:Command[],wasm?:ArrayBuffer):Promise<Update|undefined>{
     const id=++this.id;
     return new Promise(resolve=>{
       this.pending.set(id,resolve);
@@ -204,16 +214,18 @@ export class Lab {
   async run(title:string,operations:Command|Command[],animate=true):Promise<Output[]|undefined>{
     if(this.busy||!this.ready)return;
     this.error="";
+    const session=this.session;
     this.busy=title;this.last="";this.progress=[];
     this.pause();
     try{
       const commands=Array.isArray(operations)?operations:[operations];
       const result=await this.send(commands);
+      if(!result||this.session!==session)return;
       this.record(result,title,animate);
       if(result.error){this.error=result.error;return;}
       this.last=title;
       return result.values;
-    }finally{this.busy=""}
+    }finally{if(this.session===session)this.busy=""}
   }
   async one(title:string,c:Command,animate=true){
     return (await this.run(title,c,animate))?.[0];

@@ -19,7 +19,8 @@
     return (items.length===1?"1 item":items.length+" items")+" · "+(d.online?"Online":"Offline");
   }
   function show(i:number){
-    if(i===-1){lab.go("database");return}
+    if(i===-1){lab.queryMode=false;lab.go("database");return}
+    if(lab.guided){lab.go("clients");return}
     lab.device=i;lab.modal="device";
   }
 </script>
@@ -29,7 +30,7 @@
     <div class="stage-title">
       {#if lab.selected?.mode==="Plaintext"}<Cable size={14}/> Server-readable{:else}<LockKeyhole size={13}/> End-to-end encrypted{/if}
     </div>
-    <button class="tune" onclick={()=>lab.modal="network"}><Settings2 size={15}/> Network <ChevronDown size={13}/></button>
+    {#if !lab.guided}<button class="tune" onclick={()=>lab.modal="network"}><Settings2 size={15}/> Network <ChevronDown size={13}/></button>{:else}<span class="stage-title">Isolated tour</span>{/if}
   </div>
   <div class="topology">
     {#each [0,second] as client}
@@ -58,7 +59,7 @@
         </button>
         <div class="node-title">
           <button onclick={()=>show(i)}>{name}</button>
-          <button role="switch" aria-checked={online} aria-label={name+" online"} title={online?"Disconnect "+name:"Connect "+name} class={["switch",{on:online}]} disabled={!!lab.busy} onclick={()=>isServer?lab.toggleServer():lab.toggle(i)}><span></span></button>
+          <button role="switch" aria-checked={online} aria-label={name+" online"} title={online?"Disconnect "+name:"Connect "+name} class={["switch",{on:online}]} disabled={!!lab.busy||lab.guided} onclick={()=>isServer?lab.toggleServer():lab.toggle(i)}><span></span></button>
         </div>
         <div class={["node-stat",{alert:!online}]}>
           {isServer?up?total(state.tables)+" rows · "+state.objects.length+(state.objects.length===1?" object":" objects"):"Paused":count(i)}

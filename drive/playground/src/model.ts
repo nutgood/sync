@@ -16,7 +16,7 @@ export interface Version {
 }
 export interface Device {
   label:string; account?:string; id?:string; online:boolean; latency:number;
-  pending:number; bytes:number; realtime:boolean; blocked:number; faults:number;
+  pending:number; bytes:number; listening:boolean; realtime:boolean; blocked:number; faults:number;
   outbox?:Pending[];spaces:Space[];store:Record<string,number>;
 }
 export interface Row {

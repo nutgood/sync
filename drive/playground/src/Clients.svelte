@@ -29,7 +29,7 @@
           {#if i===0}<Laptop size={17}/>{:else if i===1}<Smartphone size={17}/>{:else}<Users size={17}/>{/if}
           <h3>{d.label}</h3>
           {#if d.online}<span class="badge">{d.realtime?"Realtime":"Online"}</span>{:else}<span class="badge gray"><CloudOff size={12}/>Offline</span>{/if}
-          <button class="icon" title="Browse current files" aria-label={"Browse "+d.label} onclick={()=>{lab.device=devices.indexOf(d);lab.modal="files"}}><FolderOpen size={15}/></button>
+          {#if !lab.guided}<button class="icon" title="Browse current files" aria-label={"Browse "+d.label} onclick={()=>{lab.device=devices.indexOf(d);lab.modal="files"}}><FolderOpen size={15}/></button>{/if}
         </div>
         <div class="metrics">
           <span>Account<code title={d.account}>{brief(d.account!,9)}</code></span>
