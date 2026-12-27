@@ -3,11 +3,15 @@
 #![cfg(target_arch = "wasm32")]
 #![forbid(unsafe_code)]
 
+mod controls;
 mod files;
+mod identity;
 mod inspect;
+mod machine;
 mod network;
 mod objects;
 mod replica;
+mod sharing;
 mod sql;
 mod trace;
 
@@ -45,8 +49,14 @@ pub struct Playground {
     trace: Trace,
     up: Rc<Cell<bool>>,
     issuer: Arc<Issuer>,
+    mailbox: Arc<MemoryMailer>,
+    manifests: Arc<StaticManifestFetcher>,
     devices: Vec<Device>,
     home: Cell<SpaceId>,
+    service: tokio::sync::Mutex<Option<machine::Service>>,
+
+    sharing: sharing::Sharing,
+    identities: identity::Identities,
 }
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
@@ -102,6 +112,8 @@ impl Playground {
         }];
         config.rate_limit.enabled = false;
         config.workers.enabled = false;
+        let manifests = Arc::new(StaticManifestFetcher::new());
+        let mailbox = Arc::new(MemoryMailer::new());
         let server = Server::new(
             config,
             ServerDeps {
@@ -109,13 +121,15 @@ impl Playground {
                 meta: db.clone(),
                 blobs: blobs.clone(),
                 id_tokens: issuer.clone(),
-                mailer: Arc::new(MemoryMailer::new()),
-                manifests: Arc::new(StaticManifestFetcher::new()),
+                mailer: mailbox.clone(),
+                manifests: manifests.clone(),
             },
         )
         .await?;
         let mut lab = Self {
             server,
+            mailbox,
+            manifests,
             clock,
             db,
             blobs,
@@ -124,6 +138,10 @@ impl Playground {
             trace,
             devices: vec![],
             home: Cell::default(),
+            service: Default::default(),
+
+            sharing: Default::default(),
+            identities: Default::default(),
         };
         for (label, user) in [("Laptop", "mira"), ("Phone", "mira"), ("Guest", "sam")] {
             let device = lab.device(label, user).await?;
@@ -132,14 +150,18 @@ impl Playground {
         Ok(lab)
     }
 
-    async fn device(&self, label: &str, user: &str) -> Result<Device> {
-        let wire = Wire {
+    fn wire(&self, label: &str) -> Wire {
+        Wire {
             app: self.server.state().clone(),
             router: self.server.router(),
             trace: self.trace.clone(),
             up: self.up.clone(),
             link: Link::new(label),
-        };
+        }
+    }
+
+    async fn device(&self, label: &str, user: &str) -> Result<Device> {
+        let wire = self.wire(label);
         let store = MemoryStore::new();
         let replica = replica::Replica {
             label: label.to_owned(),
@@ -222,9 +244,12 @@ impl Playground {
         for d in &self.devices {
             let s = &d.sync;
             let status = s.status();
+            let task = d.live.take();
+            let listening = task.is_some();
+            d.live.set(task);
             let mut spaces = Vec::new();
             let mut device = json!({"label":d.wire.link.device,"online":d.wire.link.online(),"latency":d.wire.link.latency.get(),
-                "pending":status.pending_batches,"bytes":status.pending_bytes,"realtime":status.realtime,
+                "pending":status.pending_batches,"bytes":status.pending_bytes,"realtime":listening&&status.realtime,"listening":listening,
                 "blocked":status.blocked.len(),"faults":status.faulted.len()});
             if let AccountStatus::Ready {
                 account_id,
@@ -343,6 +368,17 @@ impl Playground {
                     });
                 }
             }
+            "wait-live" => {
+                for _ in 0..250 {
+                    if d.sync.status().realtime {
+                        return Ok(json!({"ready":true}));
+                    }
+                    network::sleep(20).await;
+                }
+                return Err(
+                    "Realtime handshake did not finish. Check the network switches.".into(),
+                );
+            }
             "cursor" | "presence" => {
                 let space = self.selected(d, c).await?;
                 let node = files::node(&space, c).await?;
@@ -368,6 +404,10 @@ impl Playground {
                 )?);
             }
             op if op.starts_with("sql-") => return self.sql(d, c, op).await,
+            op if op.starts_with("id-") => return self.identity(c, op).await,
+            op if op.starts_with("share-") => return self.share(c, op).await,
+            op if op.starts_with("admin-") => return self.operator(c, op).await,
+            op if op.starts_with("machine-") => return self.machine(c, op).await,
             _ => return self.files(d, c, op).await,
         }
         Ok(json!({}))

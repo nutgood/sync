@@ -85,6 +85,54 @@ fn project(value: &ciborium::Value, depth: usize) -> Value {
 fn map_row(table: Table, key: &[u8], value: &[u8]) -> Value {
     use Table::*;
     let mut row = json!({"key":hex::encode(key),"bytes":value.len(),"digest":digest(value)});
+    // Sensitive row types have explicit public projections. The database
+    // contains e.g. session keys, wrapped master keys and replayable replies.
+    let fields: &[&str] = match table {
+        Account => &[
+            "kind",
+            "plan",
+            "status",
+            "quota_override",
+            "created_ms",
+            "reset_requested_ms",
+            "reset_effective_ms",
+            "master_blob_updated_ms",
+        ],
+        Session => &["account_id", "device_id", "created_ms", "expires_ms"],
+        Enrollment => &[
+            "device_label",
+            "account_id",
+            "device_id",
+            "client_id",
+            "namespace",
+            "status",
+            "requested_key",
+            "expires_ms",
+        ],
+        Invite => &[
+            "space_id",
+            "role",
+            "with_history",
+            "expires_ms",
+            "status",
+            "inviter",
+            "keyring_n",
+        ],
+        Idem => &["status", "content_type", "expires_ms"],
+        _ => &[],
+    };
+    if !fields.is_empty()
+        && let Ok(ciborium::Value::Map(map)) =
+            store::tables::decode_row::<ciborium::Value>(table, value)
+    {
+        let mut public = serde_json::Map::new();
+        for (k, v) in map {
+            if let Some(name) = k.as_text().filter(|k| fields.contains(k)) {
+                public.insert(name.to_owned(), project(&v, 0));
+            }
+        }
+        row["fields"] = Value::Object(public);
+    }
     // Project only metadata with a known, non-secret schema. Credentials,
     // invitations and idempotency responses may contain bearer secrets.
     if matches!(

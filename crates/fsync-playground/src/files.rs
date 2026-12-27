@@ -162,6 +162,7 @@ impl Playground {
                             out["binary"] = json!(
                                 std::str::from_utf8(preview).is_err() || preview.contains(&0)
                             );
+                            out["hex"] = json!(hex::encode(&preview[..preview.len().min(256)]));
                             out["truncated"] = json!(preview.len() != data.len());
                         }
                         return Ok(out);

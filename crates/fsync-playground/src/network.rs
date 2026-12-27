@@ -104,6 +104,9 @@ pub struct Link {
     pub latency: Cell<u32>,
     pub drop_reply: Cell<bool>,
     pub drop_log: Cell<bool>,
+    pub gate: std::cell::RefCell<
+        Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>,
+    >,
     stop: watch::Sender<u32>,
 }
 
@@ -115,6 +118,7 @@ impl Link {
             latency: Cell::new(0),
             drop_reply: Cell::new(false),
             drop_log: Cell::new(false),
+            gate: Default::default(),
             stop: watch::channel(0).0,
         })
     }
@@ -166,6 +170,17 @@ impl Wire {
 
     async fn dispatch(&self, req: HttpRequest, path: &str) -> Result<HttpResponse, TransportError> {
         self.delay().await?;
+        // The promotion experiment only controls scheduling. Leave all
+        // conflicts, retries and lease decisions to the SDK and server.
+        if path == "/v1/keyring" && req.method.as_str() == "POST" {
+            let gate = self.link.gate.borrow().clone();
+            if let Some(tx) = gate {
+                let (release, ready) = tokio::sync::oneshot::channel();
+                if tx.send(release).is_ok() {
+                    let _ = ready.await;
+                }
+            }
+        }
         let mut request = Request::builder().method(req.method.as_str()).uri(path);
         for (k, v) in req.headers {
             request = request.header(k, v);

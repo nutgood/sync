@@ -1,0 +1,171 @@
+//! Decisions are kept in the browser worker. Only public enrollment details
+//! and outcomes leave it. Recovery uses a separate, disposable identity.
+use crate::{Device, Playground, Result};
+use fsync_client::{
+    AccountId, AccountStatus, EnrollmentOutcome, EnrollmentRequest, KeyChoice, SignUpOutcome, Sync,
+};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+struct Tablet {
+    device: Device,
+    request: EnrollmentRequest,
+    approved: bool,
+}
+struct Backup {
+    name: String,
+    client: Device,
+    key: fsync_client::MasterKeyCeremony,
+}
+
+#[derive(Default)]
+pub struct Identities {
+    tablet: Mutex<Option<Tablet>>,
+    backup: Mutex<Option<Backup>>,
+}
+pub(crate) fn account(s: &Sync) -> Result<AccountId> {
+    if let AccountStatus::Ready { account_id, .. } = s.account_status() {
+        Ok(account_id)
+    } else {
+        Err("Sign in to the demo account first".into())
+    }
+}
+
+impl Playground {
+    pub(super) async fn identity(&self, c: &Value, op: &str) -> Result<Value> {
+        let owner = &self.devices[0].sync;
+        let devices = owner.devices();
+        match op {
+            "id-devices" => Ok(
+                json!({"devices":devices.list().await?.iter().map(|d|json!({"id":d.device_id,"label":d.label,
+                    "enrolled":d.enrolled_at_n,"keys":d.keys.len(),"current":d.this_device})).collect::<Vec<_>>()}),
+            ),
+            "id-session" => {
+                let user = owner.me().await?;
+                owner.sign_out().await?;
+                let next = owner.me().await?;
+                if user.account_id != next.account_id {
+                    return Err("Session reopened for a different account".into());
+                }
+                Ok(json!({"id":user.account_id,"email":user.email,"plan":user.plan}))
+            }
+            "id-request" => {
+                let mut slot = self.identities.tablet.lock().await;
+                if slot.is_some() {
+                    return Err("Finish the current pairing before starting another".into());
+                }
+                let tablet = self.device("Tablet", "mira").await?;
+                let choice = if c["own"] == true {
+                    KeyChoice::Own
+                } else {
+                    KeyChoice::Primary
+                };
+                let req = tablet.sync.request_enrollment(choice).await?;
+                let request = devices
+                    .pending()
+                    .await?
+                    .into_iter()
+                    .find(|e| e.enrollment_id == req.enrollment_id)
+                    .ok_or("No matching enrollment request")?;
+                if req.code != request.code || req.fingerprint != request.fingerprint {
+                    return Err("Pairing details did not match".into());
+                }
+                let out = json!({"code":request.code,"fingerprint":request.fingerprint,"key":choice,"label":request.device_label,"id":request.enrollment_id});
+                *slot = Some(Tablet {
+                    device: tablet,
+                    request,
+                    approved: false,
+                });
+                Ok(out)
+            }
+            "id-approve" | "id-decline" | "id-revoke" => {
+                let mut slot = self.identities.tablet.lock().await;
+                let tablet = slot.as_mut().ok_or("Request pairing on a tablet first")?;
+                if op == "id-revoke" {
+                    let AccountStatus::Ready { device_id, .. } =
+                        tablet.device.sync.account_status()
+                    else {
+                        return Err("Tablet is not enrolled".into());
+                    };
+                    let result = devices.revoke(device_id).await?;
+                    *slot = None;
+                    return Ok(
+                        json!({"revoked":device_id,"incomplete":result.incomplete_spaces.len(),"unrotated":result.unrotated.len()}),
+                    );
+                }
+                if tablet.approved {
+                    return Err("Tablet is already enrolled".into());
+                }
+                if op == "id-decline" {
+                    devices.decline(&tablet.request.enrollment_id).await?;
+                    if tablet.device.sync.await_enrollment().await? != EnrollmentOutcome::Declined {
+                        return Err("Decline is pending".into());
+                    }
+                    *slot = None;
+                    return Ok(json!({"declined":true}));
+                }
+                devices
+                    .approve_request(&tablet.request, tablet.request.requested_key)
+                    .await?;
+                if !matches!(
+                    tablet.device.sync.await_enrollment().await?,
+                    EnrollmentOutcome::Approved { .. }
+                ) {
+                    return Err("Enrollment is pending".into());
+                }
+                tablet.approved = true;
+                tablet.device.sync.flush().await?;
+                Ok(
+                    json!({"approved":true,"spaces":tablet.device.sync.followed_spaces()?.len(),"account":account(&tablet.device.sync)?}),
+                )
+            }
+            "id-backup" => {
+                let mut slot = self.identities.backup.lock().await;
+                let name = format!(
+                    "recovery-{}",
+                    hex::encode(fsync_server::ids::random_bytes::<4>()?)
+                );
+                let client = self.device("Original", &name).await?;
+                let SignUpOutcome::Created { account_id } = client.sync.sign_up().await? else {
+                    return Err("Could not create the recovery account".into());
+                };
+                let key = client.sync.master_key_ceremony().ok_or("Missing backup")?;
+                Self::confirm(&client.sync).await?;
+                *slot = Some(Backup { name, client, key });
+                Ok(json!({"account":account_id}))
+            }
+            "id-start-reset" | "id-cancel-reset" | "id-recover" | "id-replace" => {
+                let mut slot = self.identities.backup.lock().await;
+                let backup = slot.as_mut().ok_or("Create the recovery account first")?;
+                let sync = &backup.client.sync;
+                if op == "id-recover" {
+                    let replacement = self.device("Replacement", &backup.name).await?;
+                    let recovery = replacement.sync.recover(&backup.key.text).await?;
+                    let count = recovery.other_devices.len();
+                    let next = recovery.complete(&replacement.sync, Vec::new()).await?;
+                    Self::confirm(&replacement.sync).await?;
+                    let recovered = account(&replacement.sync)?;
+                    if recovered != account(sync)? || next.text == backup.key.text {
+                        return Err("Could not verify restored account and new key".into());
+                    }
+                    backup.key = next;
+                    backup.client = replacement;
+                    return Ok(json!({"account":recovered,"removed":count,"rotated":true}));
+                }
+                if op == "id-replace" {
+                    let current = sync.recovery().replace_master_key().await?;
+                    Self::confirm(sync).await?;
+                    backup.key = current;
+                    return Ok(json!({"rotated":true}));
+                }
+                if op == "id-start-reset" {
+                    sync.recovery().start_reset().await?;
+                } else {
+                    sync.recovery().cancel_reset().await?
+                }
+                Ok(json!({"reset":sync.me().await?.reset.is_some()}))
+            }
+            _ => Err("Unknown account operation".into()),
+        }
+    }
+}
