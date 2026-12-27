@@ -141,8 +141,9 @@ build_bundle() {
 }
 
 case "${1:-}" in
-    playground)
-        [[ $# == 1 ]] || die 'Usage: drive.sh playground'
+    playground|test-playground)
+        [[ $1 == test-playground || $# == 1 ]] || die 'Usage: drive.sh playground'
+        command -v python3 >/dev/null || die 'Install Python 3 to package the dependency notices.'
         check_rust
         ensure_wasm wasm-bindgen
         umask 022
@@ -151,6 +152,12 @@ case "${1:-}" in
             "$CARGO_TARGET_DIR/$wasm/drive-web/fsync_playground.wasm"
         (cd drive && ensure_packages && npm run build:playground)
         printf 'Open dist/sync-playground.html or host the files in dist/playground/\n'
+        if [[ $1 == test-playground ]]; then
+            shift
+            cd drive
+            ensure_browser
+            exec npm run test:playground -- "$@"
+        fi
         exit 0
         ;;
     office)
