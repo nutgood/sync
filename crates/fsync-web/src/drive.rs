@@ -230,9 +230,18 @@ impl Drive {
                         // Cursor motion is independent of durable refreshes.
                         Event::LiveChanged { space } => json!({"type":"live", "space":space}),
                         Event::StatusChanged(s) => json!({"type":"status","status":status(&s)}),
+                        Event::AccountUsageUpdated {
+                            space,
+                            seq,
+                            account,
+                        } => {
+                            json!({"type":"usage", "space":space, "seq":seq.to_string(), "account":account})
+                        }
+                        Event::SpaceUpdated { space, seq } => {
+                            json!({"type":"changed", "space":space, "seq":seq.to_string()})
+                        }
                         Event::SpaceAdded { .. }
                         | Event::PinsChanged { .. }
-                        | Event::SpaceUpdated { .. }
                         | Event::WriteCommitted { .. }
                         | Event::Conflict { .. } => json!({"type":"changed"}),
                         Event::EnrollmentRequested { .. } => json!({"type":"enrollment"}),

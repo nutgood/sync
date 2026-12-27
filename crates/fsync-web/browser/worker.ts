@@ -166,6 +166,19 @@ async function execute(
   return result;
 }
 
+// The scanner handles one input at a time. Keep separate local receipts,
+// progress and cancellation, but wake the sender once for a bounded run
+// of small files already in the queue. No timer delays a single write.
+let queuedFiles = 0;
+let group: ReturnType<BrowserClient["group_file_writes"]> | undefined;
+let groupSize = 0;
+let deadline: ReturnType<typeof setTimeout> | undefined;
+function endGroup() {
+  clearTimeout(deadline);
+  group?.free();
+  group = undefined;
+  groupSize = 0;
+}
 function schedule(peer: Peer, data: Call) {
   const id = data.id;
   const controller = new AbortController();
@@ -197,7 +210,26 @@ function schedule(peer: Peer, data: Call) {
   };
   // Serialize users of the scanner pool. Local queries need no scanner
   // and can run during a file upload. Preserve SQL order within a tab.
-  const write = () => writes = writes.then(task, task);
+  const write = () => {
+    const small = data.action.op === "write" && data.action.expected === undefined &&
+      Array.isArray(data.files) && data.files.length === 1 && data.files[0].size <= 256*1024;
+    if (small) queuedFiles++;
+    const stage = async () => {
+      if (!small) { endGroup(); return task(); }
+      try {
+        if (!group) {
+          group = engine.group_file_writes();
+          // Never starve background delivery if a host reader stalls.
+          deadline = setTimeout(endGroup, 1000);
+        }
+        groupSize++;
+        await task();
+      } finally {
+        if (--queuedFiles === 0 || groupSize >= 24) endGroup();
+      }
+    };
+    return writes = writes.then(stage, stage);
+  };
   if (data.action.op === "sql") {
     const work = changesDatabase(data.action.action) ? write : task;
     peer.sql = peer.sql.then(work, work);

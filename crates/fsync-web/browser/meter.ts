@@ -57,6 +57,7 @@ export class TransferMeter {
   private down = new Rate();
   private timer?: ReturnType<typeof setTimeout>;
   private last = -Infinity;
+  private wasBusy = false;
   private delayed?: Lane;
 
   constructor(private emit: (data: Transfers) => void) {}
@@ -65,11 +66,17 @@ export class TransferMeter {
     clearTimeout(this.timer);
     this.timer = undefined;
     const now = performance.now();
-    if (now - this.last < 180) {
+    // Throttle progress, but never leave a finished transfer showing
+    // "Syncing" until the next sample. Only bypass the timer if the UI
+    // actually received a busy state.
+    const busy = !!(this.data.preparing || this.data.checking || this.data.uploading ||
+      this.data.publishing || this.data.downloading);
+    if ((!this.wasBusy || busy) && now - this.last < 180) {
       this.timer = setTimeout(this.publish, Math.ceil(180 - (now - this.last)));
       return;
     }
     this.last = now;
+    this.wasBusy = busy;
     this.data.upRate = this.up.read(now);
     this.data.downRate = this.down.read(now);
     this.emit({ ...this.data });
@@ -113,9 +120,10 @@ export class TransferMeter {
   }
 
   request(url: URL, method: string, bytes: number) {
+    const commit = method === "POST" && url.pathname.endsWith("/commit");
     const lane: Lane | null = method === "PUT" && url.pathname.endsWith("/chunks") ? "uploading" :
       isChunkRead(url, method) ? "downloading" :
-      method === "POST" && url.pathname.endsWith("/log") ? "publishing" : null;
+      commit || (method === "POST" && url.pathname.endsWith("/log")) ? "publishing" : null;
     if (!lane) return;
     this.data[lane]++;
     const started = performance.now();
@@ -135,11 +143,12 @@ export class TransferMeter {
         this.data[lane]--;
         if (response?.ok) {
           if (this.delayed === lane) this.resume();
-          if (lane === "uploading") {
+          if (lane === "uploading" || commit) {
             this.up.add(started, performance.now(), bytes);
             this.data.up += bytes;
             this.data.lastUpload = Date.now();
-          } else if (lane === "publishing") {
+          }
+          if (lane === "publishing") {
             this.data.lastCommit = Date.now();
           }
         } else if (!aborted && lane !== "downloading" && (!response || response.status === 429 || response.status >= 500)) {

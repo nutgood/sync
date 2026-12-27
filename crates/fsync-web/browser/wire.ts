@@ -29,6 +29,8 @@ export type Change =
   | { type: "enrollment" }
   | { type: "verificationFailed"; space: string | null }
   | ({ type: "committed"; seq: string } & WriteId)
+  /** Server totals at a verified compact commit. Byte counts are decimal strings. */
+  | { type: "usage"; space: string; seq: string; account: { used: string; reserved: string; quota: string; plan: string } }
   | ({ type: "blocked"; code: string } & WriteId);
 
 export type Action = { op: string } & Record<string, unknown>;

@@ -30,15 +30,18 @@
     phase==="paused" ? (approval ? "Paused · Review access" : "Paused") : phase==="pending" ? "Publication pending" :
     approval ? (source ? "Review import" : "Review access") : space.role==="owner" ? "Primary device needed" : "Owner approval needed");
 
-  // Recheck on reconnect, on returning to a tab and after a local write.
-  // Only native spaces need a regular publication check.
+  // A folder refresh replaces the space object. Only the identity and
+  // storage profile matter here. Managed spaces have no publication queue.
+  const spaceId=$derived(space.id);
+  const profile=$derived(space.confidentiality);
+  const publishing=$derived(status?.layout==="native" && pending);
   $effect(()=>{
-    const spaceId=space.id;
-    const profile=space.confidentiality;
+    const id=spaceId;
+    const protection=profile;
     const active=open;
-    const syncing=pending;
+    const syncing=publishing;
     void refresh;
-    if (!online || busy || !profile) return;
+    if (!online || busy || !protection) return;
     let stopped=false, reading=false;
     let timer:ReturnType<typeof setTimeout>;
     async function read() {
@@ -46,8 +49,8 @@
       clearTimeout(timer);
       reading=true;
       try {
-        const value=await bridge.call("storageStatus",{space:spaceId});
-        if (stopped || value.space_id!==spaceId || value.confidentiality!==profile) return;
+        const value=await bridge.call("storageStatus",{space:id});
+        if (stopped || value.space_id!==id || value.confidentiality!==protection) return;
         if (open && status?.import!==value.import) close();
         status=value;
         stale=false;

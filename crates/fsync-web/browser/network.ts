@@ -70,7 +70,10 @@ export function network(configured: string, meter: TransferMeter,
       const payload = method === "PUT" && body.length >= 256*1024 ? new Blob([body]) : body;
       const sendRequest = () => fetch(target, {
         method, headers, body: body.length ? payload : undefined,
-        ...directRequest, signal: controller.signal, cache: "no-store",
+        ...directRequest, signal: controller.signal,
+        // In Chromium a no-store request also bypasses the CORS preflight
+        // cache. This POST returns private, no-store and is always sent.
+        cache: method === "POST" && target.pathname.endsWith("/commit") ? "default" : "no-store",
       });
       const reading = isChunkRead(target, method);
       for (let attempt = 0; ; attempt++) {

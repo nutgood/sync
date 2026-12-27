@@ -17,6 +17,12 @@ use crate::{
     session::{offline, phase, pin_state, pin_summary, status},
 };
 
+/// Held by the scanner queue until the last adjacent small write finishes.
+#[wasm_bindgen]
+pub struct FileWrites {
+    _group: fsync_client::FileWriteGroup,
+}
+
 #[wasm_bindgen]
 pub struct BrowserClient {
     sync: Sync,
@@ -181,6 +187,12 @@ impl BrowserClient {
         Self::new(self.sync.clone())
     }
 
+    pub fn group_file_writes(&self) -> FileWrites {
+        FileWrites {
+            _group: self.sync.group_file_writes(),
+        }
+    }
+
     pub async fn execute(
         &self,
         id: u32,
@@ -242,6 +254,21 @@ impl BrowserClient {
                 Event::WriteCommitted { space, intent, seq } => {
                     json!({"type":"committed","space":space,"intent":intent.to_string(),"seq":seq.to_string()})
                 }
+                Event::AccountUsageUpdated {
+                    space,
+                    seq,
+                    account,
+                } => json!({
+                    "type":"usage",
+                    "space":space,
+                    "seq":seq.to_string(),
+                    "account":{
+                        "used":account.used.to_string(),
+                        "reserved":account.reserved.to_string(),
+                        "quota":account.quota.to_string(),
+                        "plan":account.plan
+                    }
+                }),
                 Event::WriteBlocked {
                     space,
                     intent,

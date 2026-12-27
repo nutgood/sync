@@ -132,18 +132,27 @@ export class DriveState {
       })();
       return () => { cancelled = true; };
     });
-    $effect(() => {
-      if (viewer) return;
-      void this.tick;
-      let active = true;
-      const timer = setTimeout(() => {
-        void bridge.call("usage").then(result => { if (active) this.usage = result; }).catch(() => {});
-      },450);
-      return () => { active = false; clearTimeout(timer); };
-    });
-
     onMount(() => {
       let disposed=false,discovery=0;
+      // A local commit includes account totals for the exact log position.
+      // Leave a fallback for other devices, staged uploads and older hosts.
+      // A late receipt for one space cannot cancel a refresh for another.
+      let usageTimer: ReturnType<typeof setTimeout> | undefined;
+      let usageRevision=0;
+      const pendingUsage=new Map<string,string>();
+      const refreshUsage=()=>{
+        if (viewer) return;
+        const revision=++usageRevision;
+        clearTimeout(usageTimer);
+        usageTimer=setTimeout(()=>{
+          void bridge.call("usage").then(result=>{
+            if (disposed || revision!==usageRevision) return;
+            this.usage=result;
+            pendingUsage.clear();
+          }).catch(()=>{});
+        },450);
+      };
+      refreshUsage();
       const discover=()=>{
         if(viewer)return;
         const request=++discovery;
@@ -156,13 +165,29 @@ export class DriveState {
       discover();
       const off = bridge.on(e => {
         switch (e.type) {
+          case "usage":
+            // A verified space update always precedes its matching totals.
+            // Ignore old replies, including those overtaken by a refresh.
+            // Two spaces have independent logs, so their replies cannot
+            // tell us which account total is newer. Keep the one refresh.
+            if (viewer || pendingUsage.size!==1 || pendingUsage.get(e.space)!==e.seq) break;
+            pendingUsage.delete(e.space);
+            this.usage=e.account;
+            usageRevision++;
+            clearTimeout(usageTimer);
+            break;
           case "changed": case "invitations":
+            if (e.type === "changed" && e.space && e.seq) {
+              pendingUsage.set(e.space,e.seq);
+              refreshUsage();
+            }
             if (e.type === "invitations") this.invitation = true;
             invalidate();
             break;
           case "paused": case "reauth": this.paused = true; break;
           case "resumed":
             discover();
+            refreshUsage();
             this.paused = false;
             this.error = "";
             void this.sync();
@@ -192,7 +217,10 @@ export class DriveState {
       };
       const visible = () => {
         // Stop polling after a denial. A retry must be deliberate.
-        if (!this.linkError && document.visibilityState === "visible") void this.sync();
+        if (!this.linkError && document.visibilityState === "visible") {
+          refreshUsage();
+          void this.sync();
+        }
       };
       const disconnect = () => { this.disconnectedAt = transferTime(); };
       const reconnect = () => { this.disconnectedAt = undefined; discover(); visible(); };
@@ -210,6 +238,7 @@ export class DriveState {
         disposed=true;
         off();
         clearTimeout(timer);
+        clearTimeout(usageTimer);
         clearInterval(poll);
         removeEventListener("popstate",back);
         unsubscribe();

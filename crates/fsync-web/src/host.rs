@@ -152,6 +152,15 @@ impl Drop for InFlight {
 }
 
 impl Transport for Browser {
+    fn offline_hint(&self) -> bool {
+        let get = js_sys::Reflect::get;
+        get(&js_sys::global(), &"navigator".into())
+            .and_then(|navigator| get(&navigator, &"onLine".into()))
+            .ok()
+            .and_then(|value| value.as_bool())
+            == Some(false)
+    }
+
     type Realtime = Socket;
     async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let headers = Array::new();

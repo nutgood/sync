@@ -144,7 +144,9 @@ export type StagedFile={space:Id;parent:Id;name:string;size:number;media:string|
 export type DriveEvent =
   | { type: "live"; space: Id }
   | { type: "status"; status: SyncStatus }
-  | { type: "changed" | "enrollment" | "invitations" | "reauth" | "paused" | "writeBlocked" }
+  | { type: "usage"; space: Id; seq: string; account: Usage }
+  | { type: "changed"; space?: Id; seq?: string }
+  | { type: "enrollment" | "invitations" | "reauth" | "paused" | "writeBlocked" }
   | { type:"resumed"; username?:string; emailUnverified?:boolean }
   | { type: "alert" | "fatal" | "signedOut"; message: string }
   | { type:"staging"; count:number; file:string; adding?:StagedFile }
