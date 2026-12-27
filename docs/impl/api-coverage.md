@@ -8,6 +8,8 @@ same wire calls or run entirely on the device.
 
 ## Reproduce the result
 
+To try the same 40 calls in your browser, open the [Sync playground](playground.md#try-the-api). Choose **API explorer**, then **Core API** and **Run all 40**. Pick a chapter to see which requests changed the database.
+
 From the workspace root, run the following commands.
 
 ```sh

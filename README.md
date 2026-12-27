@@ -2,6 +2,8 @@
 
 **Sync** is a portable Rust client and self-hosted server for [Draft 0.3](PROTOCOL.md). It supports files and versions, collaborative documents, typed metadata, indexes, application event streams, blobs and end-to-end encrypted SQLite data.
 
+[Try Sync in your browser](docs/impl/playground.md). Run `./drive.sh playground` and open `dist/sync-playground.html`. Change a note on a laptop, see what the server saves and follow the keys a phone uses to read it. Both clients and the server run in the same tab. You can use the guide offline.
+
 **Drive** is the self-hosted sample app. The Svelte 5 interface calls the Rust client through a WebAssembly worker. Two browser profiles can edit the same data offline, reconnect and compare results. End-to-end encryption is the default. The [space storage guide](docs/space-storage.md) covers the optional server-readable profile and its compatibility checks.
 
 **[Drive for iOS](iOS/README.md)** is a SwiftUI preview for iOS 27. Open shared folders, edit collaborative text, keep chosen files offline and seek through online video.
@@ -152,6 +154,7 @@ See the [verification guide](docs/impl/drive-verification.md) for reproducible c
 | `./drive.sh bundle` | Builds a standalone executable under `target/drive-bundle/` for the build machine's platform. |
 | `./drive.sh test` | Builds the standalone executable, runs native and WebAssembly tests, then exercises fresh instances in Chromium. |
 | `./drive.sh test-wasm` | Runs portable Rust tests under Node.js without a browser. |
+| `./drive.sh test-playground` | Builds the [interactive guide](docs/impl/playground.md) and tests the lessons, database replay, API tours and both packages in Chromium. |
 | `./drive.sh test-sdk` | Builds and tests a separate browser app against Sync, including an offline restart and interrupted transfers. |
 | `DRIVE_BROWSER=firefox ./drive.sh test` | Runs the same browser scenarios in Firefox. Use `webkit` for WebKit. |
 | `./drive.sh test-compose` | Checks container replacement, HTTP and HTTPS, PostgreSQL 19, operator key rotation and backup recovery. |
@@ -170,6 +173,7 @@ A one-billion-node synthetic Drive tree used **282.66 GiB** of compact encrypted
 
 - [Portable Rust architecture](docs/impl/architecture.md), [target checks](docs/impl/portability.md), [protocol decisions](docs/impl/decisions/) and [open specification questions](docs/impl/spec-issues.md)
 - [Sync client](crates/fsync-client/), [browser adapter](crates/fsync-web/), [native adapter](crates/fsync-client-native/) and [Svelte application](drive/src/)
+- [Playground in Rust](crates/fsync-playground/), [Svelte guide and inspectors](drive/playground/src/) and [browser tests for the guide](drive/playground/tests/)
 - [SQLite SDK](crates/fsync-sqlite/), [document engine](crates/fsync-document/), [application streams and blobs](docs/impl/streams.md) and [live presence](docs/impl/live.md)
 - [Drive host and local identities](crates/drive/), [Sync server](crates/fsync-server/) and [end-to-end tests](crates/fsync-e2e/)
 - [Original tree benchmarks](docs/impl/benchmarks.md), [browser tests](drive/tests/) and [sample artwork and prompts](drive/src/art/README.md)
