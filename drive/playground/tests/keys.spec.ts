@@ -50,3 +50,52 @@ test("share one draft or both and inspect the key history", async ({ page }) => 
     if (latest) await button(page, "Restart lesson").click();
   }
 });
+
+test("match real device keys, both types of wrap and the signature on a tablet edit", async ({ page }) => {
+  await page.goto(offline + "#guide/inside-a-key");
+  const proof = page.locator(".proof");
+  const diagram = proof.locator(".key-layout");
+  await button(page, "Add the tablet").click();
+  await expect(diagram.locator(".formats b")).toHaveText(["1,282 bytes", "2,050 bytes"]);
+  await diagram.getByRole("button", { name: /Signing key/ }).click();
+  await expect(diagram.locator(".field code")).toHaveText("Bytes 1–1,952");
+  await button(page, "Read on the tablet").click();
+  await expect(diagram.locator(".formats b")).toHaveText(["1,234 bytes", "1,234 bytes", "73 bytes"]);
+  await diagram.getByRole("button", { name: /Hidden key/ }).click();
+  await expect(diagram.locator(".field code")).toHaveText("Bytes 1,186–1,217");
+  await diagram.getByRole("button", { name: /File label key/ }).click();
+  await expect(diagram.locator(".field code")).toHaveText("Bytes 1–24");
+  await diagram.getByRole("button", { name: /Tag 16 bytes/ }).click();
+  await expect(diagram.locator(".field code")).toHaveText("Bytes 57–72");
+  await diagram.getByRole("button", { name: /Suite/ }).click();
+  await diagram.getByRole("button", { name: "Suite", exact: true }).click();
+  await expect(page.getByRole("dialog").getByRole("heading", { name: "Suite", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await button(page, "11").click();
+  await button(page, "Sign and send").click();
+  await expect(proof.locator(".sample")).toContainText("Meet at the studio at 11.");
+  const size = async (section: string) => (await diagram.locator(section).allTextContents())
+    .map(value => Number(value.replace(/\D/g, "")));
+  expect((await size(".parts span")).reduce((a, b) => a + b)).toBe((await size(".formats b"))[0]);
+  await button(page, "Replace the account key").click();
+  await expect(proof).toContainText("No copy");
+  await expect(proof).toContainText("Two new copies and the same note");
+});
+
+test("inspect the actual pairing records in the playground", async ({ page }) => {
+  await page.goto(offline + "#playground/devices");
+  await button(page, "Pair tablet").click();
+  await button(page, "Approve tablet").click();
+  await button(page, "Read welcome.txt on tablet").click();
+  await expect(page.getByText(/The tablet read/)).toContainText("Meet at the studio at 10.");
+  await page.getByText("Compare the public keys and protected copies").click();
+  const grant = page.locator(".inspector-keys .key-layout").nth(1);
+  await expect(grant.locator(".formats b")).toHaveText(["1,234 bytes", "1,234 bytes", "73 bytes"]);
+  await page.getByLabel("Device on the account").selectOption({ index: 0 });
+  await expect(grant.locator(".formats b")).toHaveText(["1,234 bytes", "73 bytes"]);
+  await button(page, "Who signed").click();
+  await page.getByText(/Inside the signature on change/).click();
+  await expect(page.locator(".inspector-keys .key-layout")).toContainText("ML-DSA-65");
+  await button(page, "Revoke tablet").click();
+  await expect(page.getByText(/Tablet revoked/)).toBeVisible();
+});

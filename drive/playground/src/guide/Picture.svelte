@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KeyLayout from "../KeyLayout.svelte";
   import CallBars from "../CallBars.svelte";
   import Rich from "../Rich.svelte";
   import Envelope from "../Envelope.svelte";
@@ -11,7 +12,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="calls"}
+  {#if p.kind==="key-layout"}
+    <KeyLayout items={p.items}/>
+  {:else if p.kind==="calls"}
     <CallBars rows={p.rows} labels={p.labels} choose={op=>open({pane:"calls",op})}/>
   {:else if p.kind==="albums"}
     <div class="shared-photo">

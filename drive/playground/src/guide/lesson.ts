@@ -1,3 +1,4 @@
+import type {Encoding} from "../key-layout";
 import type {CallReport} from "../calls";
 import type {Primitive} from "../model";
 import type {HashNode,Operation} from "../security";
@@ -16,6 +17,7 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"key-layout";items:Encoding[]}
   | {kind:"timeline";items:{n:number;checkpoint:boolean;available:boolean;target:Target}[]}
   | {kind:"calls";rows:CallReport[];labels:[string,string]}
   | {kind:"albums";id:string;image:string;links:{name:string;caption:string;open:boolean;target:Target}[]}

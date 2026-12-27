@@ -1,6 +1,8 @@
 <script lang="ts">
   import {ArrowRight, ArrowUpRight, CircleCheck, Database,  Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
   import Envelope from "./Envelope.svelte";
+  import KeyLayout from "./KeyLayout.svelte";
+  import {publicKeys,deviceCopy,spaceCopies,signature} from "./key-layout";
   import Epochs from "./Epochs.svelte";
   import Calls from "./Calls.svelte";
   import Source from "./Source.svelte";
@@ -26,6 +28,13 @@
   let author=$derived(fields?.account_id??String(chosen?.fields?.owner??""));
   let history=$derived(accountChain(snapshot,author));
   let epochs=$derived(rules.filter(k=>k.fields.kind==="Epoch"));
+  let joined=$derived(history.filter(row=>["create","enroll-device"].includes(String(row.fields?.kind))));
+  let signer=$derived(joined.find(row=>row.fields?.device_id===fields?.device_id));
+  let pickedDevice=$state("");
+  let enrollment=$derived(joined.find(row=>row.key===pickedDevice)??joined.at(-1));
+  let grant=$derived(enrollment&&deviceCopy(enrollment));
+  let lastEpoch=$derived(epochs.at(-1));
+  let spaceCopy=$derived(lastEpoch?.fields.wraps?.[0]);
   let proof=$derived(lab.history.flatMap(r=>r.values).find(v=>v.space===sid&&v.seq===current?.seq&&v.head===fields?.head));
   let tree=$derived(proof?.tree as HashNode|undefined);
   let fieldIndex=$state(0);
@@ -150,6 +159,35 @@
         </div>
       </div>
     </div>
+    {#if enrollment}
+      <details class="fold">
+        <summary>Compare the public keys and protected copies</summary>
+        <div class="directory">
+          <div class="stack">
+            <label class="row small">Device on the account
+              <select aria-label="Device on the account" value={enrollment.key} onchange={e=>pickedDevice=e.currentTarget.value}>
+                {#each joined as row}
+                  <option value={row.key}>#{row.fields?.n} · {actor(row.fields?.device_id)}</option>
+                {/each}
+              </select>
+            </label>
+            <p class="hint">These are the public keys from the day the device joined the account. That record stays in the history even if the device leaves.</p>
+            <KeyLayout items={publicKeys(enrollment)}/>
+            <button class="text-btn" onclick={()=>inspect("chain",enrollment)}>See the account record <ArrowUpRight size={12}/></button>
+          </div>
+          {#if lastEpoch&&spaceCopy&&!readable}
+            <div class="stack">
+              <h3>How much space does a copy take?</h3>
+              <p class="hint">The space and file label keys come from epoch {lastEpoch.fields.epoch}. {#if grant?.size}The account copy comes from the day this device joined. {/if}These sizes let you compare formats. See the access history for who can open a copy today.</p>
+              <KeyLayout items={[...grant?.size?[grant]:[],...spaceCopies(lastEpoch,spaceCopy)]}/>
+              <Source topic="wrapping" title="How Sync protects copies of keys"/>
+            </div>
+          {:else}
+            <div class="tip">{readable?"This space lets the server read its contents.":"This epoch has no encrypted copy for an account in the list."} Devices still sign their changes.</div>
+          {/if}
+        </div>
+      </details>
+    {/if}
     {#if epochs.length&&!readable}
       {#key sid}<Epochs {rules} {epochs} {name} open={row=>inspect("keyring",row)}/>{/key}
     {/if}
@@ -218,6 +256,13 @@
         <p class="hint">The sender saw change {fields.seen_seq}. The server put this change at {current.seq}.</p>
       </section>
     </div>
+    <details class="fold">
+      <summary>Inside the signature on change {current.seq}</summary>
+      <div class="stack">
+        <KeyLayout items={[signature(fields.signature_bytes,fields.suite),...signer?[publicKeys(signer)[1]]:[]]}/>
+        <Source topic="signatures" title="How Sync makes and checks a signature"/>
+      </div>
+    </details>
     {#if tree&&fields.ops.length>1}
       <details class="fold">
         <summary>Follow the hashes to the signed root</summary>

@@ -20,7 +20,7 @@ export function signedBatches(s:Snapshot,id:string){
 export type Wrap={member:string;key_id:string;generation:number;wrapped_bytes:number};
 export type ParentCopy={key_id:string;wrapped_bytes:number};
 export type AccessRow=Row&{fields:{
-  n:number;kind:string;epoch?:number;history?:string;hash:string;previous:string;wrap_count?:number;
+  n:number;kind:string;suite:number;epoch?:number;history?:string;hash:string;previous:string;wrap_count?:number;
   wraps?:Wrap[];parent_wrap?:boolean;parent_copy?:ParentCopy;
   member?:string;role?:string;member_kind?:string;action?:"add"|"remove"|"change";
   first_epoch?:number;generation?:number;key_id?:string;

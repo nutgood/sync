@@ -48,6 +48,13 @@
     if(op==="request"||op==="decline")lab.reveal("enrollment");
     else lab.reveal("chain",owner);
   }
+  async function tabletRead(){
+    const resultOnTablet=await lab.one("Read the meeting note on the tablet",{op:"id-tablet-read"});
+    if(resultOnTablet){
+      result="The tablet read “"+String(resultOnTablet.text)+"”";
+      lab.keys(lab.current!.home);
+    }
+  }
   async function recover(op:string,title:string){
     const value=await lab.one(title,{op:"id-"+op});
     if(!value)return;
@@ -103,7 +110,10 @@
           <div class="row"><button class="btn primary" onclick={()=>identity("approve","Approve tablet")}>Approve tablet</button><button class="btn danger" onclick={()=>identity("decline","Decline tablet")}>Decline</button></div>
         {:else if enrolled}
           <div class="tip ok">The tablet joined {spaces} space{spaces===1?"":"s"}. {own?"It uses a separate key.":"It shares the primary account key."}</div>
-          <div class="row"><button class="btn danger" onclick={()=>identity("revoke","Revoke tablet and update keys")}>Revoke tablet</button></div>
+          <div class="row">
+            {#if !own}<button class="btn" onclick={tabletRead}>Read welcome.txt on tablet</button>{/if}
+            <button class="btn danger" onclick={()=>identity("revoke","Revoke tablet and update keys")}>Revoke tablet</button>
+          </div>
         {:else}
           <p class="hint">Pair a new tablet. A separate key starts without access to existing encrypted spaces.</p>
           <div class="row"><label class="row grow"><input type="checkbox" bind:checked={own}/> Create separate key</label>

@@ -116,7 +116,7 @@ code("reuse","Crypto","crypto/space","chunk_mac chunk_key chunker_hash_key_a chu
 code("primitives","Crypto","crypto/hash","hash mac kdf kdf_xof_bytes");
 code("key-agreement","Crypto","crypto/kem","encapsulate encaps_inner decapsulate combiner");
 code("keys","Crypto","crypto/space","op_key file_key_wrap_key meta_key history_key view_key live_root checkpoint_key");
-code("wrapping","Crypto","crypto/wrap","kem_wrap kem_unwrap sym_wrap sym_unwrap");
+code("wrapping","Crypto","crypto/wrap","kem_wrap wrap_key finish_kem_wrap kem_unwrap sym_wrap sym_wrap_inner sym_unwrap");
 code("file-parts","Crypto","crypto/space","chunk_mac chunk_key node_tag");
 code("file-parts","Crypto","crypto/chunk","manifest_root_key manifest_sub_key chunk_id");
 code("file-parts","Crypto","crypto/stream","segment_nonce seal");

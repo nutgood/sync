@@ -198,6 +198,37 @@ impl Playground {
                     json!({"approved":true,"spaces":tablet.device.sync.followed_spaces()?.len(),"account":account(&tablet.device.sync)?}),
                 )
             }
+            "id-tablet-read" | "id-tablet-write" => {
+                let slot = self.identities.tablet.lock().await;
+                let tablet = slot
+                    .as_ref()
+                    .filter(|t| t.approved)
+                    .ok_or("Approve the tablet first")?;
+                let sync = &tablet.device.sync;
+                sync.flush().await?;
+                let home = sync.space_by_id(self.home.get()).await?;
+                let path = "/welcome.txt";
+                if op == "id-tablet-write" {
+                    let text = c["text"].as_str().ok_or("Give the tablet a note to save")?;
+                    if text.len() > 1024 {
+                        return Err("Use a note of at most 1,024 bytes".into());
+                    }
+                    home.put(
+                        path,
+                        PutSource::Bytes(text.as_bytes().to_vec()),
+                        Default::default(),
+                    )
+                    .await?;
+                    home.flush().await?;
+                }
+                let text = home
+                    .node(path)
+                    .await?
+                    .ok_or("The meeting note is missing from Studio")?
+                    .read_all()
+                    .await?;
+                Ok(json!({"text":String::from_utf8(text)?}))
+            }
             "id-backup" => {
                 let mut slot = self.identities.backup.lock().await;
                 let name = format!(
