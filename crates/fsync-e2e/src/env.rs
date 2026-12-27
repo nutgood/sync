@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use fsync_client::{
-    AccountId, AccountStatus, AutoComplete, Clock, Error, Event, EventStream, Follow, Host,
-    HostError, IdTokenSource, Sync, SyncConfig, SyncPolicy,
+    AccountId, AccountStatus, AutoComplete, Clock, Confidentiality, Error, Event, EventStream,
+    Follow, Host, HostError, IdTokenSource, Sync, SyncConfig, SyncPolicy,
 };
 use fsync_client_native::{FileStore, with_native_transfers};
 use fsync_server::testing::{TestOptions, TestServer};
@@ -131,9 +131,18 @@ pub struct TestEnv {
 }
 
 impl TestEnv {
+    /// Default for new spaces, including those created after a cold enrollment.
+    pub fn default_confidentiality() -> Confidentiality {
+        match std::env::var("FSYNC_TEST_PROFILE").as_deref() {
+            Ok("plaintext") => Confidentiality::Plaintext,
+            Ok("e2ee") | Err(std::env::VarError::NotPresent) => Confidentiality::E2ee,
+            other => panic!("unknown FSYNC_TEST_PROFILE {other:?}"),
+        }
+    }
+
     /// Starts a server on `127.0.0.1:0` (SQLite + local files in a tempdir, dev issuer).
     pub async fn start(mut opts: TestOptions) -> TestEnv {
-        if std::env::var("FSYNC_TEST_PROFILE").as_deref() == Ok("plaintext") {
+        if Self::default_confidentiality() == Confidentiality::Plaintext {
             opts.config
                 .get_or_insert_with(Default::default)
                 .spaces
@@ -179,15 +188,7 @@ impl TestEnv {
         );
         c.allow_http = true;
         c.policy = SyncPolicy {
-            // Only the disposable test harness consumes this variable. Run
-            // the same scenarios, including cold enrollments, in either mode.
-            default_confidentiality: match std::env::var("FSYNC_TEST_PROFILE").as_deref() {
-                Ok("plaintext") => fsync_client::Confidentiality::Plaintext,
-                Ok("e2ee") | Err(std::env::VarError::NotPresent) => {
-                    fsync_client::Confidentiality::E2ee
-                }
-                other => panic!("unknown FSYNC_TEST_PROFILE {other:?}"),
-            },
+            default_confidentiality: Self::default_confidentiality(),
             compact_pages: opts.compact_pages,
             checkpoint_every_batches: opts.checkpoint_every_batches,
             auto_complete_invites: opts.auto_complete,

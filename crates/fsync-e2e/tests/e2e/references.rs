@@ -47,6 +47,22 @@ async fn create(owner: &TestDevice) -> Library {
         .unwrap()
 }
 
+// The same suite runs with either kind of source. A readable grant takes
+// effect at admission. Only an encrypted grant needs a second key delivery.
+fn encrypted(lib: &Library) -> bool {
+    let profile = TestEnv::default_confidentiality();
+    assert_eq!(lib.scope().confidentiality, profile);
+    profile == fsync_client::Confidentiality::E2ee
+}
+
+fn check_admitted(lib: &Library, state: ReadState, expected: &[u8]) {
+    if encrypted(lib) {
+        assert!(matches!(state, ReadState::Preparing));
+    } else {
+        assert_eq!(title(state), expected);
+    }
+}
+
 fn title(state: ReadState) -> Vec<u8> {
     match state {
         ReadState::Available(obj) => obj.metadata,
@@ -88,10 +104,12 @@ fn publication_is_two_phase_and_restartable() {
         };
         let first = lib.revision(&photo).unwrap();
         lib.authorize(&pending).await.unwrap();
-        assert!(matches!(
+        assert_eq!(pending.deliveries(), encrypted(&lib));
+        check_admitted(
+            &lib,
             bob_lib.read(&photo, first, Some(&path)).await.unwrap(),
-            ReadState::Preparing
-        ));
+            b"Snow",
+        );
         drop(lib);
         drop(audience);
         let owner = owner.restart(&env).await;
@@ -498,7 +516,14 @@ fn one_feed_overlapping_albums_and_distinct_signed_heads() {
         assert!(aa.catalog().unwrap().objects.is_empty());
         assert!(!aa.progress().verified);
         lib.refresh().await.unwrap();
-        lib.refresh_access(&vk).await.unwrap();
+        if encrypted(&lib) {
+            lib.refresh_access(&vk).await.unwrap();
+        } else {
+            assert_eq!(
+                lib.provision(vacation, 1).await.unwrap(),
+                Default::default()
+            );
+        }
         lib.checkpoint().await.unwrap();
         follow(&c, &mut cc, big).await;
         assert!(cc.progress().verified);
@@ -559,7 +584,7 @@ fn interrupted_feed_requires_all_pages_and_rechecks_scopes() {
         lib.checkpoint().await.unwrap();
         let mut sub = Subscription::new(scope, None, [family]);
         let mut stored: Vec<Vec<u8>> = vec![];
-        // One signed path includes the certificate and a hybrid key wrap.
+        // A single signed path must fit, including any key material.
         // A caller setting a smaller budget must get a size error, never a
         // truncated path or a loop that cannot progress.
         let mut tiny = Subscription::new(scope, None, [family]);
@@ -567,7 +592,9 @@ fn interrupted_feed_requires_all_pages_and_rechecks_scopes() {
             b.follow(&mut tiny, 1024).await.unwrap_err().code(),
             Some(&ErrorCode::BatchTooLarge)
         );
-        let budget = 32768;
+        // Without envelopes the same paths fit on much smaller pages.
+        // Still exercise replay across pages and repeated policies within one.
+        let budget = if encrypted(&lib) { 32_768 } else { 16_384 };
         let mut items = 0;
         for _ in 0..20 {
             let stats = sub
@@ -617,7 +644,8 @@ fn interrupted_feed_requires_all_pages_and_rechecks_scopes() {
                         substitutions += 1;
                     }
                     let path = records.decode_path(frame).unwrap();
-                    assert!(path.policy.is_some() && path.material.is_some());
+                    assert!(path.policy.is_some());
+                    assert_eq!(path.material.is_some(), encrypted(&lib));
                     *frame = Frame::Path(fsync_proto::Bytes(path.to_cbor()));
                 }
             }
@@ -728,7 +756,8 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
         machine.flush().await.unwrap();
         let mut lib = create(&owner).await;
         let photo = lib.create(b"One").await.unwrap();
-        lib.grant(&photo, s.id()).await.unwrap();
+        let grant = lib.grant(&photo, s.id()).await.unwrap();
+        let initial = lib.revision(&photo).unwrap();
         let safe = owner.sync.space("Another audience").await.unwrap();
         let rel = lib
             .declare(Sharing::CurrentAndFutureMembers, vec![])
@@ -757,11 +786,27 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
         let m = machine.reference_library(lib.scope()).unwrap();
         let mut reader = m.subscribe(None, [s.id()]).await.unwrap();
         assert_eq!(follow(&m, &mut reader, 65536).await, (2, 2, 1));
-        env.advance(Duration::from_secs(121));
         assert_eq!(
-            lib.submit(interrupted).await.unwrap_err().code(),
-            Some(&ErrorCode::PolicyChanged)
+            title(m.read(&photo, initial, Some(&grant)).await.unwrap()),
+            b"One"
         );
+        env.advance(Duration::from_secs(121));
+        // The admission already succeeded. Replaying the receipt is safe,
+        // but releasing previously withheld keys to the expired path is not.
+        let cut = lib.position();
+        assert_eq!(lib.authorize(&interrupted).await.unwrap(), accepted);
+        assert_eq!(lib.position(), cut);
+        let replay = lib.submit(interrupted).await;
+        if encrypted(&lib) {
+            // Repair only the surviving grant. This adds one key refresh
+            // to the journal, leaving the original object revision intact.
+            assert_eq!(replay.unwrap_err().code(), Some(&ErrorCode::PolicyChanged));
+            assert_eq!(lib.position(), cut + 1);
+        } else {
+            assert_eq!(replay.unwrap(), accepted);
+            assert_eq!(lib.position(), cut);
+        }
+        assert_eq!(lib.revision(&partial).unwrap(), accepted.record);
         assert_eq!(
             title(
                 lib.read(&partial, accepted.record, Some(&surviving))
@@ -782,7 +827,14 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
             .unwrap();
         lib.rename_collection(&album, b"New name").await.unwrap();
         assert!(lib.prepare_update(&photo, b"Still expired").is_err());
-        assert_eq!(lib.pending().await.unwrap().len(), 2);
+        assert_eq!(
+            lib.pending().await.unwrap().len(),
+            1 + usize::from(encrypted(&lib))
+        );
+        assert!(matches!(
+            m.read(&photo, initial, Some(&grant)).await,
+            Err(e) if e.code() == Some(&ErrorCode::NotFound)
+        ));
         assert_eq!(follow(&m, &mut reader, 65536).await, (0, 0, 1));
         assert!(reader.catalog().unwrap().objects.is_empty());
     });
@@ -877,10 +929,11 @@ fn rejected_offline_caption_and_no_history_rejoin() {
         lib.refresh().await.unwrap();
         let current = lib.revision(&photo).unwrap();
         assert!(b.read(&photo, first, Some(&path)).await.is_err());
-        assert!(matches!(
+        check_admitted(
+            &lib,
             b.read(&photo, current, Some(&path)).await.unwrap(),
-            ReadState::Preparing
-        ));
+            b"After",
+        );
         let mut work = 0;
         for _ in 0..5 {
             let result = lib.provision(family, 1).await.unwrap();
@@ -889,7 +942,7 @@ fn rejected_offline_caption_and_no_history_rejoin() {
                 break;
             }
         }
-        assert_eq!(work, 3);
+        assert_eq!(work, if encrypted(&lib) { 3 } else { 0 });
         assert!(!lib.provision(family, 1).await.unwrap().more);
         lib.checkpoint().await.unwrap();
         follow(&b, &mut sub, 65536).await;
@@ -1375,23 +1428,32 @@ fn retired_envelopes_do_not_outlive_their_paths_or_generations() {
             .link(rel, &album, &photo, b"Portrait", vec![])
             .await
             .unwrap();
-        assert_eq!(rows(state).await, (1, 0, 0));
+        // A readable library must never create any of the three indexes.
+        let key = usize::from(encrypted(&lib));
+        assert_eq!(rows(state).await, (key, 0, 0));
         lib.update(&photo, b"Second").await.unwrap();
         lib.update(&photo, b"Third").await.unwrap();
-        assert_eq!(rows(state).await, (0, 1, 1));
+        assert_eq!(rows(state).await, (0, key, key));
         let path = Path {
             kind: Recipient::Link,
             id: k.id,
         };
-        lib.refresh_access(&path).await.unwrap();
-        lib.refresh_access(&path).await.unwrap();
+        if encrypted(&lib) {
+            lib.refresh_access(&path).await.unwrap();
+            lib.refresh_access(&path).await.unwrap();
+        } else {
+            assert!(matches!(
+                lib.refresh_access(&path).await,
+                Err(fsync_client::Error::InvalidArgument(_))
+            ));
+        }
         // One current replacement and one generation opening. The next
         // rotation collects both superseded entries.
-        assert_eq!(rows(state).await, (1, 1, 1));
+        assert_eq!(rows(state).await, (key, key, key));
         lib.update(&photo, b"Fourth").await.unwrap();
-        assert_eq!(rows(state).await, (0, 1, 1));
+        assert_eq!(rows(state).await, (0, key, key));
         lib.unlink(&k).await.unwrap();
-        assert_eq!(rows(state).await, (0, 1, 0));
+        assert_eq!(rows(state).await, (0, key, 0));
         lib.link(rel, &album, &photo, b"Portrait", vec![])
             .await
             .unwrap();
@@ -1443,11 +1505,16 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
         };
         let first = a.revision(&photo).unwrap();
         a.authorize(&draft).await.unwrap();
-        assert!(matches!(
+        check_admitted(
+            &a,
             reader.read(&photo, first, Some(&path)).await.unwrap(),
-            ReadState::Preparing
-        ));
-        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
+            b"One",
+        );
+        let keys = encrypted(&a);
+        assert_eq!(
+            b.provision(space, 8).await.unwrap().deliveries,
+            usize::from(keys)
+        );
         assert_eq!(
             title(reader.read(&photo, first, Some(&path)).await.unwrap()),
             b"One"
@@ -1461,7 +1528,10 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
         let Action::Update(rev) = &replacement.statement().action else {
             panic!()
         };
-        assert!(rev.distribution.as_ref().unwrap().rotate);
+        assert_eq!(
+            rev.distribution.as_ref().map(|d| d.rotate),
+            keys.then_some(true)
+        );
         let third = b.submit(replacement).await.unwrap().record;
         assert_eq!(
             title(reader.read(&photo, third, Some(&path)).await.unwrap()),
@@ -1471,10 +1541,17 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
         let Action::Update(rev) = &normal.statement().action else {
             panic!()
         };
-        assert!(!rev.distribution.as_ref().unwrap().rotate);
+        assert_eq!(
+            rev.distribution.as_ref().map(|d| d.rotate),
+            keys.then_some(false)
+        );
         // A signed offline edit can race a refresh by the other publisher.
         a.refresh().await.unwrap();
-        a.refresh_access(&path).await.unwrap();
+        if keys {
+            a.refresh_access(&path).await.unwrap();
+        } else {
+            assert_eq!(a.provision(space, 8).await.unwrap(), Default::default());
+        }
         let fourth = b.submit(normal).await.unwrap().record;
         assert_eq!(
             title(reader.read(&photo, fourth, Some(&path)).await.unwrap()),
@@ -1484,7 +1561,10 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
         let Action::Update(rev) = &next.statement().action else {
             panic!()
         };
-        assert!(rev.distribution.as_ref().unwrap().rotate);
+        assert_eq!(
+            rev.distribution.as_ref().map(|d| d.rotate),
+            keys.then_some(true)
+        );
         let fifth = b.submit(next).await.unwrap().record;
         assert_eq!(
             title(reader.read(&photo, fifth, Some(&path)).await.unwrap()),
@@ -1493,9 +1573,11 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
 
         let commit = Matcher::any("/v1/references/commit");
         a.refresh().await.unwrap();
-        let lost = owner.net.on_http(commit.clone(), |_, _| Network::Drop);
-        assert!(a.refresh_access(&path).await.is_err());
-        owner.net.remove(lost);
+        if keys {
+            let lost = owner.net.on_http(commit.clone(), |_, _| Network::Drop);
+            assert!(a.refresh_access(&path).await.is_err());
+            owner.net.remove(lost);
+        }
         // A lost refresh reply does not hide a healthy generation.
         assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 0);
         assert_eq!(
@@ -1520,7 +1602,10 @@ fn another_publisher_recovers_abandoned_link_generation_refresh_and_grant() {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(b.provision(space, 8).await.unwrap().deliveries, 1);
+        assert_eq!(
+            b.provision(space, 8).await.unwrap().deliveries,
+            usize::from(keys)
+        );
         assert_eq!(
             title(reader.read(&photo, fifth, Some(&direct)).await.unwrap()),
             b"After repair"
@@ -1795,7 +1880,10 @@ fn alternating_handles_resume_local_history_without_forcing_new_generations() {
             let Action::Update(rev) = &next.statement().action else {
                 panic!()
             };
-            assert!(!rev.distribution.as_ref().unwrap().rotate);
+            assert_eq!(
+                rev.distribution.as_ref().map(|d| d.rotate),
+                encrypted(&a).then_some(false)
+            );
             a.submit(next).await.unwrap();
         }
         owner.net.remove(capture);
@@ -1944,6 +2032,7 @@ fn grouped_generation_delivery_is_idempotent_and_captions_are_scoped() {
         follow(&reader, &mut both, 65536).await;
         follow(&other, &mut single, 65536).await;
         let pending = lib.prepare_update(&photo, b"Shared").unwrap();
+        owner.net.take_traffic();
         let lost = owner
             .net
             .on_http(Matcher::any("/v1/references/deliver-batch"), |_, _| {
@@ -1956,7 +2045,10 @@ fn grouped_generation_delivery_is_idempotent_and_captions_are_scoped() {
             panic!()
         };
         owner.net.remove(lost);
-        assert!(delivery.is_err());
+        let keys = encrypted(&lib);
+        assert_eq!(pending.deliveries(), keys);
+        assert_eq!(owner.net.take_traffic().deliveries, u64::from(keys));
+        assert_eq!(delivery.is_err(), keys);
         assert_eq!(receipt.cut, cut + 1);
         assert_eq!(follow(&reader, &mut both, 65536).await, (1, 1, 1));
         assert_eq!(lib.submit(pending).await.unwrap(), receipt);

@@ -233,12 +233,17 @@ results. Even a count verifies the answer against the local catalog.
   read access only. Album writers may change link attributes. A collection
   manager can remove a link. Canonical changes, new grants and source
   lifecycle operations require the owner in this version.
-- Authorization and key delivery are separate. After checking admission
-  against signed history, the publisher supplies the committed material.
-  A reader awaiting keys sees `Preparing`. Keep at least one authorized
-  publisher available for changes in membership. Call `provision` in
-  bounded steps until `more` is false, then `checkpoint`. A publisher
-  recovering from interruption resumes staged operations by ID.
+- In an encrypted library, the publisher checks the signed history before
+  sending keys. A reader waiting for keys sees `Preparing`. Keep a publisher
+  available when membership changes. Call `provision` in bounded steps
+  until `more` is false, then `checkpoint`.
+- In a plaintext library, an authorized reader can read the photo as soon
+  as the server accepts the link. There are no keys to send. `provision`
+  has no work to do.
+- In either mode, retry an interrupted operation with its original ID.
+  If the server already accepted it, a retry can recover the same receipt.
+  The receipt gives no new access. The server still checks permission for
+  each read, new write and key delivery.
 - Subscribe once per library with the expected audience space IDs. Use
   `Library::follow` repeatedly, including across restarts. Only use a
   catalog once the page sequence is complete. Check `progress().verified`
