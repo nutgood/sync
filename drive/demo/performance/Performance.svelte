@@ -28,6 +28,7 @@
   import Documents from "./Documents.svelte";
   import Realtime from "./Realtime.svelte";
   import Api from "./Api.svelte";
+  import SmallWrites from "./SmallWrites.svelte";
   import Encrypted from "./Encrypted.svelte";
   import Burst from "./Burst.svelte";
   import Reconnect from "./Reconnect.svelte";
@@ -47,6 +48,14 @@
     { name: "Hosting", icon: Server, key: "hosting" },
     { name: "Capacity", icon: Database, key: "capacity" },
   ];
+  const apiStudies = [
+    { key: "apis", label: "API count", title: "API throughput and latency", note: "PostgreSQL 19 with object storage · Clients alternate between instances" },
+    { key: "store", label: "Storage", title: "API throughput and latency", note: "One API instance per storage setup · PG means PostgreSQL 19" },
+    { key: "writes", label: "Small writes", title: "Small writes", note: "Drive and the browser SDK · PostgreSQL 19 · Five runs per case" },
+    { key: "load", label: "Write load", title: "Concurrent writes", note: "96 independent accounts · PostgreSQL 19 · Three runs per route" },
+  ];
+  let apiStudy = $state("apis");
+  const api = $derived(apiStudies.find(view => view.key === apiStudy)!);
   let selection = $state("drive");
   let hosting = $state("libraries");
   const active = $derived(studies.find((view) => view.key === hosting)!);
@@ -60,6 +69,7 @@
   let nextWrite = 0;
 
   function showStudy(key: string) {
+    if (selection === "api" && apiStudies.some(s => s.key === key)) apiStudy = key;
     if (selection === "spaces" && spaceStudies.some(s => s.key === key)) spaceStudy = key;
     if (selection === "albums" && albumStudies.some(s => s.key === key)) albumStudy = key;
     if (selection === "hosting" && studies.some(s => s.key === key)) hosting = key;
@@ -68,8 +78,7 @@
   }
   function navigate() {
     clearTimeout(pendingLink);
-    const [section, key] = location.hash.slice(1).split("/");
-    const tab = section || document.documentElement.dataset.report;
+    const [tab, key] = (location.hash.slice(1) || document.documentElement.dataset.report || "drive").split("/");
     selection = tabs.find(t => t.key === tab)?.key ?? "drive";
     if (key) showStudy(key);
   }
@@ -111,7 +120,7 @@
       case "realtime":
         return throughput ? "pushes" : "realtime";
       case "api":
-        return "api";
+        return apiStudy === "writes" ? "small-writes" : apiStudy === "load" ? "write-load" : "api";
       case "hosting":
         return active.key;
       case "capacity":
@@ -194,7 +203,18 @@
     {:else if selection === "realtime"}
       <Realtime bind:throughput />
     {:else if selection === "api"}
-      <Api />
+      <header class="intro">
+        <div>
+          <h1>{api.title}</h1>
+          <p>{api.note}</p>
+        </div>
+        <Choice label="Comparison" value={apiStudy} options={apiStudies} select={chooseStudy} />
+      </header>
+      {#if apiStudy === "writes" || apiStudy === "load"}
+        <SmallWrites load={apiStudy === "load"} />
+      {:else}
+        <Api cluster={apiStudy === "apis"} />
+      {/if}
     {:else if selection === "hosting"}
       <header class="intro">
         <div>

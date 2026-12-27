@@ -55,7 +55,7 @@ try {
   // Each edition starts on its own tab and includes all other views and data.
   const landing = await page.locator("html").getAttribute("data-report");
   if (landing !== "drive") {
-    const title = { albums: "One photo, many albums", spaces: "Space transfers", clients: "Sync clients", hosting: "Native library transfers" }[landing];
+    const title = { "api/writes": "Small writes", albums: "One photo, many albums", spaces: "Space transfers", clients: "Sync clients", hosting: "Native library transfers" }[landing];
     assert.ok(title);
     await page.getByRole("heading", { name: title }).waitFor();
     await enter("drive");
@@ -487,6 +487,7 @@ try {
   await click("200 B");
   await figures("291,000/s", "55.5 MiB/s");
   await enter("api");
+  await click("API count");
   await samples("api");
   assert.deepEqual(await page.locator(".bar-set").first().locator(".bar-row b").allInnerTexts(), [
     "320.4",
@@ -507,6 +508,44 @@ try {
       }
     }
   }
+  await click("Small writes");
+  const writes = rawRuns(await samples("small-writes"));
+  assert.equal(writes.length, 150);
+  for (const [link, text] of [["local", "Local"], ["home", "Home"], ["remote", "Distant"]]) {
+    await click(text);
+    for (const work of ["drive", "drive-8", "counter", "put-1", "put-8"]) {
+      await page.getByLabel("Save action").selectOption(work);
+      const values = writes.filter(row => row.profile === link && row.work === work && row.build === "after");
+      assert.equal(values.length, 5);
+      await figures(format(median(values, "elapsed_ms")), String(median(values, "transactions")));
+      assert.deepEqual(await page.locator("table[aria-label='Other measurements'] td:last-child").allInnerTexts(),
+        ["api","preflights","writers","statements"].map(key => String(median(values, key))));
+    }
+  }
+  await page.locator("details summary").click();
+  await page.getByLabel("Individual runs").selectOption("transactions");
+  assert.equal(await page.locator("table[aria-label='Values for each run'] tbody tr").count(), 5);
+  await click("Write load");
+  const loads = rawRuns(await samples("write-load"));
+  assert.equal(loads.length, 36);
+  for (const [pool, label] of [["12","12 (default)"], ["64","64"]]) {
+    await click(label);
+    for (const [work, name] of [["inline","Small file"],["append","Log entry"]]) {
+      await click(name);
+      const runs = pool === "12" ? [["paired"]] : work === "inline"
+        ? [["paired", "12 seconds"], ["minute", "60 seconds"]]
+        : [["paired", "Log first"], ["reversed", "Commit first"]];
+      for (const [scenario, condition] of runs) {
+        if (condition) await click(condition);
+        const values = loads.filter(row => row.work === "commit-" + work &&
+          row.pool_per_replica === pool && row.scenario === scenario);
+        assert.equal(values.length, 3);
+        await figures(median(values, "ops_per_sec").toLocaleString("en-US", {maximumFractionDigits:0}) + "/s",
+          format(median(values, "p95_ms")));
+      }
+    }
+  }
+  await click("API count");
   await enter("hosting");
   const native = rawRuns(await samples("libraries"));
   assert.equal(await network.inputValue(), "remote");
@@ -688,6 +727,7 @@ try {
   for (const [path, csv] of [
     ["drive/earlier", "streaming"], ["drive/upgrade", "split-transfers"],
     ["albums/sharing", "reference-example"], ["albums/reader", "references"], ["albums/sqlite", "reference-reader"], ["albums/index", "reference-index"],
+    ["api/writes", "small-writes"], ["api/load", "write-load"],
     ["clients/exports", "exports"], ["hosting/reconnects", "reconnects"],
   ]) {
     await page.goto(pathToFileURL(input).href + "#" + path);
@@ -711,11 +751,17 @@ try {
   await click("Dark theme");
   for (const width of [320, 390, 490, 560, 740, 880, 985, 1024, 1101, 1440]) {
     await page.setViewportSize({ width, height: 740 });
-    for (const tab of ["drive", "earlier", "spaces", "paired", "zip", "albums", "publisher", "sqlite", "sharing", "index", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
+    for (const tab of ["drive", "earlier", "spaces", "paired", "zip", "albums", "publisher", "sqlite", "sharing", "index", "clients", "links", "destinations", "exports", "servers", "transfers", "office", "realtime", "api", "writes", "load", "native", "encrypted", "clusters", "stages", "bursts", "reconnects", "recovery", "capacity"]) {
       const hosting = { native: "Native files", encrypted: "Encrypted files", clusters: "Cluster API", stages: "Cluster API", bursts: "One account", reconnects: "Reconnects", recovery: "Recovery" }[tab];
       const space = { spaces: "Overview", paired: "Local pairs", zip: "ZIP saves" }[tab];
       const album = { albums: "Reader", publisher: "Publisher", sqlite: "SQLite", sharing: "Sharing", index: "Large index" }[tab];
-      await enter(space ? "spaces" : album ? "albums" : tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      const api = { api: "API count", writes: "Small writes", load: "Write load" }[tab];
+      await enter(api ? "api" : space ? "spaces" : album ? "albums" : tab === "earlier" ? "drive" : hosting ? "hosting" : ["links", "destinations", "exports", "servers"].includes(tab) ? "clients" : tab);
+      if (api) await click(api);
+      if (tab === "load") {
+        await click("64");
+        await click("60 seconds");
+      }
       if (space) await click(space);
       if (album) await click(album);
       if (tab === "publisher") await albumAction.selectOption("import");

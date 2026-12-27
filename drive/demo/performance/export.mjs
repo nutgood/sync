@@ -8,8 +8,8 @@ import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
 const args = process.argv.slice(2);
 const sections = args.filter((arg) => arg.startsWith("--"));
-if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting", "--spaces", "--albums"].includes(arg)))
-  throw new Error("Choose one of --drive, --sdk, --spaces, --albums or --hosting, or omit for all sections");
+if (sections.length > 1 || sections.some((arg) => !["--drive", "--sdk", "--hosting", "--spaces", "--albums", "--writes"].includes(arg)))
+  throw new Error("Choose one of --drive, --sdk, --spaces, --albums, --writes or --hosting, or omit for all sections");
 const show = (section) => !sections.length || sections.includes("--" + section);
 const input = resolve(
   args.find((arg) => !arg.startsWith("--")) ?? fileURLToPath(new URL("../../../dist/sync-performance.html", import.meta.url)),
@@ -48,7 +48,7 @@ try {
       if (allocator) allocator.textContent = "Default memory allocator settings";
       const method = copy.querySelector("summary");
       if (method.textContent.includes("individual runs"))
-        method.textContent = "How to read these times";
+        method.textContent = "How to read these results";
       const title = document.createElement("strong");
       title.textContent = label;
       copy.querySelector(".top").append(title);
@@ -196,12 +196,36 @@ try {
     await click("Throughput");
     await capture("Realtime · Single reader");
     await go("api");
+    await click("API count");
     await capture("API · Operations per second");
     await click("p99");
     await capture("API · Tail latency");
     await click("Storage");
     await click("Ops/s");
     await capture("API · Storage");
+  }
+  if (show("writes")) {
+    await go("api");
+    await click("Small writes");
+    for (const work of ["drive", "drive-8", "counter", "put-1", "put-8"]) {
+      await page.getByLabel("Save action").selectOption(work);
+      for (const link of ["Local", "Home", "Distant"]) {
+        await click(link);
+        await capture("Small writes · " + link);
+      }
+    }
+    await click("Write load");
+    for (const name of ["Small file", "Log entry"]) {
+      await click(name);
+      await click("12 (default)");
+      await capture("Write load · " + name);
+      await click("64");
+      for (const condition of name === "Small file" ?
+        ["12 seconds", "60 seconds"] : ["Log first", "Commit first"]) {
+        await click(condition);
+        await capture("Write load · " + name);
+      }
+    }
   }
   if (show("hosting")) {
     await go("hosting");

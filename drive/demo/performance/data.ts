@@ -11,6 +11,8 @@ import objects from "../../../docs/impl/benchmarks/object-transfers.csv?raw";
 import drafts from "../../../docs/impl/benchmarks/office-saves.csv?raw";
 import realtime from "../../../docs/impl/benchmarks/realtime.csv?raw";
 import pushes from "../../../docs/impl/benchmarks/pushes.csv?raw";
+import smallWrites from "../../../docs/impl/benchmarks/small-writes.csv?raw";
+import writeLoad from "../../../docs/impl/benchmarks/write-load.csv?raw";
 import api from "../../../docs/impl/benchmarks/api.csv?raw";
 import bursts from "../../../docs/impl/benchmarks/bursts.csv?raw";
 import reconnects from "../../../docs/impl/benchmarks/reconnects.csv?raw";
@@ -70,6 +72,8 @@ export const sources = {
   realtime,
   pushes,
   api,
+  "small-writes": smallWrites,
+  "write-load": writeLoad,
   bursts,
   reconnects,
   clusters: cluster,

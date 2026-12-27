@@ -323,22 +323,83 @@ def reconnects(edition, paths):
                                       trial_db_conflicts=conflicts, probe_ms=probe)
 
 
+WRITE_LINKS = ("local", "home", "remote")
+WRITE_WORK = ("drive", "drive-8", "counter", "put-1", "put-8")
+
+
+def small_writes(edition, paths):
+    for sample in lines(paths):
+        work, profile, trial = (sample[k] for k in ("name", "profile", "trial"))
+        key = (edition, profile, work, trial)
+        require(sample["server"].startswith("postgres (PostgreSQL) 19."), key)
+        require(sample["api"] == len(sample["requests"]) > 0, key)
+        require(0 < sample["writers"] <= sample["transactions"] <= sample["statements"], key)
+        require(sample["elapsed"] > 0, key)
+        row = dict(build=edition, profile=profile, work=work, trial=trial+1, elapsed_ms=sample["elapsed"])
+        row.update({k: sample[k] for k in ("api", "preflights", "transactions", "writers", "statements")})
+        yield key, row
+
+
+def write_load(paths, repeat=False):
+    # The extra runs change one condition at a time. Files use a longer
+    # window. Log writes run in the opposite order on a fresh database.
+    seen = set()
+    for sample in lines(paths):
+        pool, work, trial = (sample[k] for k in ("pool_per_replica", "work", "trial"))
+        scenario = "paired" if not repeat else "minute" if work.endswith("inline") else "reversed"
+        key = (scenario, pool, work, trial)
+        if scenario == "reversed" and work == "append":
+            require((scenario, pool, "commit-append", trial) in seen, key)
+        seen.add(key)
+        require(sample["backend"] == "postgres" and sample["replicas"] == 1 and sample["clients"] == 96, key)
+        require(sample["data_bytes_per_op"] == (512 if work.endswith("inline") else 0), key)
+        require(sample["concurrent"] is None and sample["chunks_per_file"] == 0, key)
+        require(sample["requested_partitions"] is None, key)
+        require(sample["seconds"] >= 60 if scenario == "minute" else 12 <= sample["seconds"] < 60, key)
+        require(abs(sample["ops_per_sec"] * sample["seconds"] - sample["n"]) < 0.001, key)
+        require(0 < sample["median_ms"] <= sample["p95_ms"] <= sample["p99_ms"], key)
+        row = {k: sample[k] for k in ("clients", "pool_per_replica", "work", "trial", "n", "seconds",
+                                      "ops_per_sec", "median_ms", "p95_ms", "p99_ms")}
+        row.update(scenario=scenario, ops_per_sec=round(row["ops_per_sec"], 4), seconds=round(row["seconds"], 6))
+        (before,), (after,) = (sample["database"][part] for part in ("before", "after"))
+        require(before["capacity"] == after["capacity"] == pool, key)
+        for stat in ("checkouts", "commits", "retries", "failures", "timeouts"):
+            row[stat] = after[stat] - before[stat]
+        require(row["checkouts"] >= row["commits"] >= row["n"] > 0, key)
+        yield key, row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("study", choices=("postgres", "foundationdb", "clusters", "libraries", "encrypted",
-                                           "split-transfers", "split-selections", "recovery", "bursts", "reconnects"))
+                                           "split-transfers", "split-selections", "recovery", "bursts", "reconnects",
+                                           "small-writes", "write-load"))
     parser.add_argument("inputs", type=Path, nargs="+")
     parser.add_argument("--before", type=Path, nargs="+", help="Earlier build results")
+    parser.add_argument("--repeat", type=Path, nargs="+", help="Longer file runs and reversed log runs")
     args = parser.parse_args()
+    if args.repeat and args.study != "write-load":
+        parser.error(f"{args.study} does not use --repeat")
     trials = range(1, 4)
-    if args.study in ("libraries", "split-transfers", "split-selections", "bursts", "reconnects"):
+    if args.study in ("libraries", "split-transfers", "split-selections", "bursts", "reconnects", "small-writes"):
         if not args.before:
             parser.error(f"{args.study} requires --before")
         require(not set(map(Path.resolve, args.inputs)).intersection(map(Path.resolve, args.before)),
                 "cannot reuse a file across editions")
     elif args.before:
         parser.error(f"{args.study} does not use --before")
-    if args.study == "reconnects":
+    if args.study == "small-writes":
+        sets = list(small_writes("before", args.before)) + list(small_writes("after", args.inputs))
+        output(sets, list(product(("before", "after"), WRITE_LINKS, WRITE_WORK, range(5))))
+    elif args.study == "write-load":
+        sets = list(write_load(args.inputs))
+        keys = list(product(("paired",), (12, 64), ("inline", "commit-inline", "append", "commit-append"), trials))
+        if args.repeat:
+            sets.extend(write_load(args.repeat, True))
+            keys.extend(product(("minute",), (64,), ("inline", "commit-inline"), trials))
+            keys.extend(product(("reversed",), (64,), ("append", "commit-append"), trials))
+        output(sets, keys)
+    elif args.study == "reconnects":
         sets = list(reconnects("before", args.before)) + list(reconnects("after", args.inputs))
         output(sets, [(edition, profile, work, spaces, clients, trial, client)
                       for edition, profile, (work, spaces, clients) in

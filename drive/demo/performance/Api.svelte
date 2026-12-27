@@ -3,11 +3,10 @@
   import Stages from "./Stages.svelte";
   import { values, requests, clusterSamples, median, fmt, sum, metrics } from "./data";
 
-  let { hosted = false }: { hosted?: boolean } = $props();
+  let { hosted = false, cluster = true }: { hosted?: boolean; cluster?: boolean } = $props();
   let clients = $state(32);
   const source = $derived(hosted ? clusterSamples : requests);
   let unit = $state("ops_per_sec");
-  let cluster = $state(true);
   const actions = [
     ["Signed log append", "append"],
     ["Read latest change", "read"],
@@ -48,27 +47,6 @@
   const total = $derived(sum(source.map((r) => Number(r.n))));
 </script>
 
-{#if !hosted}
-<header class="intro">
-  <div>
-    <h1>API throughput and latency</h1>
-    <p>
-      {cluster
-        ? "PostgreSQL 19 with object storage · Clients alternate between instances"
-        : "One API instance per storage setup · PG means PostgreSQL 19"}
-    </p>
-  </div>
-  <Choice
-    label="Comparison"
-    value={cluster ? "apis" : "store"}
-    select={(v) => (cluster = v === "apis")}
-    options={[
-      { label: "API count", key: "apis" },
-      { label: "Storage", key: "store" },
-    ]}
-  />
-</header>
-{/if}
 <div class="controls">
   <div class="network">
     <span>Concurrent clients</span>

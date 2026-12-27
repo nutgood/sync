@@ -18,6 +18,8 @@
     "report:sdk": "node demo/performance/build.mjs ../dist/sync-sdk-transfers.html --sdk",
     "report:albums": "node demo/performance/build.mjs ../dist/sync-albums.html --albums",
     "report:spaces": "node demo/performance/build.mjs ../dist/sync-spaces.html --spaces",
+    "report:writes": "node demo/performance/build.mjs ../dist/sync-writes.html --writes",
+    "report:writes:pdf": "npm run report:writes && node demo/performance/export.mjs ../dist/sync-writes.html --writes",
     "report:hosting": "node demo/performance/build.mjs ../dist/sync-hosting.html --hosting",
     "report:check": "npm run report && node demo/performance/check.mjs",
     "report:pdf": "npm run report && node demo/performance/export.mjs",
