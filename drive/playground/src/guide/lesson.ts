@@ -17,6 +17,7 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"safety";first:string;second:string;labels:[string,string]}
   | {kind:"key-layout";items:Encoding[]}
   | {kind:"timeline";items:{n:number;checkpoint:boolean;available:boolean;target:Target}[]}
   | {kind:"calls";rows:CallReport[];labels:[string,string]}

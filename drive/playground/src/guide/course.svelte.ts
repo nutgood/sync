@@ -12,6 +12,7 @@ import {privacy} from "./privacy";
 import {devices} from "./devices";
 import {inside} from "./inside";
 import {history as drafts} from "./history";
+import {invitation} from "./invitation";
 import {share} from "./share";
 import {save} from "./save";
 import {signatures} from "./signatures";
@@ -42,7 +43,7 @@ export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,previews,
   privacy,unlock,envelope,signatures,save,session,devices,inside,recovery,homes,
-  share,drafts,links,machines,
+  share,drafts,invitation,links,machines,
   documents,cursors,sqlite,streams,views,albums,delivery,
   limits,checkpoints];
 

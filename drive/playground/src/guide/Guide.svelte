@@ -25,6 +25,7 @@
     "old-drafts":["wrapping","POST /v1/spaces/{space_id}/invites/{invite_id}/accept","file-parts","wrapping","keys"],
     sharing:["POST /v1/keyring","POST /v1/spaces/{space_id}/invites/{invite_id}/send","POST /v1/invites/{invite_id}/accept","keys","POST /v1/keyring"],
     "inside-a-key":["key-agreement","key-agreement","wrapping","signatures","wrapping"],
+    "check-an-invite":["invitation","invite-secret","safety","invitation"],
     pairing:["keys","authentication","POST /v1/enrollments","wrapping","POST /v1/accounts/{account_id}/chain"],
     "large-files":["file-parts","POST /v1/spaces/{space_id}/manifests/edges","POST /v1/spaces/{space_id}/chunks/read","file-parts"],
     previews:["previews","POST /v1/spaces/{space_id}/derived/{tag}/{version}/{slot}/log","previews","previews","previews"],

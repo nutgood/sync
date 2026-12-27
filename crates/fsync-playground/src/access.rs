@@ -2,7 +2,10 @@
 //! retain byte counts for protected copies, never the copies themselves.
 use fsync_proto::{
     chain::HolderGrant,
-    keyring::{History, KeyringBody, MemberBody, MemberRecord, MemberWrap, ParentWrap, WrapType},
+    keyring::{
+        History, InviteBody, KeyringBody, MemberBody, MemberRecord, MemberWrap, ParentWrap,
+        WrapType,
+    },
 };
 use serde_json::{Value, json};
 
@@ -58,6 +61,22 @@ pub fn decision(body: &KeyringBody, fields: &mut Value) {
         KeyringBody::Genesis(g) => {
             fields["parent"] = json!(g.parent.map(|id| hex::encode(id.0)));
             fields["min_suite"] = json!(g.min_suite);
+        }
+        KeyringBody::Invite(InviteBody::Create(invite)) => {
+            fields["invite_id"] = json!(hex::encode(invite.invite_id.0));
+            fields["invitation"] = json!("create");
+            fields["role"] = json!(invite.role.as_str());
+            fields["with_history"] = json!(invite.with_history);
+            if let Some(wraps) = &invite.secret {
+                fields["check_copies"] = copies(wraps);
+                fields["check_count"] = json!(wraps.len());
+            } else {
+                fields["check_count"] = json!(0);
+            }
+        }
+        KeyringBody::Invite(InviteBody::Cancel { invite_id }) => {
+            fields["invitation"] = json!("cancel");
+            fields["invite_id"] = json!(hex::encode(invite_id.0));
         }
         KeyringBody::Member(MemberBody::Add(add)) => {
             fields["action"] = json!("add");

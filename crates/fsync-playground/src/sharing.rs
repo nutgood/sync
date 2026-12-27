@@ -90,7 +90,11 @@ impl Playground {
             to_email: "sam@example.org".into(),
             role: role(c),
             with_history: c["history"] == true,
-            delivery: Delivery::Instance,
+            delivery: if c["direct"] == true {
+                Delivery::SelfDelivered
+            } else {
+                Delivery::Instance
+            },
             expires_in_ms: None,
         };
         let invite = if c["race"] == true {
@@ -103,7 +107,9 @@ impl Playground {
             .take()
             .into_iter()
             .any(|m| m.to == "sam@example.org" && m.text.contains(&invite.invite_id.to_hex()));
-        let out = json!({"delivered":delivered,"parent":space.id(),"space":invite.space_id,"id":invite.invite_id,
+        // The link (including its secret, when present) stays between the
+        // two demo clients in the worker. No link is sent to a real inbox.
+        let out = json!({"delivered":delivered,"direct":invite.link.contains('#'),"parent":space.id(),"space":invite.space_id,"id":invite.invite_id,
             "role":role(c).as_str(),"history":c["history"]==true,"recipient":account(guest)?});
         *self.sharing.invite.lock().await = Some(invite);
         Ok(out)
@@ -180,9 +186,16 @@ impl Playground {
                 if who != account(guest)? {
                     return Err("Check the recipient".into());
                 }
-                return Ok(
-                    json!({"recipient":who,"status":request.status,"history":request.with_history}),
-                );
+                // In this exercise both people are present. Compare the
+                // account from the verified reply with Sam's actual account.
+                // No account ID comes from an email address.
+                let me = account(owner)?;
+                let checked = fsync_client::safety_number(&me, &who);
+                let present = fsync_client::safety_number(&account(guest)?, &me);
+                return Ok(json!({
+                    "recipient":who, "status":request.status, "history":request.with_history,
+                    "checked":checked, "present":present
+                }));
             }
             "share-complete" => {
                 if c["keep_draft"] != true {
@@ -193,6 +206,26 @@ impl Playground {
                 owner.flush().await?;
                 guest.flush().await?;
                 self.devices[1].sync.flush().await?;
+            }
+            "share-safety" => {
+                let other = guest.space_by_id(sid).await?;
+                let me = account(owner)?;
+                let sam = account(guest)?;
+                let laptop = shared
+                    .members()
+                    .await?
+                    .into_iter()
+                    .find(|m| m.member.0 == sam.0)
+                    .and_then(|m| m.safety_number)
+                    .ok_or("The laptop cannot find Sam in this folder")?;
+                let guest = other
+                    .members()
+                    .await?
+                    .into_iter()
+                    .find(|m| m.member.0 == me.0)
+                    .and_then(|m| m.safety_number)
+                    .ok_or("Sam cannot find the owner in this folder")?;
+                return Ok(json!({"laptop":laptop,"sam":guest}));
             }
             "share-cancel" => {
                 shared.cancel_invite(id).await?;

@@ -99,3 +99,36 @@ test("inspect the actual pairing records in the playground", async ({ page }) =>
   await button(page, "Revoke tablet").click();
   await expect(page.getByText(/Tablet revoked/)).toBeVisible();
 });
+
+test("check both invitation paths and compare the accounts before releasing the folder key", async ({ page }) => {
+  await page.goto(offline + "#guide/check-an-invite");
+  for (const direct of [true, false]) {
+    for (const give of [true, false]) {
+      await button(page, direct ? "Give Sam the link yourself" : "Use the test mailbox").click();
+      await button(page, "Send the invitation").click();
+      const proof = page.locator(".proof");
+      const sizes = proof.locator(".facts .measure");
+      await expect(sizes).toHaveText(direct ? ["0", "1"] : ["1", "0"]);
+      await button(page, "Accept as Sam").click();
+      await expect(sizes).toHaveText(direct ? ["1", "2"] : ["1", "0"]);
+      const numbers = proof.locator(".digits");
+      await expect(numbers).toHaveCount(2);
+      const digits = await numbers.first().getByRole("button").allTextContents();
+      expect(digits.join("")).toMatch(/^\d{60}$/);
+      await expect(numbers.last().getByRole("button")).toHaveText(digits);
+      await numbers.last().getByRole("button").nth(5).click();
+      await expect(numbers.locator("[aria-pressed=true]")).toHaveText([digits[5], digits[5]]);
+      await button(page, give ? "Give Sam access" : "Cancel the invitation").click();
+      await button(page, "Apply my choice").click();
+      if (give) {
+        await expect(proof).toContainText("Day one");
+        await expect(numbers.first().getByRole("button")).toHaveText(digits);
+        await expect(numbers.last().getByRole("button")).toHaveText(digits);
+      } else {
+        await expect(proof).toContainText("Sam never got a copy");
+        await expect(sizes).toHaveText(["0"]);
+      }
+      if (direct || give) await button(page, "Restart lesson").click();
+    }
+  }
+});

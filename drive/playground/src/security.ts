@@ -24,6 +24,7 @@ export type AccessRow=Row&{fields:{
   wraps?:Wrap[];parent_wrap?:boolean;parent_copy?:ParentCopy;
   member?:string;role?:string;member_kind?:string;action?:"add"|"remove"|"change";
   first_epoch?:number;generation?:number;key_id?:string;
+  invitation?:"create"|"cancel";invite_id?:string;check_count?:number;check_copies?:Wrap[];
   parent?:string;bridge_wraps?:Wrap[];bridge_count?:number;bridge_parent?:ParentCopy;
   granted?:{type:"epoch"|"bridge";epoch:number;wrapped_bytes:number}[];granted_count?:number;
   protected_bytes?:{mount_key:number;space_tag_key:number;reuse_key:number};

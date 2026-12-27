@@ -5,6 +5,7 @@
   import TableLinks from "./TableLinks.svelte";
   import Journey from "./Journey.svelte";
 
+  import Safety from "./Safety.svelte";
   let {lab}:{lab:Lab}=$props();
   let links=$state(false);
   let step=$state(0);
@@ -12,6 +13,8 @@
   let selected=$state("writer");
   let history=$state(false);
   let race=$state(false);
+  let direct=$state(false);
+  let comparison=$state<{first:string;second:string;labels:[string,string]}>();
   let limit=$state(1024);
   let reply=$state("See you at the station.");
   let id=$state(""),space=$state(""),recipient=$state("");
@@ -40,7 +43,7 @@
     lab.modal="files";
   }
   async function send(op:string,title:string){
-    const value=await lab.one(title,{op:"share-"+op,history,race,role:op==="role"?selected:role,text:reply,bytes:limit?limit*1024:undefined});
+    const value=await lab.one(title,{op:"share-"+op,history,race,direct,role:op==="role"?selected:role,text:reply,bytes:limit?limit*1024:undefined});
     if(!value)return;
     if(op==="invite"){
       sent=lab.activeRun.events[0].id;
@@ -50,7 +53,8 @@
       selected=role;
       info=undefined;
       step=1;
-      notice=value.delivered?"Invite delivered to Sam’s local inbox. The folder now has its own space.":"Invitation created. Check the guest’s inbox.";
+      comparison=undefined;
+      notice=direct?"The guide passed a link with a secret to Sam’s client.":value.delivered?"Invite delivered to Sam’s local inbox. The folder now has its own space.":"Invitation created. Check the guest’s inbox.";
     }
     if(op==="inspect"){
       step=2;
@@ -58,10 +62,16 @@
     }
     if(op==="accept"){
       step=3;
-      notice="Sam accepted. The owner verified the recipient’s account ID. Approve to distribute access.";
+      comparison={first:String(value.checked),second:String(value.present),labels:["From the signed reply","From the two accounts here"]};
+      notice="The laptop checked the signature on Sam’s reply. Compare all 12 groups with Sam before you share.";
+    }
+    if(op==="safety"){
+      comparison={first:String(value.laptop),second:String(value.sam),labels:["Laptop’s member list","Sam’s member list"]};
+      notice="Both devices made the number again from the accounts in the folder.";
     }
     if(op==="complete"||op==="role"||op==="check"){
       step=4;
+      comparison=undefined;
       info=value as typeof info;
       const members=value.members as {role:string;inherited:boolean}[];
       role=members.find(m=>!m.inherited)!.role;
@@ -73,10 +83,10 @@
       const w=writers.find(w=>w.account_id===recipient);
       notice=w?"Sam used "+bytes(w.bytes)+" · "+(w.limit==null?"Unlimited":bytes(w.limit)+" limit"):"Writer limit saved.";
     }
-    if(op==="reply")notice="Laptop received reply.txt — "+value.received;
+    if(op==="reply")notice="The laptop received reply.txt. Sam wrote “"+value.received+"”";
     if(op==="remove"||op==="cancel"){
       notice=op==="remove"?"Removed Sam. "+value.members+" member remains. Existing local copies may still be readable.":"Cancelled the invitation.";
-      step=0;info=undefined;sent=0;
+      step=0;info=undefined;sent=0;comparison=undefined;
     }
     if(op==="reply")lab.reveal("log",space);
     else if(step===4||op==="remove")lab.reveal("member",space+recipient);
@@ -148,6 +158,7 @@
           {#if info&&lab.current!.devices[0].spaces.find(s=>s.id===space)?.nodes.some(n=>n.name==="reply.txt")}<div class="row"><FileText size={15}/>reply.txt</div>{/if}
         </div>
         <div class="row"><LockKeyhole size={15}/>private.txt <span class="muted">Parent space only</span></div>
+        {#if comparison}<Safety {...comparison}/>{/if}
         {#if info}
           <div class="row tight"><button class="btn" onclick={()=>browse(0)}>Open as owner</button><button class="btn" onclick={()=>browse(2)}>Open as Sam</button></div>
           <div class="tip">{info.versions} of {info.ownerVersions} versions visible to Sam. {info.privateVisible?"Private file visible.":"Private file absent."}</div>
@@ -164,6 +175,8 @@
             <label class="control grow">Role<select bind:value={role}>{#each roles as r}<option value={r}>{r}</option>{/each}</select></label>
             <label class="row"><input type="checkbox" bind:checked={history}/> Include history</label>
           </div>
+          <label class="row"><input type="checkbox" bind:checked={direct}/> Give Sam the invitation link yourself</label>
+          {#if direct}<p class="hint">The link adds a secret that both devices use to check the reply. It stays inside this page.</p>{/if}
           <label class="row"><input type="checkbox" bind:checked={race}/> Race three phone writes against sharing</label>
           {#if race}<p class="hint">Force repeated head conflicts so the SDK requests a short lease to finish the promotion.</p>{/if}
           <div class="row"><button class="btn primary" disabled={blocked} onclick={()=>send("invite","Send folder invitation")}><Send size={14}/> Invite Sam</button></div>
@@ -193,6 +206,7 @@
           {:else}
             <p class="hint">Readers can read the current plan. Grant writer access to let Sam respond.</p>
           {/if}
+          <div class="row"><button class="text-btn" disabled={blocked} onclick={()=>send("safety","Compare the numbers in both member lists")}>Compare safety numbers</button></div>
           <div class="row"><button class="text-btn" disabled={blocked} onclick={()=>send("check","Read shared plan")}>Read plan as Sam</button>{#if info}<span class="muted plan">{info.text}</span>{/if}</div>
         {/if}
       </div>

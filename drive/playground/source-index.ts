@@ -167,6 +167,11 @@ code("recovery","Crypto","crypto/master","to_display_string signing_key_pair kem
 code("links","Crypto","crypto/link","kem_key_pair bearer bearer_hash");
 code("services","Client","client/machine","prepare_machine register revoke");
 code("trash","Client","client/trash","preview_trash discard_trash");
+code("invitation","Client","client/invites","create build_acceptance check complete finish");
+code("invite-secret","Crypto","crypto/invite","mac_key acceptance_mac verify_acceptance_mac");
+code("invite-secret","Client","client/invites","secret_wraps unwrap_k_inv");
+code("safety","Crypto","crypto/ids","safety_number safety_digits");
+code("safety","Client","client/invites","recipient_account checked_acceptance check");
 code("home","Client","client/home","home_settings home");
 
 export const sources={

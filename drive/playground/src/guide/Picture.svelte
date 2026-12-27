@@ -1,5 +1,6 @@
 <script lang="ts">
   import KeyLayout from "../KeyLayout.svelte";
+  import Safety from "../Safety.svelte";
   import CallBars from "../CallBars.svelte";
   import Rich from "../Rich.svelte";
   import Envelope from "../Envelope.svelte";
@@ -12,7 +13,9 @@
 </script>
 
 <figure>
-  {#if p.kind==="key-layout"}
+  {#if p.kind==="safety"}
+    <Safety first={p.first} second={p.second} labels={p.labels}/>
+  {:else if p.kind==="key-layout"}
     <KeyLayout items={p.items}/>
   {:else if p.kind==="calls"}
     <CallBars rows={p.rows} labels={p.labels} choose={op=>open({pane:"calls",op})}/>
