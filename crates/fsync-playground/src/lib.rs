@@ -6,6 +6,7 @@
 mod application;
 mod controls;
 mod documents;
+mod envelopes;
 mod events;
 mod files;
 mod identity;
@@ -368,6 +369,7 @@ impl Playground {
             "seed" => {
                 self.seed().await?;
             }
+            "admin-verify" => return self.verify_saved_change(c),
             "server" => {
                 self.up.set(c["on"] == true);
                 if !self.up.get() {

@@ -239,6 +239,7 @@ fn map_row(table: Table, key: &[u8], value: &[u8]) -> Value {
             row["fields"]["confidentiality"] = json!("e2ee (default)");
         }
     }
+    crate::envelopes::summarize(table, value, &mut row);
     row
 }
 
