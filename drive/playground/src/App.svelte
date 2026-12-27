@@ -1,0 +1,187 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { CircleHelp, RotateCcw, Menu, X, CloudCheck, ArrowUpRight, Cable, Database, HardDrive, Laptop, Play, ArrowRight, Network as NetworkIcon, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, Box, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
+  import Network from "./Network.svelte";
+  import DatabaseView from "./Database.svelte";
+  import Objects from "./Objects.svelte";
+  import Clients from "./Clients.svelte";
+  import Traffic from "./Traffic.svelte";
+  import Playback from "./Playback.svelte";
+  import {Lab,calls,type Pane} from "./lab.svelte";
+  import {scenes} from "./scenes";
+  import {bytes,fullPath,space} from "./model";
+  const lab=new Lab();
+  let scene=$derived(scenes.find(x=>x.id===lab.scene)??scenes[0]);
+  let covered=$derived(Object.keys(lab.counts).length);
+  let tabs=[["database","Database",Database],["traffic","Network",NetworkIcon],["objects","Object store",HardDrive],["clients","Clients",Laptop],["api","API explorer",Code2]] as const;
+  let file=$state("hello.txt");
+  let text=$state("Hello from my laptop!");
+  let device=$state(0);
+  let panel:HTMLDialogElement;
+  let up=$derived(lab.current?.up);
+  let connected=$derived(lab.current?.devices[device].online&&up);
+  let upload:HTMLInputElement=$state()!;
+  let source=$derived(lab.current?.devices[device]);
+  let pending=$derived(lab.current?.devices.some(d=>d.pending>0));
+  function navigate(id:string){
+    lab.scene=id;
+    lab.menu=false;lab.modal=null;
+    window.scrollTo({top:0});
+  }
+  async function write(){
+    const name=file.trim();
+    if(!name){lab.error="Give the file a name.";return}
+    const path=name.startsWith("/")?name:"/"+name;
+    await lab.mutate((lab.auto&&connected?"Sync ":"Queue ")+name,{op:"put",device,path,text});
+  }
+  async function uploadFile(){
+    const f=upload.files?.[0];if(!f)return;
+    upload.value="";
+    if(f.size>8*1024*1024){lab.error="Choose a file smaller than 8 MiB for this in-memory demo.";return}
+    const data=new Uint8Array(await f.arrayBuffer());
+    let raw="";
+    for(let i=0;i<data.length;i+=32768)raw+=String.fromCharCode(...data.subarray(i,i+32768));
+    await lab.mutate("Upload "+f.name,{op:"put",device,path:"/"+f.name,base64:btoa(raw)});
+  }
+  onMount(()=>{void lab.start();return ()=>lab.dispose()});
+  $effect(()=>{
+    if(lab.modal)panel?.showModal();
+    else panel?.close();
+  });
+</script>
+
+<header class="appbar">
+  <div class="brand">
+    <button class="icon mobile" aria-label="Open experiments" onclick={()=>lab.menu=!lab.menu}><Menu size={21}/></button>
+    <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+      <path d="m18 1 15 8.5v6.2L18 24 3 15.7V9.5Z" fill="#5738d8"/>
+      <path d="M18 1 33 9.5 18 18 3 9.5Z" fill="#866cff"/>
+      <path d="m3 20 15 8.4V35L3 26.6Z" fill="#866cff"/><path d="M33 20 18 28.4V35l15-8.4Z" fill="#5738d8"/>
+      <path d="M3 9.5 18 18v6L3 15.7Z" fill="#7055ef"/>
+    </svg>
+    <span>Sync</span><i></i><span class="product">Playground</span>
+  </div>
+  <div class="header-tools">
+    <span class="local"><span class="led"></span>Running in your browser</span>
+    <button class="btn quiet" aria-label="How it works" onclick={()=>lab.modal="guide"}><CircleHelp size={16}/><span>How it works</span></button>
+    <button class="btn" aria-label="Reset playground" onclick={()=>lab.modal="reset"}><RotateCcw size={15}/><span>Reset</span></button>
+  </div>
+</header>
+
+<div class="body">
+  {#if lab.menu}<button class="shade" aria-label="Close experiment list" onclick={()=>lab.menu=false}></button>{/if}
+  <aside class={{visible:lab.menu}}>
+    <nav aria-label="Experiments">
+      <div class="kicker">Experiments</div>
+      {#each scenes as item}
+        {const Icon=$derived(item.icon)}
+        <button class={{active:lab.scene===item.id}} aria-current={lab.scene===item.id?"page":undefined} onclick={()=>navigate(item.id)}><Icon size={17} strokeWidth={1.8}/>{item.title}</button>
+      {/each}
+    </nav>
+    <button class="coverage" onclick={()=>lab.go("api")} title="See which reference calls have succeeded">
+      <span class="coverage-heading"><Code2 size={16}/> API coverage <ChevronRight size={14}/></span>
+      <span class="bar"><span style:width={covered/calls.length*100+"%"}></span></span>
+      <span><strong>{covered} of {calls.length}</strong> calls exercised</span>
+    </button>
+  </aside>
+
+  <main>
+    {#if lab.failure}
+      <div class="loader"><AlertCircle size={25}/><h2>Couldn’t start the sandbox</h2><p>{lab.failure}</p><button class="btn primary" onclick={()=>lab.start()}>Restart</button></div>
+    {:else if lab.ready&&lab.current&&lab.shown}
+      <div class="workspace">
+        <div class="intro">
+          <div><h1>{scene.title}</h1><p>{scene.description}</p></div>
+          <div class="intro-actions">
+            <button class="btn quiet" onclick={()=>{lab.device=device;lab.modal="files"}}><FolderOpen size={16}/>Browse files</button>
+            <button class={["btn",{attention:pending}]} disabled={!!lab.busy||!up} onclick={()=>lab.sync()}><RefreshCw size={15}/>Sync now</button>
+          </div>
+        </div>
+        <section class="card experiment">
+          <Network {lab}/>
+          <form class="quick" onsubmit={e=>{e.preventDefault();void write()}}>
+            <label class="control from"><span>Write from</span>
+              <div class="input-icon"><Laptop size={16} />
+                <select aria-label="Write from" bind:value={device}>{#each lab.current.devices.slice(0,2) as d,i}<option value={i}>{d.label}</option>{/each}</select><ChevronDown size={14}/>
+              </div>
+            </label>
+            <label class="control file"><span>File name</span>
+              <div class="input-icon"><FileText size={15}/><input aria-label="File name" required bind:value={file} maxlength={180}/></div>
+            </label>
+            <label class="control contents"><span>Contents</span><input aria-label="Contents" bind:value={text} maxlength={16000}/></label>
+            <div class="action-pair">
+              <button class="btn primary" disabled={!!lab.busy}>{#if lab.busy}<span class="spinner"></span>Working…{:else}{connected&&lab.auto?"Send & sync":"Save locally"}<ArrowRight size={16}/>{/if}</button>
+              <button type="button" class="btn" aria-label="Upload a file" title="Upload a local file" disabled={!!lab.busy} onclick={()=>upload.click()}><Upload size={16}/></button>
+              <input aria-label="File upload" type="file" hidden bind:this={upload} onchange={uploadFile}/>
+            </div>
+          </form>
+        </section>
+        {#if lab.error}
+          <div class="feedback error" role="alert"><AlertCircle size={16}/><span>{lab.error}</span><button class="icon" aria-label="Dismiss error" onclick={()=>lab.error=""}><X size={14}/></button></div>
+        {:else if lab.last}
+          <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{lab.activeRun.events.filter(e=>e.kind==="request").length} requests · {lab.activeRun.events.filter(e=>e.kind==="tx").length} transactions</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
+        {/if}
+        <section class="card inspector" id="inspector">
+          <div class="tabs" role="group" aria-label="Inspector">
+            {#each tabs as [id,title,Icon]}
+              <button class={{active:id===lab.pane}} aria-pressed={id===lab.pane} onclick={()=>lab.pane=id}><Icon size={16}/>{title}
+              {#if id==="traffic"}<span class="count">{lab.activeRun.events.filter(e=>e.kind==="request"||e.kind==="frame").length}</span>{/if}
+              </button>
+            {/each}
+          </div>
+          <Playback {lab}/>
+          {#if !lab.end||lab.index}
+            <div class="step-note">{lab.frame?.device??"Server"} · {lab.frame?.title??"Start of trace"} <button class="text-btn" onclick={()=>lab.show(0)}>Back to live</button></div>
+          {/if}
+          {#if lab.pane==="database"}
+            <DatabaseView {lab}/>
+          {:else if lab.pane==="traffic"}
+            <Traffic {lab}/>
+          {:else if lab.pane==="objects"}
+            <Objects {lab}/>
+          {:else if lab.pane==="clients"}
+            <Clients {lab}/>
+          {:else}
+            <div class="readout"><h3>{tabs.find(t=>t[0]===lab.pane)?.[1]}</h3>
+              <pre>{JSON.stringify(lab.counts,null,2)}</pre>
+            </div>
+          {/if}
+        </section>
+      </div>
+    {:else}
+      <div class="loader"><span class="spinner"></span><h2>{lab.busy||"Starting Sync"}…</h2><p>Loading the WebAssembly server, SQLite and local devices.</p></div>
+    {/if}
+  </main>
+</div>
+
+<dialog bind:this={panel} onclose={()=>lab.modal=null}>
+  <div class="modal-header">
+    <h2>{lab.modal==="guide"?"How it works":lab.modal==="reset"?"Reset playground?":lab.modal==="network"?"Network controls":lab.modal==="device"?lab.current?.devices[lab.device].label:"Files"}</h2>
+    <button class="icon" aria-label="Close" onclick={()=>lab.modal=null}><X size={18}/></button>
+  </div>
+  <div class="modal-body">
+    {#if lab.modal==="guide"}
+      <p>A real Rust Sync server and separate SDK clients run in a WebAssembly worker inside this tab. Each client has its own store. The server uses an in-memory SQLite database and a separate object store.</p>
+      <ol><li>Send a file from the laptop, then open it on the phone.</li><li>Disconnect a device with its switch to queue edits. Reconnect and choose <strong>Sync now</strong>.</li><li>Replay the trace to see exactly which tables changed. Pausing playback only changes the inspector.</li></ol>
+      <p>All identities are disposable. Use sample data. Closing or reloading the tab clears the entire instance.</p>
+    {:else if lab.modal==="reset"}
+      <p>This removes every demo file, account and trace in this tab and creates a new server and devices.</p>
+      <div class="row"><button class="btn" onclick={()=>lab.modal=null}>Cancel</button><button class="btn primary" onclick={()=>lab.start()}>Reset everything</button></div>
+    {:else if lab.modal==="network"&&lab.current}
+      {#each lab.current.devices.slice(0,2) as d,i}
+        <div class="row"><strong>{d.label}</strong><button class="btn" onclick={()=>lab.toggle(i)}>{d.online?"Disconnect":"Reconnect"}</button>
+        <select aria-label={d.label+" latency"} value={d.latency} onchange={e=>lab.one("Change latency",{op:"delay",device:i,ms:+e.currentTarget.value})}>{#each [0,20,80,250,500] as ms}<option value={ms}>{ms} ms / request</option>{/each}</select></div>
+      {/each}
+      <label class="row"><input type="checkbox" bind:checked={lab.auto}/> Sync connected devices after writes</label>
+      <button class="btn" onclick={()=>lab.toggleServer()}>{up?"Pause server":"Resume server"}</button>
+    {:else if lab.current}
+      <div class="row">{#each lab.current.devices as d,i}{#if d.id}<button class={["btn",{primary:lab.device===i}]} onclick={()=>lab.device=i}>{d.label}</button>{/if}{/each}</div>
+      {#each lab.current.devices[lab.device].spaces as s}
+        <h3>{s.name} · {s.mode} · #{s.seq}</h3>
+        {#each s.nodes.filter(n=>n.parent) as f}
+          <div class="row"><FileText size={15}/>{fullPath(f,s.nodes)} · {bytes(f.size)}</div>
+        {/each}
+      {/each}
+    {/if}
+  </div>
+</dialog>

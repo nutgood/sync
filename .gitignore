@@ -21,6 +21,8 @@
 **/*.rs.bk
 /bench-data/
 /drive/node_modules/
+/drive/playground/wasm/
+/drive/playground/.vite/
 /drive/dist/
 /drive/dist-drive/
 /drive/dist-admin/

@@ -1,0 +1,269 @@
+import loader from "../wasm/engine.js?raw";
+import engineUrl from "../wasm/engine_bg.wasm?url";
+import runtime from "./worker.js?raw";
+import { empty, steps, replay, objectsAt, space, type Command, type Snapshot, type Update, type Run, type Entry, type Grid, type Output } from "./model";
+
+declare const __REFERENCE_CALLS__:[string,string][];
+export const calls=__REFERENCE_CALLS__.map(([call,sdk])=>{
+  const [method,path]=call.split(" ");
+  const pattern=new RegExp("^"+path.replaceAll(".","\\.").replace(/\{[^}]+\}/g,"[^/]+")+"$");
+  return {call,sdk,method,path,pattern};
+});
+export function match(e:Entry){
+  if(e.kind==="frame"&&e.frame==="WELCOME")return "GET /v1/realtime";
+  return calls.find(c=>c.method===e.method&&c.pattern.test(e.path??""))?.call;
+}
+
+export type Pane="database"|"traffic"|"objects"|"clients"|"api";
+export type Modal="guide"|"reset"|"network"|"device"|"files"|"history"|"preferences"|null;
+type Resolver=(u:Update)=>void;
+const direction= (e:Entry)=>e.kind==="request"||e.direction==="up"?"up":"down";
+
+export class Lab {
+  ready=$state(false);
+  busy=$state("");
+  failure=$state("");
+  error=$state("");
+  scene=$state("files");
+  pane=$state<Pane>("database");
+  modal=$state<Modal>(null);
+  device=$state(0);
+  chosen=$state("");
+  menu=$state(false);
+  session=$state(0);
+  current=$state.raw<Snapshot>();
+  history=$state.raw<Run[]>([]);
+  index=$state(0);
+  cursor=$state(0);
+  playing=$state(false);
+  speed=$state(1);
+  auto=$state(true);
+  counts=$state.raw<Record<string,number>>({});
+  last=$state("");
+  selectedRequest=$state<number>();
+  objectKey=$state("");
+  fine=$state(false);
+  selectedTable=$state("space_head");
+  focusKey=$state("");
+  progress=$state.raw<Entry[]>([]);
+  activeRun=$derived(this.history[this.index]);
+  frames=$derived(steps(this.activeRun?.events??[],this.fine));
+  frame=$derived(this.frames[this.cursor-1]);
+  end=$derived(this.cursor>=this.frames.length);
+  shown=$derived.by(()=>{
+    const r=this.activeRun;
+    if(!r||this.end||r.dropped)return r?.state??this.current;
+    const through=this.frame?.end??0;
+    const mark=r.checkpoints.findLast(c=>c.through<=through);
+    const state=mark??r.start;
+    const tables=replay(r.start.tables,r.events,through);
+    return {...r.start,devices:state.devices,objects:objectsAt(r,through),up:state.up,tables};
+  });
+  traffic=$derived.by(()=>{
+    if(!this.playing&&!this.busy)return undefined;
+    const e=this.busy?this.progress.findLast(item=>["request","frame","response"].includes(item.kind)):
+      this.frame?.entries.find(item=>["request","frame","response"].includes(item.kind));
+    if(!e)return undefined;
+    return {id:e.id,device:e.device,direction:direction(e),frame:e.frame};
+  });
+  sid=$derived(this.chosen||this.current?.home||"");
+  selected=$derived(space(this.current?.devices[this.device],this.sid));
+  private worker?:Worker;
+  queryText=$state("");
+  queryMode=$state(false);
+  private queries=new Map<number,(d:{result?:Grid;error?:string})=>void>();
+  private id=0;
+  private pending=new Map<number,Resolver>();
+  private timer=0;
+  private bootBytes?:ArrayBuffer;
+  private abort?:AbortController;
+
+  async start(){
+    this.dispose();
+    this.session++;
+    this.failure="";this.error="";this.ready=false;this.history=[];this.current=undefined;
+    this.counts={};this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
+    this.queryMode=false;this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.progress=[];
+    this.modal=null;this.scene="files";this.pane="database";this.selectedTable="space_head";
+    const flag=new AbortController();
+    this.abort=flag;
+    try{
+      const url=URL.createObjectURL(new Blob([loader,"\n",runtime],{type:"text/javascript"}));
+      const worker=new Worker(url,{name:"Sync · browser instance"});
+      URL.revokeObjectURL(url);
+      this.worker=worker;
+      worker.onerror=e=>{if(!flag.signal.aborted)this.fail(e.message||"The engine stopped. Reset to try again.")};
+      worker.onmessage=({data}:MessageEvent<Update>)=>{
+        if(flag.signal.aborted)return;
+        if("query" in data){
+          this.queries.get(data.id)?.(data.query as {result?:Grid;error?:string});
+          this.queries.delete(data.id);
+          return;
+        }
+        if("progress" in data){this.progress=data.progress as Entry[];return;}
+        if(data.fatal){this.fail(data.fatal);return;}
+        if(!data.id){this.push(data);return;}
+        const resolve=this.pending.get(data.id);
+        if(!resolve)return;
+        this.pending.delete(data.id);
+        resolve(data);
+      };
+      if(!this.bootBytes){
+        const packed=document.getElementById("engine")?.textContent;
+        if(packed){
+          const bytes=Uint8Array.from(atob(packed),c=>c.charCodeAt(0));
+          this.bootBytes=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+        }else{
+          const response=await fetch(engineUrl,{signal:flag.signal});
+          if(!response.ok)throw Error("The WebAssembly file is missing");
+          this.bootBytes=await response.arrayBuffer();
+        }
+      }
+      if(flag.signal.aborted)return;
+      this.busy="Pairing your two client devices";
+      const result=await this.send([{op:"seed"}],this.bootBytes);
+      if(result.error)throw Error(result.error);
+      this.record(result,"Start and pair devices",false);
+      this.ready=true;
+      this.busy="";
+    }catch(e){if(!flag.signal.aborted)this.fail(String(e))}
+  }
+
+  private fail(message:string){
+    this.failure=message;
+    this.busy="";
+    this.dispose();
+  }
+  dispose(){
+    this.pause();this.abort?.abort();this.worker?.terminate();this.worker=undefined;
+    this.pending.clear();
+    this.queries.clear();
+  }
+  query(sql:string):Promise<{result?:Grid;error?:string}>{
+    this.pause();
+    const id=++this.id;
+    const through=this.frame?.end??0;
+    const events=this.activeRun.events.filter(e=>e.id<=through);
+    return new Promise(resolve=>{
+      this.queries.set(id,resolve);
+      this.worker?.postMessage({id,query:JSON.stringify({sql,tables:this.shown!.tables,events})});
+    });
+  }
+  private send(commands:Command[],wasm?:ArrayBuffer):Promise<Update>{
+    const id=++this.id;
+    return new Promise(resolve=>{
+      this.pending.set(id,resolve);
+      this.worker?.postMessage({id,commands:JSON.parse(JSON.stringify(commands)),wasm});
+    });
+  }
+  private count(events:Entry[]){
+    const reqs=new Map<number,string>();
+    const counts={...this.counts};
+    for(const e of events){
+      const hit=match(e);
+      if(e.kind==="request"&&hit)reqs.set(e.id,hit);
+      if(e.kind==="frame" && hit)counts[hit]=(counts[hit]??0)+1;
+      if(e.kind==="response"&&e.status&&e.status>=200&&e.status<300&&!e.lost){
+        const name=reqs.get(e.request!);
+        if(name)counts[name]=(counts[name]??0)+1;
+      }
+    }
+    this.counts=counts;
+  }
+  private push(u:Update){
+    // Keep the frame you're inspecting stable as new messages arrive.
+    if(!this.ready)return;
+    const viewing=this.index>0||!this.end;
+    this.record(u,"Live updates",false,viewing);
+  }
+  private record(u:Update,title:string,animate:boolean,keepPosition=false){
+    const start=this.current??empty(u.state);
+    const run={...u,title,start,values:[]};
+    this.current=u.state;
+    this.count(u.events);
+    this.history=[run,...this.history].slice(0,32);
+    if(keepPosition&&this.index<this.history.length-1){this.index++;return}
+    this.index=0;
+    this.selectedRequest=undefined;
+    this.pause();
+    this.cursor=this.frames.length;
+    if(animate&&this.frames.length>1&&!u.dropped&&!matchMedia("(prefers-reduced-motion: reduce)").matches){
+      this.cursor=0;this.play();
+    }
+  }
+  async run(title:string,operations:Command|Command[],animate=true):Promise<Output[]|undefined>{
+    if(this.busy||!this.ready)return;
+    this.error="";
+    this.busy=title;this.last="";this.progress=[];
+    this.pause();
+    try{
+      const commands=Array.isArray(operations)?operations:[operations];
+      const result=await this.send(commands);
+      this.record(result,title,animate);
+      if(result.error){this.error=result.error;return;}
+      this.last=title;
+      return result.values;
+    }finally{this.busy=""}
+  }
+  async one(title:string,c:Command,animate=true){
+    return (await this.run(title,c,animate))?.[0];
+  }
+  async mutate(title:string,commands:Command|Command[],force=false){
+    const list=Array.isArray(commands)?[...commands]:[commands];
+    const owner=list[0].device??this.device;
+    if(this.current?.up&&(force||this.auto)&&this.current.devices[owner]?.online){
+      list.push(...this.syncOrder(owner));
+    }
+    return await this.run(title,list);
+  }
+  syncOrder(first=this.device){
+    const ds=this.current?.devices??[];
+    return [first,...ds.map((_,i)=>i).filter(i=>i!==first)]
+      .filter(i=>ds[i]?.online&&ds[i]?.id).map(device=>({op:"sync",device}));
+  }
+  async sync(){
+    const cmds=this.syncOrder();
+    if(!cmds.length){this.error="Reconnect at least one device first.";return}
+    await this.run("Sync connected devices",cmds);
+  }
+  toggle(i:number){
+    const d=this.current?.devices[i];if(!d)return;
+    return this.one(d.label+(d.online?" offline":" connected"),{op:"online",device:i,on:!d.online},false);
+  }
+  toggleServer(){
+    return this.one(this.current?.up?"Pause server":"Resume server",{op:"server",on:!this.current?.up},false);
+  }
+  show(index:number){
+    this.pause();this.index=index;this.cursor=this.frames.length;this.selectedRequest=undefined;
+  }
+  seek(n:number){
+    this.pause();this.cursor=Math.min(this.frames.length,Math.max(0,n));this.selectedRequest=undefined;
+  }
+  detail(fine:boolean){
+    const through=this.frame?.end??0;
+    this.fine=fine;
+    this.seek(through?this.frames.findIndex(f=>f.end>=through)+1:0);
+  }
+  locate(id:number){
+    const frame=this.frames.findIndex(f=>f.end>=id);
+    if(frame!==-1)this.seek(frame+1);
+    this.selectedRequest=id;
+    this.pane="traffic";
+  }
+  pause(){clearTimeout(this.timer);this.playing=false}
+  play(){
+    this.pause();
+    if(this.end)this.cursor=0;
+    this.playing=true;
+    const advance=()=>{
+      if(this.end){this.pause();return}
+      this.cursor++;
+      this.timer=window.setTimeout(advance,Math.max(140,Math.min(600,4200/this.frames.length))/this.speed);
+    };
+    advance();
+  }
+  inspect(table:string,key=""){
+    this.pause();this.queryMode=false;this.selectedTable=table;this.focusKey=key;this.pane="database";
+  }
+  go(p:Pane){this.pane=p;this.menu=false;document.querySelector("#inspector")?.scrollIntoView({block:"start"})}
+}

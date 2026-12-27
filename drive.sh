@@ -141,6 +141,18 @@ build_bundle() {
 }
 
 case "${1:-}" in
+    playground)
+        [[ $# == 1 ]] || die 'Usage: drive.sh playground'
+        check_rust
+        ensure_wasm wasm-bindgen
+        umask 022
+        cargo build --locked --target "$wasm" --profile drive-web -p fsync-playground
+        wasm-bindgen --target no-modules --out-dir drive/playground/wasm --out-name engine \
+            "$CARGO_TARGET_DIR/$wasm/drive-web/fsync_playground.wasm"
+        (cd drive && ensure_packages && npm run build:playground)
+        printf 'Open dist/sync-playground.html or host the files in dist/playground/\n'
+        exit 0
+        ;;
     office)
         shift
         check_node

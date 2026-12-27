@@ -1,0 +1,170 @@
+export interface NodeRecord {
+  id:string; parent:string|null; name:string; kind:string; size:number|null;
+  deleted:boolean; version:string|null; conflict:boolean; mount:string|null;
+  pinned:boolean; metadata:Record<string,string>;
+}
+export interface Space {
+  id:string; name:string; mode:string; seq:number; keyring:number; owner:string;
+  role:string; nodes:NodeRecord[];
+}
+export interface Device {
+  label:string; account?:string; id?:string; online:boolean; latency:number;
+  pending:number; bytes:number; realtime:boolean; blocked:number; faults:number;
+  spaces:Space[];store:Record<string,number>;
+}
+export interface Row {
+  key:string; bytes:number; digest?:string; count?:number; fields?:Record<string,unknown>;
+}
+export interface Table {id:number; counter:boolean; rows:Row[]}
+export type Tables=Record<string,Table>;
+export interface BlobRow {key:string; bytes:number; hex:string; digest:string}
+export interface Snapshot {
+  devices:Device[]; objects:BlobRow[]; tables:Tables; now:number; up:boolean; home:string;
+}
+export interface Change {
+  op:"get"|"put"|"scan"|"delete"|"counter"|"range"|"add";table:string;
+  key?:string;keys?:string[];value?:Row;delta?:number;count?:number;rows?:number;
+  bytes?:number;from?:Bound;to?:Bound;limit?:number;direction?:string;
+}
+export type Bound = {key:string;inclusive:boolean}|null;
+export interface Entry {
+  id:number; at:number; kind:"action"|"request"|"response"|"tx"|"object"|"local"|"frame"|"error"|"sql";
+  device?:string; request?:number; method?:string; path?:string; bytes?:number;
+  auth?:string; signed?:boolean; idempotent?:boolean;
+  status?:number; lost?:boolean; error?:string; code?:string;
+  op?:string; ok?:boolean; write?:boolean; ops?:Change[];
+  key?:string; offset?:number; existing?:boolean;
+  frame?:string; seq?:number; direction?:string;
+}
+export interface Checkpoint {through:number;devices:Device[]; objects:BlobRow[]; up:boolean}
+export type Command={op:string; device?:number; [field:string]:unknown};
+export type Output=Record<string,unknown>;
+export interface Update {
+  id:number; events:Entry[]; state:Snapshot; values:Output[]; checkpoints:Checkpoint[];
+  dropped:number; error?:string;fatal?:string;
+}
+export interface Grid {columns:string[]; rows:unknown[][]; more?:boolean}
+export interface Run extends Update {
+  title:string; start:Snapshot;
+}
+export interface Step { entries:Entry[]; end:number; title:string; device?:string; kind:string }
+
+export const writes = new Set(["put","delete","range","add"]);
+export const brief = (name:string,n=8) => name && name.length>n+2 ? name.slice(0,n)+"…" : name;
+export function bytes(n?:number|null):string {
+  if(n==null) return "—";
+  if(n<1024)return n+" B";
+  return n<1048576?(n/1024).toFixed(1)+" KiB":(n/1048576).toFixed(1)+" MiB";
+}
+export function total(t:Tables){return Object.values(t).reduce((n,v)=>n+v.rows.length,0)}
+export function empty(s:Snapshot):Snapshot{
+  return {...s,objects:[],devices:[],tables:Object.fromEntries(Object.entries(s.tables).map(([k,t])=>[k,{...t,rows:[]}]))};
+}
+
+function inRange(key:string,a?:Bound,b?:Bound){
+  return (!a||key>a.key||(key===a.key&&a.inclusive))&&(!b||key<b.key||(key===b.key&&b.inclusive));
+}
+
+// Apply only successful server transactions. SQL orders BLOB keys bytewise,
+// which is also the sort order of their lower-case hexadecimal strings.
+export function replay(initial:Tables,events:Entry[],through:number):Tables {
+  const tables:Tables={...initial};
+  const copied=new Set<string>();
+  for (const e of events){
+    if(e.id>through)break;
+    if(e.kind!=="tx"||!e.write||!e.ok)continue;
+    for (const change of e.ops??[]) {
+      const {table,op,key}=change;
+      if(!writes.has(op))continue;
+      if(!copied.has(table)){
+        tables[table]={...tables[table],rows:[...tables[table].rows]};
+        copied.add(table);
+      }
+      const t=tables[table];
+      if(op==="range"){
+        t.rows=t.rows.filter(r=>!inRange(r.key,change.from,change.to));
+        continue;
+      }
+      if(key===undefined)continue;
+      const i=t.rows.findIndex(r=>r.key===key);
+      const count=(t.rows[i]?.count??0)+(change.delta??0);
+      const next=op==="put"?change.value:op==="add"&&count?{key,count,bytes:8}:null;
+      if(next) {
+        if(i<0)t.rows.push(next);
+        else t.rows[i]=next;
+      }else if(i>=0)t.rows.splice(i,1);
+    }
+  }
+  for(const k of copied)tables[k].rows.sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
+  return tables;
+}
+
+export function route(path="") {
+  return path.replace(/\/[0-9a-f]{24,}(?=\/|$)/g,s=>"/"+s.slice(1,7)+"…")
+    .replace(/\/(s_|i_|e_)[a-zA-Z0-9_-]{10,}/g,s=>"/"+s.slice(1,8)+"…");
+}
+export function label(e:Entry){
+  switch(e.kind){
+    case "request":return e.method+" "+route(e.path);
+    case "response":return e.lost?"Reply lost":e.error??String(e.status);
+    case "tx":return !e.ok?"Rollback":e.write?"Write transaction":"Read snapshot";
+    case "sql":return "SQLite · "+e.op?.replace("sql-","");
+    case "frame":return (e.direction==="up"?"↑ ":"↓ ")+e.frame;
+    case "object":return "Object "+e.op;
+    case "local":return "Local commit";
+    case "error":return e.error??"Error";
+    default:return e.op?.replaceAll("-"," ")??"Command";
+  }
+}
+
+export function steps(events:Entry[],fine=false):Step[]{
+  // One stop per request, background transaction, local commit group or
+  // realtime frame. The detailed log still includes every individual event.
+  const out:Step[]=[];
+  for(const e of events){
+    const last=out.at(-1);
+    if(!fine && last && ((e.request && last.entries[0].id===e.request)
+      || (e.kind==="local"&&last.kind==="local"&&e.device===last.device))) {
+      last.entries.push(e);
+      last.end=e.id;
+    } else out.push({title:label(e),kind:e.kind,entries:[e],device:e.device,end:e.id});
+  }
+  return out;
+}
+
+export function objectsAt(run:Run,through:number):BlobRow[]{
+  const rows=new Map(run.start.objects.map(o=>[o.key,o]));
+  const blobs=run.checkpoints.flatMap(c=>c.objects).concat(run.state.objects);
+  for(const e of run.events){
+    if(e.id>through)break;
+    if(e.kind!=="object"||!e.key)continue;
+    if(e.op==="delete")rows.delete(e.key);
+    if(e.op==="put"){
+      const found=blobs.find(o=>o.key===e.key);
+      rows.set(e.key,found??{key:e.key,bytes:e.bytes??0,digest:"",hex:""});
+    }
+  }
+  return [...rows.values()];
+}
+
+export function compare(row:Row|undefined,other:Row|undefined){
+  if(!row)return other?"deleted":"";
+  if(!other)return "inserted";
+  return row.digest!==other.digest||row.count!==other.count?"updated":"";
+}
+
+export function space(d:Device|undefined,id:string){
+  return d?.spaces.find(s=>s.id===id);
+}
+export function fullPath(node:NodeRecord,nodes:NodeRecord[]){
+  const path:string[]=[];
+  const visited=new Set<string>();
+  let next:NodeRecord|undefined=node;
+  while(next?.parent && !visited.has(next.id)){
+    visited.add(next.id);
+    path.push(next.name);
+    const parent:string|null=next.parent;
+    next=nodes.find(n=>n.id===parent);
+  }
+  return "/"+path.reverse().join("/");
+}
