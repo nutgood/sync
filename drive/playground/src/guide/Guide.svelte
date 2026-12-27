@@ -5,7 +5,7 @@
   import Network from "../Network.svelte";
   import Picture from "./Picture.svelte";
   import Inspector from "../Inspector.svelte";
-  import {client,table} from "./lesson";
+  import {client,request,table} from "./lesson";
   import {quantity} from "../model";
   let {course:c,next,explore}:{course:Course;next:(id:string)=>void;explore:(id:string)=>void}=$props();
   let lab=$derived(c.lab);
@@ -18,6 +18,13 @@
   let lessonTop:HTMLElement;
   let board=$state<HTMLElement>();
   let inspector=$state<HTMLDivElement>();
+  function inspectActor(i:number){
+    if(i===-1&&!lesson.actors)return c.inspect(table("space_head",focus!.state.home));
+    if(!lesson.actors)return c.inspect(client);
+    const device=lesson.actors[i===0?0:1];
+    const e=focus?.events.find(e=>e.kind==="request"&&e.device===device);
+    return c.inspect(i===-1?table("account"):request(e));
+  }
   async function act(){
     await c.act();
     await tick();
@@ -66,7 +73,7 @@
           <button class="btn primary" onclick={()=>c.start(lesson.id)}>Try again</button></div>
       {:else if lab.ready&&lab.shown&&result&&focus}
         <section class="card experiment">
-          <Network {lab} lesson={{status:result.status,run:c.page}} inspect={i=>c.inspect(i===-1?table("space_head",focus!.state.home):client)}/>
+          <Network {lab} lesson={{status:result.status,run:c.page,actors:lesson.actors,focused:!c.inspecting}} inspect={inspectActor}/>
           <div class="path" role="group" aria-label="Lesson steps">
             {#each lesson.steps as item,i}
               <button class={{current:i===c.page,passed:i<c.page}} aria-current={i===c.page?"step":undefined}

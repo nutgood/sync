@@ -16,7 +16,12 @@ struct Backup {
     name: String,
     client: Device,
     key: fsync_client::MasterKeyCeremony,
+    space: fsync_client::SpaceId,
 }
+
+const NOTE: &str = "/lunch.txt";
+const SAVED: &str = "Lunch at 12.";
+const LOCAL: &str = "Lunch at 1.";
 
 #[derive(Default)]
 pub struct Identities {
@@ -131,8 +136,29 @@ impl Playground {
                 };
                 let key = client.sync.master_key_ceremony().ok_or("Missing backup")?;
                 Self::confirm(&client.sync).await?;
-                *slot = Some(Backup { name, client, key });
-                Ok(json!({"account":account_id}))
+                // Only the first draft reaches the server. Keep the other
+                // one in the original device's outbox until we replace it.
+                let notes = client.sync.space("Lunch").await?;
+                for draft in [SAVED, LOCAL] {
+                    notes
+                        .put(
+                            NOTE,
+                            fsync_client::PutSource::Bytes(draft.as_bytes().to_vec()),
+                            Default::default(),
+                        )
+                        .await?;
+                    if draft == SAVED {
+                        notes.flush().await?;
+                    }
+                }
+                let space = notes.id();
+                *slot = Some(Backup {
+                    name,
+                    client,
+                    key,
+                    space,
+                });
+                Ok(json!({"account":account_id,"space":space,"saved":SAVED,"local":LOCAL}))
             }
             "id-start-reset" | "id-cancel-reset" | "id-recover" | "id-replace" => {
                 let mut slot = self.identities.backup.lock().await;
@@ -150,7 +176,23 @@ impl Playground {
                     }
                     backup.key = next;
                     backup.client = replacement;
-                    return Ok(json!({"account":recovered,"removed":count,"rotated":true}));
+                    let restored = &backup.client.sync;
+                    restored.flush().await?;
+                    let text = restored
+                        .space_by_id(backup.space)
+                        .await?
+                        .node(NOTE)
+                        .await?
+                        .ok_or("The saved note is missing")?
+                        .read_all()
+                        .await?;
+                    if text != SAVED.as_bytes() {
+                        return Err(
+                            "The restored copy differs from the one sent to the server".into()
+                        );
+                    }
+                    return Ok(json!({"account":recovered,"removed":count,"rotated":true,
+                        "text":String::from_utf8(text)?}));
                 }
                 if op == "id-replace" {
                     let current = sync.recovery().replace_master_key().await?;

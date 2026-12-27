@@ -53,14 +53,14 @@
     if(!value)return;
     if(op==="backup"){
       backup=String(value.account);
-      recovery="Saved and confirmed a one-time recovery key in this worker.";
+      recovery="The original device sent “"+value.saved+"” to the server. It kept “"+value.local+"” on the device. This demo keeps the recovery key in memory.";
     }
     if(op==="recover"){
       restored=true;
       pending=false;
-      recovery="Restored the same account on Replacement. Removed "+value.removed+" previous device(s) and confirmed a new key.";
+      recovery="The new device opened “"+value.text+"” with the same account. Sync removed the old device and gave the new one a fresh recovery key.";
     }
-    if(op==="replace")recovery="Replaced the recovery key. The old key has been discarded.";
+    if(op==="replace")recovery="The device now has a new recovery key.";
     if("reset" in value){
       pending=!!value.reset;
       recovery=pending?"Reset pending. Cancel it to keep this account.":"Reset cancelled. Your recovery key still works.";

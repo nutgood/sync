@@ -59,6 +59,7 @@ export type Exercise={
 export type Lesson={
   id:string;
   group?:string;
+  actors?:[string,string];
   short:string;
   title:string;
   lead:string;

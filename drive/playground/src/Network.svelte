@@ -3,7 +3,7 @@
   import type { Lab } from "./lab.svelte";
   import DeviceArt from "./DeviceArt.svelte";
   import {total} from "./model";
-  let {lab,lesson,inspect}:{lab:Lab;lesson?:{status?:string[];run:number};inspect?:(i:number)=>void}=$props();
+  let {lab,lesson,inspect}:{lab:Lab;lesson?:{status?:string[];run:number;actors?:[string,string];focused:boolean};inspect?:(i:number)=>void}=$props();
   let current=$derived(lab.current!);
   let state=$derived(lab.shown!);
   let second=$derived(["sharing","references"].includes(lab.scene)&&state.devices[2]?.id?2:1);
@@ -38,9 +38,10 @@
   <div class="topology">
     {#each [0,second] as client}
       {const d=$derived(state.devices[client]??current.devices[client])}
-      {const recent=$derived(lesson&&!historical&&lesson.run&&lab.activeRun.events.filter(e=>e.device===d.label&&(e.kind==="request"||e.kind==="frame")))}
+      {const actor=$derived(lesson?.actors?.[client===0?0:1]??d.label)}
+      {const recent=$derived(lesson&&lesson.focused&&lesson.run&&lab.activeRun.events.filter(e=>e.device===actor&&(e.kind==="request"||e.kind==="frame")))}
       {const direction=$derived(recent&&recent.length?(recent.some(e=>e.method==="PUT"||e.path?.endsWith("/log")&&e.method==="POST"||e.direction==="up")?"up":"down"):null)}
-      {const active=$derived(lab.traffic?.device===d.label)}
+      {const active=$derived(lab.traffic?.device===actor)}
       <div class={["wire",{right:client!==0,offline:!d.online||!up,flow:active}]} aria-hidden="true">
         <span class="port"></span><span class="port"></span>
         <div class="packet-track">
@@ -59,7 +60,7 @@
     {/each}
     {#each [0,-1,second] as i}
       {const isServer=$derived(i===-1)}
-      {const name=$derived(isServer?"Sync server":(state.devices[i]??current.devices[i]).label)}
+      {const name=$derived(isServer?"Sync server":lesson?.actors?.[i===0?0:1]??(state.devices[i]??current.devices[i]).label)}
       {const online=$derived(isServer?up:(state.devices[i]??current.devices[i]).online)}
       <div class={["node",{middle:isServer}]}>
         <button class="art" aria-label={"Inspect "+name} onclick={()=>show(i)} title={isServer?bytesInServer+" stored bytes":"Inspect "+name}>
@@ -70,7 +71,7 @@
           {#if !lesson}<button role="switch" aria-checked={online} aria-label={name+" online"} title={online?"Disconnect "+name:"Connect "+name} class={["switch",{on:online}]} disabled={!!lab.busy||lab.guided||historical} onclick={()=>isServer?lab.toggleServer():lab.toggle(i)}><span></span></button>{/if}
         </div>
         <div class={["node-stat",{alert:!online}]}>
-          {lesson?.status&&!historical?lesson.status[i===0?0:isServer?1:2]:isServer?up?total(state.tables)+" rows · "+state.objects.length+(state.objects.length===1?" object":" objects"):"Paused":count(i)}
+          {lesson?.status&&lesson.focused?lesson.status[i===0?0:isServer?1:2]:isServer?up?total(state.tables)+" rows · "+state.objects.length+(state.objects.length===1?" object":" objects"):"Paused":lesson?.actors?"Device":count(i)}
         </div>
       </div>
     {/each}
