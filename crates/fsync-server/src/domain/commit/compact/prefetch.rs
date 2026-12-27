@@ -10,6 +10,7 @@ pub(super) fn prepare_publication(
     new: &NewBatch,
     session: &SessionCtx,
     edges: &EdgeBatch,
+    upload: Option<&Prepared>,
     now: Ms,
 ) -> ApiResult<()> {
     let s = &new.auth.space_id;
@@ -78,8 +79,36 @@ pub(super) fn prepare_publication(
             ]);
         }
     }
+    if let Some(p) = upload {
+        let id = &p.ctx.reservation_id;
+        if let Some(row) = tables::reservation::T.get(tx, &tables::reservation::key(id))? {
+            blind.extend([
+                (
+                    Table::ReservationBySpace,
+                    tables::reservation_by_space::key(s, id),
+                ),
+                (
+                    Table::ReservationExpiry,
+                    tables::reservation_expiry::key(row.expires_ms, id),
+                ),
+            ]);
+        }
+        if p.remote.is_none() {
+            blind.extend(
+                p.missing
+                    .iter()
+                    .map(|u| (Table::BlobDelete, tables::blob_delete::key(&u.id))),
+            );
+        }
+    }
     tx.prepare_writes(&mut blind.into_iter())?;
-    tx.prefetch_for_update(&mut updates.into_iter())?;
+    // The file and the signed change update many of the same keys.
+    // Fetch both groups together, with the reservation already locked.
+    if let Some(p) = upload.filter(|p| !p.missing.is_empty()) {
+        manifests::prefetch_stage(tx, &p.ctx, p.missing.iter().map(|u| &u.id), now, updates)?;
+    } else {
+        tx.prefetch_for_update(&mut updates.into_iter())?;
+    }
     tx.prefetch(&mut reads.into_iter())?;
     Ok(())
 }

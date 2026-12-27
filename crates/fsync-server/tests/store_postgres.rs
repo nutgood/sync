@@ -929,3 +929,82 @@ async fn reverse_link_writes_exclude_predicates_and_competing_mutations() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn namespace_totals_include_pending_changes_and_respect_pages() -> Result<(), StoreError> {
+    use fsync_server::store::tables::{ns_reserved, ns_used};
+    let db = open().await;
+    let owner = [73; 32];
+    let other = [74; 32];
+    let a = ns_used::key(&owner, "a");
+    let b = ns_used::key(&owner, "b");
+    let c = ns_used::key(&owner, "c");
+    let other_key = ns_used::key(&other, "a");
+    run_write::<_, StoreError, _>(db.clone(), move |tx| {
+        tx.add(Table::NsUsed, &ns_used::key(&owner, "a"), 5)?;
+        tx.add(Table::NsUsed, &ns_used::key(&owner, "b"), 7)?;
+        tx.add(Table::NsReserved, &ns_reserved::key(&owner, "b"), 2)?;
+        tx.add(Table::NsUsed, &other_key, 11)
+    })
+    .await?;
+    run_write::<_, StoreError, _>(db.clone(), move |tx| {
+        let prefix = ns_used::prefix1(&owner);
+        let mut end = vec![];
+        let range = KeyRange::prefix(&prefix, &mut end);
+        // Removing the first row brings a previously unseen row onto page one.
+        tx.delete(Table::NsUsed, &a)?;
+        assert_eq!(
+            tx.scan_counters(Table::NsUsed, range, 1, Dir::Asc)?,
+            [(b.clone(), 7)]
+        );
+        // The database and the transaction's own writes contribute to the first total.
+        tx.add(Table::NsUsed, &b, 4)?;
+        tx.add(Table::NsUsed, &c, 6)?;
+        assert_eq!(
+            tx.scan_counters(Table::NsUsed, range, 1000, Dir::Asc)?,
+            [(b.clone(), 11), (c.clone(), 6)]
+        );
+        assert_eq!(
+            tx.scan_counters(Table::NsReserved, range, 1000, Dir::Asc)?,
+            [(b.clone(), 2)]
+        );
+        tx.add(Table::NsUsed, &b, -11)?;
+        tx.add(Table::NsUsed, &a, 3)?;
+        tx.delete(Table::NsReserved, &b)?;
+        assert_eq!(
+            tx.scan_counters(Table::NsUsed, range, 1, Dir::Asc)?,
+            [(a.clone(), 3)]
+        );
+        assert_eq!(
+            tx.scan_counters(Table::NsUsed, range, 1000, Dir::Asc)?,
+            [(a.clone(), 3), (c.clone(), 6)]
+        );
+        assert!(
+            tx.scan_counters(Table::NsReserved, range, 1000, Dir::Asc)?
+                .is_empty()
+        );
+        tx.delete_range(Table::NsUsed, range)?;
+        assert!(
+            tx.scan_counters(Table::NsUsed, range, 1000, Dir::Asc)?
+                .is_empty()
+        );
+        tx.add(Table::NsUsed, &c, 1)?;
+        assert_eq!(
+            tx.scan_counters(Table::NsUsed, range, 1000, Dir::Asc)?,
+            [(c.clone(), 1)]
+        );
+        Ok(())
+    })
+    .await?;
+    run_read::<_, StoreError, _>(db, move |tx| {
+        assert_eq!(tx.counter(Table::NsUsed, &ns_used::key(&other, "a"))?, 11);
+        assert_eq!(tx.counter(Table::NsUsed, &ns_used::key(&owner, "c"))?, 1);
+        assert_eq!(
+            tx.counter(Table::NsReserved, &ns_reserved::key(&owner, "b"))?,
+            0
+        );
+        Ok(())
+    })
+    .await
+}

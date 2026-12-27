@@ -119,7 +119,9 @@ pub fn account_reserved(
     now: Ms,
 ) -> Result<u64, StoreError> {
     let mut sum = 0u64;
-    for (ns, reserved) in ns_reserved_rows(tx, owner)? {
+    let rows = ns_reserved_rows(tx, owner)?;
+    prefetch_policies(tx, &rows)?;
+    for (ns, reserved) in rows {
         if reserved > 0 && metered(&policy(keys, tx, &ns, now)?) {
             sum = sum.saturating_add(reserved);
         }
@@ -135,13 +137,29 @@ pub fn account_used(
     now: Ms,
 ) -> Result<u64, StoreError> {
     let mut sum = 0u64;
-    for (ns, used) in ns_used_rows(tx, owner)? {
+    let rows = ns_used_rows(tx, owner)?;
+    prefetch_policies(tx, &rows)?;
+    for (ns, used) in rows {
         let mut t = DynTx(tx);
         if metered(&ns_policy(keys, &mut t, &ns, now)?) {
             sum = sum.saturating_add(used);
         }
     }
     Ok(sum)
+}
+
+// A user can have data in many apps. Fetch the namespace policies in
+// batches instead of doing a separate network round trip for each app.
+fn prefetch_policies(
+    tx: &mut (impl ReadTx + ?Sized),
+    rows: &[(String, u64)],
+) -> Result<(), StoreError> {
+    tx.prefetch(&mut rows.iter().map(|(namespace, _)| {
+        (
+            crate::Table::NsManifest,
+            tables::ns_manifest::key(namespace),
+        )
+    }))
 }
 
 /// Adapter: any `ReadTx` as `&mut dyn ReadTx`.

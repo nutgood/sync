@@ -847,6 +847,21 @@ impl ReadTx for PgTx<'_> {
         limit: usize,
         dir: Dir,
     ) -> Result<CounterRows> {
+        // Only cache complete owner prefixes in a writer. As with point
+        // reads, acquire the lock before either the SQL or the cache hit.
+        if self.locks.is_some()
+            && matches!(t, Table::NsUsed | Table::NsReserved)
+            && dir == Dir::Asc
+            && (1..=1000).contains(&limit)
+            && let (Bound::Included(owner), Bound::Excluded(end)) = (r.start, r.end)
+            && owner.len() == 32
+            && r == KeyRange::prefix(owner, &mut Vec::new())
+            && let Some(rows) = self.op(Access::Range(t, r, false), |tx, pending| {
+                pending.namespace_counters(tx, t, owner, end, limit)
+            })?
+        {
+            return Ok(rows);
+        }
         self.range(t, r, limit, dir, TableKind::Counter, None)
     }
 }

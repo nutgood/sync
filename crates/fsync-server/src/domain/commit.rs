@@ -7,7 +7,6 @@
 //! `run_write`; effects are published after the commit, before the sequencer is released.
 
 pub(crate) mod compact;
-mod compact_prefetch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};

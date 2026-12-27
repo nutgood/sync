@@ -1,7 +1,8 @@
 //! Transaction-local reads and deferred point writes. Every access, including
 //! a cache hit, first passes through the same locks as an individual SQL
-//! statement. A scan flushes prior changes. A range deletion also invalidates
-//! cached rows. Nothing survives the end of a callback or crosses retries.
+//! statement. A scan flushes prior changes unless the complete range
+//! is available here. A range deletion invalidates cached rows and ranges.
+//! Nothing survives the end of a callback or crosses retries.
 use super::{Query, Result, StoreError, Table, TableKind, Transaction, db_error, table};
 use std::collections::HashMap;
 
@@ -79,6 +80,9 @@ struct Entry {
 #[derive(Default)]
 pub(super) struct Batch {
     entries: HashMap<Key, Entry>,
+    // Complete, locked namespace counter ranges. Use the point entries
+    // themselves for values so adds, deletes and zero crossings stay visible.
+    namespaces: std::collections::HashSet<Key>,
     cost: usize,
     dirty: bool,
 }
@@ -105,6 +109,7 @@ impl Batch {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.namespaces.clear();
         self.dirty = false;
         self.cost = 0;
     }
@@ -155,6 +160,54 @@ impl Batch {
             .unwrap_or(0);
         self.insert(k, Value::Counter(n), false);
         Ok(n)
+    }
+
+    /// A quota check and its receipt both need totals across the owner's
+    /// namespaces. The caller holds the full predicate lock. If the range
+    /// fits on one page, we can keep its rows until the end of this attempt
+    /// and include unflushed changes when computing either total.
+    pub fn namespace_counters(
+        &mut self,
+        tx: &mut Transaction<'_>,
+        t: Table,
+        owner: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Option<super::CounterRows>> {
+        let key = (t, owner.to_vec());
+        if !self.namespaces.contains(&key) {
+            let rows = tx.query(
+                "SELECT k,n FROM fsync_counter WHERE t=$1 AND k>=$2 AND k<$3 ORDER BY k LIMIT $4",
+                &[&i16::from(t.id()), &owner, &end, &(limit as i64)],
+            )?;
+            // A deletion in the page could pull an unseen row into view.
+            // For large ranges keep the normal flush and paged scan.
+            if rows.len() == limit {
+                return Ok(None);
+            }
+            for row in rows {
+                let k = (t, row.try_get(0).map_err(db_error)?);
+                if !self.entries.contains_key(&k) {
+                    let count = row.try_get(1).map_err(db_error)?;
+                    self.insert(k, Value::Counter(count), false);
+                }
+            }
+            self.cost += 128 + owner.len();
+            self.namespaces.insert(key);
+        }
+        let mut out = Vec::new();
+        for ((table, k), e) in &self.entries {
+            if *table == t
+                && k.starts_with(owner)
+                && let Value::Counter(n) = e.value
+                && n != 0
+            {
+                out.push((k.clone(), n));
+            }
+        }
+        out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        out.truncate(limit);
+        Ok(Some(out))
     }
 
     pub fn put(&mut self, t: Table, key: &[u8], value: &[u8]) {

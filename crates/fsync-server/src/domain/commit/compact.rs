@@ -4,7 +4,7 @@
 //! any external I/O. A second transaction rechecks every mutable condition,
 //! stages all objects, registers the manifests and commits the signed batch.
 //! No database transaction or space sequencer spans external storage I/O.
-use super::compact_prefetch::prepare_publication;
+mod prefetch;
 use super::*;
 use crate::auth::commit::{CommitAuth, Debit};
 use crate::domain::manifests::{self, StageCtx};
@@ -17,6 +17,7 @@ use fsync_proto::api::{AccountUsage, CommitRequest, CommitResponse, CompleteEdge
 use fsync_proto::ids::{ChunkId, ManifestId, edges_hash};
 use fsync_proto::json::B64;
 use futures_util::{StreamExt, stream};
+use prefetch::prepare_publication;
 use std::sync::Arc;
 
 pub(crate) struct Input {
@@ -276,20 +277,14 @@ impl Prepared {
         {
             return Err(ApiError::unavailable());
         }
-        let ids = self.missing.iter().map(|item| &item.id);
         match &self.remote {
             Some(plan) => {
                 remote::prefetch_intents(tx, plan)?;
-                manifests::prefetch_stage(tx, ctx, ids, now, [])?;
                 for item in plan {
                     item.stage(tx, ctx, now)?;
                 }
             }
             None => {
-                let cleanup = ids
-                    .clone()
-                    .map(|id| (Table::BlobDelete, tables::blob_delete::key(id)));
-                manifests::prefetch_stage(tx, ctx, ids, now, cleanup)?;
                 for item in &self.missing {
                     manifests::stage_stored(tx, ctx, &item.id, item.size, now, None)?;
                     tables::blob_delete::T.delete(tx, &tables::blob_delete::key(&item.id))?;
@@ -326,7 +321,7 @@ async fn publish(
         let committed = match input.check(&state, tx, &caller, space, upload, now)? {
             Checked::Replay(c) => c,
             Checked::New(new) => {
-                prepare_publication(tx, &new, caller.ctx()?, &input.edges, now)?;
+                prepare_publication(tx, &new, caller.ctx()?, &input.edges, upload, now)?;
                 if let Some(p) = upload {
                     p.stage(tx, &input, &new.auth.space.owner, now)?;
                 }
