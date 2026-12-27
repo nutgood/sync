@@ -292,6 +292,16 @@ export class Lab {
     };
     advance();
   }
+  reveal(table:string,prefix="",scroll=false){
+    if(scroll)this.show(0);
+    const rows=this.current?.tables[table]?.rows??[];
+    const key=rows.findLast(r=>r.key.startsWith(prefix))?.key??"";
+    this.selectedTable=table;
+    this.focusKey=key;
+    this.pane="database";
+    this.queryMode=false;
+    if(scroll)this.go("database");
+  }
   inspect(table:string,key=""){
     this.pause();this.queryMode=false;this.selectedTable=table;this.focusKey=key;this.pane="database";
   }
