@@ -48,4 +48,41 @@ export const storageTerms=[
       "A storage service can read a video faster if its parts sit together. It can put many small parts into one large object.",
       "The protocol describes packs for this job. An index tells the server where each part begins. A service can copy the parts it still needs into a new pack to free room. The server in this browser stores separate objects.",{table:"blob",see:["Object store","Range read","Cleanup"]})
   ]),
+  section("How long data stays",{lesson:"checkpoints"},[
+    term("Checkpoint","Signed snapshot · checkpoint_now",
+      "A phone that spent three months in a drawer needs the current files. It can start from a copy that another device saved last week.",
+      "The device that made the copy signs a record of the log position, the log head, the first page of the saved tree and a hash of the state. It adds this record to the keyring. A reader checks the record and applies any later changes.",{table:"checkpoint",source:"checkpoint",see:["Prolly tree","Key for a checkpoint","Truncation"]}),
+    term("Prolly tree","Page · root · child page",
+      "A folder has a million items. Getting a few names for the first screen does not need a list of all million items.",
+      "Sync keeps a sorted list in pages. An upper page tells a device which lower page holds an entry. The top page is the root. The contents decide where the pages end. Matching data gives the same shape. When one part changes, many other pages can stay the same.",{table:"checkpoint",source:"tree",see:["State hash","Checkpoint","Space tag key"]}),
+    term("State hash","state_hash · K_state · K_bound",
+      "Two devices each built a folder tree from the changes they saw. They want to know if the trees match.",
+      "The devices use a key to make a hash of the contents of each page. A parent page takes its children into account. The root describes the whole tree. The state hash checks the result of the changes. The log head checks the history that led to it.",{source:"labels",table:"checkpoint",see:["Log head","Prolly tree","Space tag key"]}),
+    term("Objection","Checkpoint check",
+      "A writer checks the saved state against the changes that led to it. The two results differ.",
+      "The writer can record an objection. The server must keep the older log entries that this checkpoint might otherwise let it drop. The protocol leaves at least seven days for these checks.",{table:"objection",source:"truncation",see:["State hash","Checkpoint"]}),
+    term("Truncation","Shorten the log · oldest_seq · device position",
+      "The server has a checkpoint at change 20. The phone still needs changes after 7.",
+      "The server waits for the checkpoint review period. It also checks the last position each recent device reported. A device counts as recent for 90 days. A device that comes back much later may need to load the saved state and then ask for the rest.",{table:"position",source:"truncation",see:["Checkpoint","Objection","Retention"]}),
+    term("Retention","Version policy · trash_days",
+      "You replace a photo. You may want the old one back a week later.",
+      "The rules for a space decide how many old versions to keep and how long the trash lasts. An app can also choose to keep no older versions. When no saved version needs a list of parts, the server can release its links to those parts.",{lesson:"trash",source:"cleanup",table:"version",see:["Trash","Reference count","Cleanup"]}),
+    term("Reference count","refcount · chunk_ref",
+      "Three saved files use one part. Removing the first file still leaves two files that need the part.",
+      "The server counts links to the stored part. When the last link goes away, the server can mark it for cleanup. A new link during the waiting period lets the server keep it.",{lesson:"trash",table:"chunk_ref",see:["Edge list","Reuse","Cleanup"]}),
+    term("Cleanup","Garbage collection · GC · worker",
+      "You empty the trash. You can no longer restore a note from it. The storage system can still hold the bytes for a while.",
+      "A worker is a job the server runs in the background. One job marks parts that have no links left. The protocol waits at least 30 days before deleting those parts from storage. In this demo you choose when the jobs run.",{lesson:"trash",source:"cleanup",table:"blob_delete",see:["Reference count","Retention","Object store"]})
+  ]),
+  section("Who pays for space",{lesson:"limits",source:"quota"},[
+    term("Owner","Storage account · owner_id",
+      "You invite Sam to edit your folder. Sam adds a video. The video uses space on your account.",
+      "The first entry in the keyring names the owner. The server tracks how much data each writer adds. An admin can limit how much room one writer uses. You can see the figures for each space.",{table:"writer_used",source:"GET /v1/spaces/{space_id}/usage",see:["Role","Quota","Reuse"]}),
+    term("Quota","Storage limit · quota_exceeded",
+      "The laptop has a file of one MiB to send. Your account has less than one MiB left.",
+      "The server counts stored bytes and the room it set aside for uploads. It can refuse the next upload if there is too little space. The device can keep the file locally. When there is room, you can retry the waiting change.",{table:"account",see:["Reservation","Outbox","Owner"]}),
+    term("Reservation","Bytes set aside · reserved",
+      "Two devices start uploads at the same time. Both see some room left. There is only enough for one.",
+      "The server checks the limit and sets aside room in the same transaction. This keeps the second device from claiming the same space. An unused reservation runs out after 24 hours.",{table:"reservation",source:"POST /v1/spaces/{space_id}/reservations",see:["Quota","Transaction","Staging"]})
+  ])
 ];

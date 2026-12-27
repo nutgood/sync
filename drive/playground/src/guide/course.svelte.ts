@@ -29,12 +29,14 @@ import {sqlite} from "./sqlite";
 
 import {limits} from "./limits";
 
+import {checkpoints} from "./checkpoints";
+
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,
   privacy,unlock,envelope,signatures,session,devices,recovery,homes,
   share,links,machines,
-  documents,cursors,sqlite,limits];
+  documents,cursors,sqlite,limits,checkpoints];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";

@@ -10,7 +10,18 @@
 </script>
 
 <figure>
-  {#if p.kind==="documents"}
+  {#if p.kind==="timeline"}
+    <div class="history-line" role="group" aria-label="Saved log entries">
+      {#each p.items as item}
+        <button class={{point:item.checkpoint,pruned:!item.available}} onclick={()=>open(item.target)} aria-label={(item.available?"Open change ":"See stored hashes for change ")+item.n}>
+          <b>{item.n}</b>
+          <small>{item.available?"In log":"Hash"}</small>
+          {#if item.checkpoint}<span>Saved</span>{/if}
+        </button>
+      {/each}
+    </div>
+    {#if p.items.some(i=>i.checkpoint)}<div class="key">Saved marks the last change in the checkpoint.</div>{/if}
+  {:else if p.kind==="documents"}
     <div class="copies">
       {#each p.copies as copy}
         <div class="copy">
@@ -88,6 +99,16 @@
 </figure>
 
 <style>
+  .history-line{display:flex;align-items:flex-start;gap:clamp(3px,.65vw,9px);padding:4px 0}
+  .history-line button{min-width:0;flex:1;display:flex;flex-direction:column;align-items:center;gap:3px}
+  .history-line b{width:100%;height:40px;font-size:14px;border-radius:7px;background:#ebe7ff;color:#6245d6;display:grid;place-items:center;border:1px solid #cbc2fb}
+  .history-line small{font-size:10px;white-space:nowrap;color:#586082}
+  .history-line button:hover b{box-shadow:0 2px 5px #362d7b29}
+  .history-line .pruned b{color:#656f88;background:#f5f6f9;border-style:dashed;border-color:#aab4cc}
+  .history-line .point b{border:2px solid #049675;color:#007458}
+  .history-line span{font-size:10px;font-weight:650;color:#087451}
+  .key{margin-top:6px;font-size:11px;color:#546081}
+
   .copies{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:10px;text-align:left}
   .copy{display:flex;flex-direction:column;gap:8px;background:white;border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0}
   .copy small{font-weight:570;font-size:12px;color:var(--secondary)}

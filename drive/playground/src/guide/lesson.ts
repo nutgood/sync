@@ -13,6 +13,7 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"timeline";items:{n:number;checkpoint:boolean;available:boolean;target:Target}[]}
   | {kind:"documents";copies:{label:string;doc:RichDoc;peer?:RichDoc["peers"][number]}[];vector?:boolean}
   | {kind:"envelope";op:Operation;readable:boolean}
   | {kind:"hashes";tree:HashNode;ops:Operation[]}
