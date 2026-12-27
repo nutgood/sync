@@ -85,7 +85,7 @@ async fn compact(
         let space = super::parse_hex::<16>(&space, "space_id")?;
         let input =
             fsync_proto::from_slice(body).map_err(|e| ApiError::invalid(format!("commit: {e}")))?;
-        Ok((space, commit::compact::Input::new(input)?))
+        Ok((space, commit::compact::Input::new(space, input)?))
     })
     .await?;
     let result = commit::compact::submit(st, proof, space, input).await?;

@@ -7,6 +7,7 @@
 //! `run_write`; effects are published after the commit, before the sequencer is released.
 
 pub(crate) mod compact;
+mod compact_prefetch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
@@ -252,10 +253,12 @@ pub fn commit_batch_tx(
         caller,
         space,
         batch_bytes,
+        &parse_batch(batch_bytes, space)?,
         keyring,
         expected_len,
         matches!(pruning, Pruning::Discard),
         false,
+        None,
         now,
     )?;
     match checked {
@@ -274,11 +277,35 @@ pub fn commit_batch_tx(
     }
 }
 
+fn parse_batch(batch_bytes: &Bytes, space: [u8; 16]) -> ApiResult<Batch> {
+    // Step 1.
+    if batch_bytes.len() > MAX_BATCH_BYTES {
+        return Err(ApiError::new(ErrorCode::BatchTooLarge));
+    }
+    // Step 2: canonical decoding (the full checklist runs at step 6).
+    let batch: Batch = fsync_proto::from_slice(batch_bytes)
+        .map_err(|d| ApiError::invalid(format!("batch: {d}")))?;
+    if batch.space_id != SpaceId(space) {
+        return Err(ApiError::invalid("batch names another space"));
+    }
+    Ok(batch)
+}
+
+/// Within one request the immutable verification can be reused after
+/// file I/O only if both authenticated histories and the exact batch
+/// bytes are unchanged. All transaction-dependent checks still run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SignatureCheck {
+    batch_hash: [u8; 32],
+    chain: fsync_proto::ids::EntryHash,
+    keyring: fsync_proto::ids::EntryHash,
+}
+
 struct NewBatch {
+    signature: SignatureCheck,
     auth: super::state::SpaceAuth,
     head: tables::HeadRow,
     verified: Batch,
-    batch_hash: [u8; 32],
 }
 
 enum Checked {
@@ -295,23 +322,15 @@ fn check_batch_tx(
     caller: &Caller,
     space: [u8; 16],
     batch_bytes: &Bytes,
+    batch: &Batch,
     keyring: &KeyringState,
     expected_len: u32,
     discard: bool,
     at_head: bool,
+    prior: Option<SignatureCheck>,
     now: Ms,
 ) -> ApiResult<Checked> {
     let session = caller.ctx()?;
-    // Step 1.
-    if batch_bytes.len() > MAX_BATCH_BYTES {
-        return Err(ApiError::new(ErrorCode::BatchTooLarge));
-    }
-    // Step 2: canonical decoding (the full checklist runs at step 6).
-    let batch: Batch = fsync_proto::from_slice(batch_bytes)
-        .map_err(|d| ApiError::invalid(format!("batch: {d}")))?;
-    if batch.space_id != SpaceId(space) {
-        return Err(ApiError::invalid("batch names another space"));
-    }
     // Step 3.
     if batch.account_id.0 != session.account_id {
         return Err(
@@ -319,7 +338,7 @@ fn check_batch_tx(
         );
     }
     if discard {
-        check_discard(&batch, session)?;
+        check_discard(batch, session)?;
     }
     let batch_hash = *blake3::hash(batch_bytes).as_bytes();
     if let Some(prev) = tables::devbatch::T.get(
@@ -364,33 +383,42 @@ fn check_batch_tx(
         );
     }
     let me = AccountId(session.account_id);
-    let verified = verify_batch_static(
-        batch_bytes,
-        &SpaceId(space),
-        keyring.min_suite(),
-        |a: &AccountId, d: &DeviceId, len| {
-            if *a != me || !chain.device_current(d) {
-                return Err(BatchError::Signer(SignerError::DeviceNotValid));
-            }
-            // The signing device holds the key its member record at `keyring_len` names
-            // (spec 6.5 step 2, spec 4.2 "Authority"; encoding.md note proto-3), as every
-            // client checks; the session's device was checked by `authorize_space`, the
-            // batch may name another device of the account. A non-member is `not_writer`.
-            if len <= keyring.len()
-                && let Some((key_id, key_gen)) = keyring.key_at(len, &MemberId::from(*a))
-            {
-                let c = chain.clone();
-                CurrentDevices(move |x: &AccountId| (*x == me).then(|| c.clone()))
-                    .check_key_held(a, d, &key_id, key_gen, 0)
-                    .map_err(BatchError::Signer)?;
-            }
-            chain
-                .device(d)
-                .map(|i| i.dsig_public.clone())
-                .ok_or(BatchError::Signer(SignerError::DeviceNotValid))
-        },
-    )
-    .map_err(map_batch_error)?;
+    let signature = SignatureCheck {
+        batch_hash,
+        chain: chain.head_hash(),
+        keyring: keyring.head_hash(),
+    };
+    let verified = if prior == Some(signature) {
+        batch.clone()
+    } else {
+        verify_batch_static(
+            batch_bytes,
+            &SpaceId(space),
+            keyring.min_suite(),
+            |a: &AccountId, d: &DeviceId, len| {
+                if *a != me || !chain.device_current(d) {
+                    return Err(BatchError::Signer(SignerError::DeviceNotValid));
+                }
+                // The signing device holds the key its member record at `keyring_len` names
+                // (spec 6.5 step 2, spec 4.2 "Authority"; encoding.md note proto-3), as every
+                // client checks; the session's device was checked by `authorize_space`, the
+                // batch may name another device of the account. A non-member is `not_writer`.
+                if len <= keyring.len()
+                    && let Some((key_id, key_gen)) = keyring.key_at(len, &MemberId::from(*a))
+                {
+                    let c = chain.clone();
+                    CurrentDevices(move |x: &AccountId| (*x == me).then(|| c.clone()))
+                        .check_key_held(a, d, &key_id, key_gen, 0)
+                        .map_err(BatchError::Signer)?;
+                }
+                chain
+                    .device(d)
+                    .map(|i| i.dsig_public.clone())
+                    .ok_or(BatchError::Signer(SignerError::DeviceNotValid))
+            },
+        )
+        .map_err(map_batch_error)?
+    };
     keyring
         .check_batch_author(&verified)
         .map_err(map_batch_error)?;
@@ -428,10 +456,10 @@ fn check_batch_tx(
         return Err(ApiError::new(ErrorCode::HeadConflict).seq(head_row.seq));
     }
     Ok(Checked::New(Box::new(NewBatch {
+        signature,
         auth,
         head: head_row,
         verified,
-        batch_hash,
     })))
 }
 
@@ -453,7 +481,7 @@ fn apply_batch_tx(
         auth,
         head: mut head_row,
         verified,
-        batch_hash,
+        signature: SignatureCheck { batch_hash, .. },
     } = *batch;
     let dk = tables::devseq::key(&space, &verified.device_id.0);
     let discard = matches!(pruning, Pruning::Discard);

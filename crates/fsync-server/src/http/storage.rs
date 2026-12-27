@@ -39,7 +39,7 @@ use crate::store::{run_read, run_write};
 
 use super::{CBOR_SEQ, parse_hex, query_map};
 use spool::Spool;
-pub(crate) use spool::Upload;
+pub(crate) use spool::{Permit, Upload};
 
 /// Most chunks in one read (API `ReadRequest.chunks`, S-10.6.5).
 pub const MAX_READ_CHUNKS: usize = 1_000;

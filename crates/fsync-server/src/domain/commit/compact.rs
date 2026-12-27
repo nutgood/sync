@@ -4,6 +4,7 @@
 //! any external I/O. A second transaction rechecks every mutable condition,
 //! stages all objects, registers the manifests and commits the signed batch.
 //! No database transaction or space sequencer spans external storage I/O.
+use super::compact_prefetch::prepare_publication;
 use super::*;
 use crate::auth::commit::CommitAuth;
 use crate::domain::manifests::{self, StageCtx};
@@ -20,13 +21,16 @@ use std::sync::Arc;
 
 pub(crate) struct Input {
     batch: Bytes,
+    decoded: Batch,
     edges: EdgeBatch,
     objects: Vec<objects::Upload>,
     size: u64,
 }
 
 impl Input {
-    pub(crate) fn new(request: CommitRequest) -> ApiResult<Self> {
+    pub(crate) fn new(space: [u8; 16], request: CommitRequest) -> ApiResult<Self> {
+        let batch = Bytes::from(request.batch.0);
+        let decoded = parse_batch(&batch, space)?;
         let mut by_id = BTreeMap::new();
         let mut add = |data: fsync_proto::Bytes| -> ApiResult<[u8; 32]> {
             if data.0.is_empty() {
@@ -63,7 +67,8 @@ impl Input {
             .collect::<Vec<_>>();
         let size = objects.iter().map(|item| item.size).sum();
         Ok(Self {
-            batch: request.batch.0.into(),
+            batch,
+            decoded,
             edges: EdgeBatch { items },
             objects,
             size,
@@ -76,8 +81,50 @@ impl Input {
         tx: &mut dyn WriteTx,
         caller: &Caller,
         space: [u8; 16],
+        upload: Option<&Prepared>,
         now: Ms,
     ) -> ApiResult<Checked> {
+        // Let a remote database fetch the small rows together. All reads
+        // and guards are scoped to this attempt, including after a retry.
+        let session = caller.ctx()?;
+        let batch = &self.decoded;
+        let device = &batch.device_id.0;
+        let mut keys = crate::domain::state::space_keys(&space, &session.account_id)
+            .into_iter()
+            .chain(session.check_keys())
+            .chain([
+                (Table::Lease, tables::lease::key(&space)),
+                (
+                    Table::Devbatch,
+                    tables::devbatch::key(&space, device, batch.device_seq),
+                ),
+                (Table::Devseq, tables::devseq::key(&space, device)),
+                (
+                    Table::LogHead,
+                    tables::log_head::key(&space, batch.seen_seq),
+                ),
+            ])
+            .chain(
+                self.objects
+                    .iter()
+                    .filter(|_| upload.is_none())
+                    .map(|item| {
+                        (
+                            Table::SpaceChunk,
+                            tables::space_chunk::key(&space, &item.id),
+                        )
+                    }),
+            )
+            .chain(upload.map(|p| {
+                (
+                    Table::Reservation,
+                    tables::reservation::key(&p.ctx.reservation_id),
+                )
+            }));
+        tx.prefetch(&mut keys)?;
+        if let Some(p) = upload {
+            objects::authorize_upload(st, tx, &caller.principal, &p.ctx, now)?;
+        }
         let k = st
             .keyrings
             .load(tx, &space)?
@@ -88,10 +135,12 @@ impl Input {
             caller,
             space,
             &self.batch,
+            batch,
             &k,
             k.len(),
             false,
             true,
+            upload.map(|p| p.signature),
             now,
         )
     }
@@ -149,6 +198,10 @@ fn receipt(
 
 struct Prepared {
     caller: Caller,
+    signature: SignatureCheck,
+    _admission: crate::http::storage::Permit,
+    missing: Vec<objects::Upload>,
+    reused: Vec<[u8; 32]>,
     ctx: StageCtx,
     remote: Option<Vec<remote::Plan>>,
 }
@@ -161,7 +214,7 @@ fn release(tx: &mut dyn WriteTx, id: &str) -> Result<(), StoreError> {
 }
 
 impl Prepared {
-    async fn put(&self, st: &AppState, input: &Input) -> ApiResult<()> {
+    async fn put(&self, st: &AppState) -> ApiResult<()> {
         let store = match self.ctx.placement {
             Some(target) => {
                 let pool = st.pools.resolve(target)?;
@@ -171,8 +224,8 @@ impl Prepared {
             None => st.blobs.clone(),
         };
         // Always join all outstanding writes before dropping the stripes.
-        let writes = input
-            .objects
+        let writes = self
+            .missing
             .iter()
             .enumerate()
             .map(|(i, item)| {
@@ -208,7 +261,15 @@ impl Prepared {
         now: Ms,
     ) -> ApiResult<()> {
         let ctx = &self.ctx;
-        let ids = input.objects.iter().map(|item| &item.id);
+        // Shared storage can change while the writes are in flight.
+        // Never publish a reference based only on the earlier probe.
+        if !self.reused.is_empty()
+            && manifests::have_tx(tx, owner, &ctx.space_id, &self.reused)?.len()
+                != self.reused.len()
+        {
+            return Err(ApiError::unavailable());
+        }
+        let ids = self.missing.iter().map(|item| &item.id);
         match &self.remote {
             Some(plan) => {
                 remote::prefetch_intents(tx, plan)?;
@@ -222,7 +283,7 @@ impl Prepared {
                     .clone()
                     .map(|id| (Table::BlobDelete, tables::blob_delete::key(id)));
                 manifests::prefetch_stage(tx, ctx, ids, now, cleanup)?;
-                for item in &input.objects {
+                for item in &self.missing {
                     manifests::stage_stored(tx, ctx, &item.id, item.size, now, None)?;
                     tables::blob_delete::T.delete(tx, &tables::blob_delete::key(&item.id))?;
                 }
@@ -237,7 +298,7 @@ impl Prepared {
 // this routine. No authority acquired before a PUT is trusted at publication.
 enum Access {
     Request(CommitAuth),
-    Upload(Prepared),
+    Upload(Box<Prepared>),
 }
 
 async fn publish(
@@ -250,18 +311,16 @@ async fn publish(
     let state = st.clone();
     st.write_effects(move |tx| {
         let now = state.now_ms();
-        let caller = match &mut access {
-            Access::Request(proof) => proof.authenticate(&state, tx, now)?,
-            Access::Upload(p) => {
-                objects::authorize_upload(&state, tx, &p.caller.principal, &p.ctx, now)?;
-                p.caller.clone()
-            }
+        let (caller, upload) = match &mut access {
+            Access::Request(proof) => (proof.authenticate(&state, tx, now)?, None),
+            Access::Upload(p) => (p.caller.clone(), Some(&**p)),
         };
         let mut fx = CommitEffects::default();
-        let committed = match input.check(&state, tx, &caller, space, now)? {
+        let committed = match input.check(&state, tx, &caller, space, upload, now)? {
             Checked::Replay(c) => c,
             Checked::New(new) => {
-                if let Access::Upload(p) = &access {
+                prepare_publication(tx, &new, caller.ctx()?, &input.edges, now)?;
+                if let Some(p) = upload {
                     p.stage(tx, &input, &new.auth.space.owner, now)?;
                 }
                 apply_batch_tx(
@@ -277,7 +336,7 @@ async fn publish(
                 )?
             }
         };
-        if let Access::Upload(p) = &access {
+        if let Some(p) = upload {
             release(tx, &p.ctx.reservation_id)?;
         }
         Ok((
@@ -315,37 +374,56 @@ async fn with_files(
     let start = run_write(st.meta.clone(), move |tx| {
         let now = state.now_ms();
         let caller = proof.authenticate(&state, tx, now)?;
-        match data.check(&state, tx, &caller, space, now)? {
+        let new = match data.check(&state, tx, &caller, space, None, now)? {
             Checked::Replay(c) => {
                 return Ok::<_, ApiError>(Start::Replay(receipt(&state, tx, &caller, c, now)?));
             }
-            Checked::New(new) => data.validate_files(&new.verified)?,
+            Checked::New(new) => new,
+        };
+        let writer = caller.ctx()?.account_id;
+        let admission = state.uploads.admit_commit(writer, data.size)?;
+        data.validate_files(&new.verified)?;
+        // Use the same space-scoped definition as chunks/have. A duplicate
+        // part needs neither a new storage write nor temporary quota.
+        let reused = manifests::have_tx(tx, &new.auth.space.owner, &space, &ids)?;
+        let missing: Vec<_> = data
+            .objects
+            .iter()
+            .filter(|item| !reused.contains(&item.id))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            quota::reserve_tx(
+                &state,
+                tx,
+                &caller.principal,
+                space,
+                missing.iter().map(|item| item.size).sum(),
+                &reservation_id,
+                now,
+            )?;
         }
-        quota::reserve_tx(
-            &state,
-            tx,
-            &caller.principal,
-            space,
-            data.size,
-            &reservation_id,
-            now,
-        )?;
         let ctx = StageCtx {
             placement: state.pools.target(tx, space)?,
             reservation_id: reservation_id.clone(),
             space_id: space,
-            writer: caller.ctx()?.account_id,
+            writer,
         };
         let remote = if state.blobs.shared() || ctx.placement.is_some() {
-            let mut plan = remote::candidates(&data.objects, now, ctx.placement)?;
+            let mut plan = remote::candidates(&missing, now, ctx.placement)?;
             remote::prepare_tx(tx, &ctx, &mut plan)?;
             Some(plan)
         } else {
-            manifests::queue_file_cleanup(tx, &ids)?;
+            let pending = missing.iter().map(|item| item.id).collect::<Vec<_>>();
+            manifests::queue_file_cleanup(tx, &pending)?;
             None
         };
         Ok(Start::Store(Box::new(Prepared {
             caller,
+            signature: new.signature,
+            _admission: admission,
+            missing,
+            reused,
             ctx,
             remote,
         })))
@@ -353,11 +431,10 @@ async fn with_files(
     .await?;
     let prepared = match start {
         Start::Replay(receipt) => return Ok(receipt),
-        Start::Store(p) => *p,
+        Start::Store(p) => p,
     };
     let result = async {
-        let _admission = st.uploads.admit(prepared.ctx.writer, input.size).await?;
-        prepared.put(&st, &input).await?;
+        prepared.put(&st).await?;
         publish(&st, Access::Upload(prepared), space, input).await
     }
     .await;
@@ -380,8 +457,13 @@ pub(crate) async fn submit(
     if input.objects.is_empty() {
         return publish(&st, Access::Request(proof), space, input).await;
     }
+    // The worker has only in-memory storage and no network disconnect.
+    // Keep its work inside the originating request for the trace meter.
+    #[cfg(target_arch = "wasm32")]
+    return with_files(st, proof, space, input).await;
     // Disconnects must not interrupt the cleanup journal between a durable
     // write and its publication.
+    #[cfg(not(target_arch = "wasm32"))]
     crate::runtime::spawn(with_files(st, proof, space, input))
         .await
         .map_err(|e| ApiError::internal(format!("small file commit: {e}")))?

@@ -64,6 +64,29 @@ pub fn reserve_tx(
     let writer = session.account_id;
     let owner = auth.space.owner;
     let ns = auth.space.namespace.clone();
+    let expires_ms = now.saturating_add(RESERVATION_TTL_MS);
+    // Fetch the reservation checks in groups. Hints are optional on local
+    // stores and scoped to this transaction on remote stores.
+    use crate::Table;
+    tx.prefetch(
+        &mut [
+            (Table::Account, tables::account::key(&owner)),
+            (Table::NsManifest, tables::ns_manifest::key(&ns)),
+            (Table::WriterUsed, tables::writer_used::key(&space, &writer)),
+        ]
+        .into_iter(),
+    )?;
+    tx.prefetch_for_update(
+        &mut [
+            (Table::AcctReserved, tables::acct_reserved::key(&owner)),
+            (Table::NsReserved, tables::ns_reserved::key(&owner, &ns)),
+            (
+                Table::WriterReserved,
+                tables::writer_reserved::key(&space, &writer),
+            ),
+        ]
+        .into_iter(),
+    )?;
     let acct = tables::account::T
         .get(tx, &tables::account::key(&owner))?
         .ok_or_else(|| quota_exceeded("the space owner has no account"))?;
@@ -108,7 +131,20 @@ pub fn reserve_tx(
         ));
     }
     // 5. Record.
-    let expires_ms = now.saturating_add(RESERVATION_TTL_MS);
+    tx.prepare_writes(
+        &mut [
+            (Table::Reservation, tables::reservation::key(id)),
+            (
+                Table::ReservationBySpace,
+                tables::reservation_by_space::key(&space, id),
+            ),
+            (
+                Table::ReservationExpiry,
+                tables::reservation_expiry::key(expires_ms, id),
+            ),
+        ]
+        .into_iter(),
+    )?;
     let row = ReservationRow {
         space_id: space,
         owner,

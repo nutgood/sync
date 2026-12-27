@@ -268,6 +268,15 @@ impl Uploads {
             })
     }
 
+    /// Compact requests already hold their bounded body and may have
+    /// acquired file stripes. Never wait behind a staged upload here.
+    pub(crate) fn admit_commit(&self, account: [u8; 32], bytes: u64) -> ApiResult<Permit> {
+        if bytes > self.0.limits.bytes {
+            return Err(ApiError::new(ErrorCode::BatchTooLarge));
+        }
+        Ok(self.try_admit(account, bytes)?)
+    }
+
     fn queue(&self, account: [u8; 32], draining: bool) -> Option<Waiting<'_>> {
         let mut state = self.0.state();
         let limits = &self.0.limits;

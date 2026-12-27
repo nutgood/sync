@@ -241,6 +241,25 @@ async fn compact_commit_checks_files_and_charges_once_across_retries() {
     assert_eq!(su::used(&h, &s).await, ack.account.used);
     let read = read_chunk(&h, &s, sp.id, mid, id1).await;
     assert_eq!(su::decode_reads(&read.body)[0].1, part1);
+    // A new manifest reusing a part should fit when the owner has room
+    // only for the new list and log entry. Re-sending a complete small
+    // file must not require extra room for the already stored part.
+    let (list, list_id) = su::chunk(11, 62);
+    let hash = edges_hash(&[ChunkId(id1)]).0;
+    let copy = sp.batch(
+        &a,
+        vec![version_op(10, list_id, hash, vec![], sp.cur_epoch())],
+    );
+    let exact = ack.account.used + 62 + copy.len() as u64;
+    h.srv.set_account_quota(a.id, exact).await;
+    let reply = h
+        .scbor(&s, &path, small_file(copy.clone(), list, vec![part1]))
+        .await
+        .ok();
+    assert_eq!(reply["account"]["reserved"], 0);
+    assert_eq!(reply["account"]["used"], exact);
+    sp.committed(&copy);
+    h.srv.set_account_quota(a.id, 1 << 30).await;
     // The original reply can be lost and a later append can win the
     // head before retry. Replaying must not emit or append another record.
     let next = sp.batch(&a, vec![tree_op(8, sp.cur_epoch())]);

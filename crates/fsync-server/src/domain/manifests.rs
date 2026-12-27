@@ -724,7 +724,9 @@ pub fn register_edges_tx(
         received: u64::from(st.received),
     };
     // 2. The manifest's registration state.
-    let mut st = match tables::mstate::T.get(tx, &mk)? {
+    let prior = tables::mstate::T.get(tx, &mk)?;
+    let fresh = prior.is_none();
+    let mut st = match prior {
         Some(st) => {
             if let Some(h) = &req.edges_hash
                 && h.0 != st.edges_hash
@@ -901,7 +903,14 @@ pub fn register_edges_tx(
         if !chunk_reachable(tx, owner, space, manifest, &mut known, &mut budget)? {
             return Err(missing_own());
         }
-        let mut list = edge_list(tx, owner, manifest)?;
+        // Each slice writes its edges and registration state atomically.
+        // A new registration has no previous slices. Avoid a prefix scan
+        // (and flushing all pending writes) for each complete small file.
+        let mut list = if fresh {
+            Vec::new()
+        } else {
+            edge_list(tx, owner, manifest)?
+        };
         if list.len() != st.received as usize {
             return Err(ApiError::internal(format!(
                 "manifest {}: {} edges stored, {} recorded",

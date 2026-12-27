@@ -8,6 +8,7 @@ use crate::http::storage::ObjectPhase;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 
+#[derive(Clone)]
 pub(crate) struct Upload {
     pub id: [u8; 32],
     pub size: u64,
