@@ -4,7 +4,7 @@ import {delta, expect, fact, object, online, position, sync, table, tx, type Les
 
 const mb=1024*1024;
 export const database:Lesson={
-  id:"database",short:"Inside the database",title:"What counts as a saved change?",
+  id:"database",group:"How changes travel",short:"Inside the database",title:"What counts as a saved change?",
   lead:"Follow one upload into the server. Then stop a database change halfway through.",
   scene:"spaces",
   intro:s=>({

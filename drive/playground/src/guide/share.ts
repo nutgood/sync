@@ -2,7 +2,7 @@ import {space} from "../model";
 import {access,keyPeriod,signedBatches} from "../security";
 import {client,delta,expect,fact,keys,request,sync,table,type Lesson} from "./lesson";
 export const share:Lesson={
-  id:"sharing",short:"Share a folder",title:"Share one folder with Sam",
+  id:"sharing",group:"Sharing",short:"Share a folder",title:"Share one folder with Sam",
   lead:"You and Sam are planning a trip. You want Sam to edit the plan. You also have a private note in the same account.",
   scene:"sharing",
   intro:()=>({

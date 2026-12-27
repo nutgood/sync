@@ -15,6 +15,7 @@
   let result=$derived(c.result);
   let focus=$derived(c.focused);
   const sourcesByStep:Record<string,string[]>={
+    trash:["trash"],homes:["home","POST /v1/me/homes","POST /v1/me/plaintext"],
     encryption:["keys","encrypted-changes","file-parts","signatures"],
     signatures:["signatures","POST /v1/spaces/{space_id}/log","hashes","signatures","hashes"],
     sessions:["authentication","POST /v1/sessions/{session_id}/prove","authentication","GET /v1/realtime"],
@@ -29,6 +30,21 @@
   let stats=$derived(focus?[quantity(focus.events.filter(e=>e.kind==="request").length,"request"),
     quantity(focus.events.filter(e=>e.kind==="tx").length,"transaction")].join(" · "):"");
   let lessonTop:HTMLElement;
+  let contents:HTMLElement;
+  $effect(()=>{
+    // Scroll only the lesson list. Changing chapters must not take the
+    // document away from its heading, even on a phone with a hidden menu.
+    if(!lesson||(!c.menu&&innerWidth<=950))return;
+    void tick().then(()=>{
+      const button=contents?.querySelector<HTMLElement>("[aria-current=page]");
+      if(!button)return;
+      const parent=contents.getBoundingClientRect();
+      const rect=button.getBoundingClientRect();
+      if(rect.top<parent.top||rect.bottom>parent.bottom){
+        contents.scrollTop+=rect.top-parent.top-parent.height/2+rect.height/2;
+      }
+    });
+  });
   let board=$state<HTMLElement>();
   let inspector=$state<HTMLDivElement>();
   function inspectActor(i:number){
@@ -57,7 +73,7 @@
 
 <div class="body learning">
   {#if c.menu}<button class="shade" aria-label="Close lesson list" onclick={()=>c.menu=false}></button>{/if}
-  <aside class={{visible:c.menu}}>
+  <aside bind:this={contents} class={{visible:c.menu}}>
     <div class="progress">
       <div class="row between"><span>Lessons</span><span>{c.completed.length} of {lessons.length} done</span></div>
       <div class="bar"><span style:width={100*c.completed.length/lessons.length+"%"}></span></div>
@@ -223,12 +239,12 @@
  .progress span+span{font-size:12px;color:var(--secondary);font-weight:480}
  .bar{height:5px;background:#eaeaf3;border-radius:10px;margin-top:11px}
  .kicker{padding:9px 11px 5px;color:#717a94;font-size:10px;letter-spacing:.08em}
- nav button{font-size:13px;padding:9px 11px;gap:10px}
- .number,.tick{border-radius:50%;display:inline-grid;place-items:center;flex-shrink:0}
+ aside{overscroll-behavior:contain;scrollbar-width:thin;gap:21px}\n nav button{font-size:13px;padding:9px 11px;gap:10px}
+ nav .kicker:not(:first-child){margin-top:18px}\n .number,.tick{border-radius:50%;display:inline-grid;place-items:center;flex-shrink:0}
  .number{height:22px;width:22px;background:#f1f2f8;font-size:11.5px;color:#65708c;font-weight:590;font-variant-numeric:tabular-nums}
  .footnote{margin-top:auto;font-size:12px;line-height:1.6;color:var(--secondary);padding:0 10px}
  .active .number,.current .number{background:var(--primary);color:#fff}
- .passed .number,.done .number,.tick{background:#d9f6eb;color:#067e59}
+ .passed .number,.done nav .kicker:not(:first-child){margin-top:18px}\n .number,.tick{background:#d9f6eb;color:#067e59}
  .done .number :global(svg){color:inherit}
  .workspace{max-width:1160px}
  .intro,.board,.tools{scroll-margin-top:calc(var(--top) + 14px)}

@@ -5,29 +5,27 @@ import type {Lesson, RecordStep, Target, Exercise} from "./lesson";
 import {intro} from "./intro";
 import {note} from "./first-file";
 import {database} from "./database";
-
 import {retries} from "./retries";
 import {conflicts} from "./conflicts";
-
 import {chunks} from "./chunks";
-
 import {privacy} from "./privacy";
 import {devices} from "./devices";
 import {share} from "./share";
-
 import {signatures} from "./signatures";
-
 import {unlock} from "./unlock";
-
 import {recovery} from "./recovery";
-
 import {session} from "./session";
-
 import {links} from "./links";
-
 import {machines} from "./machines";
+import {homes} from "./homes";
+import {folders} from "./folders";
+import {trash} from "./trash";
 
-export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share,signatures,unlock,recovery,session,links,machines];
+export const lessons:Lesson[]=[
+  intro,note,folders,trash,
+  database,retries,conflicts,chunks,
+  privacy,unlock,signatures,session,devices,recovery,homes,
+  share,links,machines];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";
