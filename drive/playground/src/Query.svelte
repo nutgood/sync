@@ -1,7 +1,7 @@
 
 <script lang="ts">
   import {onMount} from "svelte";
-  import { Terminal, Play, Table2, Database, Search, ArrowLeft } from "@lucide/svelte";
+  import { Terminal, Play, Table2, Database, Search } from "@lucide/svelte";
   import type { Lab } from "./lab.svelte";
   import type { Grid as Rows } from "./model";
   import Grid from "./Grid.svelte";
@@ -44,7 +44,7 @@
   </section>
   <section class="console">
     <div class="row"><h3><Terminal size={16}/>Query this step</h3><span class="badge gray">Read only</span>
-      <button class="text-btn" onclick={()=>lab.queryMode=false}><ArrowLeft size={14}/>Table map</button></div>
+</div>
     <p>Run SQLite on a copy of the visible rows. Every table exposes <code>key</code>, <code>bytes</code>, <code>digest</code>, <code>n</code> and redacted JSON <code>fields</code>. Events and operations cover this trace through the selected step.</p>
     <div class="presets">
       {#each presets as [title,sql]}<button aria-pressed={lab.queryText===sql} onclick={()=>execute(sql)}>{title}</button>{/each}
@@ -72,7 +72,7 @@
   input{min-width:0;flex:1;border:none;font-size:12px}
   .views button{width:100%;border-radius:6px;padding:7px;font:12px var(--mono);overflow-wrap:anywhere}
   .views button:hover{background:var(--tint);color:var(--primary)}
-  .views button span,.text-btn{margin-left:auto}
+  .views button span{margin-left:auto}
   p{line-height:1.6}
   code{color:#434665}
   .presets{flex-wrap:wrap}

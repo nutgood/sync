@@ -99,7 +99,7 @@
     <div class="segments">
       {#each ["Compare storage","Spaces","Quotas"] as v}<button aria-pressed={view===v} onclick={()=>{view=v;note="";confirming="";failure=0}}>{v}</button>{/each}
     </div>
-    <span class="muted">{laptop.spaces.length} spaces on laptop · {bytes(used)} used</span>
+    <span class="muted">{laptop.spaces.length} {laptop.spaces.length===1?"space":"spaces"} on laptop · {bytes(used)} used</span>
   </div>
   {#if view==="Compare storage"}
     <div class="row bottom">

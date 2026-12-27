@@ -19,7 +19,7 @@
     return (items.length===1?"1 item":items.length+" items")+" · "+(d.online?"Online":"Offline");
   }
   function show(i:number){
-    if(i===-1){lab.queryMode=false;lab.go("database");return}
+    if(i===-1){lab.dbView="map";lab.go("database");return}
     if(lab.guided){lab.go("clients");return}
     lab.device=i;lab.modal="device";
   }

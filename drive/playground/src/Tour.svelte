@@ -27,7 +27,7 @@
   </div>
   <div class="row">
     <p class="hint grow">{part?.summary??"Select a chapter to inspect its trace."}</p>
-    <button class="btn compact" disabled={!!lab.busy} onclick={()=>{lab.pane="database";lab.queryMode=false;lab.play()}}><Play size={14}/>Replay chapter</button>
+    <button class="btn compact" disabled={!!lab.busy} onclick={()=>{lab.pane="database";lab.dbView="map";lab.play()}}><Play size={14}/>Replay chapter</button>
     <button class="btn compact" onclick={()=>lab.go("api")}>Call list<ChevronRight size={14}/></button>
   </div>
 </div>

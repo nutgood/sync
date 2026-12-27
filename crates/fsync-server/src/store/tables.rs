@@ -1043,7 +1043,22 @@ macro_rules! tables {
                 Ok(Key { $f1 $(, $f)* })
             }
         }
-    )*};
+    )*
+
+        impl Table {
+            /// The ordered S-4.1 key components for metadata inspection.
+            /// Opaque tables define their own key layouts.
+            pub const fn key_components(self) -> &'static [(&'static str, &'static str)] {
+                match self {
+                    $( Table::$t => &[
+                        (stringify!($f1), stringify!($c1)),
+                        $((stringify!($f), stringify!($c)),)*
+                    ], )*
+                    Table::Reference | Table::Due | Table::Transient | Table::Host => &[],
+                }
+            }
+        }
+    };
 }
 
 tables! {
@@ -1281,6 +1296,16 @@ mod tests {
         let s = [1u8; 16];
         let a = [2u8; 32];
         let k = version::key(&s, &a, 42, 7);
+        assert_eq!(
+            Table::Version.key_components(),
+            [
+                ("space_id", "id16"),
+                ("node_tag", "id32"),
+                ("seq", "u64"),
+                ("op", "u16")
+            ]
+        );
+        assert!(Table::Reference.key_components().is_empty());
         assert_eq!(k.len(), 16 + 32 + 8 + 2);
         let d = version::decode_key(&k).unwrap();
         assert_eq!(

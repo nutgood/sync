@@ -200,6 +200,9 @@ fn map_row(table: Table, key: &[u8], value: &[u8]) -> Value {
             }
         }
     }
+    if table == Medge && value.len() == 32 {
+        row["fields"] = json!({"chunk_id":hex::encode(value)});
+    }
     // Project only metadata with a known, non-secret schema. Credentials,
     // invitations and idempotency responses may contain bearer secrets.
     if matches!(
@@ -297,7 +300,8 @@ impl Database {
                 }
                 out.insert(
                     t.name().into(),
-                    json!({"id": t.id(), "counter":t.kind()==TableKind::Counter, "rows":list}),
+                    json!({"id": t.id(), "counter":t.kind()==TableKind::Counter,
+                        "components":t.key_components(), "rows":list}),
                 );
             }
             Ok(())

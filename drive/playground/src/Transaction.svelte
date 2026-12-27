@@ -2,7 +2,7 @@
 <script lang="ts">
   import { ArrowUpRight, Box, CircleX, CheckCircle2, Database, HardDrive, PcCase, ChevronRight } from "@lucide/svelte";
   import type { Lab } from "./lab.svelte";
-  import { brief, bytes, writes, type Change, type Entry } from "./model";
+  import { brief, bytes, quantity, writes, type Change, type Entry } from "./model";
   import { statement } from "./schema";
 
   let {lab,event,expanded=false}:{lab:Lab;event:Entry;expanded?:boolean}=$props();
@@ -21,8 +21,7 @@
     return result;
   }
   function inspect(c:Change){
-    const i=lab.frames.findIndex(f=>f.end>=event.id);
-    if(i!==-1)lab.seek(i+1);
+    lab.seekTransaction(event.id);
     lab.inspect(c.table,c.key??c.keys?.[0]);
   }
   function result(c:Change){
@@ -45,11 +44,14 @@
       <ChevronRight size={14}/>
       {#if local}<PcCase size={15}/>{:else}<Database size={14}/>{/if}
       <strong>{local?"Local store":event.write?"Write":"Read"} #{event.id}</strong>
-      <span class="stats">{#if !local}{changes.length-nw} reads · {/if}{nw} writes</span>
+      <span class="stats">{#if !local}{quantity(changes.length-nw,"read")} · {/if}{quantity(nw,"write")}</span>
       {#if !event.ok}<span class="error"><CircleX size={13}/>Rollback</span>
       {:else if event.write||local}<span class="ok"><CheckCircle2 size={13}/>Commit</span>{/if}
     </summary>
     <div class="ops">
+      {#if !local&&!lab.activeRun.dropped}
+        <button class="text-btn" onclick={()=>lab.changes(event.id)}>Compare transaction rows<ArrowUpRight size={13}/></button>
+      {/if}
       {#each changes as c,i}
         <div class="operation">
           <span class="order">{i+1}</span>
@@ -63,6 +65,7 @@
             <button class="sql" aria-expanded={selected===i} title="Statement and parameters" onclick={()=>selected=selected===i?undefined:i}>SQL</button>
             {#if selected===i}
               <div class="query">
+                <p>SQLite equivalent · projected parameters</p>
                 <code>{statement(c,lab.activeRun.state.tables[c.table])}</code>
                 {#each bindings(c) as value,i}
                   <div class="bind"><strong>?{i+1}</strong><code>{value}</code></div>

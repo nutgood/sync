@@ -87,7 +87,7 @@ export class Lab {
   selected=$derived(space(this.current?.devices[this.device],this.sid));
   private worker?:Worker;
   queryText=$state("");
-  queryMode=$state(false);
+  dbView=$state<"map"|"changes"|"rows"|"sql">("map");
   private queries=new Map<number,(d:{result?:Grid;error?:string})=>void>();
   private id=0;
   private pending=new Map<number,Resolver>();
@@ -100,7 +100,7 @@ export class Lab {
     this.session++;
     this.failure="";this.error="";this.ready=false;this.history=[];this.current=undefined;
     this.counts={};this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
-    this.queryMode=false;this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.progress=[];
+    this.dbView="map";this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.progress=[];
     this.modal=null;this.scene="files";this.pane="database";this.selectedTable="space_head";
     const flag=new AbortController();
     this.abort=flag;
@@ -294,6 +294,18 @@ export class Lab {
     this.fine=fine;
     this.seek(through?this.frames.findIndex(f=>f.end>=through)+1:0);
   }
+  // Two transactions in one HTTP request can affect the same keys. A
+  // database jump always needs the precise event boundary.
+  seekTransaction(id:number){
+    if(this.activeRun.dropped)return;
+    this.fine=true;
+    this.seek(this.frames.findIndex(f=>f.end===id)+1);
+  }
+  changes(id:number){
+    this.seekTransaction(id);
+    this.pane="database";
+    this.dbView="changes";
+  }
   locate(id:number){
     const frame=this.frames.findIndex(f=>f.end>=id);
     if(frame!==-1)this.seek(frame+1);
@@ -319,11 +331,11 @@ export class Lab {
     this.selectedTable=table;
     this.focusKey=key;
     this.pane="database";
-    this.queryMode=false;
+    this.dbView="map";
     if(scroll)this.go("database");
   }
   inspect(table:string,key=""){
-    this.pause();this.queryMode=false;this.selectedTable=table;this.focusKey=key;this.pane="database";
+    this.pause();this.dbView="map";this.selectedTable=table;this.focusKey=key;this.pane="database";
   }
   go(p:Pane){this.pane=p;this.menu=false;document.querySelector("#inspector")?.scrollIntoView({block:"start"})}
 }

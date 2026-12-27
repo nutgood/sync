@@ -28,7 +28,7 @@
     const ok=await lab.run(lose?"Drop acknowledgement and recover":"Reconnect and catch up",list,!lose);
     retry=lose;
     if(loss)lab.locate(loss.id);
-    else if(ok){lab.pane="database";lab.queryMode=false;lab.selectedTable="space_head";lab.focusKey=lab.current!.home}
+    else if(ok){lab.pane="database";lab.dbView="map";lab.selectedTable="space_head";lab.focusKey=lab.current!.home}
   }
   async function take(w:Pending){
     const v=await lab.one("Export staged files",{op:"export-pending",device,space:w.space,intent:w.intent},false);

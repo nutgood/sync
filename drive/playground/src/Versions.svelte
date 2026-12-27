@@ -35,7 +35,7 @@
     const result=await lab.run((op==="resolve"?"Resolve with":"Restore")+" #"+v.seq,commands);
     if(result){
       versions=result.at(-1)!.versions as Version[];preview=undefined;
-      lab.pane="database";lab.selectedTable="version";lab.queryMode=false;
+      lab.pane="database";lab.selectedTable="version";lab.dbView="map";
       lab.focusKey=lab.current!.tables.version.rows.find(r=>r.fields?.version_id===versions[0]?.id)?.key??"";
     }
   }

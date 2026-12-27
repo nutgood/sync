@@ -29,7 +29,7 @@
     const values=await lab.run(fork?"Create two offline revisions":"Load revision history",commands,fork);
     if(values){
       node=id;versions=values.at(-1)!.versions as Version[];
-      lab.pane="database";lab.selectedTable="version";lab.queryMode=false;
+      lab.pane="database";lab.selectedTable="version";lab.dbView="map";
       lab.focusKey=lab.current!.tables.version.rows.find(r=>r.fields?.version_id===versions[0]?.id)?.key??"";
     }
   }

@@ -15,7 +15,7 @@
   import Playback from "./Playback.svelte";
   import {Lab,calls,type Pane} from "./lab.svelte";
   import {scenes} from "./scenes";
-  import {bytes,fullPath,space} from "./model";
+  import {bytes,fullPath,space,quantity} from "./model";
   const primary=new Lab();
   let guided=$state<Lab>();
   let starting=$state(false);
@@ -159,7 +159,7 @@
         {:else if guided&&lab.finished}
           <div class="feedback" role="status"><Check size={16}/><strong>{covered} of {calls.length} calls verified</strong>Choose a chapter or a call to review the trace.</div>
         {:else if lab.last&&lab.index===0&&lab.activeRun.title===lab.last}
-          <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{lab.activeRun.events.filter(e=>e.kind==="request").length} requests · {lab.activeRun.events.filter(e=>e.kind==="tx").length} transactions{#if lab.activeRun.events.some(e=>e.kind==="frame")} · {lab.activeRun.events.filter(e=>e.kind==="frame").length} frames{/if}</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
+          <div class="feedback" role="status"><Check size={16}/><strong>{lab.last}</strong><span>{quantity(lab.activeRun.events.filter(e=>e.kind==="request").length,"request")} · {quantity(lab.activeRun.events.filter(e=>e.kind==="tx").length,"transaction")}{#if lab.activeRun.events.some(e=>e.kind==="frame")} · {quantity(lab.activeRun.events.filter(e=>e.kind==="frame").length,"frame")}{/if}</span><button class="icon" aria-label="Dismiss success" onclick={()=>lab.last=""}><X size={14}/></button></div>
         {/if}
         {#key lab}
         <section class="card inspector" id="inspector">

@@ -1,8 +1,12 @@
 <script lang="ts">
-  import { Search, Table2, ChevronLeft, ChevronRight, Database, Minimize2, Maximize2, ListTree, ArrowUpRight, KeyRound, X, Check, Braces } from "@lucide/svelte";
+  import { Search, Table2, ChevronLeft, ChevronRight, Database, Minimize2, Maximize2, ListTree, ArrowUpRight, KeyRound, LayoutGrid, Check, Braces, ChartNoAxesColumn, Rows3, SquareTerminal } from "@lucide/svelte";
+  import KeyParts from "./KeyParts.svelte";
+  import Changes from "./Changes.svelte";
+  import Rows from "./Rows.svelte";
+  import {fields,text as format,involves} from "./records";
   import Query from "./Query.svelte";
   import type { Lab } from "./lab.svelte";
-  import {brief,bytes,compare,total,type Row,type Entry} from "./model";
+  import {brief,bytes,compare,total,writes,type Entry} from "./model";
   import {groupsFor,meaning,summarize} from "./schema";
   let {lab}:{lab:Lab}=$props();
   let t=$derived(lab.shown!.tables);
@@ -13,37 +17,50 @@
   let all=$state(false);
   let expanded=$state(false);
   let showJson=$state(false);
-  let groups=$derived(groupsFor(t,all,search));
+  const modes=[["map","Table map",LayoutGrid],["changes","Transactions",ChartNoAxesColumn],["rows","Rows",Rows3],["sql","SQL",SquareTerminal]] as const;
+  let touched=$state(false);
+  let affected=$derived(summarize(lab.activeRun.events));
+  let groups=$derived(groupsFor(t,all,search,new Set([selected,...Object.keys(affected)]))
+    .map(g=>({...g,names:g.names.filter(n=>!touched||affected[n])})));
+  let through=$derived(lab.frame?.end??0);
   let marks=$derived(summarize(lab.playing||!lab.end?lab.frame?.entries??[]:lab.activeRun.events));
   let start=$derived(!lab.playing&&lab.end&&lab.index===lab.history.length-1&&lab.activeRun.title==="Start and pair devices");
-  let index=$derived(Math.max(table.rows.findIndex(r=>r.key===lab.focusKey),0));
+  let index=$derived(lab.focusKey?table.rows.findIndex(r=>r.key===lab.focusKey):0);
   let row=$derived(table.rows[index]);
-  let prior=$derived(old[selected]?.rows.find(r=>r.key===row?.key));
+  let prior=$derived(old[selected]?.rows.find(r=>r.key===(lab.focusKey||row?.key)));
   let change=$derived(start?"":compare(row,prior));
   let active=$derived(Object.values(t).filter(v=>v.rows.length).length);
-  let hits=$derived(lab.activeRun.events.filter(e=>e.kind==="tx"&&e.ops?.some(o=>o.table===selected)));
-  let seen=$derived(hits.filter(e=>e.id<=(lab.frame?.end??0)));
-  let last=$derived(seen.findLast(e=>e.ops?.some(o=>o.table===selected&&["put","add","delete","range"].includes(o.op)))??seen.at(-1));
-  const format=(x:unknown)=>typeof x==="object"&&x!==null?JSON.stringify(x):String(x);
-  function fields(r:Row){
-    return r.fields??(r.count!==undefined?{n:r.count}:{digest:r.digest,"Value size":bytes(r.bytes)});
-  }
+  let key=$derived(lab.focusKey||row?.key);
+  let seen=$derived(lab.activeRun.events.filter(e=>e.kind==="tx"&&e.id<=through&&e.ops?.some(o=>o.table===selected&&(!key||involves(o,key)))));
+  let last=$derived(seen.findLast(e=>e.ops?.some(o=>o.table===selected&&writes.has(o.op)&&(!key||involves(o,key))))??seen.at(-1));
   function locate(event:Entry){
     lab.locate(event.id);
   }
 </script>
 
-{#if lab.queryMode}
+<div class="db-header">
+  <div class="caption"><Database size={16} strokeWidth={1.9}/><h3>SQLite</h3><span>{active} active tables</span><i></i><span>{total(t)} rows</span></div>
+  <div class="modes" role="group" aria-label="Database views">
+    {#each modes as [view,caption,Icon]}
+      <button aria-pressed={lab.dbView===view} onclick={()=>lab.dbView=view}><Icon size={14}/>{caption}</button>
+    {/each}
+  </div>
+</div>
+{#if lab.dbView==="changes"}
+  <Changes {lab}/>
+{:else if lab.dbView==="rows"}
+  <Rows {lab}/>
+{:else if lab.dbView==="sql"}
   <Query {lab}/>
 {:else}
 <div class={["database",{expanded:expanded}]}>
   <section class="map">
     <div class="heading">
-      <div class="caption"><Database size={16} strokeWidth={1.9}/><h3>SQLite</h3><span>{active} active tables</span><i></i><span>{total(t)} rows</span></div>
+      <label class="touched"><input type="checkbox" bind:checked={touched}/> Accessed in this action</label>
       <div class="tools">
-        <button class="text-btn query" title="Open read-only SQL console" onclick={()=>lab.queryMode=true}>SQL</button>
+
         <label class="search"><Search size={14}/><input type="search" aria-label="Find a table" placeholder="Find table" bind:value={search}/></label>
-        <button class="icon" title={all?"Show active tables":"Show all 72 tables"} aria-label="All tables" aria-pressed={all} onclick={()=>all=!all}><ListTree size={16}/></button>
+        <button class="icon" title={all?"Show active tables":"Show all tables"} aria-label="All tables" aria-pressed={all} onclick={()=>{all=!all;touched=false;search=""}}><ListTree size={16}/></button>
         <button class="icon expand" title={expanded?"Restore":"Expand map"} aria-label="Expand map" aria-pressed={expanded} onclick={()=>expanded=!expanded}>{#if expanded}<Minimize2 size={15}/>{:else}<Maximize2 size={15}/>{/if}</button>
       </div>
     </div>
@@ -68,11 +85,11 @@
         </section>
       {/each}
       {#if groups.every(g=>!g.names.length)}
-        <div class="not-found">No matching tables. <button class="text-btn" onclick={()=>search=""}>Clear search</button></div>
+        <div class="not-found">No matching tables. <button class="text-btn" onclick={()=>{search="";touched=false}}>Clear filters</button></div>
       {/if}
     </div>
-    <div class="legend"><span><b></b>Read</span><span><b class="write"></b>Write</span><span>Δ Row count</span>
-      <button class="text-btn" onclick={()=>all=!all}>{all?"Show active":"All "+Object.keys(t).length+" tables"}<ChevronRight size={13}/></button>
+    <div class="legend"><span><b></b>Read</span><span><b class="write"></b>Write</span><span><b class="undo"></b>Rollback</span><span>Δ Rows</span>
+      <button class="text-btn" onclick={()=>{all=!all;touched=false;search=""}}>{all?"Show active":"All "+Object.keys(t).length+" tables"}<ChevronRight size={13}/></button>
     </div>
   </section>
 
@@ -84,18 +101,18 @@
     <p>{meaning[selected]??(table.counter?"Signed atomic counters keyed by binary identifiers. Zero values are removed.":"Ordered binary keys and CBOR values in the server metadata store.")}</p>
     <div class="row-nav">
       <div class="nav">
-        <button disabled={!index} aria-label="Previous row" onclick={()=>lab.focusKey=table.rows[index-1].key}><ChevronLeft size={14}/></button>
-        <span>{row?"Row "+(index+1)+" of "+table.rows.length:"No rows"}</span>
+        <button disabled={index<=0} aria-label="Previous row" onclick={()=>lab.focusKey=table.rows[index-1].key}><ChevronLeft size={14}/></button>
+        <span>{row?"Row "+(index+1)+" of "+table.rows.length:index<0?"Key absent":"No rows"}</span>
         <button disabled={index+1>=table.rows.length} aria-label="Next row" onclick={()=>lab.focusKey=table.rows[index+1].key}><ChevronRight size={14}/></button>
       </div>
-      {#if change}<span class="badge"><Check size={12}/>{change}</span>{:else if row}<span class="mono">{bytes(row.bytes)}</span>{/if}
+      {#if change}<span class={["badge",{gray:change==="deleted"}]}>{#if row}<Check size={12}/>{/if}{change}</span>{:else if row}<span class="mono">{bytes(row.bytes)}</span>{/if}
     </div>
     {#if row}
       {#if showJson}
         <pre>{JSON.stringify(row,null,2)}</pre>
       {:else}
         <div class="fields">
-          <details class="field key"><summary><KeyRound size={12}/>key <code>{brief(row.key,14)}</code></summary><code>{row.key}</code></details>
+          <details class="field key"><summary><KeyRound size={12}/>key <code>{brief(row.key,14)}</code></summary><KeyParts {lab} table={selected} binary={row.key}/></details>
           {#each Object.entries(fields(row)) as [name,value]}
             {const was=$derived(prior&&fields(prior)[name])}
             {const different=$derived(!start && was!==undefined && format(was)!==format(value))}
@@ -107,18 +124,34 @@
           {/each}
         </div>
       {/if}
+    {:else if lab.focusKey}
+      <div class="empty-row">This key {prior?"was deleted during this action":"is absent at this step"}.
+        <KeyParts {lab} table={selected} binary={lab.focusKey}/>
+        {#if table.rows.length}<button class="text-btn" onclick={()=>lab.focusKey=""}>Browse remaining rows</button>{/if}
+      </div>
     {:else}
       <div class="empty-row">No records at this step.</div>
     {/if}
-    {#if last}
-      <button class="text-btn" onclick={()=>last&&locate(last)}>Inspect transaction #{last.id}<ArrowUpRight size={14}/></button>
-    {/if}
+    <div class="row bottom-links">
+      <button class="text-btn" onclick={()=>lab.dbView="rows"}>Browse rows<ChevronRight size={13}/></button>
+      {#if last}
+        <button class="text-btn" onclick={()=>last&&locate(last)}>Inspect transaction #{last.id}<ArrowUpRight size={14}/></button>
+      {/if}
+    </div>
   </section>
 </div>
 
 {/if}
 <style>
-  .query{padding:5px 7px;border-radius:5px;background:var(--tint);font:600 11px var(--mono)}
+  .db-header,.modes,.modes button,.touched{display:flex;align-items:center;gap:6px}
+  .db-header{justify-content:space-between;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid #eeeff6}
+  .modes{gap:2px;border-radius:8px;background:#f1f2f8;padding:3px}
+  .modes button{padding:6px 10px;border-radius:6px;font-size:12px;color:#59617c;font-weight:540}
+  .modes button:hover{color:var(--primary)}
+  .modes button[aria-pressed=true]{box-shadow:0 1px 4px #15183920;background:white;color:var(--primary)}
+  .touched{color:var(--secondary);font-size:12px;cursor:pointer}
+  .bottom-links{gap:9px;justify-content:space-between;margin-top:auto}
+  .legend b.undo{background:#ffede5;border-color:#d98062}
   .database{display:grid;grid-template-columns:minmax(0,1.9fr) minmax(300px,1fr);align-items:stretch}
   .map,.detail{padding:16px 19px;min-width:0;display:flex;flex-direction:column}
   .map{border-right:1px solid var(--border)}
@@ -194,6 +227,10 @@
     .groups .tile :global(svg),.caption span,.caption i,.number{display:none}
     .tile{padding:8px 5px}.name,.count{font-size:10px}.group h4{font-size:9px;gap:4px}
     .map{padding:10px}.groups{gap:5px}
+    .db-header{padding:9px 10px}
+    .modes{width:100%;justify-content:space-between}.modes button{font-size:11px;padding:6px 8px;flex:1;justify-content:center;white-space:nowrap}
+    .modes :global(svg){display:none}
+    .touched{font-size:11px}
     .legend{font-size:10px;gap:8px}.legend .text-btn{font-size:10px}
     .delta{display:none}.delta+.count{margin-left:auto}
   }

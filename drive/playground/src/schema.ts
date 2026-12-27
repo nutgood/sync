@@ -43,19 +43,54 @@ export const meaning:Record<string,string>={
   ns_reserved:"Bytes held for uploads in this namespace.",
   blob_delete:"Objects queued for deletion after their last reference goes away.",
   idem:"Remembered request outcomes so a retry can return the same result.",
-  due:"Deadlines for server maintenance jobs.",
+  due:"Deadlines for server maintenance jobs and index backfill cursors.",
+  identity_reset:"The most recent effective reset of each verified identity.",
+  email_index:"A case-insensitive index from email to account ID.",
+  enrollment_by_account:"Pairing requests indexed by account.",
+  session_by_device:"Active session handles grouped by account and device.",
+  keyring_state:"A serialized snapshot of a space’s keyring.",
+  account_space:"The spaces associated with an account.",
+  space_child:"Relationships between a parent space and its mounted child spaces.",
+  space_by_owner:"The spaces owned by an account.",
+  link_token_by_space:"Anonymous link handles indexed by space.",
+  objection:"Objections to log truncation at a checkpoint.",
+  version_id:"Find an exact version by node tag and revision ID.",
+  retention_cursor:"The position and policy of an unfinished version retention pass.",
+  overquota_day:"Bytes accepted under the daily over-quota allowance.",
+  invite_by_space:"Invitations indexed by their destination space.",
+  invite_by_email:"Invitations indexed by recipient email.",
+  chunk_owner:"The owners of a stored chunk.",
+  owner_chunk_staged:"Staged uploads sorted by their creation time.",
+  owner_chunk_del:"Unreferenced owner allocations sorted by deletion time.",
+  chunk_space:"Reverse lookup from chunk ID to the spaces that can reach it.",
+  mstate_pending:"Incomplete manifests sorted by creation time for cleanup.",
+  medge_set:"The number of times a chunk occurs in a manifest’s edge list.",
+  medge_rev:"The manifests that reference a chunk, with occurrence counts.",
+  space_manifest:"References retained by a space for each manifest.",
+  manifest_drop:"Unreferenced manifests awaiting garbage collection.",
+  object_reap:"Scheduled removal of immutable physical object generations.",
+  reservation_by_space:"Storage reservations indexed by space.",
+  reservation_expiry:"Reservations sorted by their expiration deadlines.",
+  acct_reserved:"Bytes reserved by this account across application namespaces.",
+  writer_used:"Bytes attributed to each writer within a space.",
+  writer_reserved:"Pending bytes held against each writer’s limit.",
+  ns_spaces:"The number of active spaces for each application namespace.",
+  ns_manifest:"The application’s registered namespace policy.",
+  idem_expiry:"Replayable request outcomes indexed by expiration time.",
+  transient:"Short-lived coordination data shared by API processes.",
+  host:"Application-defined data stored by an embedding host.",
 };
 export const priority=["space_head","log","blob","version","mstate","keyring","account","reference","session","ns_used"];
-export function groupsFor(t:Tables,all:boolean,q:string){
+export function groupsFor(t:Tables,all:boolean,q:string,include=new Set<string>()){
   const seen=new Set<string>();
   const list=groups.map(g=>({...g,names:g.names.filter(n=>n in t)}));
   for(const g of list)for(const n of g.names)seen.add(n);
   for(const [name,table] of Object.entries(t)){
     if(seen.has(name))continue;
     const id=table.id;
-    list[id<=12||(id>=33&&id<=35)||id===71?0:(id>=36&&id<=61)||id===67||id===70?2:1].names.push(name);
+    list[id<=12||(id>=33&&id<=35)||id===71?0:(id>=36&&id<=61)||id===64||id===67||id===70?2:1].names.push(name);
   }
-  return list.map(g=>({...g,names:g.names.filter(n=>q?n.includes(q.trim().toLowerCase()):all||t[n].rows.length>0||g.names.indexOf(n)<6)}));
+  return list.map(g=>({...g,names:g.names.filter(n=>q?n.includes(q.trim().toLowerCase()):all||include.has(n)||t[n].rows.length>0||g.names.indexOf(n)<6)}));
 }
 export function summarize(entries:Entry[]){
   const marks:Record<string,{reads:number;writes:number;aborted:number}>={};

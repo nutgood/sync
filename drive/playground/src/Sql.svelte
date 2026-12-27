@@ -70,7 +70,7 @@
     const v=await lab.run(resolve?"Resolve and publish":"Merge both replicas",[
       ...lab.connections(true),...(resolve?[resolve]:[]),...lab.reconcile(),...fresh()
     ]);
-    if(v){show(v);lab.selectedTable="log";lab.focusKey=lab.current!.tables.log.rows.at(-1)?.key??"";lab.queryMode=false;lab.pane="database"}
+    if(v){show(v);lab.selectedTable="log";lab.focusKey=lab.current!.tables.log.rows.at(-1)?.key??"";lab.dbView="map";lab.pane="database"}
   }
   async function refresh(){
     const v=await lab.run("Refresh local projections",fresh(),false);

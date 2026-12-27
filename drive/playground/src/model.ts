@@ -36,7 +36,8 @@ export interface Device {
 export interface Row {
   key:string; bytes:number; digest?:string; count?:number; fields?:Record<string,unknown>;
 }
-export interface Table {id:number; counter:boolean; rows:Row[]}
+export type KeyKind = "id16"|"id32"|"ms"|"u16"|"u32"|"u64"|"str";
+export interface Table {id:number; counter:boolean; components:[string,KeyKind][]; rows:Row[]}
 export type Tables=Record<string,Table>;
 export interface BlobRow {key:string; bytes:number; hex:string; digest:string}
 export interface Snapshot {
@@ -72,6 +73,9 @@ export interface Step { entries:Entry[]; end:number; title:string; device?:strin
 
 export const writes = new Set(["put","delete","range","add"]);
 export const brief = (name:string,n=8) => name && name.length>n+2 ? name.slice(0,n)+"…" : name;
+export function quantity(n:number,unit:string){
+  return n+" "+unit+(n===1?"":"s");
+}
 export function bytes(n?:number|null):string {
   if(n==null) return "—";
   if(n<1024)return n+" B";
@@ -83,7 +87,7 @@ export function empty(s:Snapshot):Snapshot{
   return {...s,objects:[],devices:[],tables:Object.fromEntries(Object.entries(s.tables).map(([k,t])=>[k,{...t,rows:[]}]))};
 }
 
-function inRange(key:string,a?:Bound,b?:Bound){
+export function inRange(key:string,a?:Bound,b?:Bound){
   return (!a||key>a.key||(key===a.key&&a.inclusive))&&(!b||key<b.key||(key===b.key&&b.inclusive));
 }
 
