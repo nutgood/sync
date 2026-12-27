@@ -58,7 +58,7 @@ fn namespaces_and_usage_dedup() {
 
         // The same 3 MiB twice: the second upload sends only the new manifest.
         let uploads = capture(&d.net, Matcher::call(calls::CHUNKS_PUT));
-        let batches = capture(&d.net, Matcher::call(calls::LOG_APPEND));
+        let batches = capture(&d.net, Matcher::append());
         let entries: std::rc::Rc<std::cell::RefCell<HashMap<Vec<u8>, usize>>> = Default::default();
         let e2 = entries.clone();
         d.net
@@ -102,7 +102,8 @@ fn namespaces_and_usage_dedup() {
         let chunk_bytes: u64 = unique.values().map(|v| *v as u64).sum();
         let mut logged: HashMap<Vec<u8>, usize> = HashMap::new();
         for r in batches.borrow().iter() {
-            logged.insert(r.body.clone(), r.body.len());
+            let batch = crate::util::batch_body(r);
+            logged.insert(batch.to_vec(), batch.len());
         }
         let log_bytes: u64 = logged.values().map(|v| *v as u64).sum();
         let keyring_bytes: u64 = entries.borrow().values().map(|v| *v as u64).sum();
@@ -177,7 +178,16 @@ fn put_read_roundtrip() {
     run_local(async {
         let env = TestEnv::default_env().await;
         let alice = env.person("alice@example.org");
-        let d1 = env.account(&alice, "D1", DeviceOpts::default()).await;
+        let d1 = env
+            .account(
+                &alice,
+                "D1",
+                DeviceOpts {
+                    staged_uploads: true,
+                    ..DeviceOpts::default()
+                },
+            )
+            .await;
         // D2 long-polls (C-15.4), so `GET .../log` is exercised whatever the timing: with
         // realtime on both devices every batch may arrive as a push.
         let d2 = env
@@ -332,7 +342,16 @@ fn offline_queue_restart_and_lost_ack() {
     run_local(async {
         let env = TestEnv::default_env().await;
         let alice = env.person("alice@example.org");
-        let d = env.account(&alice, "D", DeviceOpts::http_only()).await;
+        let d = env
+            .account(
+                &alice,
+                "D",
+                DeviceOpts {
+                    staged_uploads: true,
+                    ..DeviceOpts::http_only()
+                },
+            )
+            .await;
         let s = d.sync.space("q").await.expect("space");
         d.flush().await;
         let sid = s.id();

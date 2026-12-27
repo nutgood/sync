@@ -295,7 +295,7 @@ fn invite_without_history_new_account() {
             fsync_client::safety_number(&alice.account(), &dave.account())
         );
         let appends = capture(&alice.net, Matcher::call(calls::KEYRING_APPEND));
-        let log_posts = capture(&alice.net, Matcher::call(calls::LOG_APPEND));
+        let log_posts = capture(&alice.net, Matcher::append());
         s.complete_invite(inv.invite_id, true)
             .await
             .expect("complete");
@@ -373,7 +373,7 @@ fn invite_without_history_new_account() {
             let rewraps = log_posts
                 .borrow()
                 .iter()
-                .filter_map(|r| from_slice::<Batch>(&r.body).ok())
+                .filter_map(|r| from_slice::<Batch>(&crate::util::batch_body(r)).ok())
                 .any(|b| {
                     b.space_id == child
                         && b.ops
@@ -388,7 +388,7 @@ fn invite_without_history_new_account() {
             let rewraps = log_posts
                 .borrow()
                 .iter()
-                .filter_map(|r| from_slice::<Batch>(&r.body).ok())
+                .filter_map(|r| from_slice::<Batch>(&crate::util::batch_body(r)).ok())
                 .any(|b| {
                     b.space_id == s.id()
                         && b.ops

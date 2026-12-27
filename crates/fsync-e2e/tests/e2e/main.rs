@@ -4,6 +4,7 @@
 
 mod accounts;
 mod checkpoints;
+mod compact;
 mod document_grants;
 mod documents;
 mod live;

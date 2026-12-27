@@ -71,7 +71,7 @@ fn transactions_resume_after_offline_restart_and_replay_after_compaction() {
         let a = s.register_type(label, 1, add).unwrap();
         let old = a.stream().reader().await.unwrap();
         assert_eq!(old.read(0, 1).await.unwrap(), pending);
-        let cap = capture(&d.net, Matcher::call(calls::LOG_APPEND));
+        let cap = capture(&d.net, Matcher::append());
         d.net.set_offline(false);
         d.flush().await;
         assert_eq!(cap.borrow().len(), 1);
@@ -147,7 +147,7 @@ fn app_data_and_encrypted_blobs_survive_an_expired_log() {
         let s = d.sync.space("app store").await.unwrap();
         d.flush().await;
         let chunks = capture(&d.net, Matcher::call(calls::CHUNKS_PUT));
-        let batches = capture(&d.net, Matcher::call(calls::LOG_APPEND));
+        let batches = capture(&d.net, Matcher::append());
         d.net.set_offline(true);
         let blobs = s.blobs();
         let name = "private-inventory-2026";

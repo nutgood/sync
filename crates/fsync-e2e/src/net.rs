@@ -49,6 +49,7 @@ pub enum Pre {
 pub struct Matcher {
     method: Option<MethodKey>,
     template: &'static str,
+    alternate: Option<&'static str>,
 }
 
 impl Matcher {
@@ -57,6 +58,7 @@ impl Matcher {
         Matcher {
             method: Some(method.into()),
             template,
+            alternate: None,
         }
     }
 
@@ -65,6 +67,15 @@ impl Matcher {
         Matcher {
             method: Some(c.method),
             template: c.template,
+            alternate: None,
+        }
+    }
+
+    /// A signed append on either the staged or the compact route.
+    pub fn append() -> Self {
+        Self {
+            alternate: Some(calls::COMMIT.template),
+            ..Self::call(calls::LOG_APPEND)
         }
     }
 
@@ -73,11 +84,13 @@ impl Matcher {
         Matcher {
             method: None,
             template,
+            alternate: None,
         }
     }
 
     fn matches(&self, method: MethodKey, template: Option<&'static str>) -> bool {
-        self.method.is_none_or(|m| m == method) && template == Some(self.template)
+        self.method.is_none_or(|m| m == method)
+            && template.is_some_and(|t| t == self.template || Some(t) == self.alternate)
     }
 }
 
@@ -560,6 +573,10 @@ impl TamperTransport {
 }
 
 impl Transport for TamperTransport {
+    fn offline_hint(&self) -> bool {
+        self.handle.is_offline()
+    }
+
     async fn http(&self, mut req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let h = &self.handle;
         let alias = h.0.alias.borrow().clone();

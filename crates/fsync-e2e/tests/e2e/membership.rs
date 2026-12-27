@@ -66,7 +66,7 @@ fn promotion_with_lease() {
         alice.flush().await;
         let s2 = d2.sync.space("projects").await.unwrap();
         wait_read(&d2, s.id(), "/projects/y.txt").await;
-        let lease_held = count_code(&d2.net, Matcher::call(calls::LOG_APPEND), "lease_held");
+        let lease_held = count_code(&d2.net, Matcher::append(), "lease_held");
         let conflicts = count_code(
             &alice.net,
             Matcher::call(calls::KEYRING_APPEND),
@@ -408,10 +408,10 @@ fn stale_keyring_and_device_seq_recovery() {
         let sid = s.id();
         let s2 = a2.sync.space("stale").await.unwrap();
         assert_eq!(s2.id(), sid);
-        let stale = count_code(&a1.net, Matcher::call(calls::LOG_APPEND), "stale_keyring");
-        let posted = capture(&a1.net, Matcher::call(calls::LOG_APPEND));
+        let stale = count_code(&a1.net, Matcher::append(), "stale_keyring");
+        let posted = capture(&a1.net, Matcher::append());
         // A1's batch is signed and held; meanwhile A2 appends an invite entry.
-        let mut gate = a1.net.hold(Matcher::call(calls::LOG_APPEND));
+        let mut gate = a1.net.hold(Matcher::append());
         put(&s, "/x.txt", b"x").await;
         let a1s = a1.sync.clone();
         let fl = tokio::task::spawn_local(async move { a1s.flush().await });
@@ -434,7 +434,7 @@ fn stale_keyring_and_device_seq_recovery() {
         let bodies: Vec<Batch> = posted
             .borrow()
             .iter()
-            .map(|r| from_slice(&r.body).unwrap())
+            .map(|r| from_slice(&crate::util::batch_body(r)).unwrap())
             .collect();
         assert!(bodies.len() >= 2);
         assert_eq!(
@@ -474,18 +474,16 @@ fn stale_keyring_and_device_seq_recovery() {
         let lag = Rc::new(Cell::new(true));
         let bad = Rc::new(Cell::new(0usize));
         let (l1, b1) = (lag.clone(), bad.clone());
-        restored
-            .net
-            .on_http(Matcher::call(calls::LOG_APPEND), move |_, resp| {
-                if resp.status == 409
-                    && serde_json::from_slice::<serde_json::Value>(&resp.body)
-                        .is_ok_and(|v| v["code"] == "bad_device_seq")
-                {
-                    b1.set(b1.get() + 1);
-                    l1.set(false);
-                }
-                Action::Keep
-            });
+        restored.net.on_http(Matcher::append(), move |_, resp| {
+            if resp.status == 409
+                && serde_json::from_slice::<serde_json::Value>(&resp.body)
+                    .is_ok_and(|v| v["code"] == "bad_device_seq")
+            {
+                b1.set(b1.get() + 1);
+                l1.set(false);
+            }
+            Action::Keep
+        });
         let (l2, seq_c, head_c) = (lag.clone(), at_copy.seq, at_copy.head);
         restored
             .net
@@ -566,23 +564,22 @@ fn committed_batch_reported_bad_device_seq() {
         let sid = s.id();
         let before = d.sync.debug_state(sid).await.unwrap();
         let mut lied = false;
-        d.net
-            .on_http(Matcher::call(calls::LOG_APPEND), move |req, resp| {
-                if !lied && resp.status == 200 {
-                    lied = true;
-                    let b: Batch = from_slice(&req.body).unwrap();
-                    let (st, body) = problem_body(
-                        ErrorCode::BadDeviceSeq,
-                        409,
-                        serde_json::json!({ "seq": b.device_seq }),
-                    );
-                    resp.status = st;
-                    resp.headers = vec![("content-type".into(), "application/problem+json".into())];
-                    resp.body = body;
-                }
-                Action::Keep
-            });
-        let posted = capture(&d.net, Matcher::call(calls::LOG_APPEND));
+        d.net.on_http(Matcher::append(), move |req, resp| {
+            if !lied && resp.status == 200 {
+                lied = true;
+                let b: Batch = from_slice(&crate::util::batch_body(req)).unwrap();
+                let (st, body) = problem_body(
+                    ErrorCode::BadDeviceSeq,
+                    409,
+                    serde_json::json!({ "seq": b.device_seq }),
+                );
+                resp.status = st;
+                resp.headers = vec![("content-type".into(), "application/problem+json".into())];
+                resp.body = body;
+            }
+            Action::Keep
+        });
+        let posted = capture(&d.net, Matcher::append());
         put(&s, "/b.txt", b"b").await;
         d.flush().await;
         d.flush().await;

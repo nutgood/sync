@@ -38,6 +38,17 @@ pub async fn read(space: &Space, path: &str) -> Option<Vec<u8>> {
     n.read_all().await.ok()
 }
 
+/// Extract the signed bytes charged to the log, excluding any inline files.
+pub fn batch_body(req: &HttpRequest) -> std::borrow::Cow<'_, [u8]> {
+    if req.url.ends_with("/commit") {
+        let commit: fsync_proto::api::CommitRequest =
+            fsync_proto::codec::from_slice(&req.body).expect("compact request");
+        commit.batch.0.into()
+    } else {
+        req.body.as_slice().into()
+    }
+}
+
 /// Captures the bodies of every request matching `m` (forwarded unchanged).
 pub fn capture(net: &TamperHandle, m: Matcher) -> Rc<RefCell<Vec<HttpRequest>>> {
     let cap: Rc<RefCell<Vec<HttpRequest>>> = Rc::default();

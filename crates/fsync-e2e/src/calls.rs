@@ -119,6 +119,8 @@ pub const KEYRING_APPEND: Call = c(P, "/v1/keyring");
 pub const LOG_GET: Call = c(G, "/v1/spaces/{space_id}/log");
 /// `POST /v1/spaces/{id}/log`
 pub const LOG_APPEND: Call = c(P, "/v1/spaces/{space_id}/log");
+/// Optional conditional append. Keep the original 40-call suite intact.
+pub const COMMIT: Call = c(P, "/v1/spaces/{space_id}/commit");
 /// `POST /v1/spaces/{id}/lease`
 pub const LEASE: Call = c(P, "/v1/spaces/{space_id}/lease");
 /// `GET /v1/spaces/{id}/checkpoints`
@@ -200,7 +202,7 @@ pub fn template_of(method: MethodKey, path: &str) -> Option<&'static str> {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let segs: Vec<&str> = path.split('/').collect();
     let mut best: Option<(usize, &'static str)> = None;
-    for call in ALL.iter().filter(|c| c.method == method) {
+    for call in ALL.iter().chain([&COMMIT]).filter(|c| c.method == method) {
         let t: Vec<&str> = call.template.split('/').collect();
         if t.len() != segs.len() {
             continue;

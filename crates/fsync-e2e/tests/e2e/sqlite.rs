@@ -66,7 +66,7 @@ fn sql_crdts_merge_on_reconnect_restart_and_bootstrap_without_server_plaintext()
         let s = d.sync.space("library").await.unwrap();
         let sid = s.id();
         d.flush().await;
-        let packets = capture(&d.net, Matcher::call(calls::LOG_APPEND));
+        let packets = capture(&d.net, Matcher::append());
         let pages = capture(&d.net, Matcher::call(calls::CHUNKS_PUT));
         let name = "unpublished audio catalogue";
         let mut a = Database::open(&s, name, schema()).await.unwrap();

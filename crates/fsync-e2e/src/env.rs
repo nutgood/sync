@@ -78,6 +78,8 @@ impl IdTokenSource for PersonTokens {
 /// Per-device options.
 #[derive(Clone, Debug)]
 pub struct DeviceOpts {
+    /// Emulate discovery on an older server for staged upload conformance tests.
+    pub staged_uploads: bool,
     /// Write compact checkpoint pages for the Drive storage proof.
     pub compact_pages: bool,
     /// Realtime (default) or long-poll.
@@ -99,6 +101,7 @@ pub struct DeviceOpts {
 impl Default for DeviceOpts {
     fn default() -> Self {
         DeviceOpts {
+            staged_uploads: false,
             compact_pages: false,
             realtime: true,
             skew_ms: 0,
@@ -221,6 +224,23 @@ impl TestEnv {
         };
         let port = self.server.url.rsplit(':').next().unwrap_or("");
         net.set_label(&format!("{port}:{label}"));
+        if opts.staged_uploads {
+            net.on_http(
+                crate::Matcher::call(crate::calls::DISCOVERY),
+                |_, response| {
+                    if response.status == 200 {
+                        let mut config: serde_json::Value =
+                            serde_json::from_slice(&response.body).expect("discovery");
+                        config["limits"]
+                            .as_object_mut()
+                            .expect("limits")
+                            .remove("commit_bytes");
+                        response.body = serde_json::to_vec(&config).expect("legacy discovery");
+                    }
+                    crate::Action::Keep
+                },
+            );
+        }
         let transport = TamperTransport::new(net.clone());
         let clock = self.clock(opts.skew_ms);
         let host = Host::new(transport, store, clock.clone()).with_id_tokens(PersonTokens {

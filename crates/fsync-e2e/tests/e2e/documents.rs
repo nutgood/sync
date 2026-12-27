@@ -141,7 +141,7 @@ fn edit_tag_restore_offline_restart_and_keep_peer() {
             restored.keys().collect::<Vec<_>>(),
             first.keys().collect::<Vec<_>>()
         );
-        let log = capture(&device.net, Matcher::call(calls::LOG_APPEND));
+        let log = capture(&device.net, Matcher::append());
         let uploads = capture(&device.net, Matcher::call(calls::CHUNKS_PUT));
         device.net.set_offline(false);
         device.flush().await;
@@ -543,13 +543,11 @@ fn quiet() -> DeviceOpts {
 // The server can accept a signed append after another writer changed the tree.
 // Stop the first attempt after signing but before the request reaches it.
 async fn pause_append(device: &fsync_e2e::TestDevice, space: &fsync_client::Space) -> u64 {
-    device
-        .net
-        .on_request(Matcher::call(calls::LOG_APPEND), |_| {
-            Some(fsync_e2e::Pre::Fail(fsync_client::TransportError::Broken(
-                "dropped append".into(),
-            )))
-        });
+    device.net.on_request(Matcher::append(), |_| {
+        Some(fsync_e2e::Pre::Fail(fsync_client::TransportError::Broken(
+            "dropped append".into(),
+        )))
+    });
     assert!(space.flush().await.is_err());
     let pending = space.pending().await.unwrap();
     assert_eq!(pending.len(), 1);
@@ -559,138 +557,165 @@ async fn pause_append(device: &fsync_e2e::TestDevice, space: &fsync_client::Spac
 
 #[test]
 fn signed_appends_to_a_promoted_subtree_retain_both_file_and_document_drafts() {
-    run_local(async {
-        use crate::util::{put, read};
-        use fsync_client::Event;
-        let env = TestEnv::default_env().await;
-        let owner = env
-            .account(&env.person("promote-owner@example.org"), "Owner", quiet())
-            .await;
-        let guest = env
-            .account(&env.person("promote-guest@example.org"), "Guest", quiet())
-            .await;
-        env.advance(Duration::from_secs(31 * 86400));
-        let mut editor = env
-            .second_device(&owner, "Editor", quiet(), KeyChoice::Primary)
-            .await;
-        for file in [false, true] {
-            let parent = owner
-                .sync
-                .space(if file { "files" } else { "documents" })
+    run_local(promoted_drafts(true));
+}
+
+#[test]
+fn rejected_compact_appends_to_a_promoted_subtree_retain_drafts() {
+    run_local(promoted_drafts(false));
+}
+
+async fn promoted_drafts(staged_uploads: bool) {
+    use crate::util::{put, read};
+    use fsync_client::Event;
+    let env = TestEnv::default_env().await;
+    let owner = env
+        .account(&env.person("promote-owner@example.org"), "Owner", quiet())
+        .await;
+    let guest = env
+        .account(&env.person("promote-guest@example.org"), "Guest", quiet())
+        .await;
+    env.advance(Duration::from_secs(31 * 86400));
+    let mut editor = env
+        .second_device(
+            &owner,
+            "Editor",
+            DeviceOpts {
+                staged_uploads,
+                ..quiet()
+            },
+            KeyChoice::Primary,
+        )
+        .await;
+    for file in [false, true] {
+        let parent = owner
+            .sync
+            .space(if file { "files" } else { "documents" })
+            .await
+            .unwrap();
+        if file {
+            put(&parent, "/plan", b"base").await;
+        } else {
+            parent
+                .doc("/plan")
+                .await
+                .unwrap()
+                .edit(&[splice(0, 0, "base")])
                 .await
                 .unwrap();
-            if file {
-                put(&parent, "/plan", b"base").await;
-            } else {
-                parent
-                    .doc("/plan")
-                    .await
-                    .unwrap()
-                    .edit(&[splice(0, 0, "base")])
-                    .await
-                    .unwrap();
-            }
-            owner.flush().await;
-            editor.flush().await;
-            let local = editor.sync.space_by_id(parent.id()).await.unwrap();
-            if file {
-                put(&local, "/plan", b"important file").await;
-            } else {
-                local
-                    .doc("/plan")
-                    .await
-                    .unwrap()
-                    .edit(&[splice(0, 0, "important ")])
-                    .await
-                    .unwrap();
-            }
-            let id = pause_append(&editor, &local).await;
-            let inv = parent
-                .share(
-                    "/plan",
-                    opts(
-                        &guest.person.email,
-                        Role::Writer,
-                        true,
-                        Delivery::SelfDelivered,
-                    ),
-                )
-                .await
-                .unwrap();
-            owner.flush().await;
-            let mut events = editor.sync.events();
-            editor.net.clear_rules();
-            editor.sync.flush().await.unwrap();
-            let pending = local.pending().await.unwrap();
-            assert_eq!(
-                pending.len(),
-                1,
-                "the signed change was unreachable after promotion"
-            );
-            assert_eq!(pending[0].intent, id);
-            assert_eq!(
-                pending[0].blocked,
-                Some(ProtoErrorCode::Other("write_conflict".into()))
-            );
-            assert_eq!(pending[0].staged_files, 1);
-            assert!(local.flush().await.is_err());
-            let events: Vec<_> = std::iter::from_fn(|| events.try_next()).collect();
-            assert!(
-                events
-                    .iter()
-                    .any(|event| matches!(event,Event::WriteBlocked {intent,..} if *intent == id))
-            );
-            assert!(
-                !events.iter().any(
-                    |event| matches!(event,Event::WriteCommitted {intent,..} if *intent == id)
-                )
-            );
-            drop(local);
-            editor = editor.restart(&env).await;
-            let local = editor.sync.space_by_id(parent.id()).await.unwrap();
-            let child = editor.sync.space_by_id(inv.space_id).await.unwrap();
-            if file {
-                assert_eq!(read(&child, "/").await.unwrap(), b"base");
-            } else {
-                assert_eq!(
-                    child.doc("/").await.unwrap().read().await.unwrap().text(),
-                    "base"
-                );
-            }
-            // Retry does not re-sign an acknowledged operation or reuse its counter.
-            let attempts = editor.net.count(calls::LOG_APPEND);
-            editor.sync.retry_blocked().await.unwrap();
-            editor.sync.flush().await.unwrap();
-            assert_eq!(editor.net.count(calls::LOG_APPEND), attempts);
-            editor.net.set_offline(true);
-            let exports = editor
-                .sync
-                .export_pending_files(parent.id(), id)
-                .await
-                .unwrap();
-            if file {
-                assert_eq!(exports[0].1, b"important file");
-            } else {
-                assert_eq!(
-                    serde_json::from_slice::<Content>(&exports[0].1)
-                        .unwrap()
-                        .text(),
-                    "important base"
-                );
-            }
-            editor.net.set_offline(false);
-            local.mkdir("/unrelated").await.unwrap();
-            editor.sync.flush().await.unwrap();
-            owner.flush().await;
-            assert!(parent.node("/unrelated").await.unwrap().is_some());
-            local.cancel_pending(id).await.unwrap();
-            assert!(local.pending().await.unwrap().is_empty());
-            local.mkdir("/later").await.unwrap();
-            editor.flush().await;
-            owner.flush().await;
-            assert!(parent.node("/later").await.unwrap().is_some());
         }
-    })
+        owner.flush().await;
+        editor.flush().await;
+        let local = editor.sync.space_by_id(parent.id()).await.unwrap();
+        if file {
+            put(&local, "/plan", b"important file").await;
+        } else {
+            local
+                .doc("/plan")
+                .await
+                .unwrap()
+                .edit(&[splice(0, 0, "important ")])
+                .await
+                .unwrap();
+        }
+        let id = pause_append(&editor, &local).await;
+        let inv = parent
+            .share(
+                "/plan",
+                opts(
+                    &guest.person.email,
+                    Role::Writer,
+                    true,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap();
+        owner.flush().await;
+        let mut events = editor.sync.events();
+        editor.net.clear_rules();
+        editor.sync.flush().await.unwrap();
+        let pending = local.pending().await.unwrap();
+        assert_eq!(
+            pending.len(),
+            1,
+            "the signed change was unreachable after promotion"
+        );
+        assert_eq!(pending[0].intent, id);
+        assert_eq!(
+            pending[0].blocked,
+            Some(ProtoErrorCode::Other(
+                if staged_uploads {
+                    "write_conflict"
+                } else if file {
+                    "destination_moved"
+                } else {
+                    "document_conflict"
+                }
+                .into()
+            ))
+        );
+        assert_eq!(pending[0].staged_files, 1);
+        assert!(local.flush().await.is_err());
+        let events: Vec<_> = std::iter::from_fn(|| events.try_next()).collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event,Event::WriteBlocked {intent,..} if *intent == id))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event,Event::WriteCommitted {intent,..} if *intent == id))
+        );
+        drop(local);
+        editor = editor.restart(&env).await;
+        let local = editor.sync.space_by_id(parent.id()).await.unwrap();
+        let child = editor.sync.space_by_id(inv.space_id).await.unwrap();
+        if file {
+            assert_eq!(read(&child, "/").await.unwrap(), b"base");
+        } else {
+            assert_eq!(
+                child.doc("/").await.unwrap().read().await.unwrap().text(),
+                "base"
+            );
+        }
+        // Retry does not re-sign an acknowledged operation or reuse its counter.
+        let attempts = editor.net.count(calls::LOG_APPEND) + editor.net.count(calls::COMMIT);
+        editor.sync.retry_blocked().await.unwrap();
+        editor.sync.flush().await.unwrap();
+        assert_eq!(
+            (editor.net.count(calls::LOG_APPEND) + editor.net.count(calls::COMMIT)),
+            attempts
+        );
+        editor.net.set_offline(true);
+        let exports = editor
+            .sync
+            .export_pending_files(parent.id(), id)
+            .await
+            .unwrap();
+        if file {
+            assert_eq!(exports[0].1, b"important file");
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Content>(&exports[0].1)
+                    .unwrap()
+                    .text(),
+                "important base"
+            );
+        }
+        editor.net.set_offline(false);
+        local.mkdir("/unrelated").await.unwrap();
+        editor.sync.flush().await.unwrap();
+        owner.flush().await;
+        assert!(parent.node("/unrelated").await.unwrap().is_some());
+        local.cancel_pending(id).await.unwrap();
+        assert!(local.pending().await.unwrap().is_empty());
+        local.mkdir("/later").await.unwrap();
+        editor.flush().await;
+        owner.flush().await;
+        assert!(parent.node("/later").await.unwrap().is_some());
+    }
 }
 
 #[test]

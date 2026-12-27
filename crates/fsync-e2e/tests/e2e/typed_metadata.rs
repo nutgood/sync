@@ -5,7 +5,7 @@ use fsync_client::{
     KeyChoice, MetaValue as V, PutOptions, PutSource,
     metadata::{Diagnostic, MetaSchema, MetaType as T},
 };
-use fsync_e2e::{DeviceOpts, Matcher, TestEnv, calls, run_local};
+use fsync_e2e::{DeviceOpts, Matcher, TestEnv, run_local};
 use fsync_proto::op::PayloadBody;
 
 use crate::util::capture;
@@ -123,7 +123,7 @@ fn typed_writes_are_atomic_offline_and_preserve_foreign_raw_fields() {
         let music = space.define_metadata(schema()).unwrap();
         let typed = track.typed_meta(&music).unwrap();
         assert_eq!(typed.get("rating").await.unwrap(), Some(V::Int(5)));
-        let requests = capture(&device.net, Matcher::call(calls::LOG_APPEND));
+        let requests = capture(&device.net, Matcher::append());
         device.net.set_offline(false);
         device.flush().await;
         assert_eq!(requests.borrow().len(), 2);

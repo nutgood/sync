@@ -135,7 +135,8 @@ fn checkpoint_truncate_bootstrap() {
         d2.flush().await;
         assert!(
             s2.pending().await.unwrap().is_empty(),
-            "pending op committed"
+            "pending op committed: {:?}",
+            s2.pending().await.unwrap()
         );
         assert_eq!(
             read(&s2, "/f49.txt").await.as_deref(),
@@ -192,11 +193,10 @@ fn checkpoint_objection() {
 
         let objections = Rc::new(Cell::new(0));
         let o2 = objections.clone();
-        bob.net
-            .on_request(Matcher::call(calls::LOG_APPEND), move |_| {
-                o2.set(o2.get() + 1);
-                None
-            });
+        bob.net.on_request(Matcher::append(), move |_| {
+            o2.set(o2.get() + 1);
+            None
+        });
         let cp = s
             .debug_checkpoint_with_state_hash([0xee; 32])
             .await

@@ -231,7 +231,7 @@ fn versions_at_restore() {
 
         let usage_before = d.sync.usage().await.unwrap().account.used;
         let uploads = capture(&d.net, Matcher::call(calls::CHUNKS_PUT));
-        let batches = capture(&d.net, Matcher::call(calls::LOG_APPEND));
+        let batches = capture(&d.net, Matcher::append());
         let r = n.restore(first).await.expect("restore");
         d.flush().await;
         let uploaded: usize = uploads
@@ -249,7 +249,11 @@ fn versions_at_restore() {
             VersionKind::Content { size: 300_000, .. }
         ));
         // Only the batch itself is charged (server.md table 55: log bytes count).
-        let mut logged: Vec<Vec<u8>> = batches.borrow().iter().map(|r| r.body.clone()).collect();
+        let mut logged: Vec<Vec<u8>> = batches
+            .borrow()
+            .iter()
+            .map(|r| crate::util::batch_body(r).into_owned())
+            .collect();
         logged.dedup();
         let batch_bytes: u64 = logged.iter().map(|b| b.len() as u64).sum();
         let usage_after = d.sync.usage().await.unwrap().account.used;

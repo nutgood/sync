@@ -321,7 +321,9 @@ fn reordered_same_device() {
 /// Returns `(s+1 = B's, s+2 = A's)`.
 async fn concurrent_writes(fx: &Fx) -> (u64, u64) {
     let mut gate = fx.a.net.hold(Matcher::call(calls::LOG_APPEND));
-    put(&fx.s, "/concurrent-a.txt", b"A").await;
+    // Use the staged route so A can commit with an older seen_seq. A
+    // conditional compact append would be re-signed after B's commit.
+    put(&fx.s, "/concurrent-a.txt", &data("concurrent A", 300_000)).await;
     let a = fx.a.sync.clone();
     let h = tokio::task::spawn_local(async move { a.flush().await });
     gate.arrived().await;
