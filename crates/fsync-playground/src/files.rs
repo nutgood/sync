@@ -104,6 +104,13 @@ impl Playground {
                         "bytes":w.pending_bytes,"files":w.staged_files})).collect::<Vec<_>>()}),
                 );
             }
+            "export-pending" => {
+                let id = c["intent"].as_u64().ok_or("Pick an intent")?;
+                let files = d.sync.export_pending_files(space.id(), id).await?;
+                return Ok(
+                    json!({"files":files.into_iter().map(|(name,bytes)|json!({"name":name,"base64":STANDARD.encode(bytes)})).collect::<Vec<_>>()}),
+                );
+            }
             "cancel" => {
                 space
                     .cancel_pending(c["intent"].as_u64().ok_or("Pick an intent")?)

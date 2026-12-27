@@ -233,14 +233,37 @@ impl Playground {
             {
                 device["account"] = json!(account_id);
                 device["id"] = json!(device_id);
+                device["outbox"]=json!(s.pending_writes().await?.iter().map(|(id,w)|json!({
+                    "space":id,"intent":w.intent,"label":w.label,"state":w.state,"blocked":w.blocked,
+                    "bytes":w.pending_bytes,"files":w.staged_files,"recovery":w.recovery_only
+                })).collect::<Vec<_>>());
                 for info in s.followed_spaces()? {
                     let space = s.space_by_id(info.space_id).await?;
                     let mut nodes = vec![];
                     if let Ok(dir) = space.directory().await {
-                        for node in dir.records(None, 512).await? {
-                            nodes.push(json!({"id":node.id,"parent":node.parent,"name":node.name,"kind":format!("{:?}",node.kind),
-                                "deleted":node.deleted,"size":node.size,"version":node.version,"conflict":node.conflict,"mount":node.mount,
+                        let trash = dir
+                            .trash_roots()
+                            .await?
+                            .into_iter()
+                            .map(|n| n.id)
+                            .collect::<std::collections::HashSet<_>>();
+                        let mut after = None;
+                        loop {
+                            let page = dir.records(after, 512).await?;
+                            let more = page.len() == 512;
+                            for node in page {
+                                after = Some(node.id);
+                                if node.moved_out || (node.deleted && !trash.contains(&node.id)) {
+                                    continue;
+                                }
+
+                                nodes.push(json!({"id":node.id,"parent":node.parent,"name":node.name,"kind":format!("{:?}",node.kind),
+                                "deleted":trash.contains(&node.id),"size":node.size,"version":node.version,"conflict":node.conflict,"mount":node.mount,
                                 "metadata":node.meta.iter().map(|(k,v)|(k.clone(),format!("{v:?}"))).collect::<std::collections::BTreeMap<_,_>>(),"pinned":s.pin_status(info.space_id,node.id).is_some()}));
+                            }
+                            if !more {
+                                break;
+                            }
                         }
                     }
                     spaces.push(json!({"id":info.space_id,"name":nodes.iter().find(|n|n["parent"].is_null()).map(|n|n["name"].clone()),"owner":info.owner,"role":format!("{:?}",info.role),
@@ -298,6 +321,7 @@ impl Playground {
                 .latency
                 .set(c["ms"].as_u64().unwrap_or(0).min(2000) as u32),
             "drop" => d.wire.link.drop_reply.set(true),
+            "lose-ack" => d.wire.link.drop_log.set(c["on"] != false),
             "advance" => self.clock.advance(Duration::from_secs(
                 c["seconds"].as_u64().unwrap_or(60).min(31_536_000),
             )),

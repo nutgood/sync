@@ -7,10 +7,17 @@ export interface Space {
   id:string; name:string; mode:string; seq:number; keyring:number; owner:string;
   role:string; nodes:NodeRecord[];
 }
+export interface Pending {
+  space:string;intent:number;state:string;bytes:number;files:number;label:string;
+  blocked:string|null;recovery:boolean;
+}
+export interface Version {
+  id:string;head:boolean;seq:number;device:string;author:string;parents:string[];size:number|null;
+}
 export interface Device {
   label:string; account?:string; id?:string; online:boolean; latency:number;
   pending:number; bytes:number; realtime:boolean; blocked:number; faults:number;
-  spaces:Space[];store:Record<string,number>;
+  outbox?:Pending[];spaces:Space[];store:Record<string,number>;
 }
 export interface Row {
   key:string; bytes:number; digest?:string; count?:number; fields?:Record<string,unknown>;

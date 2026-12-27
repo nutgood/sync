@@ -1,9 +1,11 @@
 
 <script lang="ts">
   import type { Lab } from "./lab.svelte";
+  import Offline from "./Offline.svelte";
+  import Conflict from "./Conflict.svelte";
   import Sql from "./Sql.svelte";
   let {lab}:{lab:Lab}=$props();
-  const experiments=[["sql",Sql]] as const;
+  const experiments=[["offline",Offline],["history",Conflict],["sql",Sql]] as const;
 </script>
 
 {#each experiments as [name,Experiment]}

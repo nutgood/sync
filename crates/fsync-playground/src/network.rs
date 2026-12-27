@@ -103,6 +103,7 @@ pub struct Link {
     online: Cell<bool>,
     pub latency: Cell<u32>,
     pub drop_reply: Cell<bool>,
+    pub drop_log: Cell<bool>,
     stop: watch::Sender<u32>,
 }
 
@@ -113,6 +114,7 @@ impl Link {
             online: Cell::new(true),
             latency: Cell::new(0),
             drop_reply: Cell::new(false),
+            drop_log: Cell::new(false),
             stop: watch::channel(0).0,
         })
     }
@@ -214,6 +216,7 @@ impl Transport for Wire {
         let id=self.trace.record("request",json!({"device":self.link.device,"method":req.method.as_str(),
             "path":endpoint, "bytes":req.body.len(),"auth":auth,"signed":req.header("fsync-mac").is_some(),
             "idempotent":req.header("idempotency-key").is_some()}));
+        let submit = req.method.as_str() == "POST" && endpoint.ends_with("/log");
         let result = REQUEST.scope(id, self.dispatch(req, &path)).await;
         let mut e = json!({"device":self.link.device,"request":id});
         let result = match result {
@@ -225,7 +228,9 @@ impl Transport for Wire {
                 {
                     e["code"] = problem["code"].clone();
                 }
-                if self.link.drop_reply.replace(false) {
+                if (submit && (200..300).contains(&res.status) && self.link.drop_log.replace(false))
+                    || self.link.drop_reply.replace(false)
+                {
                     e["lost"] = json!(true);
                     Err(failure("reply lost after dispatch"))
                 } else {

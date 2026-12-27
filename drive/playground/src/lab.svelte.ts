@@ -73,7 +73,10 @@ export class Lab {
     if(!e)return undefined;
     return {id:e.id,device:e.device,direction:direction(e),frame:e.frame};
   });
-  sid=$derived(this.chosen||this.current?.home||"");
+  sid=$derived.by(()=>{
+    const device=this.current?.devices[this.device];
+    return space(device,this.chosen)?.id??space(device,this.current?.home??"")?.id??device?.spaces[0]?.id??"";
+  });
   selected=$derived(space(this.current?.devices[this.device],this.sid));
   private worker?:Worker;
   queryText=$state("");

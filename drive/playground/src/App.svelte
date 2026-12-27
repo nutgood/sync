@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { CircleHelp, RotateCcw, Menu, X, CloudCheck, ArrowUpRight, Cable, Database, HardDrive, Laptop, Play, ArrowRight, Network as NetworkIcon, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, Box, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
+  import Files from "./Files.svelte";
   import Experiments from "./Experiments.svelte";
   import {encode} from "./save";
   import Network from "./Network.svelte";
@@ -97,9 +98,16 @@
           <form class="quick" onsubmit={e=>{e.preventDefault();void write()}}>
             <label class="control from"><span>Write from</span>
               <div class="input-icon"><Laptop size={16} />
-                <select aria-label="Write from" bind:value={lab.device}>{#each lab.current.devices.slice(0,2) as d,i}<option value={i}>{d.label}</option>{/each}</select><ChevronDown size={14}/>
+                <select aria-label="Write from" bind:value={lab.device}>{#each lab.current.devices as d,i}{#if d.id&&d.spaces.length}<option value={i}>{d.label}</option>{/if}{/each}</select><ChevronDown size={14}/>
               </div>
             </label>
+            {#if lab.current.devices[lab.device].spaces.length>1}
+              <label class="control from"><span>Space</span>
+                <select value={lab.sid} onchange={e=>lab.chosen=e.currentTarget.value}>
+                  {#each lab.current.devices[lab.device].spaces as s}<option value={s.id}>{s.name||s.id.slice(0,8)}</option>{/each}
+                </select>
+              </label>
+            {/if}
             <label class="control file"><span>File name</span>
               <div class="input-icon"><FileText size={15}/><input aria-label="File name" required bind:value={file} maxlength={180}/></div>
             </label>
@@ -153,9 +161,9 @@
   </main>
 </div>
 
-<dialog bind:this={panel} onclose={()=>lab.modal=null}>
+<dialog class={{wide:lab.modal==="files"||lab.modal==="device"}} bind:this={panel} onclose={()=>lab.modal=null}>
   <div class="modal-header">
-    <h2>{lab.modal==="guide"?"How it works":lab.modal==="reset"?"Reset playground?":lab.modal==="network"?"Network controls":lab.modal==="device"?lab.current?.devices[lab.device].label:"Files"}</h2>
+    <h2>{lab.modal==="guide"?"How it works":lab.modal==="reset"?"Reset playground?":lab.modal==="network"?"Network controls":"Browse files"}</h2>
     <button class="icon" aria-label="Close" onclick={()=>lab.modal=null}><X size={18}/></button>
   </div>
   <div class="modal-body">
@@ -173,14 +181,8 @@
       {/each}
       <label class="row"><input type="checkbox" bind:checked={lab.auto}/> Sync connected devices after writes</label>
       <button class="btn" onclick={()=>lab.toggleServer()}>{up?"Pause server":"Resume server"}</button>
-    {:else if lab.current}
-      <div class="row">{#each lab.current.devices as d,i}{#if d.id}<button class={["btn",{primary:lab.device===i}]} onclick={()=>lab.device=i}>{d.label}</button>{/if}{/each}</div>
-      {#each lab.current.devices[lab.device].spaces as s}
-        <h3>{s.name} · {s.mode} · #{s.seq}</h3>
-        {#each s.nodes.filter(n=>n.parent) as f}
-          <div class="row"><FileText size={15}/>{fullPath(f,s.nodes)} · {bytes(f.size)}</div>
-        {/each}
-      {/each}
+    {:else if lab.current&&(lab.modal==="files"||lab.modal==="device")}
+      <Files {lab}/>
     {/if}
   </div>
 </dialog>
