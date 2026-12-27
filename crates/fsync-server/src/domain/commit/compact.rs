@@ -242,6 +242,13 @@ impl Prepared {
                 async move {
                     if let Some(key) = key {
                         let bytes = data.ok_or_else(ApiError::unavailable)?;
+                        // The body is already bounded in memory. Limit only
+                        // actual object I/O, never the two database phases.
+                        let _permit = st
+                            .commit_puts
+                            .acquire()
+                            .await
+                            .map_err(|_| ApiError::unavailable())?;
                         store.put(key, bytes).await?;
                     }
                     Ok::<_, ApiError>(())
@@ -358,11 +365,6 @@ async fn with_files(
     space: [u8; 16],
     input: Arc<Input>,
 ) -> ApiResult<CommitResponse> {
-    let _permit = st
-        .file_batches
-        .acquire()
-        .await
-        .map_err(|_| ApiError::unavailable())?;
     let ids = input.objects.iter().map(|item| item.id).collect::<Vec<_>>();
     let _stripes = if st.blobs.shared() {
         Vec::new()

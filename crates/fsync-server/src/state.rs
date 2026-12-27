@@ -59,6 +59,8 @@ pub struct AppInner {
     /// Caps small request bodies, including disconnected commits that are
     /// still completing a transaction or waiting for storage.
     pub(crate) commit_slots: Arc<tokio::sync::Semaphore>,
+    /// Concurrent small object writes across all bounded commits.
+    pub(crate) commit_puts: tokio::sync::Semaphore,
     /// Bounded scratch for file staging and optional parallel read-ahead.
     pub(crate) file_batches: tokio::sync::Semaphore,
     pub(crate) read_ahead: Arc<tokio::sync::Semaphore>,

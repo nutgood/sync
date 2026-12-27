@@ -233,6 +233,9 @@ impl Server {
             commit_slots: Arc::new(tokio::sync::Semaphore::new(
                 64 * 1024 * 1024 / fsync_proto::api::COMMIT_BYTES as usize,
             )),
+            // Eight batches with eight PUTs used to occupy all the spool
+            // slots. Preserve that I/O bound even for single-object commits.
+            commit_puts: tokio::sync::Semaphore::new(64),
             file_batches: tokio::sync::Semaphore::new(8),
             read_ahead: Arc::new(tokio::sync::Semaphore::new(8)),
             stages: Arc::default(),
