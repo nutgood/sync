@@ -298,9 +298,12 @@ API. All three acknowledged writes survived. The measured 1.77 seconds
 includes promotion and fencing in this one test.
 
 Use Docker, Python with boto3 and a local FoundationDB installation for
-the complete exercise. Both commands start disposable services.
+the complete exercise. The runner uses a fresh database or key prefix for
+each case. The profile sets the default for new spaces. One file test
+always uses encrypted spaces. The other always uses plaintext.
 
 ```sh
-python3 scripts/test-references.py --foundationdb --s3 --report /tmp/reference-checks.csv
+python3 scripts/test-references.py --foundationdb --s3 --profile e2ee --report /tmp/reference-checks.csv
+python3 scripts/test-references.py --foundationdb --s3 --profile plaintext --report /tmp/reference-plaintext.csv
 python3 scripts/test-postgres-failover.py --references --partitions 4
 ```

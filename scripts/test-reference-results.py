@@ -2,8 +2,10 @@
 """Check benchmark exports without starting servers."""
 import csv
 import json
+import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -23,6 +25,29 @@ def sample(mode, phase):
 
 
 class ReferenceResults(unittest.TestCase):
+    def test_store_runner_passes_only_the_selected_profile_to_the_fixture(self):
+        run = runpy.run_path(str(Path(__file__).with_name("test-references.py")))["run"]
+        fixture = {"e2e_binary": lambda _: "e2e", "cases": lambda *_: ["references::sample"]}
+        for inherited, flags, expected in [
+            ({}, [], "e2ee"),
+            ({"FSYNC_TEST_PROFILE": "plaintext"}, [], "plaintext"),
+            ({"FSYNC_TEST_PROFILE": "e2ee"}, ["--profile", "plaintext"], "plaintext"),
+        ]:
+            with self.subTest(flags=flags, inherited=inherited), tempfile.TemporaryDirectory() as tmp:
+                report = Path(tmp) / "results.csv"
+                args = ["test-references.py", "--sqlite-only", "--report", str(report), *flags]
+                env = dict(inherited, FSYNC_TEST_DATABASE_URL_FILE="unused")
+                with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", args),
+                      patch.dict(run.__globals__, fixture), patch("subprocess.run") as child,
+                      redirect_stdout(StringIO())):
+                    child.return_value.returncode = 0
+                    child.return_value.stdout = "1 passed;"
+                    run()
+                    self.assertEqual(child.call_args.kwargs["env"], {"FSYNC_TEST_PROFILE": expected})
+                with report.open() as f:
+                    row, = csv.DictReader(f)
+                    self.assertEqual(row["default_profile"], expected)
+
     def test_recorded_stores(self):
         # Every database ran the same disk suite and both media cases on S3.
         # A repeated case must not count as a successful additional test.

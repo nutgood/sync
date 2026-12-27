@@ -2,6 +2,7 @@
 """Run the opt-in shared reference cases against isolated metadata stores.
 
 Each test process gets its own new database or FoundationDB key prefix.
+Choose the default space profile with --profile or FSYNC_TEST_PROFILE.
 Use --s3 to repeat the encrypted and readable media scenarios on RustFS.
 Docker is needed for PostgreSQL and RustFS. Only --s3 needs boto3.
 """
@@ -31,6 +32,10 @@ def cases(executable, env):
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
+    profiles = ("e2ee", "plaintext")
+    parser.add_argument("--profile", choices=profiles,
+                        default=os.environ.get("FSYNC_TEST_PROFILE", "e2ee"),
+                        help="default for new spaces (the two file cases set their own mode)")
     parser.add_argument("--foundationdb", action="store_true",
                         help="also start a disposable FoundationDB cluster")
     parser.add_argument("--s3", action="store_true", help="include RustFS file reads")
@@ -38,11 +43,14 @@ def run():
     parser.add_argument("--report", type=Path, help="CSV test results and wall times")
     parser.add_argument("--filter", default="", help="substring of a Rust test name")
     args = parser.parse_args()
+    if args.profile not in profiles:
+        parser.error("FSYNC_TEST_PROFILE must be e2ee or plaintext")
     if args.sqlite_only and args.foundationdb:
         parser.error("--foundationdb is incompatible with --sqlite-only")
     executable = e2e_binary(args.foundationdb)
     clean = {k: v for k, v in os.environ.items()
              if not k.startswith(("FSYNC_", "DRIVE_", "AWS_"))}
+    clean["FSYNC_TEST_PROFILE"] = args.profile
     selected = [case for case in cases(executable, clean) if args.filter in case]
     if not selected:
         parser.error("no matching shared reference tests")
@@ -71,7 +79,7 @@ def run():
         if args.report:
             report = cleanup.enter_context(args.report.open("w", newline=""))
             writer = csv.writer(report, lineterminator="\n")
-            writer.writerow(["metadata", "medium", "case", "passed", "seconds"])
+            writer.writerow(["metadata", "medium", "case", "passed", "seconds", "default_profile"])
         for backend in backends:
             for case in selected:
                 media = ["disk"]
@@ -99,13 +107,13 @@ def run():
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                     elapsed = round(time.monotonic() - start, 3)
                     ok = proc.returncode == 0 and "1 passed;" in proc.stdout
-                    label = f"{backend} / {medium} / {case}"
+                    label = f"{args.profile} / {backend} / {medium} / {case}"
                     print(f"{'PASS' if ok else 'FAIL'} {elapsed:.3f} s  {label}", flush=True)
                     if not ok:
                         print(proc.stdout, flush=True)
                         failures.append(label)
                     if args.report:
-                        writer.writerow([backend, medium, case, int(ok), elapsed])
+                        writer.writerow([backend, medium, case, int(ok), elapsed, args.profile])
                         report.flush()
     print(f"Passed {total - len(failures)} of {total} reference cases", flush=True)
     if failures:
