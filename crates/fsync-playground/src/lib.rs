@@ -396,6 +396,7 @@ impl Playground {
             )),
             "signup" => return Ok(json!({"account":Self::signup(&d.sync).await?})),
             "sync" => d.sync.flush().await?,
+            "retry-blocked" => d.sync.retry_blocked().await?,
             "live" => {
                 if let Some(task) = d.live.take() {
                     task.abort();

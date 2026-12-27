@@ -27,12 +27,14 @@ import {documents,cursors} from "./documents";
 
 import {sqlite} from "./sqlite";
 
+import {limits} from "./limits";
+
 export const lessons:Lesson[]=[
   intro,note,folders,trash,
   database,retries,conflicts,chunks,
   privacy,unlock,envelope,signatures,session,devices,recovery,homes,
   share,links,machines,
-  documents,cursors,sqlite];
+  documents,cursors,sqlite,limits];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";

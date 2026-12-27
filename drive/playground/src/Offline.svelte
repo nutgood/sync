@@ -19,13 +19,14 @@
     list.push({op:"put",device,path:"/"+file.trim().replace(/^\/+/,""),text});
     if(await lab.run("Save offline on "+d.label,list,false)){lab.pane="clients";retry=false;}
   }
-  async function connect(lose=false){
+  async function connect(lose=false,resume=false){
     const list:Command[]=[{op:"online",device,on:true}];
+    if(resume)list.push({op:"retry-blocked",device});
     if(lose)list.push({op:"lose-ack",device});
     list.push({op:"sync",device});
     if(lab.current?.devices[1-device].online)list.push({op:"sync",device:1-device});
     if(lose)list.push({op:"lose-ack",device,on:false});
-    const ok=await lab.run(lose?"Drop acknowledgement and recover":"Reconnect and catch up",list,!lose);
+    const ok=await lab.run(resume?"Retry blocked changes on "+d.label:lose?"Drop acknowledgement and recover":"Reconnect and catch up",list,!lose);
     retry=lose;
     if(loss)lab.locate(loss.id);
     else if(ok){lab.pane="database";lab.dbView="map";lab.selectedTable="space_head";lab.focusKey=lab.current!.home}
@@ -66,6 +67,10 @@
         {/each}
       </div>
       <div class="spacer"></div>
+      {#if q.some(w=>w.blocked&&!w.recovery)}
+        <p class="tip warn">{q.some(w=>w.blocked==="quota_exceeded")?"The file needs more space. Raise the limit in Spaces & quotas. Then try again.":"The server refused a change. Check the reason above before you try again."}</p>
+        <button class="btn" disabled={!lab.current?.up} onclick={()=>connect(false,true)}>Retry blocked changes on {d.label}</button>
+      {/if}
       <button class="btn" disabled={!lab.current?.up||!q.some(w=>!w.blocked)} onclick={()=>connect(true)}><Unplug size={14}/>Reconnect & lose one reply</button>
       <p class="hint">Drop the first successful log submission reply. Watch the SDK check what actually committed.</p>
     </section>
