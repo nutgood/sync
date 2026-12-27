@@ -9,6 +9,7 @@
     "check:playground": "svelte-check --tsconfig playground/tsconfig.json --fail-on-warnings",
     "build:playground": "npm run check:playground && vite build --config playground/vite.config.ts && node playground/package.mjs",
     "dev:playground": "vite --config playground/vite.config.ts",
+    "test:playground": "playwright test --config playground/playwright.config.ts",
     "build:drive": "vite build --mode drive --outDir dist-drive",
     "build:admin": "vite build --mode admin --base /admin/ --outDir dist-admin",
     "build:sdk": "tsc -p ../crates/fsync-web/browser/tsconfig.json && vite build ../crates/fsync-web/browser --config ../crates/fsync-web/sdk.config.mts && tsc -p ../crates/fsync-web/browser/tsconfig.types.json",
