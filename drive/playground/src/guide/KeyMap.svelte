@@ -39,7 +39,17 @@
       if (box.top < area.top || box.bottom > area.bottom) list.scrollTop += box.top - area.top;
       if (box.left < area.left || box.right > area.right) list.scrollLeft += box.left - area.left;
     }
-    scrollArea?.scrollTo(0,0);
+    if (scrollArea) {
+      // In a short, narrow window, keep the new explanation in sight even
+      // when the start and destination controls take more than half the page.
+      scrollArea.scrollTop = 0;
+      const text = scrollArea.querySelector<HTMLElement>(".step");
+      if (text && list) {
+        const top = scrollArea.getBoundingClientRect().top;
+        const hidden = text.getBoundingClientRect().bottom - top - scrollArea.clientHeight;
+        if (hidden > 0) scrollArea.scrollTop = Math.min(hidden + 8, list.getBoundingClientRect().top - top);
+      }
+    }
   }
 
   function choose(start: number, end: number) {
@@ -185,7 +195,7 @@
   .links { display:flex; flex-wrap:wrap; gap:9px 17px; margin-top:20px }
   .links button { text-align:left }
   .bottom { justify-content:space-between; border:0; border-top:1px solid var(--border); padding-block:13px }
-  @media(max-width:680px) {
+  @media(max-width:680px), (max-height:560px) {
     dialog.key-map { width:calc(100vw - 16px); max-height:calc(100dvh - 18px) }
     .heading, .bottom { padding:10px 13px }
     .body-map { grid-template-columns:minmax(0,1fr) }
@@ -203,5 +213,22 @@
     .links { margin-top:13px }
     details { margin-block:12px }
     .bottom .btn { gap:4px; font-size:12px; padding:9px }
+  }
+  @media(max-height:560px) {
+    dialog.key-map { width:min(855px, calc(100vw - 16px)); max-height:calc(100dvh - 12px) }
+    .heading, .bottom { padding-block:4px }
+    .route { padding:4px 7px }
+    .detail { padding:9px 14px 14px }
+    h3 { font-size:17px; margin:4px 0 6px }
+    p { font-size:13px; line-height:1.45 }
+  }
+  @media(min-width:500px) and (max-height:560px) {
+    .scroll-area { display:grid; grid-template-columns:minmax(187px, 34%) minmax(0, 1fr); align-items:start }
+    .controls { display:flex; flex-direction:column-reverse; padding:10px 13px; gap:10px }
+    .controls p { font-size:12px }
+    .pickers { margin:0; gap:9px }
+    label { display:block; font-size:12px }
+    select { margin-top:3px; padding:6px 3px; min-width:0 }
+    .body-map { border:0; border-left:1px solid var(--border) }
   }
 </style>

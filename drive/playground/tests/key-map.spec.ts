@@ -82,7 +82,14 @@ test("keep the key map and the current lesson in reach at the end of the guide",
   await expect(current).toBeInViewport({ ratio: 1 });
   await expect(map).toBeInViewport({ ratio: 1 });
   await map.click();
-  await expect(page.getByRole("dialog", { name: "Key map" })).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "Key map" });
+  const step = dialog.locator(".step");
+  await expect(step.getByRole("heading")).toHaveText("Use the phone’s private key");
+  await expect(step.locator("p")).toBeInViewport({ ratio: 1 });
+  await dialog.getByRole("button", { name: "Next step" }).click();
+  await expect(step.getByRole("heading")).toHaveText("Open the account key");
+  await expect(step.locator("p")).toBeInViewport({ ratio: 1 });
+  await expect(dialog.getByLabel("Try to")).toBeInViewport({ ratio: 1 });
   await page.keyboard.press("Escape");
   await expect(page.getByRole("main")).toHaveJSProperty("inert", false);
   await expect(button(page, "Open lessons")).toBeFocused();
