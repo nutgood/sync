@@ -40,7 +40,7 @@
       {const d=$derived(state.devices[client]??current.devices[client])}
       {const actor=$derived(lesson?.actors?.[client===0?0:1]??d.label)}
       {const recent=$derived(lesson&&lesson.focused&&lesson.run&&lab.activeRun.events.filter(e=>e.device===actor&&(e.kind==="request"||e.kind==="frame")))}
-      {const direction=$derived(recent&&recent.length?(recent.some(e=>e.method==="PUT"||e.path?.endsWith("/log")&&e.method==="POST"||e.direction==="up")?"up":"down"):null)}
+      {const direction=$derived(recent&&recent.length?(recent.some(e=>e.method==="PUT"||e.method==="POST"&&(e.path?.endsWith("/log")||e.path?.endsWith("/commit"))||e.direction==="up")?"up":"down"):null)}
       {const active=$derived(lab.traffic?.device===actor)}
       <div class={["wire",{right:client!==0,offline:!d.online||!up,flow:active}]} aria-hidden="true">
         <span class="port"></span><span class="port"></span>

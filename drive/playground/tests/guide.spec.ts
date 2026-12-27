@@ -131,3 +131,17 @@ test("use the keyboard to reach a lesson and return to the page on a phone", asy
   await expect(page.getByRole("main")).toBeVisible();
   await expect(page.locator(".task form")).toBeVisible();
 });
+
+test("follow one small upload through both database transactions", async ({page}) => {
+  await page.goto(offline + "#guide/first-file");
+  await button(page, "Save on laptop").click();
+  await button(page, "Send to server").click();
+  const result = page.locator(".proof");
+  await expect(result).toContainText("Set aside space");
+  await expect(result).toContainText("Save the bytes");
+  await expect(result).toContainText("Add the change");
+  await result.getByText("Why does one request take two transactions?").click();
+  await expect(result.getByText(/your phone never sees an unfinished note/)).toBeVisible();
+  await button(page, "See the upload request").click();
+  await expect(page.getByText(/\/commit$/).first()).toBeVisible();
+});

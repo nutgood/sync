@@ -45,15 +45,24 @@ export const note:Lesson={
         const stored=state.objects.find(o=>o.key===put?.key);
         const commit=transferMetrics(run).commits[0];
         expect(stored&&commit,"The server did not record the upload.");
+        const send=run.events.find(e=>e.kind==="request"&&e.id===commit.request&&e.path?.endsWith("/commit"));
+        const reserve=send&&run.events.find(e=>e.kind==="tx"&&e.ok&&e.request===send.id&&
+          e.ops?.some(o=>o.table==="reservation"&&o.op==="put"));
         return {
           title:"The server has an encrypted copy",
           text:"The laptop scrambled your text with a key before it sent the note. This is encryption. The server stored the bytes and added change "+position(state)+" to its list. The phone is still at change "+home(state,1).seq+".",
+          picture:reserve?{kind:"path",items:[
+            {title:"First transaction",name:"Set aside space",detail:"The server makes room for the note.",target:tx(reserve)},
+            {title:"File storage",name:"Save the bytes",detail:bytes(stored.bytes)+" of encrypted data",target:object(stored.key)},
+            {title:"Second transaction",name:"Add the change",detail:"The phone can now get the note.",target:tx(commit)}
+          ]}:undefined,
+          more:send&&reserve?["Why does one request take two transactions?","A transaction saves a group of changes in the database together. The first one reserves room for your note so that other uploads can’t use that room. The server then saves the encrypted bytes outside the database.\n\nBefore the server adds the note to the list, it makes sure that you still have permission to write. The second transaction adds the change and updates your storage total together. If the upload stops halfway, your phone never sees an unfinished note."]:undefined,
           samples:[{label:"First bytes on the server",value:prefix(stored.hex),hex:true}],
           facts:[
             delta("Server change",position(run.start),position(state),tx(commit)),
             delta("Waiting in the outbox",run.start.devices[0].pending,state.devices[0].pending,client)
           ],
-          links:[["See the stored bytes",object(stored.key)],["See the database change",tx(commit)]],
+          links:send&&reserve?[["See the upload request",request(send)]]:[["See the stored bytes",object(stored.key)],["See the database change",tx(commit)]],
           status:counters(state)
         };
       }

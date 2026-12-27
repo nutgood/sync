@@ -36,7 +36,7 @@ export const envelope:Lesson={
           text:"The laptop sent "+op.encoded_bytes+" bytes for this operation. It hid "+hidden+" of them with the change key. The note itself is in a separate object. Select a field to see where it goes. The numbers on the left count bytes from zero.",
           picture:{kind:"envelope",op,readable:false},
           more:["Why does the size come out this way?","Sync adds extra bytes to the hidden part. Together with the 16 bytes for the check, the size of that part is a multiple of 256. This makes it harder to tell the exact length from the size. The visible fields use extra space."],
-          links:[["Find this change in the log",table("log",record.row.key)],["See what the laptop sent",request(requests.find(r=>r.method==="POST"&&r.path?.endsWith("/log")))]]
+          links:[["Find this change in the log",table("log",record.row.key)],["See what the laptop sent",request(requests.find(r=>r.method==="POST"&&(r.path?.endsWith("/log")||r.path?.endsWith("/commit"))))]]
         };
       }
     },

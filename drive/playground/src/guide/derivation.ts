@@ -70,7 +70,7 @@ export const derivation:Lesson={
         return {
           title:same?"Two files point to the same part":"The new file needs its own part",
           text:"The space also has a secret called a reuse key. The client uses it to make a short value from the contents of a part. We call this a keyed hash. The reuse key and that hash give the client a key for the part.\n\n"+
-            (same?"Both files hold the same bytes. The client got the same key and the same encrypted part, so it could skip the second upload.":"Changing one byte changed the hash and the key. The client had to send a new part.")+" Each file still has its own list of parts.",
+            (same?"Both files hold the same bytes. The laptop sent the same encrypted part with the new list. The server saw that this space already had the part and kept just one copy.":"Changing one byte changed the hash and the key. The client had to send a new part.")+" Each file still has its own list of parts.",
           picture:{kind:"rows",columns:["File","List ID","Part ID"],rows:[
             ["west.bin",brief(a.manifest,9),brief(a.id,9)],["east.bin",brief(b.manifest,9),brief(b.id,9)]
           ]},

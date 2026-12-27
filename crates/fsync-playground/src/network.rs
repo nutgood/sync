@@ -214,6 +214,10 @@ impl Wire {
 }
 
 impl Transport for Wire {
+    fn offline_hint(&self) -> bool {
+        !self.link.online()
+    }
+
     async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let path = req
             .url
@@ -231,7 +235,8 @@ impl Transport for Wire {
         let id=self.trace.record("request",json!({"device":self.link.device,"method":req.method.as_str(),
             "path":endpoint, "bytes":req.body.len(),"auth":auth,"signed":req.header("fsync-mac").is_some(),
             "idempotent":req.header("idempotency-key").is_some()}));
-        let submit = req.method.as_str() == "POST" && endpoint.ends_with("/log");
+        let submit = req.method.as_str() == "POST"
+            && (endpoint.ends_with("/log") || endpoint.ends_with("/commit"));
         let result = self
             .trace
             .measured(id, REQUEST.scope(id, self.dispatch(req, &path)))

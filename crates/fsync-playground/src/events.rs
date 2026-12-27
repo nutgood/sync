@@ -14,6 +14,14 @@ pub(super) fn observe(mut input: EventStream, device: String, trace: Trace) {
                 LiveChanged { space } => ("LiveChanged", json!({"space":space})),
                 PinsChanged { space } => ("PinsChanged", json!({"space":space})),
                 SpaceUpdated { space, seq } => ("SpaceUpdated", json!({"space":space,"seq":seq})),
+                AccountUsageUpdated {
+                    space,
+                    seq,
+                    account,
+                } => (
+                    "AccountUsageUpdated",
+                    json!({"space": space, "seq":seq, "used":account.used, "reserved":account.reserved}),
+                ),
                 SpaceAdded { space } => ("SpaceAdded", json!({"space":space})),
                 Tamper { space, .. } => ("Tamper", json!({"space":space})),
                 FaultyOp { space, seq, .. } => ("FaultyOp", json!({"space":space,"seq":seq})),
