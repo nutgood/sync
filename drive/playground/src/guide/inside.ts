@@ -21,11 +21,11 @@ function receipt(state:Snapshot) {
 
 export const inside:Lesson={
   id:"inside-a-key",short:"Inside a key",title:"Why does a 32-byte key take up so much room?",
-  lead:"A tablet needs a key to read your meeting note. The key takes 32 bytes. How many bytes does the laptop send?",
+  lead:"A tablet needs a key to read your meeting note. The key takes 32 bytes, but how many bytes does the laptop send?",
   actors:["Laptop","Tablet"],scene:"devices",
   intro:()=>({
     title:"A key to receive and a key to sign",
-    text:"The tablet needs two pairs of keys. It uses one pair to receive secrets and the other to sign its work.\n\nThe tablet can give the laptop the public key from each pair. It keeps the two private keys.",
+    text:"The tablet needs two pairs of keys because it uses one pair to receive secrets and the other to sign its work.\n\nThe tablet can give the laptop the public key from each pair. It keeps the two private keys.",
     more:["Why two pairs?","Anyone with the public receiving key can send a secret to the tablet. That alone tells the tablet very little about who sent it. A signature gives the reader a way to check which device sent a change."]
   }),
   steps:[

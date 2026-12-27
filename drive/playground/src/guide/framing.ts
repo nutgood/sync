@@ -54,7 +54,7 @@ export const framing:Lesson={
           title:"One extra byte took "+show(c.frame.total-b.frame.total)+" more bytes",
           text:"Sync protects up to "+show(c.frame.limit)+" bytes at a time. Each piece is a segment. File B filled one segment once the laptop added the four bytes for the length.\n\nThe last byte of C starts a new segment. Padding adds "+show(c.frame.padding)+" bytes. The new segment also needs its own 16-byte check.",
           picture:{kind:"frame",items:[c,b],segment:1},
-          more:["What do the colors mean?","The purple part shows file data and the field for its length. The gold part shows padding. Each bar can hold one full segment. Its count also includes the check. The two bytes at the start of the stored part give the format and suite."],
+          more:["What do the colors mean?","The purple part shows file data and the field for its length. The gold part of each bar shows the padding. Each bar can hold one full segment, but its byte count also includes the check. The two bytes at the start of the stored part give the format and suite."],
           links:[["Find file C on the server",object(c.stored.key)]],
           status:["One extra byte","Two segments","Ready to read"]
         };
