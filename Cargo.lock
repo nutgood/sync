@@ -1664,6 +1664,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "js-sys",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

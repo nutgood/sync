@@ -4,9 +4,11 @@
 #![forbid(unsafe_code)]
 
 mod files;
+mod inspect;
 mod network;
 mod objects;
 mod replica;
+mod sql;
 mod trace;
 
 use fsync_client::{
@@ -30,6 +32,7 @@ struct Device {
     sync: Sync,
     wire: Wire,
     store: MemoryStore,
+    sql: tokio::sync::Mutex<Option<fsync_sqlite::Database>>,
     live: Cell<Option<futures_util::future::AbortHandle>>,
 }
 
@@ -58,6 +61,10 @@ impl Playground {
             wasm_bindgen::throw_str(&msg);
         }));
         Self::open().await.map_err(js_error)
+    }
+
+    pub fn query(&self, input: &str) -> std::result::Result<String, JsValue> {
+        Ok(inspect::query(input).map_err(js_error)?.to_string())
     }
 
     pub fn drain(&self) -> String {
@@ -149,6 +156,7 @@ impl Playground {
             wire,
             store,
             live: Cell::default(),
+            sql: Default::default(),
         })
     }
 
@@ -335,6 +343,7 @@ impl Playground {
                     d.sync.namespace_info(NAMESPACE).await?,
                 )?);
             }
+            op if op.starts_with("sql-") => return self.sql(d, c, op).await,
             _ => return self.files(d, c, op).await,
         }
         Ok(json!({}))

@@ -19,6 +19,7 @@ fsync-client.workspace = true
 fsync-crypto.workspace = true
 fsync-proto.workspace = true
 fsync-sqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "limits", "wasm-bindgen"] }
 fsync-document.workspace = true
 futures.workspace = true
 futures-util.workspace = true
