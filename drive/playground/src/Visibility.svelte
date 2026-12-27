@@ -3,6 +3,8 @@
   import { ArrowUpRight, Laptop, LockKeyhole, Server, Smartphone } from "@lucide/svelte";
   import { brief, quantity, type Snapshot } from "./model";
   import { compareViews, storedVersions, type NoteRead } from "./visibility";
+  import { versionRecords } from "./versions";
+  import CompareSaves from "./CompareSaves.svelte";
   import { isReadable } from "./security";
   import { client, object, table, type Target } from "./guide/lesson";
 
@@ -17,8 +19,15 @@
 
   let viewer = $state(untrack(() => initial));
   let selected = $state("");
+  let comparing = $state(false);
+  let comparison = $state("");
   let list = $derived(storedVersions(snapshot, space));
   let file = $derived(list.find(f => f.version === (version ?? selected)) ?? (version ? undefined : list[0]));
+  let records = $derived(comparing ? versionRecords(snapshot, space) : []);
+  let current = $derived(records.find(r => r.row.key === file?.row.key));
+  let others = $derived(records.filter(r => r !== current));
+  let other = $derived(others.find(r => r.row.key === comparison) ??
+    others.find(r => r.tag === current?.tag) ?? others[0]);
   let views = $derived(file && compareViews(snapshot, space, file));
   let copy = $derived(views?.copies.find(d => d.index === viewer));
   let readable = $derived(isReadable(snapshot.tables.space.rows.find(r => r.key === space)));
@@ -46,7 +55,7 @@
   {:else if file && views}
     {#if !version}
       <label>Stored version
-        <select value={file.version} onchange={e => selected = e.currentTarget.value}>
+        <select value={file.version} onchange={e => { selected = e.currentTarget.value; comparison = ""; }}>
           {#each list as f}
             <option value={f.version}>Change {f.seq} · {brief(f.version, 16)}</option>
           {/each}
@@ -116,12 +125,30 @@
         {/if}
       {/if}
     </div>
+    {#if !version && list.length > 1}
+      <details class="compare" bind:open={comparing}>
+        <summary>Compare stored versions</summary>
+        {#if current && other}
+          <label>Compare with
+            <select value={other.row.key} onchange={e => comparison = e.currentTarget.value}>
+              {#each others as candidate}
+                <option value={candidate.row.key}>Change {candidate.seq} · {brief(candidate.version, 12)} · {candidate.tag === current.tag ? "Same file" : "Other file"}</option>
+              {/each}
+            </select>
+          </label>
+          <p>Select a row to see both values. Select a value to open the database.</p>
+          <CompareSaves first={other} second={current} labels={["Compare · " + other.seq, "Selected · " + current.seq]} {open}/>
+        {/if}
+      </details>
+    {/if}
   {:else}
     <p>Save a file in this space to compare the server’s records with each device’s copy.</p>
   {/if}
 </div>
 
 <style>
+  .compare summary { cursor:pointer; font-weight:560; color:var(--primary); padding:6px 0 }
+  .compare p { margin:6px 0 10px }
   .visibility { display:grid; gap:10px; min-width:0; font-size:13px; line-height:1.5; color:#434e69; container-type:inline-size }
   label, .pair, .private, button { display:flex; align-items:center; gap:7px }
   label { flex-wrap:wrap; font-weight:550 }
