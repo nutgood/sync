@@ -19,7 +19,7 @@ export function match(e:Entry){
   return endpoints.find(c=>c.method===e.method&&c.pattern.test(e.path??""))?.call;
 }
 
-export type Pane="database"|"traffic"|"objects"|"clients"|"api";
+export type Pane="keys"|"database"|"traffic"|"objects"|"clients"|"api";
 export type Modal="guide"|"reset"|"network"|"device"|"files"|"history"|"preferences"|null;
 type Resolver=(u:Update|undefined)=>void;
 const direction= (e:Entry)=>e.kind==="request"||e.direction==="up"?"up":"down";
@@ -65,6 +65,12 @@ export class Lab {
   last=$state("");
   selectedRequest=$state<number>();
   objectKey=$state("");
+  keySpace=$state("");
+  keyView=$state<"access"|"signature"|"secrets">("access");
+  keySeq=$state(0);
+  keys(space="",view:Lab["keyView"]="access",seq=0){
+    this.keySpace=space;this.keyView=view;this.keySeq=seq;this.pane="keys";
+  }
   fine=$state(false);
   selectedTable=$state("space_head");
   focusKey=$state("");
@@ -109,7 +115,7 @@ export class Lab {
     this.session++;
     this.failure="";this.error="";this.ready=false;this.history=[];this.current=undefined;
     this.counts={};this.apiExtensions=false;this.tourExtensions=false;this.index=0;this.cursor=0;this.busy="Starting the server";this.device=0;this.chosen="";
-    this.dbView="map";this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.progress=[];
+    this.dbView="map";this.queryText="";this.last="";this.fine=false;this.auto=true;this.focusKey="";this.objectKey="";this.keySpace="";this.keySeq=0;this.keyView="access";this.progress=[];
     this.modal=null;this.scene="files";this.pane="database";this.selectedTable="space_head";
     const flag=new AbortController();
     this.abort=flag;
@@ -207,7 +213,9 @@ export class Lab {
   }
   private record(u:Update,title:string,animate:boolean,keepPosition=false){
     const start=this.current??empty(u.state);
-    const run={...u,title,start,values:[]};
+    // Keep only public receipts for the signature inspector. Reads and
+    // exports can contain entire files and belong to the caller.
+    const run={...u,title,start,values:u.values.filter(v=>v?.verified===true&&typeof v.signature==="number"&&typeof v.head==="string")};
     this.current=u.state;
     this.count(u.events);
     this.history=[run,...this.history].slice(0,32);

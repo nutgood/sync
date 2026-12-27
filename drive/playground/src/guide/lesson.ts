@@ -6,6 +6,7 @@ export type Target =
   | {pane:"database";table:string;key?:string}
   | {pane:"changes";event:number}
   | {pane:"traffic";event?:number}
+  | {pane:"keys";space:string;view:"access"|"signature"|"secrets";seq?:number}
   | {pane:"objects";key?:string}
   | {pane:"clients"|"api"};
 export type Value=string|number;
@@ -17,6 +18,7 @@ export type Illustration=
   | {kind:"rows";columns:string[];rows:Value[][]};
 export type Evidence={
   picture?:Illustration;
+  more?:[question:string,explanation:string];
   title:string;
   text:string;
   facts?:Fact[];
@@ -69,6 +71,7 @@ export const position=(s:Snapshot)=>Number(s.tables.space_head.rows.find(r=>r.ke
 export const client:Target={pane:"clients"};
 export const table=(table:string,key?:string):Target=>({pane:"database",table,key});
 export const tx=(event:Entry):Target=>({pane:"changes",event:event.id});
+export const keys=(space:string,view:"access"|"signature"|"secrets"="access",seq=0):Target=>({pane:"keys",space,view,seq});
 export const object=(key?:string):Target=>({pane:"objects",key});
 export const request=(e?:Entry):Target=>({pane:"traffic",event:e?.request??e?.id});
 export const fact=(label:string,value:Value,target?:Target):Fact=>({label,value,target});

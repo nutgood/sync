@@ -95,6 +95,7 @@ export class Course{
     this.focus();
     const lab=this.lab;
     switch(target.pane){
+      case "keys":lab.keys(target.space,target.view,target.seq);break;
       case "changes":lab.changes(target.event);break;
       case "database":lab.inspect(target.table,target.key);break;
       case "objects":lab.objectKey=target.key??"";lab.pane="objects";break;
