@@ -1,8 +1,9 @@
 import type { Row, Snapshot } from "./model";
 import {decodeKey} from "./records";
 
+export type HashNode = {start:number;end:number;hash:string;children?:[HashNode,HashNode]};
 export type Operation = {
-  kind:string;epoch:number;tag:string;version_id?:string;payload_bytes:number;nonce_bytes:number;leaf:string;
+  kind:string;epoch:number;tag:string;version_id?:string;payload_bytes:number;nonce_bytes:number;encoded_bytes:number;leaf:string;
 };
 export type BatchInfo = {
   account_id:string;device_id:string;device_seq:number;head:string;root:string;

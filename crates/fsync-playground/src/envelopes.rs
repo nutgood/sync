@@ -12,6 +12,36 @@ use fsync_proto::{
 use fsync_server::store::{MetaStore, StoreError, Table, tables};
 use serde_json::{Value, json};
 
+const OP_PREVIEW: usize = 16;
+
+// Reuse the protocol's Merkle function on each subtree. The guide can
+// highlight a path without shipping any operation body to the page.
+fn hash_tree(batch: &Batch) -> Option<Value> {
+    fn branch(leaves: &[[u8; 32]], start: usize) -> Value {
+        let mut node = json!({
+            "start": start, "end": start + leaves.len(),
+            "hash": hex::encode(log::merkle_root(leaves))
+        });
+        if leaves.len() > 1 {
+            let split = leaves.len().next_power_of_two() / 2;
+            node["children"] = json!([
+                branch(&leaves[..split], start),
+                branch(&leaves[split..], start + split),
+            ]);
+        }
+        node
+    }
+    if batch.ops.len() > OP_PREVIEW {
+        return None;
+    }
+    let leaves: Vec<_> = batch
+        .ops
+        .iter()
+        .map(|o| log::merkle_leaf(&o.to_cbor()))
+        .collect();
+    Some(branch(&leaves, 0))
+}
+
 pub fn summarize(table: Table, value: &[u8], row: &mut Value) {
     match table {
         Table::Chain => {
@@ -31,6 +61,8 @@ pub fn summarize(table: Table, value: &[u8], row: &mut Value) {
                     }
                     ChainBody::EnrollDevice(b) => {
                         fields["device_id"] = json!(hex::encode(b.device.device_id.0));
+                        fields["signing_public_bytes"] = json!(b.device.dsig_public.len());
+                        fields["kem_public_bytes"] = json!(b.device.dkem_public.len());
                         fields["grants"]=json!(b.grants.iter().map(|g|json!({
                         "key_id":hex::encode(g.key_id.0),"generation":g.generation,"wrapped_bytes":g.wrapped_private.len()
                     })).collect::<Vec<_>>());
@@ -101,14 +133,18 @@ pub fn summarize(table: Table, value: &[u8], row: &mut Value) {
                     batch
                         .ops
                         .iter()
-                        .take(16)
-                        .map(|o| json!({
-                            "kind":format!("{:?}",o.kind()),
-                            "epoch":o.epoch,"tag":hex::encode(o.node_tag.0),
-                            "version_id":o.plain.version_id().map(|id|hex::encode(id.0)),
-                            "payload_bytes":o.ct.len(),"nonce_bytes":o.nonce.len(),
-                            "leaf":hex::encode(log::merkle_leaf(&o.to_cbor()))
-                        }))
+                        .take(OP_PREVIEW)
+                        .map(|o| {
+                            let encoded = o.to_cbor();
+                            json!({
+                                "kind":format!("{:?}",o.kind()),
+                                "encoded_bytes":encoded.len(),
+                                "epoch":o.epoch,"tag":hex::encode(o.node_tag.0),
+                                "version_id":o.plain.version_id().map(|id|hex::encode(id.0)),
+                                "payload_bytes":o.ct.len(),"nonce_bytes":o.nonce.len(),
+                                "leaf":hex::encode(log::merkle_leaf(&encoded))
+                            })
+                        })
                         .collect::<Vec<_>>()
                 );
             }
@@ -182,6 +218,7 @@ impl Playground {
         Ok(json!({
             "seq":seq,"space":sid,"chain":entries.len(),"author":batch.account_id,"device":batch.device_id,
             "ops":batch.ops.len(),"suite":batch.suite,"root":hex::encode(batch.root.0),
+            "tree":hash_tree(&batch),"signed_bytes":batch.signed_body().len(),"batch_bytes":item.batch.len(),
             "signature":batch.sig.len(),"linked":linked,"previous":prev.map(|h|hex::encode(h.0)),
             "head":hex::encode(item.head),"verified":true
         }))

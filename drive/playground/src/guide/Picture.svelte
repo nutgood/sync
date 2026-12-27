@@ -1,5 +1,6 @@
 <script lang="ts">
-  import {ArrowLeft,ArrowRight, XCircle} from "@lucide/svelte";
+  import SignatureTree from "../SignatureTree.svelte";
+  import {ArrowLeft,ArrowRight,ArrowDown,ArrowUpRight,XCircle} from "@lucide/svelte";
   import {brief} from "../model";
   import {object,type Target,type Illustration} from "./lesson";
   let {picture:p,open}:{picture:Illustration;open:(t:Target)=>void}=$props();
@@ -7,7 +8,22 @@
 </script>
 
 <figure>
-  {#if p.kind==="wire"}
+  {#if p.kind==="hashes"}
+    <SignatureTree tree={p.tree} ops={p.ops}/>
+  {:else if p.kind==="path"}
+    <ol>
+      {#each p.items as item,i}
+        <li>
+          {#if i}<ArrowDown size={13}/>{/if}
+          <button disabled={!item.target} onclick={()=>item.target&&open(item.target)}>
+            <span>{item.title}</span><code>{item.name}</code>
+            <small>{item.detail}</small>
+            {#if item.target}<ArrowUpRight size={14}/>{/if}
+          </button>
+        </li>
+      {/each}
+    </ol>
+  {:else if p.kind==="wire"}
     <div class="wire">
       <div class="ends"><span>{p.peer}</span><span>Server</span></div>
       {#each p.messages as msg}
@@ -53,6 +69,14 @@
 
 <style>
   figure{margin:12px 0;padding:12px 13px;background:white;border:1px solid var(--border);border-radius:10px;font-size:12px;font-variant-numeric:tabular-nums}
+  ol{margin:0;padding:0;list-style:none}
+  li{display:grid;justify-items:center;gap:2px;color:#958dd6}
+  li+li{margin-top:2px}
+  li button{display:grid;grid-template-columns:1fr auto auto;gap:2px 9px;align-items:center;width:100%;padding:7px 9px;background:#f6f5fe;color:#464064;opacity:1;border:1px solid transparent;border-radius:7px;font-weight:580}
+  li button:enabled:hover{background:#f1efff;border-color:#c8b7f4}
+  li small{grid-column:1 / -1;grid-row:2;font-size:11.5px;line-height:1.5;font-weight:430;color:#626a86}
+  li code{color:#5c45bc;font-weight:500;font-size:11px}
+  li :global(button svg){color:#7057c2}
   .wire{padding-bottom:2px}
   .ends{display:flex;align-items:center;justify-content:space-between;font-weight:570;color:#495075}
   .wire button{position:relative;display:flex;align-items:center;justify-content:center;width:calc(100% - 40px);margin:0 20px;min-height:28px;border-inline:1px dashed #d4d4eb;color:#6749de;opacity:1}

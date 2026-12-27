@@ -14,7 +14,9 @@ import {privacy} from "./privacy";
 import {devices} from "./devices";
 import {share} from "./share";
 
-export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share];
+import {signatures} from "./signatures";
+
+export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share,signatures];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";

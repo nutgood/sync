@@ -1,3 +1,4 @@
+import type {HashNode,Operation} from "../security";
 import {space, type Run, type Snapshot, type Output, type Command, type Entry} from "../model";
 
 // A lesson operates on the same command interface as the playground. The
@@ -12,6 +13,8 @@ export type Target =
 export type Value=string|number;
 export type Fact={label:string;value:Value;before?:Value;target?:Target};
 export type Illustration=
+  | {kind:"hashes";tree:HashNode;ops:Operation[]}
+  | {kind:"path";items:{title:string;name:string;detail:string;target?:Target}[]}
   | {kind:"wire";peer:string;messages:{caption:string;right?:boolean;lost?:boolean;target?:Target}[]}
   | {kind:"fork";base:number;branches:{label:string;seq:number}[];resolved?:number}
   | {kind:"chunks";files:{name:string;parts:{id:string;read:boolean}[]}[]}

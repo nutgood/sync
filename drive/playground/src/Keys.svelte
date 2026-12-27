@@ -1,5 +1,7 @@
 <script lang="ts">
   import {ArrowRight, ArrowUpRight, CircleCheck, Database, FileKey, Fingerprint, KeyRound, LockKeyhole, ShieldCheck, UserRound} from "@lucide/svelte";
+  import SignatureTree from "./SignatureTree.svelte";
+  import type {HashNode} from "./security";
   import {brief, quantity, type Row} from "./model";
   import {signedBatches,access,accountChain,isReadable,keysInUse} from "./security";
   import type {Lab} from "./lab.svelte";
@@ -22,6 +24,7 @@
   let epochs=$derived(rules.filter(k=>k.fields.kind==="Epoch"));
   let gen=$derived(epochs.at(-1));
   let proof=$derived(lab.history.flatMap(r=>r.values).find(v=>v.space===sid&&v.seq===current?.seq&&v.head===fields?.head));
+  let tree=$derived(proof?.tree as HashNode|undefined);
   let rowSelected=$state(0);
   let sequence=$derived(batches.filter(b=>b.seq<=(current?.seq??0)).slice(-4));
   const id=(v:unknown,n=10)=>brief(String(v??""),n);
@@ -209,6 +212,12 @@
         <p class="hint">The sender saw change {fields.seen_seq}. The server put this change at {current.seq}.</p>
       </section>
     </div>
+    {#if tree&&fields.ops.length>1}
+      <details class="fold">
+        <summary>Follow the hashes to the signed root</summary>
+        {#key tree}<SignatureTree {tree} ops={fields.ops}/>{/key}
+      </details>
+    {/if}
     {#if proof}
       <div class="tip ok row" role="status"><CircleCheck size={16}/>The device signature matches. Sync read {quantity(Number(proof.chain),"account record")} to find the signing key. {proof.linked===true?"The link to the previous change matches.":proof.linked===false?"The link to the previous change differs.":"The previous record is no longer available."}</div>
     {:else if !lab.guided&&(lab.index||!lab.end)}
