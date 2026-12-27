@@ -4,6 +4,14 @@ import { fileURLToPath } from "node:url";
 
 import { calls,extensions,appCalls,sources } from "./source-index.ts";
 
+import {terms} from "./src/guide/terms/index.ts";
+
+for(const term of terms) {
+  if(term.source && !Object.hasOwn(sources.index,term.source)) {
+    throw new Error("No Rust source for "+term.name+" ("+term.source+")");
+  }
+}
+
 export default defineConfig({
   define: { __REFERENCE_CALLS__:JSON.stringify(calls), __EXTENSION_CALLS__:JSON.stringify(extensions),
     __APP_CALLS__:JSON.stringify(appCalls), __RUST_SOURCES__:JSON.stringify(sources) },

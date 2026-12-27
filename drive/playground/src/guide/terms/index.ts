@@ -1,11 +1,12 @@
-import {basics} from "./basics";
-import {accessTerms} from "./access";
-import {logs} from "./log";
-import {storageTerms} from "./storage";
-import {privacy} from "./privacy";
+import {basics} from "./basics.ts";
+import {accessTerms} from "./access.ts";
+import {logs} from "./log.ts";
+import {storageTerms} from "./storage.ts";
+import {appTerms} from "./apps.ts";
+import {privacy} from "./privacy.ts";
 
 const normalize=(s:string)=>s.toLowerCase().replace(/[^a-z0-9]/g,"");
-const topics=[...basics,...logs,...privacy,...storageTerms,...accessTerms];
+const topics=[...basics,...logs,...privacy,...storageTerms,...accessTerms,...appTerms];
 export const terms=topics.flatMap(section=>section.terms.map(t=>{
   const names=[t.name,...t.also.split(" · "),t.table??""].map(normalize);
   return {...t,group:section.title,names,text:normalize(section.title+" "+t.example+" "+t.detail)};

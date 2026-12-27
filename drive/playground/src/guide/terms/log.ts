@@ -1,4 +1,4 @@
-import {section,term} from "./term";
+import {section,term} from "./term.ts";
 
 export const logs=[
   section("How a change travels",{lesson:"first-file",source:"client"},[

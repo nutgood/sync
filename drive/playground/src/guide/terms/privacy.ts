@@ -1,4 +1,4 @@
-import {section,term} from "./term";
+import {section,term} from "./term.ts";
 
 export const privacy=[
   section("What stays private",{lesson:"encryption"},[
@@ -62,10 +62,10 @@ export const privacy=[
       "The server uses the same secret and the request to make its own value. The two must match. Both sides can make this value. A MAC alone cannot tell you which of the two made it. Sync uses the keyed hash mode of BLAKE3.",{lesson:"sessions",see:["Signature","Session key","File label"]}),
     term("Key derivation","KDF · derive_key · XOF",
       "The laptop and phone know the same space key. Each device can make the same key for opening changes without sending it to the other.",
-      "They give BLAKE3 a secret, a label for the job and any extra input. For a file key wrap, the extra input is the file’s ID. Most outputs take 32 bytes. A function with a variable output length, or XOF, can also give Sync more bytes.",{see:["Purpose label","Space key","Wrapping key for a file"]}),
+      "They give BLAKE3 a secret, a label for the job and any extra input. For a file key wrap, the extra input is the file’s ID. Most outputs take 32 bytes. A function with a variable output length, or XOF, can also give Sync more bytes.",{lesson:"one-save",see:["Purpose label","Space key","Wrapping key for a file"]}),
     term("Purpose label","Context · domain separation",
       "The same space key helps open changes and protect key records. Sync needs a different key for each job.",
-      "The code uses fixed text such as “fsync op key v1” for changes and “fsync meta key v1” for key records. A change in the label changes the result. Sync also uses labels to say which kind of record it signs or hashes.",{see:["Key derivation","Change key","Key for space secrets"]}),
+      "The code uses fixed text such as “fsync op key v1” for changes and “fsync meta key v1” for key records. A change in the label changes the result. Sync also uses labels to say which kind of record it signs or hashes.",{lesson:"one-save",see:["Key derivation","Change key","Key for space secrets"]}),
     term("Key agreement","KEM · ML-KEM-768 · ECDH P-384 · SHA3-256",
       "A laptop wants to share a key with a phone that is offline. The laptop already knows the phone’s public receiving key.",
       "The laptop makes a new shared secret and a message of 1,186 bytes. The phone uses that message and its private key to get the same secret. Sync combines the results of ML-KEM-768 and ECDH P-384 with SHA3-256. The sender still needs to check who owns the public key.",{source:"key-agreement",see:["Device receiving key","Key wrap","Account history"]}),
@@ -97,13 +97,13 @@ export const privacy=[
       "Each new write must use the current number. Devices can read old changes if they still have access to the earlier keys. When a member leaves, Sync keeps the old file bytes in place. Sam can still read any copies that Sam saved.",{see:["Space key","History key","Removal","Reuse key"]}),
     term("History key","K_hist · history wrap",
       "You added a phone last week. Today you want to open the draft you wrote last year.",
-      "A new space key usually gives a device access to the previous space key. The device derives a history key and opens the protected copy of the previous key. It can repeat this step until it reaches a gap or the first key.",{see:["History break","Space key","Epoch"]}),
+      "A new space key usually gives a device access to the previous space key. The device derives a history key and opens the protected copy of the previous key. It can repeat this step until it reaches a gap or the first key.",{lesson:"old-drafts",see:["History break","Space key","Epoch"]}),
     term("History break","Bridge key · grant without history",
       "You want Sam to see the current plan. The earlier draft has a surprise for Sam in it.",
-      "Sync starts a new epoch. A random key called a bridge key protects the previous space key. Only the earlier members get a copy of the bridge key. Your device protects the keys for the current files again under the new epoch. Sam gets the current plan and cannot follow the keys back to the surprise.",{source:"wrapping",see:["History key","File key","New wrap"]}),
+      "Sync starts a new epoch. A random key called a bridge key protects the previous space key. Only the earlier members get a copy of the bridge key. Your device protects the keys for the current files again under the new epoch. Sam gets the current plan and cannot follow the keys back to the surprise.",{lesson:"old-drafts",source:"wrapping",see:["History key","File key","New wrap"]}),
     term("New wrap","Rewrap · rewrap op",
       "Sam needs the current file after a change of space key. Uploading its whole contents again can take a long time.",
-      "The writer takes the key for the current version and makes another protected copy for the new epoch. The encrypted list of parts and the parts themselves can stay where they are. A file with two current versions needs both keys.",{source:"wrapping",see:["History break","Current version","File manifest"]}),
+      "The writer takes the key for the current version and makes another protected copy for the new epoch. The encrypted list of parts and the parts themselves can stay where they are. A file with two current versions needs both keys.",{lesson:"old-drafts",source:"wrapping",see:["History break","Current version","File manifest"]}),
     term("Change key","K_op · operation key",
       "The phone reads a change with a hidden file name. It needs to know which key to use before it can read the name.",
       "The change tells it the space and epoch. The phone uses the space key for that epoch to make the key for opening changes. The hidden part can hold names, changes to a document or a protected file key.",{lesson:"encryption",source:"encrypted-changes",table:"log",see:["Operation","Space key","File key"]}),
@@ -118,13 +118,13 @@ export const privacy=[
       "Team has a public receiving key. Photos can protect a copy of its space key for that public key. Members of Team can use the private half to open the copy. Access to Photos alone does not give Sam a way to open Team.",{source:"wrapping",see:["Mount","Key agreement","Key for space secrets"]}),
     term("Key for a view","K_view",
       "The app can prepare a list called “Recent” so a phone can open one page at a time.",
-      "The device uses the space key, the name of the view and the version of its definition to make a key for published pages. Two definitions can use different keys even if they have the same name.",{see:["View","Space tag key"]}),
+      "The device uses the space key, the name of the view and the version of its definition to make a key for published pages. Two definitions can use different keys even if they have the same name.",{lesson:"views",see:["View","Space tag key"]}),
     term("Key for a checkpoint","K_ckpt · K_ckpt_e",
       "A new device can start with a saved copy of the state at a particular change.",
-      "Each epoch has a key for the parts of that copy. The device gets this key from the space key. The keys for checking the shape and contents of the tree come from the space tag key.",{see:["Checkpoint","Space tag key"]}),
+      "Each epoch has a key for the parts of that copy. The device gets this key from the space key. The keys for checking the shape and contents of the tree come from the space tag key.",{lesson:"checkpoints",see:["Checkpoint","Space tag key"]}),
     term("Keys for live messages","K_live · K_live_enc · K_live_mac",
       "Sam sees your cursor move. A device does not need to sign and save each move as a permanent change.",
-      "The space key gives devices a secret for live messages. It makes one key for hiding the messages and a check key for each device ID. Other members can make these check keys too. Treat a cursor as a hint about what someone is doing. Use the signed changes for the saved result.",{source:"live",table:"log",see:["Live message","Message check with a key","Signature"]})
+      "The space key gives devices a secret for live messages. It makes one key for hiding the messages and a check key for each device ID. Other members can make these check keys too. Treat a cursor as a hint about what someone is doing. Use the signed changes for the saved result.",{lesson:"cursors",source:"live",table:"log",see:["Live message","Message check with a key","Signature"]})
   ]),
   section("Keys for a file",{lesson:"file-keys",source:"file-parts"},[
     term("Wrapping key for a file","K_fk(node) · file_key_wrap_key",

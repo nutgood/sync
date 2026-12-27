@@ -130,7 +130,7 @@
           <h2 aria-live="polite">{term.name}</h2>
           {#if term.also}<div class="aliases">{term.also}</div>{/if}
           <p>{term.example}</p>
-          <p>{term.detail}</p>
+          {#each term.detail.split("\n\n") as paragraph}<p>{paragraph}</p>{/each}
           <div class="actions">
             {#if lesson}
               <button onclick={()=>{dialog.close();if(!here)next(lesson!.id)}}>

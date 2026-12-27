@@ -1,4 +1,4 @@
-import {section,term} from "./term";
+import {section,term} from "./term.ts";
 
 export const basics=[
   section("Start here",{lesson:"start"},[

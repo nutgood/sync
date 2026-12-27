@@ -1,4 +1,4 @@
-import {section,term} from "./term";
+import {section,term} from "./term.ts";
 
 export const storageTerms=[
   section("How the server stores a file",{lesson:"large-files"},[
