@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { BookOpen, FlaskConical, CircleHelp, RotateCcw, Menu, X, Laptop, ArrowRight, RefreshCw, FolderOpen, AlertCircle, ChevronDown, Check, ChevronRight, FileText, Code2, Upload } from "@lucide/svelte";
   import Tour from "./Tour.svelte";
   import {guide} from "./tour";
@@ -44,9 +44,24 @@
   }
   function openPlayground(id?:string){move(id?"#playground/"+id:"#playground")}
   function openGuide(id=course.lesson.id){move("#guide/"+id)}
-  function menu(){
-    if(learning)course.menu=!course.menu;
-    else lab.menu=!lab.menu;
+  let menuButton:HTMLButtonElement;
+  function closeMenu(){
+    course.menu=false;
+    lab.menu=false;
+  }
+  async function menu(){
+    if(learning?course.menu:lab.menu)return closeMenu();
+    if(learning)course.menu=true;
+    else lab.menu=true;
+    await tick();
+    const sidebar=document.querySelector<HTMLElement>("aside.visible");
+    (sidebar?.querySelector<HTMLElement>("[aria-current=page]")??sidebar?.querySelector("button"))?.focus();
+  }
+  function escapeMenu(event:KeyboardEvent){
+    if(event.key!=="Escape"||document.querySelector("dialog[open]"))return;
+    if(!course.menu&&!lab.menu)return;
+    closeMenu();
+    menuButton.focus();
   }
   let guided=$state<Lab>();
   let starting=$state(false);
@@ -109,8 +124,11 @@
   }
   onMount(()=>{
     route();
+    const narrow=window.matchMedia("(max-width:950px)");
+    narrow.addEventListener("change",closeMenu);
     window.addEventListener("hashchange",route);
     return ()=>{
+      narrow.removeEventListener("change",closeMenu);
       window.removeEventListener("hashchange",route);
       primary.dispose();guided?.dispose();course.lab.dispose();
     }
@@ -121,9 +139,10 @@
   });
 </script>
 
+<svelte:window onkeydown={escapeMenu}/>
 <header class="appbar">
   <div class="brand">
-    <button class="icon mobile" aria-label={learning?"Open lessons":"Open experiments"} aria-expanded={learning?course.menu:lab.menu} onclick={menu}><Menu size={21}/></button>
+    <button bind:this={menuButton} class="icon mobile" aria-label={learning?"Open lessons":"Open experiments"} aria-expanded={learning?course.menu:lab.menu} onclick={menu}><Menu size={21}/></button>
     <svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
       <path d="m18 1 15 8.5v6.2L18 24 3 15.7V9.5Z" fill="#5738d8"/>
       <path d="M18 1 33 9.5 18 18 3 9.5Z" fill="#866cff"/>
@@ -169,7 +188,7 @@
     </button>
   </aside>
 
-  <main>
+  <main inert={lab.menu}>
     {#if lab.failure}
       <div class="loader"><AlertCircle size={25}/><h2>Couldn’t start the sandbox</h2><p>{lab.failure}</p><button class="btn primary" onclick={()=>{if(guided)closeTour();else primary.start()}}>Restart</button></div>
     {:else if lab.ready&&lab.current&&lab.shown}

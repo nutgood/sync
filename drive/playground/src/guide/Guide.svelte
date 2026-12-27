@@ -105,7 +105,7 @@
     </nav>
     <p class="footnote">Each lesson starts with fresh data. Reloading the page clears your work.</p>
   </aside>
-  <main>
+  <main inert={c.menu}>
     <div class="workspace">
       <div class="intro" bind:this={lessonTop}>
         <div><div class="eyebrow">Lesson {c.which+1} of {lessons.length}</div>

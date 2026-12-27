@@ -140,9 +140,10 @@ dialog::backdrop{background:#0e142b66;backdrop-filter:blur(3px)}
 }
 @media(max-width:950px){
   .mobile{display:inline-flex}.body{display:block}
-  aside{position:fixed;top:var(--top);left:0;z-index:9;width:236px;display:none}
+  .body{--drawer:min(236px, calc(100vw - 48px))}
+  aside{position:fixed;top:var(--top);left:0;z-index:9;width:var(--drawer);display:none}
   aside.visible{display:flex}
-  .shade{display:block;position:fixed;inset:0;z-index:8;background:#171d3855}
+  .shade{display:block;position:fixed;inset:var(--top) 0 0 var(--drawer);z-index:8;background:#171d3855}
   .appbar{padding:0 16px 0 10px}
   main{padding:18px}
 }
