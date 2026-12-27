@@ -463,6 +463,18 @@ pub trait WriteTx: ReadTx {
         Ok(())
     }
 
+    /// Charge one unit of the same short-lived HTTP allowance used by
+    /// the cluster. Only supported when transactional_traffic is true.
+    fn charge_request(
+        &mut self,
+        _key: &[u8; 32],
+        _rate: crate::ratelimit::Rate,
+    ) -> Result<std::time::Duration, StoreError> {
+        Err(StoreError::Backend(
+            "no transactional traffic budget".into(),
+        ))
+    }
+
     /// Queue one ordered, transaction-scoped notification on a shared deployment.
     /// Only called by the clustered runtime. A rollback also discards the event.
     fn broadcast(&mut self, _signal: Signal<'_>) -> Result<(), StoreError> {
@@ -791,6 +803,14 @@ impl<X: ReadTx + ?Sized> ReadTx for ConflictSpy<'_, X> {
 }
 
 impl<X: WriteTx + ?Sized> WriteTx for ConflictSpy<'_, X> {
+    fn charge_request(
+        &mut self,
+        key: &[u8; 32],
+        rate: crate::ratelimit::Rate,
+    ) -> Result<std::time::Duration, StoreError> {
+        let result = self.inner.charge_request(key, rate);
+        self.see(result)
+    }
     fn maintenance_page(&self, requested: usize) -> usize {
         self.inner.maintenance_page(requested)
     }

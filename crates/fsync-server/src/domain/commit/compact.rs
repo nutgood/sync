@@ -6,7 +6,7 @@
 //! No database transaction or space sequencer spans external storage I/O.
 use super::compact_prefetch::prepare_publication;
 use super::*;
-use crate::auth::commit::CommitAuth;
+use crate::auth::commit::{CommitAuth, Debit};
 use crate::domain::manifests::{self, StageCtx};
 use crate::domain::objects::{self, upload as remote};
 use crate::domain::{quota, usage};
@@ -371,6 +371,7 @@ async fn with_files(
     };
     let rid = mint_id(IdPrefix::Reservation)?;
     let (state, data, reservation_id) = (st.clone(), input.clone(), rid.clone());
+    let debit = proof.debit();
     let start = run_write(st.meta.clone(), move |tx| {
         let now = state.now_ms();
         let caller = proof.authenticate(&state, tx, now)?;
@@ -428,8 +429,8 @@ async fn with_files(
             remote,
         })))
     })
-    .await?;
-    let prepared = match start {
+    .await;
+    let prepared = match Debit::finish(debit, &st, start).await? {
         Start::Replay(receipt) => return Ok(receipt),
         Start::Store(p) => p,
     };
@@ -453,18 +454,23 @@ pub(crate) async fn submit(
     space: [u8; 16],
     input: Input,
 ) -> ApiResult<CommitResponse> {
-    let input = Arc::new(input);
-    if input.objects.is_empty() {
-        return publish(&st, Access::Request(proof), space, input).await;
-    }
+    let task = async move {
+        let input = Arc::new(input);
+        if input.objects.is_empty() {
+            let debit = proof.debit();
+            let result = publish(&st, Access::Request(proof), space, input).await;
+            return Debit::finish(debit, &st, result).await;
+        }
+        with_files(st, proof, space, input).await
+    };
     // The worker has only in-memory storage and no network disconnect.
     // Keep its work inside the originating request for the trace meter.
     #[cfg(target_arch = "wasm32")]
-    return with_files(st, proof, space, input).await;
-    // Disconnects must not interrupt the cleanup journal between a durable
-    // write and its publication.
+    return task.await;
+    // A disconnect must not interrupt traffic accounting after a rollback
+    // or the cleanup journal between a durable write and its publication.
     #[cfg(not(target_arch = "wasm32"))]
-    crate::runtime::spawn(with_files(st, proof, space, input))
+    crate::runtime::spawn(task)
         .await
         .map_err(|e| ApiError::internal(format!("small file commit: {e}")))?
 }

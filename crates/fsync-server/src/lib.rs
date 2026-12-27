@@ -228,6 +228,11 @@ impl Server {
             hub: hub::Hub::new(),
             idem: idempotency::IdemLocks::new(),
             chunk_locks: ChunkLocks::new(),
+            // At most 64 MiB of encoded commits waiting to be processed.
+            // Unlike staged uploads these are read directly into memory.
+            commit_slots: Arc::new(tokio::sync::Semaphore::new(
+                64 * 1024 * 1024 / fsync_proto::api::COMMIT_BYTES as usize,
+            )),
             file_batches: tokio::sync::Semaphore::new(8),
             read_ahead: Arc::new(tokio::sync::Semaphore::new(8)),
             stages: Arc::default(),

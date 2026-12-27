@@ -50,6 +50,9 @@ impl ClusterStore for PostgresStore {
     fn replicas(&self, local: i32) -> Result<Vec<Replica>, StoreError> {
         self.replicas(local)
     }
+    fn transactional_traffic(&self) -> bool {
+        true
+    }
     fn charge(
         &self,
         buckets: &mut [([u8; 32], Rate)],

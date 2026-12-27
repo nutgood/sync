@@ -137,7 +137,7 @@ fn gate_key(buckets: &[([u8; 32], Rate)], cost: f64, budget: Budget) -> [u8; 32]
     *hash.finalize().as_bytes()
 }
 
-fn limited(wait: Duration) -> ApiError {
+pub(crate) fn limited(wait: Duration) -> ApiError {
     ApiError::new(ErrorCode::RateLimited).retry_after((wait.as_secs_f64().ceil() as u64).max(1))
 }
 

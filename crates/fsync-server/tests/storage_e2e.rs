@@ -306,3 +306,57 @@ async fn compact_commit_checks_access_and_advancing_head_before_put() {
     assert_eq!(receipt["account"], su::me_usage(&h, &sb).await["account"]);
     assert_ne!(receipt["account"], su::me_usage(&h, &sa).await["account"]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires disposable PostgreSQL and S3"]
+async fn compact_cluster_charges_success_rejection_and_replay_once_each() {
+    use fsync_proto::api::CommitRequest;
+    use fsync_proto::codec::Encode;
+
+    // Use a separate provisioning listener to leave the account's entire
+    // burst for these calls. Both tested listeners share the same bucket.
+    let mut options = H::cluster_options();
+    let setup = H::start_with(options.clone()).await;
+    let (a, s) = person(&setup, "debits@example.org").await;
+    let mut sp = create(&setup, &a, &s, &[]).await;
+    let path = format!("/v1/spaces/{}/commit", sp.hex());
+    options.rate_limits = true;
+    let limits = &mut options.config.as_mut().unwrap().rate_limit;
+    limits.per_account_rps = 1;
+    limits.per_account_burst = 4;
+    let left = H::start_with(options.clone()).await;
+    let right = H::start_with(options).await;
+    let (m, mid) = su::chunk(1, 127);
+    let v = version_op(
+        1,
+        mid,
+        fsync_proto::ids::edges_hash(&[]).0,
+        vec![],
+        sp.cur_epoch(),
+    );
+    let batch = sp.batch(&a, vec![v]);
+    let invalid = small_file(batch.clone(), vec![1, 2, 3], vec![]);
+    let valid = small_file(batch.clone(), m, vec![]);
+    sp.committed(&batch);
+    let change = sp.batch(&a, vec![tree_op(2, sp.cur_epoch())]);
+    let metadata = CommitRequest {
+        batch: fsync_proto::Bytes(change),
+        files: vec![],
+    }
+    .to_cbor();
+
+    left.scbor(&s, &path, invalid)
+        .await
+        .expect(400, "invalid_request");
+    let ack = right.scbor(&s, &path, valid.clone()).await.ok();
+    assert_eq!(ack["account"]["reserved"], 0);
+    let second = left.scbor(&s, &path, metadata).await.ok();
+    let replay = right.scbor(&s, &path, valid.clone()).await.ok();
+    assert_eq!(replay["seq"], ack["seq"]);
+    assert_eq!(replay["account"], second["account"]);
+    // A rollback that lost its debit would allow another request. A
+    // charge in both file transactions would have denied the replay.
+    left.scbor(&s, &path, valid)
+        .await
+        .expect(429, "rate_limited");
+}

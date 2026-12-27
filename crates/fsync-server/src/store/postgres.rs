@@ -852,6 +852,25 @@ impl ReadTx for PgTx<'_> {
 }
 
 impl WriteTx for PgTx<'_> {
+    fn charge_request(
+        &mut self,
+        key: &[u8; 32],
+        rate: crate::ratelimit::Rate,
+    ) -> Result<std::time::Duration> {
+        // The same atomic upsert as standalone traffic checks. The rate
+        // table is separate from the staged KV writes and has its own
+        // row locking, including for concurrent debits on other replicas.
+        self.protected(|this| {
+            limits::take(
+                &mut this.transaction,
+                key,
+                rate,
+                1.,
+                crate::ratelimit::Budget::Traffic,
+            )
+        })
+    }
+
     fn prefetch_for_update(&mut self, keys: &mut dyn Iterator<Item = batch::Key>) -> Result<()> {
         self.fetch(keys, true, true)
     }

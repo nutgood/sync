@@ -43,7 +43,7 @@ impl Budget {
     }
 }
 
-fn take(
+pub(super) fn take(
     conn: &mut impl Query,
     key: &[u8; 32],
     rate: Rate,

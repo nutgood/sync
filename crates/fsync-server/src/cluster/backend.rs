@@ -26,6 +26,10 @@ pub trait ClusterStore: Send + Sync {
     fn activity(&self) -> DatabaseActivity;
     fn report(&self, id: i32, body: &str) -> Result<(), StoreError>;
     fn replicas(&self, local: i32) -> Result<Vec<Replica>, StoreError>;
+    /// Can a single traffic debit join the first write transaction?
+    fn transactional_traffic(&self) -> bool {
+        false
+    }
     /// Only identical traffic requests for a single key may be grouped.
     fn traffic_batch_limit(&self) -> usize {
         1
