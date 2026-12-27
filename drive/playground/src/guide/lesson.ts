@@ -53,6 +53,7 @@ export type Exercise={
   button:string;
   field?:{label:string;initial:string;max?:number};
   choices?:string[];
+  denial?:{status:number;code:string;device:string};
   commands:(ctx:Context)=>Command|Command[];
   explain:(obs:Observation)=>Evidence;
 };

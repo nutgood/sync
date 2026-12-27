@@ -1,5 +1,6 @@
 import {tick} from "svelte";
 import {Lab} from "../lab.svelte";
+import type {Run} from "../model";
 import type {Lesson, RecordStep, Target, Exercise} from "./lesson";
 import {intro} from "./intro";
 import {note} from "./first-file";
@@ -20,7 +21,13 @@ import {unlock} from "./unlock";
 
 import {recovery} from "./recovery";
 
-export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share,signatures,unlock,recovery];
+import {session} from "./session";
+
+import {links} from "./links";
+
+import {machines} from "./machines";
+
+export const lessons:Lesson[]=[intro,note,database,retries,conflicts,chunks,privacy,devices,share,signatures,unlock,recovery,session,links,machines];
 
 function initial(step?:Exercise){
   return step?.field?.initial??"";
@@ -42,8 +49,8 @@ export class Course{
   finished=$derived(!this.step);
   started=$state(false);
   issue=$state("");
-  seed=$derived(this.lab.history.find(r=>r.title==="Start and pair devices"));
-  result=$derived(this.showing?.result??(this.lab.ready?this.lesson.intro(this.seed!.state):undefined));
+  seed=$state.raw<Run>();
+  result=$derived(this.showing?.result??(this.lab.ready&&this.seed?this.lesson.intro(this.seed.state):undefined));
   accessible=$derived(!this.lab.busy&&!this.issue&&this.lab.ready);
   focused=$derived(this.showing?.run??this.seed);
   inspecting=$derived(this.lab.ready&&(this.lab.activeRun!==this.focused||!this.lab.end));
@@ -58,11 +65,15 @@ export class Course{
     this.input=initial(this.step);
     this.expanded=false;
     this.lab.guided=true;
+    this.seed=undefined;
     const job=this.lab.start();
     const session=this.lab.session;
     window.scrollTo({top:0});
     await job;
-    if(this.lab.session===session)this.lab.scene=this.lesson.scene;
+    if(this.lab.session===session){
+      this.lab.scene=this.lesson.scene;
+      this.seed=this.lab.history[0];
+    }
   }
   async act(){
     const exercise=this.step;
@@ -73,10 +84,18 @@ export class Course{
     const session=this.lab.session;
     try{
       const commands=exercise.commands({input,state:this.lab.current!,past});
-      const values=await this.lab.run(exercise.button,commands,false);
+      let values=await this.lab.run(exercise.button,commands,false);
       if(this.lab.session!==session)return;
-      if(!values)throw new Error(this.lab.error||"Sync did not finish this step.");
       const run=this.lab.history[0];
+      const denial=exercise.denial;
+      if(!values&&denial&&run?.error&&run.title===exercise.button){
+        const response=run.events.findLast(e=>e.kind==="response");
+        if(response?.device===denial.device&&response.status===denial.status&&response.code===denial.code){
+          values=[];
+          this.lab.error="";
+        }
+      }
+      if(!values)throw new Error(this.lab.error||"Sync did not finish this step.");
       const result=exercise.explain({input,state:run.state,past,values,run,requests:run.events.filter(e=>e.kind==="request")});
       this.records=[...past,{input,run,result,values}];
       this.page=this.records.length;

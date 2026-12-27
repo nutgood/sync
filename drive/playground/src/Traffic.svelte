@@ -110,7 +110,7 @@
         {#if start.path}
           <details class="path"><summary>{match(start)??label(start)}</summary><code>{start.path}</code></details>
           <div class="pills">
-            <span>{start.auth}</span>
+            <span>{start.auth==="Public"?"No session header":start.auth}</span>
             {#if start.signed}<span>MAC</span>{/if}
             {#if start.idempotent}<span>Idempotency key</span>{/if}
             <span>↑ {bytes(start.bytes)}</span>
