@@ -40,10 +40,13 @@
       </div>
       {#each drive.roots as space (space.id)}
         {#if space.root}
+          {const access=$derived(space.viaServer ? "Everyone on this server" : !space.owned ? "Shared with you" :
+            space.confidentiality==="plaintext" ? "Server-readable" : "End-to-end encrypted")}
+          <span hidden id={"access-"+space.id}>{access}</span>
           <button class="server-link" aria-current={activeRoot && space.id===selectedRoot ? "page":undefined}
-            title={space.root.name + (space.viaServer?" · Everyone on this server":space.confidentiality==="plaintext"?" · Server-readable":" · End-to-end encrypted")}
+            title={space.root.name+" · "+access} aria-describedby={"access-"+space.id}
             onclick={()=>{if(space.root)drive.go("drive",[{space:space.id,node:space.root.id,name:space.root.name}]);}}>
-            {#if space.viaServer}<UsersRound size={17}/>{:else if space.confidentiality==="plaintext"}<Server size={17}/>{:else}<LockKeyhole size={17}/>{/if}
+            {#if !space.owned}<UsersRound size={17}/>{:else if space.confidentiality==="plaintext"}<Server size={17}/>{:else}<LockKeyhole size={17}/>{/if}
             <bdi>{space.root.name}</bdi>
           </button>
         {/if}

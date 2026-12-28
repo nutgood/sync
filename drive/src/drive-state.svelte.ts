@@ -19,7 +19,11 @@ export class DriveState {
   storagePolicy = $state.raw<SpacePolicy>();
   plaintextOnly = $state(false);
   upgradePending = $state(false);
-  roots = $derived([...this.spaces.values()].filter(s=>(s.owned || s.viaServer) && !s.parent && s.id!==this.session.home));
+  // Keep an accepted top-level folder visible when a personal role
+  // replaces the server grant. Child spaces still open via their parent.
+  roots = $derived([...this.spaces.values()]
+    .filter(s=>!s.parent && s.id!==this.session.home && (s.owned || (!s.fault && s.root?.kind==="folder")))
+    .sort((a,b)=>Number(b.owned)-Number(a.owned)));
   get home() { return this.session.home; }
   entries = $state.raw<Item[]>();
   private workerStatus = $state.raw<SyncStatus | null>(null);

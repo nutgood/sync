@@ -327,6 +327,17 @@ test("native files import requires a fresh review of the operator-selected sourc
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });
 
+async function submitOnPhone(page:Page, label:string, screenshotName:string) {
+  const desktop=page.viewportSize()!;
+  await page.setViewportSize({width:360,height:780});
+  const submit=button(page,label);
+  await submit.scrollIntoViewIfNeeded();
+  await expect.poll(()=>dialog(page).evaluate(d=>d.scrollWidth-d.clientWidth)).toBe(0);
+  await screenshot(page,screenshotName);
+  await submit.click();
+  await page.setViewportSize(desktop);
+}
+
 test("an admin offers a mount and the owner shares it with current and future users", async ({page,browser}) => {
   test.skip(process.platform!=="linux","Native filesystem tests require Linux");
   test.setTimeout(165_000);
@@ -383,7 +394,7 @@ test("an admin offers a mount and the owner shares it with current and future us
       await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("writer");
       await expect(dialog(op)).not.toContainText(temp);
       await screenshot(op,"mount-admin");
-      await button(op,"Offer import to owner").click();
+      await submitOnPhone(op,"Offer import to owner","mount-admin-phone");
       await expect(button(op,"Withdraw offer")).toBeVisible();
 
       await expect(publication).toContainText("Review import",{timeout:20_000});
@@ -407,7 +418,7 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(button(page,"Share with everyone")).toBeDisabled();
       await dialog(page).getByRole("checkbox").check();
       await screenshot(page,"mount-owner");
-      await button(page,"Share with everyone").click();
+      await submitOnPhone(page,"Share with everyone","mount-owner-phone");
       await expect(publication).toContainText("Everyone · Can view");
       await expect(open(waiting,"Team files")).toBeVisible({timeout:20_000});
 
@@ -425,12 +436,14 @@ test("an admin offers a mount and the owner shares it with current and future us
       expect(downloaded.data.toString()).toBe("From the NAS");
       await screenshot(other,"mount-reader");
 
+      let serverRootId="";
       if (mac) {
         // The same user signs in independently through the native worker.
         // A server share stays outside the owned roots and the home mirror.
         await readableMac(mac,randomBytes(32).toString("hex"),drive,await guest.newPage());
         await expect.poll(()=>mac.items.find(i=>i.path==="Team files/Reports/May.txt")?.readOnly).toBe(true);
         const root=mac.items.find(i=>i.path==="Team files")!;
+        serverRootId=root.id;
         expect(root).toMatchObject({share:root.id,spaceRoot:false,readOnly:true});
         expect(existsSync(join(drive.data,"Drive","Team files"))).toBe(false);
         const file=await finderFile();
@@ -456,9 +469,34 @@ test("an admin offers a mount and the owner shares it with current and future us
         const file=await finderFile();
         expect(file.readOnly).toBe(false);
         expect((await finder({op:"write",node:file.id,version:file.version,metadata:file.metadata},fetchTo)).fault).toBeUndefined();
-        await expect.poll(()=>readFileSync(join(source,"Reports","May.txt"),"utf8"),{timeout:25_000}).toBe("From Finder");
+        // A native replacement parks the original before installing the new file.
+        // A direct read of the mount can land between those two renames.
+        await expect.poll(()=>{
+          try { return readFileSync(join(source,"Reports","May.txt"),"utf8"); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code==="ENOENT") return undefined;
+            throw error;
+          }
+        },{timeout:25_000}).toBe("From Finder");
       }
 
+      // A share must not reserve a name in another user's library.
+      await create(other,"Team files",false);
+      const personal=other.getByTitle("Team files · Server-readable",{exact:true});
+      const shared=other.getByTitle("Team files · Everyone on this server",{exact:true});
+      await expect(personal).toBeVisible();
+      await expect(shared).toBeVisible();
+      await expect(open(other,"Reports")).toHaveCount(0);
+      if (mac) {
+        await expect.poll(()=>mac.items.find(i=>i.id===serverRootId)?.path,{timeout:25_000}).toBe("Team files (space)");
+        expect(mac.items.find(i=>i.path==="Team files")?.spaceRoot).toBe(true);
+        const names=(await finder({op:"page",parent:"0".repeat(32)})).items!.map(i=>i.name);
+        expect(names).toContain("Team files");
+        expect(names).toContain("Team files (space)");
+      }
+      await shared.click();
+      await open(other,"Reports").click();
+      await expect(open(other,"June.txt")).toBeVisible();
       await button(op,"Refresh status").click();
       await expect(dialog(op)).toContainText("Can edit");
       await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("reader");
@@ -467,10 +505,13 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(publication).toContainText("Everyone · Paused");
       await expect(open(waiting,"Team files")).toHaveCount(0);
       await expect(open(other,"June.txt")).toHaveCount(0);
-      await expect(button(other,"Team files")).toHaveCount(0);
+      await expect(shared).toHaveCount(0);
+      await expect(personal).toBeVisible();
       if (mac) {
-        await expect.poll(()=>mac.items.some(i=>i.path==="Team files"),{timeout:25_000}).toBe(false);
-        expect((await finder({op:"page",parent:"0".repeat(32)})).items!.some(i=>i.name==="Team files")).toBe(false);
+        await expect.poll(()=>mac.items.some(i=>i.id===serverRootId),{timeout:25_000}).toBe(false);
+        const names=(await finder({op:"page",parent:"0".repeat(32)})).items!.map(i=>i.name);
+        expect(names).not.toContain("Team files (space)");
+        expect(names).toContain("Team files");
       }
       await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("writer");
       await expect(button(op,"Save sharing limit")).toBeDisabled();
@@ -478,7 +519,7 @@ test("an admin offers a mount and the owner shares it with current and future us
       await button(op,"Save sharing limit").click();
       await expect(publication).toContainText("Everyone · Can edit");
       await expect(open(waiting,"Team files")).toBeVisible();
-      if(mac) await expect.poll(()=>mac.items.some(i=>i.path==="Team files"),{timeout:25_000}).toBe(true);
+      if(mac) await expect.poll(()=>mac.items.some(i=>i.id===serverRootId),{timeout:25_000}).toBe(true);
       await access.selectOption("off");
       await button(page,"Stop sharing with everyone").click();
       await expect(dialog(page)).toContainText("Server sharing is off.");
@@ -486,9 +527,10 @@ test("an admin offers a mount and the owner shares it with current and future us
       await other.reload();
       await button(other,"Shared").click();
       await expect(open(other,"Team files")).toHaveCount(0);
-      await expect(button(other,"Team files")).toHaveCount(0);
+      await expect(shared).toHaveCount(0);
+      await expect(personal).toBeVisible();
       expect(readFileSync(june,"utf8")).toBe("From the team");
-      if(mac) await expect.poll(()=>mac.items.some(i=>i.path==="Team files"),{timeout:25_000}).toBe(false);
+      if(mac) await expect.poll(()=>mac.items.some(i=>i.id===serverRootId),{timeout:25_000}).toBe(false);
     } finally { await close(); }
   } finally {
     await mac?.stop();

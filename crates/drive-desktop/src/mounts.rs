@@ -94,27 +94,26 @@ fn reserve_name(names: &mut BTreeSet<String>, proposed: &str) -> String {
     unreachable!()
 }
 
+// The SDK has already verified membership in every followed space.
+// A personal permission can override a server grant. The same root
+// must remain visible with either permission, including after a pause.
 fn visible_roots<'a>(
-    sync: &Sync,
-    home: &Space,
+    home: SpaceId,
+    plaintext_only: bool,
     spaces: impl Iterator<Item = &'a fsync_client::SpaceInfo>,
-) -> Result<BTreeSet<SpaceId>> {
-    let fsync_client::AccountStatus::Ready { account_id, .. } = sync.account_status() else {
-        return Err(message("Sign in again."));
-    };
-    Ok(spaces
+) -> BTreeSet<SpaceId> {
+    spaces
         .filter(|s| {
-            s.space_id != home.id()
+            s.space_id != home
                 && s.parent.is_none()
-                && (s.owner == account_id || s.via_server)
                 && s.namespace == crate::client::NAMESPACE
                 && s.fault.is_none()
                 && s.confidentiality.is_some_and(|c| {
-                    !sync.plaintext_only() || c == fsync_client::Confidentiality::Plaintext
+                    !plaintext_only || c == fsync_client::Confidentiality::Plaintext
                 })
         })
         .map(|s| s.space_id)
-        .collect())
+        .collect()
 }
 
 impl Mounts {
@@ -165,7 +164,7 @@ impl Mounts {
     /// Home and its mounted spaces have independent change streams.
     pub async fn current(&self, sync: &Sync, home: &Space) -> Result<bool> {
         let followed = sync.followed_spaces()?;
-        if self.roots != visible_roots(sync, home, followed.iter())?
+        if self.roots != visible_roots(home.id(), sync.plaintext_only(), followed.iter())
             || followed.iter().any(|s| self.missing.contains(&s.space_id))
         {
             return Ok(false);
@@ -194,7 +193,7 @@ impl Mounts {
             .map(|s| (s.space_id, s))
             .collect();
         let mut view = Self {
-            roots: visible_roots(sync, home, followed.values())?,
+            roots: visible_roots(home.id(), sync.plaintext_only(), followed.values()),
             ..Default::default()
         };
         let mut names: BTreeSet<_> = items
@@ -208,7 +207,11 @@ impl Mounts {
                 queue.push_back((Some(index), Some(home.id()), id, 1));
             }
         }
-        for &id in &view.roots {
+        // A new share must not rename a person's existing space when
+        // both use the same display name. Resolve personal names first.
+        let mut roots: Vec<_> = view.roots.iter().copied().collect();
+        roots.sort_by_key(|id| followed[id].role != fsync_client::Role::Owner);
+        for id in roots {
             queue.push_back((None, None, id, 1));
         }
         if queue.is_empty() {
@@ -286,8 +289,8 @@ impl Mounts {
                             == Some(&fsync_client::MetaValue::Bool(true)),
                         confidentiality,
                         // Keep the owned-space flag for personal copy destinations.
-                        // Server imports are mounted shares even when writable.
-                        space_root: !info.via_server,
+                        // A writable share still belongs to its owner.
+                        space_root: info.role == fsync_client::Role::Owner,
                         share: Some(id),
                         mount: None,
                         content_type: None,
@@ -349,5 +352,43 @@ impl Mounts {
         crate::documents::project_mounts(items);
         items.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fsync_client::{AccountId, Confidentiality, Role, SpaceInfo};
+
+    #[test]
+    fn a_personal_role_keeps_the_same_server_root_visible() {
+        let home = SpaceId([1; 16]);
+        let team = SpaceId([2; 16]);
+        let mut info = SpaceInfo {
+            space_id: team,
+            namespace: crate::client::NAMESPACE.into(),
+            name: Some("Team".into()),
+            owner: AccountId([4; 32]),
+            parent: None,
+            confidentiality: Some(Confidentiality::Plaintext),
+            role: Role::Writer,
+            via_server: true,
+            checkpointer: false,
+            seq: 2,
+            keyring_n: 3,
+            fault: None,
+        };
+        let roots = |info: &SpaceInfo| visible_roots(home, true, std::iter::once(info));
+        assert_eq!(roots(&info), BTreeSet::from([team]));
+        info.via_server = false;
+        info.role = Role::Reader;
+        assert_eq!(roots(&info), BTreeSet::from([team]));
+        info.parent = Some(home);
+        assert!(roots(&info).is_empty());
+        info.parent = None;
+        info.confidentiality = Some(Confidentiality::E2ee);
+        assert!(roots(&info).is_empty());
+        info.confidentiality = None;
+        assert!(roots(&info).is_empty());
     }
 }

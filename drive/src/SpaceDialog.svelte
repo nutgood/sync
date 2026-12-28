@@ -29,7 +29,7 @@
   async function create(e:SubmitEvent) {
     e.preventDefault();
     if (busy || !safe || needsApproval) return;
-    if (safe.toLowerCase()==="my drive" || drive.roots.some(s=>s.root?.name.toLowerCase()===safe.toLowerCase())) {
+    if (safe.toLowerCase()==="my drive" || drive.roots.some(s=>s.owned && s.root?.name.toLowerCase()===safe.toLowerCase())) {
       error="You already have a space with this name."; return;
     }
     busy=true;
