@@ -46,7 +46,7 @@ def run():
                         help="also run with a temporary FoundationDB cluster (requires client and server tools)")
     for medium in ("nfs", "smb"):
         parser.add_argument("--" + medium, type=Path,
-                            help="writable test mount, each case uses a fresh temporary child")
+                            help="writable test mount supporting private mode 0700, each case uses a fresh temporary child")
     parser.add_argument("--report", type=Path, help="CSV results, including untested combinations")
     args = parser.parse_args()
     mounts = {m: getattr(args, m) for m in ("nfs", "smb")}
@@ -92,8 +92,7 @@ def run():
             if medium not in mounts:
                 cases.insert(0, ("managed", "default"))
             scenarios = list(itertools.product(cases, ("e2ee", "plaintext")))
-            if medium != "s3":
-                scenarios.append((("native", "shared"), "plaintext"))
+            scenarios.append((("native", "shared"), "plaintext"))
             for (layout, assignment), mode in scenarios:
                 case = (metadata, medium, layout, mode, assignment)
                 name = "storage_" + "_".join(case)

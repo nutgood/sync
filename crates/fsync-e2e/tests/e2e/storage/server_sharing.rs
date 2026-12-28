@@ -1,5 +1,5 @@
-//! A live import, with ordinary clients and a real directory outside the
-//! managed store. No provisioning of individual recipients or public link.
+//! A live import with ordinary clients and a real directory or bucket
+//! prefix. No provisioning of individual recipients or public link.
 use super::*;
 use crate::util::read;
 use ServerAccess::{Off, Reader, Writer};
@@ -95,10 +95,16 @@ fn native_import_server_access_external() {
 
 async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     let temp = tempfile::tempdir().unwrap();
-    // Keep the managed objects and journals on local disk while the
-    // publication is across the NFS mount boundary. The SMB matrix uses
-    // the sibling layout so it does not assume per-directory POSIX modes.
-    let separate = named && mount.as_ref().is_none_or(|m| m.kind != "smb");
+    // Named disk imports keep the private objects and journal on local
+    // disk even when the source lives across an NFS or SMB mount boundary.
+    let original_store = native_peer::Volume::for_options(&opts, disk_root(&temp, mount.as_ref()));
+    let separate = named && matches!(original_store, native_peer::Volume::Disk(_));
+    // The folder belongs to an outside program before a space exists.
+    let fixture = SpaceId([17; 16]);
+    let (external, root) = original_store.independent(fixture);
+    external
+        .write(fixture, "Reports/May.txt", Some(b"read me".to_vec()))
+        .await;
     pool_config(
         &mut opts,
         &temp,
@@ -110,18 +116,11 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     cfg.spaces.home = Confidentiality::Plaintext;
     cfg.spaces.plaintext_login = true;
     let config = cfg.storage_file.clone().unwrap();
-    let root = mount
-        .as_ref()
-        .map_or(&temp, |m| &m.dir)
-        .path()
-        .join("mounted");
-    fs::create_dir_all(root.join("Reports")).unwrap();
-    fs::write(root.join("Reports/May.txt"), b"read me").unwrap();
     let original = fs::read_to_string(&config).unwrap();
     if named {
         let medium = if separate {
             let kind = mount.as_ref().map_or("local", |m| m.kind);
-            fsync_server::pools::prepare_native_source(&root, kind).unwrap();
+            fsync_server::pools::prepare_native_source(std::path::Path::new(&root), kind).unwrap();
             format!("mount='{kind}'\n")
         } else {
             String::new()
@@ -180,7 +179,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
                 &env,
                 &archive,
                 Change::Attach {
-                    source: root.display().to_string(),
+                    source: root.clone(),
                     limit: Writer
                 }
             )
@@ -189,7 +188,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         );
         let before = operator(&env, &archive).await;
         assert_eq!(before["sources"][0]["id"], "media");
-        assert!(!before.to_string().contains(root.to_str().unwrap()));
+        assert!(!before.to_string().contains(&root));
         change(&env, &archive, a()).await.unwrap();
         assert!(change(&env, &other, a()).await.is_err());
         assert_eq!(
@@ -209,7 +208,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         put(&used, "/Already here.txt", b"private").await;
         guest.flush().await;
         assert!(change(&env, &used, a()).await.is_err());
-        assert!(!root.join("Already here.txt").exists());
+        assert!(external.read(fixture, "Already here.txt").await.is_none());
         change(&env, &archive, a()).await.unwrap();
         assert_eq!(
             archive.storage_status().await.unwrap().import.as_deref(),
@@ -217,7 +216,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         );
         (env, owner, guest, archive)
     } else {
-        fs::write(&config, format!("{original}\n[imports.{id}]\nname='Team files'\nowner='{}'\npool='library'\nroot={root:?}\n", owner.account())).unwrap();
+        fs::write(&config, format!("{original}\n[imports.{id}]\nname='Team files'\nowner='{}'\npool='library'\nroot={root:?}\ninitial_server_access='reader'\n", owner.account())).unwrap();
         drop(archive);
         let guest = guest.stop().await;
         let owner = owner.stop().await;
@@ -250,11 +249,17 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
             .is_err()
         );
     }
-    assert_eq!((private.limit, private.access), (Off, Off));
+    assert_eq!(private.access, Off);
     assert!(private.can_manage);
-    assert!(archive.set_server_access(Reader).await.is_err());
     assert!(!listed(&guest.sync, id).await);
-    limit(&env, &archive, Off, Reader, Off).await.unwrap();
+    if named {
+        assert_eq!(private.limit, Off);
+        assert!(archive.set_server_access(Reader).await.is_err());
+        limit(&env, &archive, Off, Reader, Off).await.unwrap();
+    } else {
+        // The initial operator limit alone never authorizes a user.
+        assert_eq!(private.limit, Reader);
+    }
     assert!(archive.set_server_access(Writer).await.is_err());
     assert!(!listed(&guest.sync, id).await);
     let status = archive.set_server_access(Reader).await.unwrap();
@@ -263,6 +268,8 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     guest.flush().await;
     let shared = guest.sync.space_by_id(id).await.unwrap();
     assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
+    assert!(shared.verified_info().unwrap().via_server);
+    assert!(!archive.verified_info().unwrap().via_server);
     assert!(shared.node("/.sync-staging").await.unwrap().is_none());
     assert_eq!(
         read(&shared, "/Reports/May.txt").await.as_deref(),
@@ -362,6 +369,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     assert!(listed(&reader.sync, id).await);
     let direct = reader.sync.space_by_id(id).await.unwrap();
     assert_eq!(direct.verified_info().unwrap().role, Role::Reader);
+    assert!(!direct.verified_info().unwrap().via_server);
     assert!(
         direct
             .put(
@@ -378,10 +386,12 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     guest.flush().await;
     published(&env, &archive).await;
     assert_eq!(
-        fs::read(root.join("Reports/June.txt")).unwrap(),
+        external.read(fixture, "Reports/June.txt").await.unwrap(),
         b"offline edit"
     );
-    fs::write(root.join("Reports/June.txt"), b"on disk").unwrap();
+    external
+        .write(fixture, "Reports/June.txt", Some(b"on disk".to_vec()))
+        .await;
     published(&env, &archive).await;
     phone.flush().await;
     assert_eq!(
@@ -405,7 +415,10 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     assert!(!listed(&phone.sync, id).await);
     assert!(!listed(&guest.sync, id).await);
     assert!(folder.storage_status().await.is_err());
-    assert_eq!(fs::read(root.join("Reports/June.txt")).unwrap(), b"on disk");
+    assert_eq!(
+        external.read(fixture, "Reports/June.txt").await.unwrap(),
+        b"on disk"
+    );
     put(&archive, "/Private.txt", b"owner").await;
     owner.flush().await;
     archive.set_server_access(Reader).await.unwrap();
