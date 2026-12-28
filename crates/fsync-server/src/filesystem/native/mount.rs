@@ -79,14 +79,9 @@ pub(super) fn attached(root: &File, expected: Mount) -> Checked<(File, String)> 
 /// A prepared source can be selected by mistake as a normal sibling,
 /// or nested inside another import. Never publish its staging files.
 pub(super) fn reject_marker(dir: &File) -> Checked<()> {
-    if let Ok(Some(stamp)) = paths::current(dir, "space.id")
-        && stamp.kind == Kind::File
-        && stamp.size == 32
-        && paths::read_marker(dir).is_ok_and(|s| super::super::error::valid_token(&s))
-    {
-        return Err(Failure::Identity);
-    }
-    Ok(())
+    // A damaged or unreadable marker still identifies a private area.
+    // Only a confirmed absence lets a normal directory with this name pass.
+    paths::absent(dir, "space.id").map_err(|_| Failure::Identity)
 }
 
 /// Reject a second spelling of the private directory, including aliases
@@ -159,6 +154,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(files.scan(), Err(Failure::Identity));
+        let marker = root.join(STAGING).join("space.id");
+        disk::write(&marker, "truncated").unwrap();
+        assert!(check_source(private.path(), &root, None).is_err());
+        assert_eq!(files.scan(), Err(Failure::Identity));
+        disk::remove_file(&marker).unwrap();
+        symlink("/unavailable", &marker).unwrap();
+        assert_eq!(files.scan(), Err(Failure::Identity));
+    }
+
+    #[test]
+    fn a_missing_or_replaced_mount_cannot_be_treated_as_an_empty_source() {
+        let private = tempfile::tempdir().unwrap();
+        let disk = Disk::disposable(private.path().into());
+        let tree = tempfile::tempdir().unwrap();
+        let path = tree.path().join("export");
+        let original = tree.path().join("original");
+        disk::create_dir(&path).unwrap();
+        disk::write(path.join("keep"), "data").unwrap();
+        prepare_native_source(&path, "local").unwrap();
+        let files = open(&disk, &path, None).unwrap();
+        let identity = files.identity.clone();
+        assert_eq!(files.scan().unwrap().len(), 1);
+        disk::rename(&path, &original).unwrap();
+        // Unmounting can expose a perfectly usable but empty directory.
+        disk::create_dir(&path).unwrap();
+        assert_eq!(files.scan(), Err(Failure::Identity));
+        assert_eq!(files.confirm_missing("keep"), Err(Failure::Identity));
+        assert!(files.mkdir("wrong").is_err());
+        assert!(!path.join("wrong").exists());
+        prepare_native_source(&path, "local").unwrap();
+        assert_eq!(files.scan(), Err(Failure::Identity));
+        drop(files);
+        assert!(matches!(
+            open(&disk, &path, Some(&identity)),
+            Err(Failure::Identity)
+        ));
+        disk::rename(&path, tree.path().join("other")).unwrap();
+        disk::rename(&original, &path).unwrap();
+        let files = open(&disk, &path, Some(&identity)).unwrap();
+        assert_eq!(files.scan().unwrap().len(), 1);
+        assert_eq!(disk::read(path.join("keep")).unwrap(), b"data");
     }
 
     #[test]
