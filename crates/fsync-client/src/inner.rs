@@ -259,6 +259,9 @@ pub(crate) struct Inner {
     /// One named lookup through possible creation at a time. Background
     /// refreshes only need create_lock and may still run while we list roots.
     pub lookup_lock: Mutex<()>,
+    /// Apply complete listings in order. A delayed reconnect must not
+    /// undo a newer foreground refresh after a grant or revocation.
+    pub list_lock: Mutex<()>,
     pub chain_lock: Mutex<()>,
     /// Compare and advance durable journal pins across open library handles.
     pub reference_lock: Mutex<crate::references::FeedHandles>,
@@ -323,6 +326,7 @@ impl Inner {
             account_lock: Mutex::new(()),
             create_lock: Mutex::new(()),
             lookup_lock: Mutex::new(()),
+            list_lock: Mutex::new(()),
             chain_lock: Mutex::new(()),
             reference_lock: Mutex::new(Default::default()),
             chains: RefCell::new(HashMap::new()),

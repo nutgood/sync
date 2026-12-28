@@ -409,8 +409,20 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
         crate::config::Follow::Namespace => Some(inner.config.namespace.clone()),
         crate::config::Follow::All => None,
     };
+    let _listing = inner.list_lock.lock().await;
+    // Only a verified space followed before this request can be missing.
+    // A space created while we page through the results may be newer.
+    let mut changes: BTreeMap<_, _> = inner
+        .spaces
+        .borrow()
+        .values()
+        .filter(|c| {
+            let r = c.rec.borrow();
+            r.followed && r.keyring_n >= 0 && ns.as_deref().is_none_or(|n| r.namespace == n)
+        })
+        .map(|c| (c.id, (c.clone(), false)))
+        .collect();
     let mut all = Vec::new();
-    let mut listed = BTreeSet::new();
     let mut after: Option<String> = None;
     loop {
         let page = inner
@@ -419,67 +431,71 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
             .await?;
         // A temporarily unavailable space is not a revocation. Preserve
         // its existing record without inventing one for an unseen space.
-        listed.extend(page.unavailable);
+        for id in page.unavailable {
+            changes.remove(&id);
+        }
         all.extend(page.page.items);
         match page.page.next {
             Some(n) => after = Some(n),
             None => break,
         }
     }
-    listed.extend(all.iter().map(|s| s.space_id));
-    let mut b = WriteBatch::default();
-    let mut added = Vec::new();
-    let mut newly_followed = false;
-    let mut membership_changes = Vec::new();
+    let mut added = BTreeMap::new();
     for sum in &all {
-        match inner.space_cell(&sum.space_id) {
-            Some(c) => {
-                if !c.rec.borrow().followed {
-                    newly_followed = true;
-                    let mut r = c.rec();
-                    r.followed = true;
-                    put_rec(&mut b, table::SPACE, sum.space_id.0.to_vec(), &r);
-                    *c.rec.borrow_mut() = r;
-                    membership_changes.push(c);
-                }
+        let id = sum.space_id;
+        changes.remove(&id);
+        match inner.space_cell(&id) {
+            Some(c) if !c.rec.borrow().followed => {
+                changes.insert(id, (c, true));
             }
+            Some(_) => {}
             None => {
-                let r = SpaceRecord::new(sum.namespace.clone(), sum.owner, sum.parent);
-                put_rec(&mut b, table::SPACE, sum.space_id.0.to_vec(), &r);
-                let c = SpaceCell::new(sum.space_id, r);
-                inner.spaces.borrow_mut().insert(sum.space_id, c);
-                added.push(sum.space_id);
+                added.insert(
+                    id,
+                    SpaceRecord::new(sum.namespace.clone(), sum.owner, sum.parent),
+                );
             }
         }
     }
-    let cells: Vec<Rc<SpaceCell>> = inner.spaces.borrow().values().cloned().collect();
-    for c in cells {
-        let in_ns = ns.as_deref().is_none_or(|n| c.rec.borrow().namespace == n);
-        if in_ns
-            && !listed.contains(&c.id)
-            && c.rec.borrow().followed
-            && c.rec.borrow().keyring_n >= 0
-        {
-            // No longer listed: stop following; local data stays readable (C-15.1).
-            let mut r = c.rec();
-            r.followed = false;
-            put_rec(&mut b, table::SPACE, c.id.0.to_vec(), &r);
-            *c.rec.borrow_mut() = r;
-            membership_changes.push(c);
-        }
+
+    // The followed flag shares a durable record with the verified head
+    // and keyring. Serialize only changed spaces with in-flight commits,
+    // in the same ID order as multi-space keyring writes.
+    let mut guards = Vec::with_capacity(changes.len());
+    for (cell, _) in changes.values() {
+        guards.push(cell.state.lock().await);
+    }
+    let mut b = WriteBatch::default();
+    for (cell, followed) in changes.values() {
+        let mut rec = cell.rec();
+        rec.followed = *followed;
+        put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
+    }
+    for (id, rec) in &added {
+        put_rec(&mut b, table::SPACE, id.0.to_vec(), rec);
     }
     inner.db.commit(b).await?;
-    for c in membership_changes {
-        inner.refresh_engine_status(&c);
-        inner.emit(Event::SpaceAccessChanged { space: c.id });
+    for (id, rec) in &added {
+        inner
+            .spaces
+            .borrow_mut()
+            .insert(*id, SpaceCell::new(*id, rec.clone()));
     }
+    let mut newly_followed = false;
+    for (cell, followed) in changes.values() {
+        newly_followed |= *followed;
+        cell.rec.borrow_mut().followed = *followed;
+        inner.refresh_engine_status(cell);
+        inner.emit(Event::SpaceAccessChanged { space: cell.id });
+    }
+    drop(guards);
     inner.pins.wake();
     inner.live.prune(inner);
     if !added.is_empty() || newly_followed {
         // C-15.1: the running loop subscribes or long-polls the new spaces.
         inner.wake(Wake::Followed);
     }
-    for s in added {
+    for s in added.into_keys() {
         inner.emit(Event::SpaceAdded { space: s });
     }
     Ok(all)
@@ -1573,6 +1589,49 @@ mod flush_tests {
     use super::*;
     use crate::objects::tests::setup;
     use pollster::block_on;
+
+    #[test]
+    fn revocation_and_regrant_are_ordered_with_an_in_flight_space_commit() {
+        let (srv, sync, space) = setup("membership@drive.invalid");
+        block_on(async {
+            let id = space.id();
+            let cell = sync.inner.space_cell(&id).unwrap();
+            let held = cell.state.lock().await;
+            let mut committing = cell.rec();
+
+            // An older background list sees a revocation while the previous
+            // keyring or log commit still owns this space's record.
+            let removed = srv.state.borrow_mut().spaces.remove(&id).unwrap();
+            let mut older = Box::pin(resume::list(&sync.inner));
+            // The fake transport yields once after preparing the response.
+            // The second poll must still wait for the outstanding commit.
+            assert!(futures::poll!(&mut older).is_pending());
+            assert!(futures::poll!(&mut older).is_pending());
+            assert!(cell.rec().followed);
+
+            // A foreground refresh starts after access has been restored.
+            srv.state.borrow_mut().spaces.insert(id, removed);
+            let mut newer = Box::pin(sync.spaces());
+            assert!(futures::poll!(&mut newer).is_pending());
+            assert!(futures::poll!(&mut newer).is_pending());
+            committing.api = Some("https://region.example.org".to_owned());
+            *cell.rec.borrow_mut() = committing;
+            drop(held);
+            assert!(older.await.unwrap().is_empty());
+            assert!(!cell.rec().followed);
+            assert_eq!(newer.await.unwrap().len(), 1);
+            assert!(space.verified_info().is_ok());
+            let stored: SpaceRecord = sync
+                .inner
+                .db
+                .get_rec(table::SPACE, &id.0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stored.followed);
+            assert_eq!(stored.api.as_deref(), Some("https://region.example.org"));
+        });
+    }
 
     #[test]
     fn a_local_commit_after_listing_rechecks_the_space_instead_of_reporting_rollback() {

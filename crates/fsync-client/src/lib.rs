@@ -1888,6 +1888,9 @@ impl Space {
         self.inner.ready_identity()?;
         let c = self.cell()?;
         self.inner.api.space_delete(&self.id).await?;
+        // Finish any listing that began before the deletion first.
+        let _listing = self.inner.list_lock.lock().await;
+        let _state = c.state.lock().await;
         let mut rec = c.rec();
         rec.followed = false;
         let mut b = WriteBatch::default();
