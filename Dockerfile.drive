@@ -76,8 +76,8 @@ COPY --from=arm64-clients --chmod=0755 /src/fsync /src/fsync-service /
 
 FROM rust:1.100-bookworm AS fdb-client
 ARG TARGETARCH
-COPY deploy/images/fdb-client.sh /install.sh
-RUN sh /install.sh "$TARGETARCH" /client
+COPY deploy/images/fdb-client.sh deploy/images/foundationdb-7.4.8.LICENSE /build/
+RUN sh /build/fdb-client.sh "$TARGETARCH" /client
 
 FROM source AS native
 COPY --from=fdb-client /client/libfdb_c.so /usr/lib/libfdb_c.so

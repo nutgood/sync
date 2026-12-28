@@ -3,6 +3,7 @@
 set -eu
 arch=${1:?target architecture}
 dest=${2:?output directory}
+version=7.4.8
 case "$arch" in
     amd64)
         lib=libfdb_c.x86_64.so
@@ -18,14 +19,13 @@ case "$arch" in
         ;;
 esac
 
-fetch() {
-    curl --proto '=https' -fsSL --retry 4 --max-time 180 "$1" -o "$2"
-    printf '%s  %s\n' "$3" "$2" | sha256sum -c -
-    chmod 0644 "$2"
-}
-
 mkdir -p "$dest"
-fetch "https://github.com/apple/foundationdb/releases/download/7.4.8/$lib" \
-    "$dest/libfdb_c.so" "$digest"
-fetch https://raw.githubusercontent.com/apple/foundationdb/7.4.8/LICENSE \
-    "$dest/LICENSE" 2f841c1cd8c117763475eb8317f4a4afa0172212f8684a84c38fb937a8c1b220
+# Check the bundled license against its upstream digest before downloading
+# the library. Packaging no longer needs a second host for this file.
+install -m 0644 "$(dirname "$0")/foundationdb-$version.LICENSE" "$dest/LICENSE"
+printf '%s  %s\n' 2f841c1cd8c117763475eb8317f4a4afa0172212f8684a84c38fb937a8c1b220 \
+    "$dest/LICENSE" | sha256sum -c -
+curl --proto '=https' -fsSL --retry 4 --max-time 180 \
+    "https://github.com/apple/foundationdb/releases/download/$version/$lib" -o "$dest/libfdb_c.so"
+printf '%s  %s\n' "$digest" "$dest/libfdb_c.so" | sha256sum -c -
+chmod 0644 "$dest/libfdb_c.so"

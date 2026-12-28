@@ -4,6 +4,7 @@
 !Cargo.lock
 !drive.sh
 !deploy/images/fdb-client.sh
+!deploy/images/foundationdb-7.4.8.LICENSE
 !deploy/images/fdb-seed.sh
 !crates/**
 crates/**/target/

@@ -69,6 +69,12 @@ Publication waits for native image tests on both architectures, Compose and Helm
 
 Run from the repository root with Bash, Docker Buildx, curl and gzip. No registry credentials are required to build locally.
 
+The build downloads the FoundationDB client for the target architecture.
+It uses a [local copy](foundationdb-7.4.8.LICENSE) of the
+[upstream license](https://github.com/apple/foundationdb/blob/7.4.8/LICENSE).
+When updating the client, copy the license from the same release and update
+the file name and checksums in the build.
+
 ```sh
 REVISION=$(git rev-parse HEAD) docker buildx bake -f deploy/images/docker-bake.hcl --load
 deploy/images/check.sh
