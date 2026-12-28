@@ -6,7 +6,7 @@ Draft 0.3 · Dec 16, 2026 · Antoine Lecompte
 
 Sync stores, versions, shares and synchronizes objects, metadata and collaborative documents. The default profile is end-to-end encrypted. Its server is an untrusted, ordered log plus a ciphertext blob store. Clients holding keys merge and index the data.
 
-This draft describes the encrypted profile unless specified otherwise. The [space confidentiality extension](docs/space-storage.md) defines an opt-in server-readable profile with the same signed log and replica rules. Its visibility and enrollment rules differ. An operator cannot convert an existing space by changing a setting.
+This draft describes the encrypted profile unless specified otherwise. The [space confidentiality extension](docs/space-storage.md) defines an opt-in server-readable profile with the same signed log and replica rules. Its visibility and enrollment rules differ. An operator cannot convert an existing space by changing a setting. A [native plaintext import](docs/space-storage.md#share-a-mounted-folder-with-everyone) can have one owner-signed grant to everyone on the server. Its [wire rules](docs/space-storage.md#wire-extension-to-draft-03) only apply to this optional profile.
 
 ### 1.1 Goals
 
@@ -1812,6 +1812,8 @@ interface SpaceSummary {
 }
 ```
 
+On servers with shared native imports, this list includes eligible server grants. A space with both a direct grant and a server grant appears once. The direct grant determines the role. The client verifies the signed keyring before displaying a space or using its keys.
+
 **Example**
 
 ```json
@@ -2610,6 +2612,7 @@ A notification is a hint to fetch over HTTP, never a source of truth.
 | `invite_received` | `invite_id` | `GET /v1/me/invites` |
 | `invite_accepted` | `invite_id` | `GET /v1/spaces/{space_id}/invites` |
 | `space_added` | `space_id` | `GET /v1/spaces/{space_id}` |
+| `spaces_changed` | Empty string | `GET /v1/spaces` to refresh access to server imports |
 | `reset_started` | `account_id` | `GET /v1/me` |
 | `master_blob_fetched` | `account_id` | `GET /v1/me` |
 | `checkpoint_objection` | `space_id` | `GET /v1/spaces/{space_id}/checkpoints` |

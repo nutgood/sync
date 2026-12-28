@@ -1,0 +1,12 @@
+# Add after pools.yaml and pool-files.yaml. Mount the share on the host
+# first. Sync Admin can only offer paths declared in pools.toml.
+services:
+  drive:
+    labels:
+      org.nutgood.sync.named-pools: "true"
+    volumes:
+      - type: bind
+        source: ${SYNC_NATIVE_SOURCE:?Set SYNC_NATIVE_SOURCE to the existing folder to import}
+        target: /pools/media
+        bind:
+          create_host_path: false

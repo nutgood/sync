@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_URL \
     FSYNC_SHARED_REFS FSYNC_SHARED_REF_GRANTS \
     FSYNC_ALLOW_E2EE FSYNC_ALLOW_PLAINTEXT FSYNC_HOME_CONFIDENTIALITY FSYNC_PLAINTEXT_LOGIN \
-    SYNC_POOL_CONFIG_DIR SYNC_POOL_ROOT FSYNC_FDB_PREFIX SYNC_LIBRARY_CONFIG SYNC_LIBRARY_INDEX SYNC_LIBRARY_ROOT \
+    SYNC_POOL_CONFIG_DIR SYNC_POOL_ROOT SYNC_NATIVE_SOURCE FSYNC_FDB_PREFIX SYNC_LIBRARY_CONFIG SYNC_LIBRARY_INDEX SYNC_LIBRARY_ROOT \
     SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
     FSYNC_S3_ENDPOINT FSYNC_PUBLIC_URL SYNC_PG_MAX_CONNECTIONS SYNC_PG_LOCKS_PER_TX \
     FSYNC_DATABASE_PARTITIONS SYNC_METRICS_TOKEN_FILE SYNC_PROMETHEUS_PORT
@@ -27,6 +27,7 @@ FSYNC_PUBLIC_URL=https://sync.example.org
 SYNC_NFS_VOLUME=example-files
 SYNC_POOL_CONFIG_DIR=/etc/sync/storage
 SYNC_POOL_ROOT=/mnt/archive
+SYNC_NATIVE_SOURCE=/mnt/team
 SYNC_LIBRARY_ROOT=/mnt/library
 SYNC_LIBRARY_INDEX=/var/lib/local-index
 SYNC_LIBRARY_CONFIG=/etc/sync/spaces.toml
@@ -83,6 +84,13 @@ check '.drive.environment.FSYNC_STORAGE_FILE == "/run/credentials/pools/pools.to
     (.["drive-web"].volumes | not) and
     (.["drive-web"].environment.FSYNC_STORAGE_FILE | not) and
     all(.init.volumes[]; .target != "/pools/archive" and .target != "/run/credentials/pools")'
+FSYNC_ALLOW_PLAINTEXT=true render -f deploy/compose/split.yaml -f deploy/compose/pools.yaml \
+    -f deploy/compose/pool-files.yaml -f deploy/compose/native-source.yaml
+check '.drive.environment.FSYNC_ALLOW_PLAINTEXT == "true" and
+    .drive.environment.FSYNC_HOME_CONFIDENTIALITY == "e2ee" and
+    any(.drive.volumes[]; .target == "/pools/media" and .source == "/mnt/team" and (.bind.create_host_path | not)) and
+    any(.drive.volumes[]; .target == "/pools/archive" and .source == "/mnt/archive") and
+    all(to_entries[]; .key == "drive" or all(.value.volumes[]?; .target != "/pools/media"))'
 render -f deploy/compose/s3.yaml -f deploy/compose/foundationdb.yaml -f deploy/compose/pools.yaml
 check '.drive.environment.FSYNC_STORAGE_FILE == "/run/credentials/pools/pools.toml" and
     .drive.environment.FSYNC_S3_BUCKET == "test-ciphertext" and

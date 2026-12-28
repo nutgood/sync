@@ -1,0 +1,13 @@
+# Pair with deploy/native-source.example.toml in the sync-pools Secret.
+# The first claim holds private storage. The second is an existing export.
+# Prepare the source as UID 10001 before the API starts.
+spaces:
+  allowE2ee: true
+  allowPlaintext: true
+  home: e2ee
+  existingSecret: sync-pools
+  mounts:
+    - name: archive
+      claim: sync-archive
+    - name: media
+      claim: sync-media

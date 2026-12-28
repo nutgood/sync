@@ -234,6 +234,27 @@ Maintenance mode leaves additional volumes and credentials unmounted.
 Follow the [paired recovery procedure](../../docs/space-storage.md#backing-up-and-restoring-named-pools)
 for deployments with extra stores.
 
+### Import a mounted folder
+
+The [mounted source example](../../deploy/helm/native-source.yaml) uses
+two existing claims. `sync-archive` holds private Sync data and needs
+an empty `managed` directory. `sync-media` contains the files you want to
+import. Use a dedicated Secret named `sync-pools` with
+[this configuration](../../deploy/native-source.example.toml) as
+`pools.toml`. Match both mount types to the actual volumes. For multiple
+replicas both claims must support shared reads and writes.
+
+Before starting the API, mount `sync-media` at `/pools/media` in a setup
+pod using the API image and UID/GID 10001. With the example's NFS volume
+run `drive prepare-native-source --mount nfs /pools/media` once. Use a
+storage driver that preserves the private `.sync-staging` directory's
+owner and mode `0700`. Check how your driver handles `fsGroup` before
+attaching an existing share. The chart uses `OnRootMismatch`.
+
+Apply the extra values file and [offer the import in Sync Admin](../../docs/space-storage.md#import-and-share-in-drive).
+Only the API pods receive these mounts. The owner reviews the files and
+can share the space with all current and future users in Drive.
+
 ### Upload limits
 
 The API pod stages uploads under `/data/sync/tmp`. Reserve room for `uploads.spoolSize` (default `2GiB`) plus other files on the data volume. `uploads.maxConcurrent`, `uploads.maxPerAccount` and `uploads.idleTimeoutSeconds` control admission and stalled transfers. See [upload limits](../../docs/upload-limits.md) for response codes and sizing.

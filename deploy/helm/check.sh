@@ -216,6 +216,17 @@ if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" |
     echo "Unexpected access to pools from the web application" >&2
     exit 1
 fi
+render -f deploy/helm/native-source.yaml --set web.enabled=true --set image.repository=sync-api
+accept 'mountPath: /pools/archive'
+accept 'mountPath: /pools/media'
+accept 'claimName: "sync-media"'
+accept 'secretName: "sync-pools"'
+accept 'name: FSYNC_ALLOW_PLAINTEXT'
+if awk '/^# Source: / {web=($0 ~ /templates\/web.yaml$/)} web' "$out" | grep -q '/pools/media'; then
+    echo "Unexpected access to the import from the web application" >&2
+    exit 1
+fi
+invalid -f deploy/helm/native-source.yaml --set 'spaces.mounts[1].claim=sync-archive'
 render -f "$spaces" --set maintenance=true
 accept 'sync-named-pools: "true"'
 reject 'name: FSYNC_STORAGE_FILE'

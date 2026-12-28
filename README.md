@@ -12,7 +12,7 @@
 
 [Start Drive](#start-the-demo) · [Build your own client](#build-your-own-client) · [Self-host with PostgreSQL 19](#start-with-docker-and-postgresql-19) · [Sync an existing SQLite app](docs/impl/sqlite.md) · [Run all 40 protocol calls](#run-the-rust-examples) · [Check storage costs](docs/impl/drive-storage.md)
 
-**Use an existing NAS directory or S3 prefix.** [Review an import](docs/space-storage.md#attach-an-existing-directory-or-s3-prefix) into a native, server-readable space. Drive can sync those files offline alongside a separate encrypted vault. The operator can read the imported names, contents, history and Trash. Existing [filesystem libraries](docs/filesystem.md) keep their original online-only interface.
+**Use an existing NAS directory or S3 prefix.** [Share a mounted folder with everyone](docs/space-storage.md#share-a-mounted-folder-with-everyone) as read-only or read-write, including people who join later. You can also [review a private import](docs/space-storage.md#attach-an-existing-directory-or-s3-prefix) into a native, server-readable space. Drive can sync those files offline alongside a separate encrypted vault. The operator can read the imported names, contents, history and Trash. Existing [filesystem libraries](docs/filesystem.md) keep their original online-only interface.
 
 Use test data. This proof of concept has not had a production security audit. A browser trusts the host that delivers its code.
 

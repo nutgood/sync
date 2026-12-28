@@ -86,6 +86,12 @@ existing encrypted home keeps its original protection.
 
 ### Inspect access to older filesystem libraries
 
+For a new native, server-readable root you can [offer a mounted folder](space-storage.md#share-a-mounted-folder-with-everyone).
+Select a source from the operator's list. Match the space ID with the owner.
+The owner reviews the import and decides whether to share it with everyone.
+**Server sharing limit** sets the highest role the owner may grant to all users.
+Lower it to pause a grant, or raise it to restore a paused grant after confirmation.
+
 An account with access to [filesystem libraries](filesystem.md) also has a **Filesystem libraries** table. It shows each library and its role. The operator sets grants in the server's mapping file and restarts the API. These libraries store plaintext on the host and have their own usage and retention controls. Their files are outside the space storage totals.
 
 ### Check database and disk capacity
@@ -123,9 +129,9 @@ The same-origin JSON endpoints are under `/admin/api`. Send the administrator ke
 | `GET /users` | Filter by `q`, `kind` (person or machine), `namespace` or `status`. Page with `offset` and `limit` (maximum 100). |
 | `GET /users/{id}` | Inspect one account by full hexadecimal ID. |
 | `PATCH /users/{id}` | Send a JSON object with `action`. Supported actions are `quota` with `bytes` (null restores the plan), `plan` with `name`, `suspend`, `restore`, `endSessions`, `endSession` with `session`, and `blockDevice` or `allowDevice` with `device`. |
-| `GET /users/{id}/storage` | List the owner’s spaces, policy, pool choices and move status. Pass `next` back as `after` for the next page. |
+| `GET /users/{id}/storage` | List the owner’s spaces, policy, pool choices, available sources, sharing limits and move status. Pass `next` back as `after` for the next page. |
 | `PATCH /users/{id}/storage` | Send `previous` and `next` defaults. Reload and review on a conflict. |
-| `POST /users/{id}/storage/{space}` | Send the last observed operation `revision` (null for a new operation) and a `change`. A review with a null destination measures usage. See the [request handler](../crates/drive/src/admin/placement.rs). |
+| `POST /users/{id}/storage/{space}` | Send the last observed operation `revision` (null for a new operation) and a `change`. Actions include attach, withdraw and sharing. A review with a null destination measures usage. See the [request handler](../crates/drive/src/admin/placement.rs). |
 | `GET /invitations` | List usable registration links without disclosing the secret codes. |
 | `POST /invitations` | Provide `label` and an integer `hours` from 1 through 168. The response contains the registration URL once. |
 | `DELETE /invitations/{id}` | Withdraw an unused invitation by digest. |

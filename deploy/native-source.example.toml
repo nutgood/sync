@@ -1,0 +1,19 @@
+# Copy to the API's private pools.toml. These paths are inside the API.
+# A new server-readable space uses the private pool. Existing spaces
+# and encrypted homes keep their current settings.
+[defaults]
+plaintext = { pool = "archive", layout = "native" }
+
+[pools.archive]
+driver = "filesystem"
+mount = "local"
+root = "/pools/archive/managed"
+
+# Mount this separately, then prepare it once as the service user.
+# A source is private until the operator offers it to a space, the owner
+# approves the import, and the owner chooses who may open it in Drive.
+[sources.media]
+name = "Team files"
+pool = "archive"
+mount = "nfs"
+root = "/pools/media"

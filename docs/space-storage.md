@@ -172,7 +172,130 @@ last published revision before resuming outside writers. Stop outside
 writers for backup or relocation. A legitimate bulk deletion by another
 application is still a deletion.
 
+### Share a mounted folder with everyone
+
+You can give everyone on a Sync server access to the same folder, including
+people who join later. For example, mount an NFS export at `/mnt/team`
+and open its files in Drive. Other apps can keep using the same paths.
+Edits go both ways. Each user signs in with their own account.
+
+Sync reads and writes the mount as its service user. Drive permissions
+apply to the whole space. They do not reflect individual file permissions
+on the NAS. Other programs still use the NAS permissions. Keep files with
+different audiences on separate mounts or in separate import folders.
+
+**Check who can sign up first.** On a server with open registration, anyone
+who can create an account can get this access. The grant covers the whole
+space, including its history and future files. Use a dedicated space. Keep
+personal files in a different space.
+
+#### Set up the mount
+
+1. Back up the folder. Pause outside writers until the first import finishes.
+   Mount it on the Linux API host. Sync uses an existing mount. It never
+   takes a network address or mount credentials in the browser. Give the
+   service user read and write access to the tree, even for a view-only
+   audience. Keep the API data, private pool and credentials outside it.
+2. As the service user, run this once on the mounted directory.
+
+   ```sh
+   drive prepare-native-source --mount nfs /mnt/team
+   ```
+
+   The command checks the filesystem type and creates a private
+   `.sync-staging` directory with mode `0700` and a volume marker.
+   This lets Sync replace files by renaming them on the same filesystem.
+   Keep this directory private and include it in backups. Sync excludes it
+   from the import. If an unrelated directory already has this name, setup
+   stops. Repeating setup on a prepared source keeps the existing marker.
+
+3. Set `FSYNC_ALLOW_PLAINTEXT=true` and point `FSYNC_STORAGE_FILE` at a
+   private TOML file. Here the private pool is an empty directory on local
+   disk. It holds the managed copy, history and publication journal.
+   Allow enough disk space and owner quota for the import.
+
+   ```toml
+   [defaults]
+   plaintext = { pool = "archive", layout = "native" }
+
+   [pools.archive]
+   driver = "filesystem"
+   mount = "local"
+   root = "/var/lib/sync-archive"
+
+   [sources.media]
+   name = "Team files"
+   pool = "archive"
+   mount = "nfs"
+   root = "/mnt/team"
+   ```
+
+   Use `nfs` for NFS, `smb` for SMB/CIFS, or `local` for another compatible
+   filesystem, including a local bind mount. Use the same value in the
+   command and the source. Test ownership, mode bits, durable directory
+   sync and atomic rename on your mount. On SMB, ensure the client can
+   present a service-owned directory with mode `0700`. Protect the staging
+   directory on the file server as well. The private pool has its own
+   mount type. For multiple API replicas both locations must be shared.
+   For a directory on the **same mount** as the private pool, you can omit
+   `mount` from the source and skip preparation. Sync then stages files in
+   the private pool.
+
+4. Start or restart the API with the same settings on each replica.
+   Use a unique source ID such as `media` for each folder. Keep source
+   paths separate and avoid aliases. You can also use a private S3 pool
+   with a separate prefix as the source. In that case, leave out `mount`
+   and use the [bucket rules below](#attach-an-existing-directory-or-s3-prefix).
+
+For containers, use the [Compose setup](../deploy/compose/README.md#import-a-mounted-folder)
+or the [Helm example](../charts/sync/README.md#import-a-mounted-folder).
+The [example TOML](../deploy/native-source.example.toml) uses the paths
+inside those containers. The default home stays encrypted.
+
+#### Import and share in Drive
+
+1. **Owner** — Create a new top-level **server-readable** space on the native
+   pool. Give it the name other users should see. Leave it empty and
+   unshared. Under **External files → Review access**, expand **Import an
+   existing folder instead** and copy the space ID for the admin.
+2. **Admin** — In **Sync Admin → Users**, open the owner and choose the
+   matching ID under **Space storage**. Under **Import a folder**, pick the
+   source and set **Server sharing limit** to **Allow viewing** or **Allow
+   viewing and editing**. Choose **Offer import to owner**. Each source can
+   belong to one space at a time. You can withdraw the offer before approval.
+3. **Owner** — On a device with your primary key, open **External files →
+   Review import**. Check the name, file count, folder count and size.
+   Choose **Import and allow access**. Wait for **Published** and check a
+   few files. You can now resume outside writers. The import starts private.
+4. **Owner** — Reopen **External files**. Under **Everyone on this server**,
+   choose **Can view and download** or **Can edit and delete**. Confirm that
+   this includes current and future users and select **Share with everyone**.
+   Edits and deletions by a writer also change the originals on the mount.
+5. **Other users** — Open the space in Drive's sidebar or under **Shared**.
+   You don't need an invitation or a link. On a Mac, open the folder in
+   Drive or in the Drive location in Finder. Files download on demand and
+   stay out of the separate personal mirror. An individual permission
+   takes priority over the server grant. Folders that became separate spaces
+   keep their own access rules. Service accounts, anonymous visitors and
+   devices without approved access get no rights from this grant.
+
+**Stop sharing** in Drive by choosing **Off** and confirming. This removes
+the server grant and rotates the space keys. The mount stays connected.
+Existing individual grants and links still work. Removing an individual
+permission while sharing is on can give that person the server-wide role.
+People keep copies they have already downloaded.
+
+**Pause access** in Sync Admin by lowering the limit below the owner's
+grant. This suspends the whole grant. The owner can choose a lower role or
+turn it off. Raising the limit again can restore a paused grant immediately.
+The limit alone cannot create a grant. You can change it for an existing
+import without restarting the API.
+
 ### Attach an existing directory or S3 prefix
+
+If you already know the space and owner IDs, you can assign a source in
+the configuration file instead of offering it through Sync Admin. Use one
+assignment method for each directory.
 
 1. Back up the source. Stop external writers for the initial import. For
    an existing server library, check its migration blockers first. Never
@@ -196,8 +319,9 @@ For S3, select the named S3 pool and use a prefix such as
 `root = "studio/archive"` in the same bucket. Omit the bucket name,
 leading and trailing slashes. Grant the service list, read and conditional
 write access to that prefix as well as its private storage. A filesystem
-directory must already exist on the same mount as the private pool to
-support atomic moves. Keep it separate from private storage, credentials,
+directory must already exist. For a separate mount, follow the
+[preparation steps](#set-up-the-mount) and add `mount = "nfs"`, `"smb"`
+or `"local"` to the import entry. Keep it separate from private storage, credentials,
 server data, other imports and any legacy library. Avoid aliases including
 bind mounts. Do not grant the service any unnecessary filesystem access.
 
@@ -215,16 +339,28 @@ for ongoing two-way sync. Allow space and quota for both the original files
 and Sync history. This copies current file contents, not pre-existing
 versions, permissions, links or other application metadata.
 
+For a fixed import the optional field `initial_server_access` sets the
+operator limit at adoption. Its values are `"off"` (default), `"reader"` or
+`"writer"`. The owner must still [choose to share in Drive](#import-and-share-in-drive).
+After adoption change the limit in Sync Admin. Editing this field has no
+effect on an existing grant.
+
 Keep the mapping on restart. Losing it stops startup. A changed directory
 identity pauses the publisher. To retire an approved source, first use
-**Disconnect and move** in Sync Admin, then remove its import entry before
-restarting. The original files remain in place.
+**Stop sharing with everyone** in Drive if that grant is present. Then
+use **Disconnect and move** in Sync Admin. Remove any fixed import entry
+before restarting. The original files remain in place.
 
 ### Encrypted spaces
 
 A current owner, admin or writer supplies an inventory of opaque tags and
 version IDs from the verified tree. A connected client with this feature
 is needed to publish a new encrypted head. No machine key is issued.
+The server can ask for this listing through `inventory_at` in a space
+summary or a small write receipt. The client verifies the position and
+head before sending any pages to `PUT /v1/spaces/{space_id}/storage/inventory`.
+A retry after a lost receipt can carry the same request. The server
+keeps asking for the list until it has every page for the current head.
 Each regular file is represented by one `<tag>.fsync` object, without its
 name or parent path. Copying or backing up those objects is supported.
 Edit through an authorized client. Unknown modifications to an existing
@@ -239,10 +375,14 @@ creates a file revision. Use the SQLite SDK for row-level reconciliation.
 ### Publication and limits
 
 A completed Sync write means its immutable bytes and revision are
-recoverable. A worker publishes afterward. Disk readers see an atomic
-rename and object-store readers see a conditional PUT. Neither guarantees
-atomic visibility of a multi-file operation. **External files** or
-**Protected files** shows the durable head, the last completely published
+recoverable. A worker publishes afterward. On disk, Sync moves a file
+aside and checks it for outside edits before installing its replacement.
+An app reading the mount directly can briefly see a missing path between
+these steps. Retry the read before treating it as a deletion. Object
+stores use a conditional PUT. Files in a batch can appear at different
+times.
+
+**External files** or **Protected files** shows the durable head, the last completely published
 revision and the last check. Publication is independent of an offline
 device's pending writes. Workers normally recheck an active tree every five
 seconds. A failed check schedules a retry. A renewable two-minute lease
@@ -394,6 +534,16 @@ or `space.adoptNative(plan)` only after approval. Use
 and open a protected copy using a locally synchronized client. Write to a
 temporary destination and publish it only after successful verification.
 
+Once the first publication finishes, read `storage_status().server_sharing`.
+It gives the operator's `limit`, the owner's signed `access` and whether
+this device `can_manage` the grant. The grant is paused if access exceeds
+the limit. After explicit confirmation use
+`space.set_server_access(fsync_client::ServerAccess::Reader).await?`
+or `await space.setServerAccess("reader")`. Use `Writer` / `"writer"` for
+editing and `Off` / `"off"` to revoke. In Rust, `followed_spaces()` marks
+verified memberships using this grant with `via_server`. Refresh navigation
+on `Event::SpaceAccessChanged` even when the file tree has not changed.
+
 ## Wire extension to Draft 0.3
 
 * A five-field genesis is E2EE. For a readable space the signed genesis
@@ -451,6 +601,32 @@ temporary destination and publish it only after successful verification.
   plaintext enrollment key for an E2EE space before wrapping any keys.
   Both clients and servers enforce this rule. A device's existing approval
   and recovery flows for encrypted spaces are unchanged.
+
+* A server grant is a signed keyring member of kind `server` with the
+  reserved 32-byte zero member ID. Only the owner can add, change or
+  remove it on an imported plaintext root. It can be a reader or writer.
+  It includes history and cannot checkpoint or administer membership.
+  Set `first_epoch`, `key_gen` and `chain_len` to zero, `inherited` and
+  `checkpointer` to false and `link`, `expires` and `byte_limit` to null.
+  A grant cannot be part of genesis. Upgrade clients and API replicas
+  before opting in.
+* Under `/v1/spaces/{space_id}/storage`, `POST /server-recipient` prepares
+  a per-space recipient. The owner signs its key ID and role.
+  `GET /server-recipient` retrieves the public key for rotation.
+  Both calls return `space_id` and `public`. Check the space ID and the
+  public key against the signed member before rewrapping keys.
+* `GET /v1/spaces/{space_id}/storage/server-grant` returns the signed
+  recipient's `key_id` and a `wrapped` seed sealed to the enrolled device.
+  The KEM wrap uses purpose `0x0f` with the space ID, key ID, account ID
+  and device ID in that order. Check the recovered recipient against the
+  signed grant. The server checks the active grant and operator limit
+  when authorizing access. Each writer signs edits with their own device.
+  Clients check that device against its account chain and the role at
+  the signed keyring position.
+* A `spaces_changed` notification carries an empty reference. Refresh
+  the visible space list over the authenticated API. Direct grants take
+  priority. One server grant covers all eligible users without storing a
+  separate membership record for each person.
 
 [Operation fixture](../testvectors/encoding.json) includes
 `plaintext_operation`. [Storage fixtures](../testvectors/plaintext-storage.json)
@@ -545,25 +721,28 @@ removed on exit.
 [Recorded cases](impl/benchmarks/storage-conformance.csv) cover both
 confidentiality profiles on a single Linux API. Each row below includes
 both managed and native layouts. Local disk and S3 also cover the original
-default managed store.
+default managed store. The shared cases import a pre-existing folder or
+prefix and demonstrate read-only access, two-way edits and revocation.
 
 | Metadata | Local disk | RustFS 1.1.0 | NFS 4.2 | SMB 3.1.1 |
 | --- | --- | --- | --- | --- |
-| SQLite | 6 passed | 6 passed | 4 passed | 4 passed |
-| PostgreSQL 19 | 6 passed | 6 passed | 4 passed | 4 passed |
-| FoundationDB 7.4.8 | 6 passed | 6 passed | 4 passed | 4 passed |
+| SQLite | 7 passed | 7 passed | 5 passed | 5 passed |
+| PostgreSQL 19 | 7 passed | 7 passed | 5 passed | 5 passed |
+| FoundationDB 7.4.8 | 7 passed | 7 passed | 5 passed | 5 passed |
 
 The local and S3 runs used a temporary database and private RustFS prefixes.
-The 24 mount cases ran the same Rust tests inside a KVM guest with Linux
+The 30 mount cases ran the same Rust tests inside a KVM guest with Linux
 6.18, a kernel NFS server, and Samba with an authenticated, sealed SMB
-mount. SQLite metadata stayed on local disk. The mount tests exercise real
+mount. The shared imports kept their private pool on a separate local disk.
+SQLite metadata stayed on local disk. The mount tests exercise real
 filesystem calls on loopback. WAN interruptions, physical NAS failover,
 other S3 providers and petabyte-scale loads are untested by this matrix.
 
 To repeat the full matrix, provide empty test directories on actual mounts,
 the FoundationDB C client at build and runtime, and `fdbserver` and `fdbcli`
 on PATH. Only run against disposable storage. The script uses a fresh
-temporary directory inside each mount, a separate PostgreSQL database
+temporary directory inside each mount with support for mode `0700`,
+a separate PostgreSQL database
 for each case and a random prefix in a temporary FoundationDB instance.
 Omit optional flags to mark their combinations as untested.
 

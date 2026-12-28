@@ -189,6 +189,39 @@ docker compose -f compose.yaml -f deploy/compose/split.yaml \
 and [back up all storage together](../../docs/space-storage.md#backing-up-and-restoring-named-pools).
 The single-volume backup helper refuses these extra stores.
 
+### Import a mounted folder
+
+Start with an existing Linux mount. This example uses a local private
+pool and a separate NFS export. Back up the export and pause outside
+writers. Put [this example](../native-source.example.toml) in
+`/etc/sync/pools/pools.toml` and create an empty private directory at
+`/srv/sync-archive/managed`. UID 10001 needs read access to the settings
+and read/write access to both trees. Keep the two paths separate.
+
+From the checkout root, add these settings to your Compose environment.
+Keep the same overlays on subsequent runs.
+
+```sh
+export FSYNC_ALLOW_PLAINTEXT=true
+export SYNC_POOL_CONFIG_DIR=/etc/sync/pools
+export SYNC_POOL_ROOT=/srv/sync-archive
+export SYNC_NATIVE_SOURCE=/mnt/team
+export COMPOSE_FILE=compose.yaml:deploy/compose/pools.yaml:deploy/compose/pool-files.yaml:deploy/compose/native-source.yaml
+docker compose config --quiet
+docker compose run --rm --no-deps drive prepare-native-source --mount nfs /pools/media
+docker compose up -d
+```
+
+If you already use other overlays, keep those before the three storage
+overlays. Prepare the source once using the same Sync image as the API.
+For a different filesystem change the source's `mount` in the TOML and
+the command together. Only the API receives the bind mount. The host
+must mount the share before Compose starts.
+
+[Offer the import in Sync Admin and choose who can use it in Drive](../../docs/space-storage.md#import-and-share-in-drive).
+The default home stays encrypted. Publishing files and granting access
+to everyone are separate decisions.
+
 ### Offer shared object references
 
 Both switches default to false. Set `FSYNC_SHARED_REFS=true` on the API for
