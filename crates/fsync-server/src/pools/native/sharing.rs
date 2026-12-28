@@ -124,15 +124,9 @@ fn allowed(
     tx: &mut (impl ReadTx + ?Sized),
     space: &Space,
 ) -> ApiResult<ServerAccess> {
+    let source = st.pools.imports.resolve(tx, space)?;
     let binding = adoption::binding(tx, space)?
-        .filter(|b| {
-            b.pending.is_none()
-                && st
-                    .pools
-                    .imports
-                    .get(space)
-                    .is_some_and(|s| b.matches(space, s))
-        })
+        .filter(|b| b.pending.is_none() && source.as_ref().is_some_and(|s| b.matches(space, s)))
         .ok_or_else(|| ApiError::invalid("Choose an approved native import."))?;
     let placement = get::<Assignment>(tx, BINDING, space)?;
     let state = get::<State>(tx, STATE, space)?.unwrap_or_default();

@@ -111,7 +111,7 @@ pub(super) async fn change(
     if !st.cfg.workers.enabled
         && !matches!(
             request.change,
-            Change::Dismiss | Change::Pause | Change::Sharing { .. }
+            Change::Dismiss | Change::Pause | Change::Sharing { .. } | Change::Withdraw { .. }
         )
     {
         return Err(bad(

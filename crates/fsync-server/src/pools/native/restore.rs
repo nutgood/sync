@@ -243,9 +243,12 @@ pub async fn verify_native_restore(
 ) -> Result<RestoreReview, StorageOpenError> {
     let space = config::space(space_id)?;
     let mut settings = config::Settings::load(cfg)?;
-    let source = settings.imports.remove(space_id);
-    let src = source.clone();
-    let base = run_read(db.clone(), move |tx| baseline(tx, &space, src.as_ref())).await?;
+    let catalog = sources::Catalog::new(&settings)?;
+    let (base, source) = run_read(db.clone(), move |tx| {
+        let source = catalog.resolve(tx, &space)?;
+        Ok::<_, StoreError>((baseline(tx, &space, source.as_ref())?, source))
+    })
+    .await?;
     let driver = settings
         .pools
         .remove(&base.assignment.pool)

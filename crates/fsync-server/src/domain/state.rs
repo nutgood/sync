@@ -514,6 +514,10 @@ pub fn mark_space_tree_deleted(
         if row.status != "active" {
             continue;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if row.parent.is_none() && row.confidentiality == fsync_proto::Confidentiality::Plaintext {
+            crate::pools::native::deleted(tx, &s)?;
+        }
         super::home::release(tx, &row, &s)?;
         super::references::keyring_changed(tx, s, None)?;
         row.status = "deleted".into();

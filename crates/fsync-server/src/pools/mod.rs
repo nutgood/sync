@@ -177,7 +177,7 @@ pub struct Pools {
     defaults: Defaults,
     configured: BTreeMap<Account, Defaults>,
     #[cfg(not(target_arch = "wasm32"))]
-    imports: BTreeMap<Space, config::Import>,
+    imports: native::sources::Catalog,
 }
 
 impl Pools {
@@ -200,6 +200,7 @@ impl Pools {
     fn from_settings(cfg: &Config, settings: &config::Settings) -> Result<Self, StoreError> {
         let mut pools = Self {
             defaults: settings.defaults.clone(),
+            imports: native::sources::Catalog::new(settings)?,
             ..Self::default()
         };
         for (name, driver) in &settings.pools {
@@ -210,9 +211,6 @@ impl Pools {
                     medium: driver.medium(),
                 },
             );
-        }
-        for (id, import) in &settings.imports {
-            pools.imports.insert(config::space(id)?, import.clone());
         }
         pools.validate(cfg.spaces, &pools.defaults)?;
         for (name, tenant) in &settings.tenants {

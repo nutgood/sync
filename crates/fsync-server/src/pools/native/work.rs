@@ -106,7 +106,7 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
         }
         let pinned = adoption::binding(tx, &space)?;
         let import = if let Some(binding) = &pinned {
-            let Some(source) = st.pools.imports.get(&space).filter(|s| {
+            let Some(source) = st.pools.imports.resolve(tx, &space)?.filter(|s| {
                 binding.matches(&space, s) && s.pool == place.pool && state.writer.is_some()
             }) else {
                 state.lease = None;
@@ -114,7 +114,7 @@ fn acquire(tx: &mut dyn WriteTx, st: &AppState, now: Ms) -> Result<Option<Lease>
                 state.schedule(tx, &space, Some(now + RETRY_MS))?;
                 continue;
             };
-            Some(source.clone())
+            Some(source)
         } else {
             None
         };

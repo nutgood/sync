@@ -2,6 +2,7 @@
 //! publishes an independent tree and imports external edits through Sync.
 mod adoption;
 pub(crate) mod sharing;
+pub(super) mod sources;
 pub(super) use adoption::check_imports;
 pub(crate) use adoption::review;
 pub(crate) mod protected;
@@ -224,7 +225,7 @@ pub(crate) async fn status(
             result.can_activate = inactive && primary;
             if result.can_activate {
                 result.import =
-                    adoption::proposal(&st, tx, &space, auth.space.owner)?.map(|s| s.name.clone());
+                    adoption::proposal(&st, tx, &space, auth.space.owner)?.map(|s| s.name);
             }
         }
         Ok(result)
@@ -352,7 +353,7 @@ pub(crate) async fn activate(
         require_primary(&ctx, tx, &who, auth.space.owner)?;
         let source = adoption::require_review(&ctx, tx, &space, &auth, import.is_some())?;
         if let (Some(source), Some(plan)) = (source, import.as_ref()) {
-            adoption::pin(tx, source, plan)?;
+            adoption::pin(tx, &source, plan)?;
         }
         if !state.enabled || state.lease.is_none() {
             state.reason = None;
@@ -400,7 +401,27 @@ pub(super) fn detach(
     fresh.schedule(tx, space, None)?;
     sharing::detach(tx, space)?;
     adoption::detach(tx, space)?;
+    sources::detach(tx, space, None)?;
     clear_index(tx, space)?;
+    Ok(())
+}
+
+/// Deleting a space (including an account reset) must never delete the
+/// operator's files or strand a claim that prevents the server restarting.
+pub(crate) fn deleted(tx: &mut (impl WriteTx + ?Sized), space: &Space) -> Result<(), StoreError> {
+    let mut until = None;
+    if let Some(mut state) = get::<State>(tx, STATE, space)? {
+        until = state.lease.take().and(state.due);
+        state.enabled = false;
+        state.schedule(tx, space, None)?;
+    }
+    sources::detach(tx, space, until)?;
+    if adoption::binding(tx, space)?.is_some() {
+        sharing::forget(tx, space)?;
+        adoption::detach(tx, space)?;
+        let subject = fsync_proto::keyring::SERVER_MEMBER.0;
+        t::account_space::T.delete(tx, &t::account_space::key(&subject, space))?;
+    }
     Ok(())
 }
 

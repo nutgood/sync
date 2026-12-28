@@ -32,12 +32,14 @@ pub struct OperatorSpace {
     pub home: bool,
     pub assignment: Option<Assignment>,
     pub publication: Option<fsync_proto::native::StorageStatus>,
+    pub import: Option<native::sources::ImportInfo>,
     pub operation: Option<moves::Progress>,
 }
 
 #[derive(Serialize)]
 pub struct OperatorPage {
     pub pools: Vec<PoolInfo>,
+    pub sources: Vec<native::sources::SourceInfo>,
     pub policy: SpacePolicy,
     pub inherited: Defaults,
     pub overrides: Defaults,
@@ -50,6 +52,15 @@ pub struct OperatorPage {
 pub enum Change {
     Review {
         destination: Option<Assignment>,
+    },
+    /// Select an allowlisted source. The owner still approves the exact
+    /// listing and signs any server-wide role on their own device.
+    Attach {
+        source: String,
+        limit: fsync_proto::native::ServerAccess,
+    },
+    Withdraw {
+        source: String,
     },
     /// Set an upper bound for the owner's signed server-wide grant.
     Sharing {
@@ -152,7 +163,16 @@ impl Pools {
                 } else {
                     None
                 };
+                let import = if publication.is_some()
+                    && row.parent.is_none()
+                    && row.confidentiality == Confidentiality::Plaintext
+                {
+                    self.imports.info(tx, &space)?
+                } else {
+                    None
+                };
                 spaces.push(OperatorSpace {
+                    import,
                     home: homes[&row.namespace].as_deref() == Some(space.as_slice()),
                     id: hex::encode(space),
                     namespace: row.namespace,
@@ -167,6 +187,7 @@ impl Pools {
         }
         Ok(OperatorPage {
             pools: self.list().cloned().collect(),
+            sources: self.imports.available(tx, now)?,
             policy,
             inherited: self.inherited(policy, &owner),
             overrides: get(tx, USER, &owner)?.unwrap_or_default(),
@@ -214,13 +235,24 @@ impl Pools {
         now: Ms,
     ) -> Result<String> {
         check_account(tx, &owner)?;
-        t::space::T
+        let row = t::space::T
             .get(tx, &t::space::key(&space))?
             .filter(|s| s.owner == owner && s.status == "active")
             .ok_or(ControlError::Missing)?;
         let existing = get::<Job>(tx, moves::JOB, &space)?;
         if existing.as_ref().map(|job| job.progress.revision.as_str()) != revision {
             return Err(ControlError::Stale);
+        }
+        if let Change::Attach { source, limit } = cmd {
+            if existing.is_some() {
+                return Err(ControlError::Invalid(
+                    "Finish or dismiss the storage operation before selecting a source.",
+                ));
+            }
+            return self.imports.attach(tx, &space, &row, source, *limit, now);
+        }
+        if let Change::Withdraw { source } = cmd {
+            return native::sources::withdraw(tx, &space, source);
         }
         if let Change::Sharing {
             previous,

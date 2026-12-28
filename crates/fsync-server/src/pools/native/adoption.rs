@@ -6,7 +6,8 @@ use fsync_proto::native::ImportPlan;
 use tree::{Checked, Digest, Failure, Snapshot, Tree};
 
 pub(super) const IMPORT: &[u8] = b"native/import/1/";
-const FRESH: &str = "Import into a new, unshared plaintext space without files or history.";
+pub(super) const FRESH: &str =
+    "Import into a new, unshared plaintext space without files or history.";
 const CHANGED: &str = "The source or destination changed. Review the import again.";
 
 #[derive(Serialize, Deserialize)]
@@ -30,7 +31,7 @@ pub(super) fn binding(
     get(tx, IMPORT, space)
 }
 
-pub(super) fn detach(tx: &mut dyn WriteTx, space: &Space) -> Result<(), StoreError> {
+pub(super) fn detach(tx: &mut (impl WriteTx + ?Sized), space: &Space) -> Result<(), StoreError> {
     tx.delete(Table::Host, &[IMPORT, space].concat())
 }
 
@@ -38,10 +39,11 @@ pub(super) fn detach(tx: &mut dyn WriteTx, space: &Space) -> Result<(), StoreErr
 // startup without the file. Before approval a proposal can be withdrawn.
 pub(in crate::pools) async fn check_imports(
     db: Arc<dyn MetaStore>,
-    imports: &BTreeMap<Space, config::Import>,
+    imports: &sources::Catalog,
 ) -> Result<(), StoreError> {
     let imports = imports.clone();
     run_read(db, move |tx| {
+        let imports = imports.assignments(tx)?;
         for (key, value) in tx.scan(Table::Host, KeyRange::prefix(IMPORT, &mut Vec::new()), 1025, Dir::Asc)? {
             let space: Space = key[IMPORT.len()..].try_into().map_err(|_| invalid("invalid import record"))?;
             let pinned: Binding = decode_row(Table::Host, &value)?;
@@ -52,6 +54,9 @@ pub(in crate::pools) async fn check_imports(
         for (space, source) in &imports {
             let info = t::space::T.get(tx, &t::space::key(space))?;
             let owner = config::account(&source.owner)?;
+            if info.as_ref().is_some_and(|s| s.status == "deleted" && s.owner == owner) && binding(tx, space)?.is_none() {
+                continue;
+            }
             if !info.is_some_and(|s| s.owner == owner && s.parent.is_none()
                 && s.confidentiality == Confidentiality::Plaintext && s.status == "active")
                 || !assigned(tx, space, source)? {
@@ -66,7 +71,7 @@ pub(in crate::pools) async fn check_imports(
     }).await
 }
 
-fn assigned(
+pub(super) fn assigned(
     tx: &mut dyn ReadTx,
     space: &Space,
     source: &config::Import,
@@ -77,21 +82,21 @@ fn assigned(
 
 /// A server with stale settings can neither activate the default root over
 /// an approved import nor opt a space into an unreviewed tree.
-pub(super) fn proposal<'a>(
-    st: &'a AppState,
+pub(super) fn proposal(
+    st: &AppState,
     tx: &mut dyn ReadTx,
     space: &Space,
     owner: Account,
-) -> ApiResult<Option<&'a config::Import>> {
-    let source = st.pools.imports.get(space);
+) -> ApiResult<Option<config::Import>> {
+    let source = st.pools.imports.resolve(tx, space)?;
     if let Some(pinned) = binding(tx, space)? {
-        if !source.is_some_and(|s| pinned.matches(space, s)) {
+        if !source.as_ref().is_some_and(|s| pinned.matches(space, s)) {
             return Err(ApiError::unavailable());
         }
         return Ok(None);
     }
     if let Some(source) = source {
-        if config::account(&source.owner)? != owner || !assigned(tx, space, source)? {
+        if config::account(&source.owner)? != owner || !assigned(tx, space, &source)? {
             return Err(ApiError::invalid(
                 "Check the server's imported root configuration.",
             ));
@@ -101,7 +106,7 @@ pub(super) fn proposal<'a>(
     Ok(None)
 }
 
-fn fresh(
+pub(super) fn fresh(
     tx: &mut dyn ReadTx,
     space: &Space,
     owner: Account,
@@ -130,13 +135,13 @@ fn fresh(
     Ok(true)
 }
 
-pub(super) fn require_review<'a>(
-    st: &'a AppState,
+pub(super) fn require_review(
+    st: &AppState,
     tx: &mut dyn ReadTx,
     space: &Space,
     auth: &SpaceAuth,
     importing: bool,
-) -> ApiResult<Option<&'a config::Import>> {
+) -> ApiResult<Option<config::Import>> {
     let source = proposal(st, tx, space, auth.space.owner)?;
     if source.is_some() != importing {
         return Err(ApiError::invalid(
@@ -209,7 +214,7 @@ pub(crate) async fn review(
         let source =
             require_review(&ctx, tx, &space, &auth, true)?.ok_or_else(ApiError::not_found)?;
         Ok::<_, ApiError>((
-            source.clone(),
+            source,
             get::<State>(tx, STATE, &space)?
                 .unwrap_or_default()
                 .placement,

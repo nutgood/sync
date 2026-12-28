@@ -17,6 +17,18 @@ pub(super) struct Settings {
     pub users: BTreeMap<String, Defaults>,
     #[serde(default)]
     pub imports: BTreeMap<String, Import>,
+    #[serde(default)]
+    pub sources: BTreeMap<String, Source>,
+}
+
+/// A named, operator-allowlisted mount or bucket prefix. Only id, label
+/// and pool are sent to Sync Admin. The owner reviews a concrete import.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Source {
+    pub name: String,
+    pub pool: String,
+    pub root: String,
 }
 
 /// The operator explicitly pairs a public root with one owner and one
@@ -196,10 +208,10 @@ impl Settings {
                 }
             }
         }
-        if settings.imports.len() > 1024 {
+        if settings.imports.len() + settings.sources.len() > 1024 {
             return Err(invalid("configure at most 1024 imported roots"));
         }
-        if !settings.imports.is_empty() {
+        if !settings.imports.is_empty() || !settings.sources.is_empty() {
             settings.validate_imports(cfg, paths, buckets)?;
         }
         Ok(settings)
@@ -262,16 +274,20 @@ impl Settings {
         for (id, source) in &self.imports {
             space(id)?;
             account(&source.owner)?;
-            if source.name.trim().is_empty()
-                || source.name.len() > 128
-                || source.name.chars().any(char::is_control)
-            {
+        }
+        if self.sources.keys().any(|id| !valid_name(id)) {
+            return Err(invalid("source IDs must match [a-z][a-z0-9-]{0,47}"));
+        }
+        let fixed = self.imports.values().map(|s| (&s.name, &s.pool, &s.root));
+        let selectable = self.sources.values().map(|s| (&s.name, &s.pool, &s.root));
+        for (name, pool, path) in fixed.chain(selectable) {
+            if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
                 return Err(invalid("supply a short display name for the imported root"));
             }
-            let root = Path::new(&source.root);
+            let root = Path::new(path);
             match self
                 .pools
-                .get(&source.pool)
+                .get(pool)
                 .ok_or_else(|| invalid("unknown import pool"))?
             {
                 Driver::Filesystem { root: private, .. } => {
@@ -296,7 +312,7 @@ impl Settings {
                 }
                 Driver::S3 { config } => {
                     let mut external = config.clone();
-                    external.prefix.clone_from(&source.root);
+                    external.prefix.clone_from(path);
                     external.validate()?;
                     if prefixes.iter().any(|(bucket, prefix)| {
                         **bucket == config.bucket && !separate(prefix, root)

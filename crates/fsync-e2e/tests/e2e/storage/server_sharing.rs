@@ -43,38 +43,57 @@ async fn limit(
     next: ServerAccess,
     access: ServerAccess,
 ) -> Result<String, ControlError> {
+    change(
+        env,
+        space,
+        Change::Sharing {
+            previous,
+            next,
+            access,
+        },
+    )
+    .await
+}
+
+async fn operator(env: &TestEnv, space: &Space) -> serde_json::Value {
+    let st = env.server.server().state().clone();
+    let owner = space.verified_info().unwrap().owner.0;
+    let page = run_read(st.meta.clone(), move |tx| {
+        st.pools
+            .account(tx, st.cfg.spaces, owner, None, st.now_ms())
+    })
+    .await
+    .unwrap();
+    serde_json::to_value(page).unwrap()
+}
+
+async fn change(env: &TestEnv, space: &Space, cmd: Change) -> Result<String, ControlError> {
     let st = env.server.server().state().clone();
     let owner = space.verified_info().unwrap().owner.0;
     let id = space.id().0;
     run_write(st.meta.clone(), move |tx| {
-        st.pools.change(
-            tx,
-            owner,
-            id,
-            None,
-            &Change::Sharing {
-                previous,
-                next,
-                access,
-            },
-            st.now_ms(),
-        )
+        st.pools.change(tx, owner, id, None, &cmd, st.now_ms())
     })
     .await
 }
 
 #[test]
 fn native_import_server_access() {
-    run_local(scenario(TestOptions::default(), None));
+    run_local(scenario(TestOptions::default(), None, true));
+}
+
+#[test]
+fn fixed_import_server_access() {
+    run_local(scenario(TestOptions::default(), None, false));
 }
 
 #[test]
 #[ignore = "use disposable metadata or a dedicated test mount"]
 fn native_import_server_access_external() {
-    run_local(scenario(external_options(), test_mount()));
+    run_local(scenario(external_options(), test_mount(), true));
 }
 
-async fn scenario(mut opts: TestOptions, mount: Option<Mounted>) {
+async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     let temp = tempfile::tempdir().unwrap();
     pool_config(&mut opts, &temp, "native", mount.as_ref());
     let cfg = opts.config.as_mut().unwrap();
@@ -82,6 +101,23 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>) {
     cfg.spaces.home = Confidentiality::Plaintext;
     cfg.spaces.plaintext_login = true;
     let config = cfg.storage_file.clone().unwrap();
+    let root = mount
+        .as_ref()
+        .map_or(&temp, |m| &m.dir)
+        .path()
+        .join("mounted");
+    fs::create_dir_all(root.join("Reports")).unwrap();
+    fs::write(root.join("Reports/May.txt"), b"read me").unwrap();
+    let original = fs::read_to_string(&config).unwrap();
+    if named {
+        fs::write(
+            &config,
+            format!(
+                "{original}\n[sources.media]\nname='Team files'\npool='library'\nroot={root:?}\n"
+            ),
+        )
+        .unwrap();
+    }
     let env = TestEnv::start(opts.clone()).await;
     let owner = env
         .account(
@@ -104,32 +140,91 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>) {
         .unwrap();
     let id = archive.id();
     assert!(archive.set_server_access(Reader).await.is_err());
-    let root = mount
-        .as_ref()
-        .map_or(&temp, |m| &m.dir)
-        .path()
-        .join("mounted");
-    fs::create_dir_all(root.join("Reports")).unwrap();
-    fs::write(root.join("Reports/May.txt"), b"read me").unwrap();
-    let original = fs::read_to_string(&config).unwrap();
-    fs::write(&config, format!("{original}\n[imports.{id}]\nname='Team files'\nowner='{}'\npool='library'\nroot={root:?}\n", owner.account())).unwrap();
-    drop(archive);
-    let guest = guest.stop().await;
-    let owner = owner.stop().await;
-    opts.initial_offset_ms = env.server.clock.offset_ms();
-    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
-    let env = TestEnv {
-        server: Rc::new(server.restart(opts.clone()).await.unwrap()),
+    let (env, owner, guest, archive) = if named {
+        let a = || Change::Attach {
+            source: "media".into(),
+            limit: Off,
+        };
+        let cancel = || Change::Withdraw {
+            source: "media".into(),
+        };
+        let other = guest
+            .sync
+            .create_space_with_confidentiality("Another", Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let encrypted = guest
+            .sync
+            .create_space_with_confidentiality("Encrypted", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        assert!(change(&env, &encrypted, a()).await.is_err());
+        assert!(
+            change(
+                &env,
+                &archive,
+                Change::Attach {
+                    source: root.display().to_string(),
+                    limit: Writer
+                }
+            )
+            .await
+            .is_err()
+        );
+        let before = operator(&env, &archive).await;
+        assert_eq!(before["sources"][0]["id"], "media");
+        assert!(!before.to_string().contains(root.to_str().unwrap()));
+        change(&env, &archive, a()).await.unwrap();
+        assert!(change(&env, &other, a()).await.is_err());
+        assert_eq!(
+            operator(&env, &other).await["sources"],
+            serde_json::json!([])
+        );
+        let stale = archive.review_native().await.unwrap();
+        change(&env, &archive, cancel()).await.unwrap();
+        assert!(archive.adopt_native(stale).await.is_err());
+        change(&env, &other, a()).await.unwrap();
+        other.delete().await.unwrap();
+        change(&env, &archive, a()).await.unwrap();
+        assert_eq!(
+            archive.storage_status().await.unwrap().import.as_deref(),
+            Some("Team files")
+        );
+        (env, owner, guest, archive)
+    } else {
+        fs::write(&config, format!("{original}\n[imports.{id}]\nname='Team files'\nowner='{}'\npool='library'\nroot={root:?}\n", owner.account())).unwrap();
+        drop(archive);
+        let guest = guest.stop().await;
+        let owner = owner.stop().await;
+        opts.initial_offset_ms = env.server.clock.offset_ms();
+        let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+        let env = TestEnv {
+            server: Rc::new(server.restart(opts.clone()).await.unwrap()),
+        };
+        let owner = owner.start(&env).await;
+        let guest = guest.start(&env).await;
+        let archive = owner.sync.space_by_id(id).await.unwrap();
+        (env, owner, guest, archive)
     };
-    let owner = owner.start(&env).await;
-    let guest = guest.start(&env).await;
-    let archive = owner.sync.space_by_id(id).await.unwrap();
     let plan = archive.review_native().await.unwrap();
     assert_eq!((plan.files, plan.folders, plan.bytes), (1, 1, 7));
     assert!(!listed(&guest.sync, id).await);
     archive.adopt_native(plan).await.unwrap();
     assert!(archive.set_server_access(Reader).await.is_err());
     let private = published(&env, &archive).await.server_sharing.unwrap();
+    if named {
+        assert!(
+            change(
+                &env,
+                &archive,
+                Change::Withdraw {
+                    source: "media".into()
+                }
+            )
+            .await
+            .is_err()
+        );
+    }
     assert_eq!((private.limit, private.access), (Off, Off));
     assert!(private.can_manage);
     assert!(archive.set_server_access(Reader).await.is_err());
