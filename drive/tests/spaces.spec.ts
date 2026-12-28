@@ -6,6 +6,7 @@ import type { Page } from "@playwright/test";
 import { action, add, button, bytes, choose, dialog, field, heading, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, Instance, prepareNativeSource, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
+import { Desktop, readableMac } from "./desktop";
 
 async function host(allowVault = true, storage?:string, operator?:string) {
   const drive = new Instance([], {
@@ -336,6 +337,18 @@ test("an admin offers a mount and the owner shares it with current and future us
   const admin=await browser.newContext({viewport:{width:1440,height:920}});
   const guest=await browser.newContext({viewport:{width:1440,height:920}});
   const existing=await browser.newContext({viewport:{width:1440,height:920}});
+  const mac=process.env.DRIVE_DESKTOP_BIN ? new Desktop(temp) : undefined;
+  const finder=async(query:Record<string,unknown>,file?:string)=>{
+    const response=await mac!.send("finder",{ticket:randomBytes(16).toString("hex"),query,file});
+    return response.finder!;
+  };
+  const finderFile=async()=>{
+    const team=(await finder({op:"page",parent:"0".repeat(32)})).items!.find(i=>i.name==="Team files")!;
+    expect(team).toMatchObject({folder:true,shareRoot:true});
+    const reports=(await finder({op:"page",parent:team.id})).items!.find(i=>i.name==="Reports")!;
+    return (await finder({op:"page",parent:reports.id})).items!.find(i=>i.name==="May.txt")!;
+  };
+  const fetchTo=join(temp,"fetched.txt");
   try {
     mkdirSync(pool);
     mkdirSync(join(source,"Reports"),{recursive:true});
@@ -412,6 +425,21 @@ test("an admin offers a mount and the owner shares it with current and future us
       expect(downloaded.data.toString()).toBe("From the NAS");
       await screenshot(other,"mount-reader");
 
+      if (mac) {
+        // The same user signs in independently through the native worker.
+        // A server share stays outside the owned roots and the home mirror.
+        await readableMac(mac,randomBytes(32).toString("hex"),drive,await guest.newPage());
+        await expect.poll(()=>mac.items.find(i=>i.path==="Team files/Reports/May.txt")?.readOnly).toBe(true);
+        const root=mac.items.find(i=>i.path==="Team files")!;
+        expect(root).toMatchObject({share:root.id,spaceRoot:false,readOnly:true});
+        expect(existsSync(join(drive.data,"Drive","Team files"))).toBe(false);
+        const file=await finderFile();
+        expect(file.readOnly).toBe(true);
+        expect((await finder({op:"fetch",node:file.id,version:file.version},fetchTo)).fault).toBeUndefined();
+        expect(readFileSync(fetchTo,"utf8")).toBe("From the NAS");
+        writeFileSync(fetchTo,"From Finder");
+        expect((await finder({op:"write",node:file.id,version:file.version,metadata:file.metadata},fetchTo)).fault).toBe("readonly");
+      }
       await access.selectOption("writer");
       await dialog(page).getByRole("checkbox").check();
       await expect(dialog(page)).toContainText("deletions");
@@ -423,6 +451,13 @@ test("an admin offers a mount and the owner shares it with current and future us
       const june=join(source,"Reports","June.txt");
       await expect.poll(()=>existsSync(june),{timeout:25_000}).toBe(true);
       expect(readFileSync(june,"utf8")).toBe("From the team");
+      if (mac) {
+        await expect.poll(()=>mac.items.find(i=>i.path==="Team files/Reports/June.txt")?.readOnly,{timeout:25_000}).toBe(false);
+        const file=await finderFile();
+        expect(file.readOnly).toBe(false);
+        expect((await finder({op:"write",node:file.id,version:file.version,metadata:file.metadata},fetchTo)).fault).toBeUndefined();
+        await expect.poll(()=>readFileSync(join(source,"Reports","May.txt"),"utf8"),{timeout:25_000}).toBe("From Finder");
+      }
 
       await button(op,"Refresh status").click();
       await expect(dialog(op)).toContainText("Can edit");
@@ -433,12 +468,17 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(open(waiting,"Team files")).toHaveCount(0);
       await expect(open(other,"June.txt")).toHaveCount(0);
       await expect(button(other,"Team files")).toHaveCount(0);
+      if (mac) {
+        await expect.poll(()=>mac.items.some(i=>i.path==="Team files"),{timeout:25_000}).toBe(false);
+        expect((await finder({op:"page",parent:"0".repeat(32)})).items!.some(i=>i.name==="Team files")).toBe(false);
+      }
       await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("writer");
       await expect(button(op,"Save sharing limit")).toBeDisabled();
       await dialog(op).getByRole("checkbox").check();
       await button(op,"Save sharing limit").click();
       await expect(publication).toContainText("Everyone · Can edit");
       await expect(open(waiting,"Team files")).toBeVisible();
+      if(mac) await expect.poll(()=>mac.items.some(i=>i.path==="Team files"),{timeout:25_000}).toBe(true);
       await access.selectOption("off");
       await button(page,"Stop sharing with everyone").click();
       await expect(dialog(page)).toContainText("Server sharing is off.");
@@ -448,8 +488,10 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(open(other,"Team files")).toHaveCount(0);
       await expect(button(other,"Team files")).toHaveCount(0);
       expect(readFileSync(june,"utf8")).toBe("From the team");
+      if(mac) await expect.poll(()=>mac.items.some(i=>i.path==="Team files"),{timeout:25_000}).toBe(false);
     } finally { await close(); }
   } finally {
+    await mac?.stop();
     await guest.close();
     await existing.close();
     await admin.close();

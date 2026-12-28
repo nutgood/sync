@@ -60,6 +60,8 @@ Choose **New space** to create an independent tree. The operator controls which 
 
 A [native storage pool](../docs/space-storage.md#native-files) adds a publication indicator next to the badge. Select it to see the stored and published revisions and when the server last checked the external files. Pending uploads from this Mac appear in **Activity**. For a readable space, **Review access** lets an owner with a primary device approve a server writer. **Review import** first shows the configured source, file and folder counts and total size. Approval enables two-way sync with that folder or bucket. External readers follow its own access controls. Encrypted spaces publish opaque protected files and require a Sync client to edit them.
 
+A [folder shared with everyone on the server](../docs/space-storage.md#share-a-mounted-folder-with-everyone) appears in My Drive and in the Drive location in Finder. Open a file to download it. The separate personal mirror skips these shares. If you can edit, changes and deletions also affect the original files on the server. Owners can change who has access in Drive on the web.
+
 ### Removals and recovery
 
 In **Trash**, use **Restore** or choose **Restore as** from the item menu to avoid a name collision. **Delete permanently** and **Empty Trash** require a connection and a second confirmation. Review the counts, which include nested files and folders. Removing a shared shortcut leaves the shared files and permissions in place. A late edit received after its folder was permanently removed appears in Trash for a separate decision.

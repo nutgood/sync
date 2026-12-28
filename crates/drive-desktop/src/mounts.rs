@@ -62,7 +62,7 @@ fn project(root: NodeId, space: SpaceId, node: NodeId) -> NodeId {
     NodeId::from_bytes(&hash.finalize().as_bytes()[..16]).expect("16 bytes")
 }
 
-/// An owned space has no shortcut node in the home directory. Use a stable
+/// A top-level space has no shortcut node in the home directory. Use a stable
 /// identity even when a home item claims the space's preferred display name.
 pub fn root_id(space: SpaceId) -> NodeId {
     let mut hash = blake3::Hasher::new();
@@ -94,7 +94,7 @@ fn reserve_name(names: &mut BTreeSet<String>, proposed: &str) -> String {
     unreachable!()
 }
 
-fn owned_roots<'a>(
+fn visible_roots<'a>(
     sync: &Sync,
     home: &Space,
     spaces: impl Iterator<Item = &'a fsync_client::SpaceInfo>,
@@ -106,7 +106,7 @@ fn owned_roots<'a>(
         .filter(|s| {
             s.space_id != home.id()
                 && s.parent.is_none()
-                && s.owner == account_id
+                && (s.owner == account_id || s.via_server)
                 && s.namespace == crate::client::NAMESPACE
                 && s.fault.is_none()
                 && s.confidentiality.is_some_and(|c| {
@@ -165,7 +165,7 @@ impl Mounts {
     /// Home and its mounted spaces have independent change streams.
     pub async fn current(&self, sync: &Sync, home: &Space) -> Result<bool> {
         let followed = sync.followed_spaces()?;
-        if self.roots != owned_roots(sync, home, followed.iter())?
+        if self.roots != visible_roots(sync, home, followed.iter())?
             || followed.iter().any(|s| self.missing.contains(&s.space_id))
         {
             return Ok(false);
@@ -194,7 +194,7 @@ impl Mounts {
             .map(|s| (s.space_id, s))
             .collect();
         let mut view = Self {
-            roots: owned_roots(sync, home, followed.values())?,
+            roots: visible_roots(sync, home, followed.values())?,
             ..Default::default()
         };
         let mut names: BTreeSet<_> = items
@@ -285,7 +285,9 @@ impl Mounts {
                         starred: entry.meta.get(&cloud::star_field(sync)?)
                             == Some(&fsync_client::MetaValue::Bool(true)),
                         confidentiality,
-                        space_root: true,
+                        // Keep the owned-space flag for personal copy destinations.
+                        // Server imports are mounted shares even when writable.
+                        space_root: !info.via_server,
                         share: Some(id),
                         mount: None,
                         content_type: None,
