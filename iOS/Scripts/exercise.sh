@@ -35,6 +35,10 @@ while (( SECONDS < end )); do
                 test -s "$image"
                 touch "$cache/captured-$name"
                 elapsed=$((SECONDS - started))
+                # Keep the navigation budget independent of time spent in
+                # host tools. The app limits each capture to 90 seconds and
+                # the Rust fixture bounds the whole run, including captures.
+                end=$((end + elapsed))
                 if (( elapsed >= 10 )); then
                     echo "$DRIVE_PHONE $name screenshot took ${elapsed}s"
                 fi
@@ -62,5 +66,5 @@ while (( SECONDS < end )); do
     esac
     sleep 0.25
 done
-echo "iOS exercise timed out after $last" >&2
+echo "iOS exercise timed out between captures after ${last:-launch}" >&2
 exit 1

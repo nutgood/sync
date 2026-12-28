@@ -34,7 +34,9 @@ fn native_mac_finder() {
 #[ignore = "run iOS/test.sh on an Apple silicon Mac with Xcode"]
 fn native_ios_roundtrip() {
     fsync_e2e::run_local(async {
-        timeout(Duration::from_secs(420), run(FixtureClient::Phone))
+        // The app checks each UI transition and screenshot separately.
+        // Bound hung host tools, allowing for up to 29 captures on a busy VM.
+        timeout(Duration::from_secs(900), run(FixtureClient::Phone))
             .await
             .expect("iOS test timeout");
     });

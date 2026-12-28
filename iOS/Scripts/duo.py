@@ -11,81 +11,101 @@ import time
 import uuid
 
 
+class Retry(Exception):
+    """The simulator is still starting up or its display changed."""
+
+
 def panel(report, inner):
-    """Return (display ID, pixel sizes) or None during boot and transitions."""
+    """Only a single active, lit integrated display is safe to capture."""
     if report["info"]["outcome"] != "success":
-        return None
+        raise Retry("devicectl reported a failed display query")
     displays = [d for d in report["result"]["displays"] if "integrated" in d["type"]]
     if len(displays) != 2 or any(not isinstance(d.get("active"), bool) for d in displays):
-        return None
+        raise Retry("expected two integrated displays with active flags")
     live = [d for d in displays if d["active"]]
     if len(live) != 1 or live[0].get("backlightState") != "activeOn":
-        return None
+        raise Retry("expected one active display with its backlight on")
     # Both backlights can be on at launch. Only the active display has content.
     screen = live[0]
     size = tuple(sorted(screen["nativeSize"]))
     other = next(d for d in displays if not d["active"])
     if inner and size[0] <= min(other["nativeSize"]):
-        return None
+        raise Retry("the outer display is still active")
     return screen["displayId"], size
 
 
 def xcrun(deadline, *args):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        return False
+        raise Retry(f"no time left for {args[0]}")
+    # Some hosted Macs take 30s just to write a PNG. Leave time to retry
+    # a disconnected device, but never give a retry a new overall budget.
+    limit = min(30 if args[0] == "devicectl" else 55, remaining)
     try:
-        subprocess.run(["xcrun", *args], check=True, timeout=min(10, remaining),
+        subprocess.run(["xcrun", *args], check=True, timeout=limit,
                        stdout=subprocess.DEVNULL)
-        return True
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return False
+    except subprocess.CalledProcessError as error:
+        raise Retry(f"{args[0]} exited with {error.returncode}") from error
+    except subprocess.TimeoutExpired as error:
+        raise Retry(f"{args[0]} timed out after {limit:.1f}s") from error
 
 
 def check(udid, report, inner, deadline):
     # A brief disconnect can leave a failed or stale report during a fold.
     # The caller retries within the same deadline, including after capture.
     report.unlink(missing_ok=True)
-    if not xcrun(deadline, "devicectl", "--timeout", "5", "device", "info", "displays",
-                  "--device", udid, "--json-output", str(report)):
-        return None
-    return panel(json.loads(report.read_bytes()), inner)
+    xcrun(deadline, "devicectl", "--timeout", "25", "device", "info", "displays",
+          "--device", udid, "--json-output", str(report))
+    try:
+        return panel(json.loads(report.read_bytes()), inner)
+    except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError) as error:
+        raise Retry(f"incomplete display report ({type(error).__name__})") from error
 
 
 def run(udid, inner, output):
     wait = output is None
-    deadline = time.monotonic() + (120 if wait else 20)
+    # Simulation.shot waits up to 90s, including Python startup and the
+    # shell's acknowledgement. Both display checks and the PNG share 80s.
+    deadline = time.monotonic() + (120 if wait else 80)
+    last = None
     with tempfile.TemporaryDirectory(dir=None if wait else output.parent) as directory:
         report = Path(directory) / "displays.json"
         shot = Path(directory) / "frame.png"
-        while time.monotonic() < deadline:
-            before = check(udid, report, inner, deadline)
-            if before is None:
-                time.sleep(0.35)
-                continue
-            display, size = before
-            if wait:
-                time.sleep(0.5)
-            else:
-                # simctl can succeed with a black frame from an inactive screen.
-                shot.unlink(missing_ok=True)
-                if not xcrun(deadline, "simctl", "io", udid, "screenshot",
-                             f"--display={display}", "--type=png", str(shot)):
-                    time.sleep(0.35)
-                    continue
-            if check(udid, report, inner, deadline) != before:
+        # A final sub-second xcrun would only obscure the previous failure.
+        while deadline - time.monotonic() >= 1:
+            try:
+                stage = "before capture"
+                display, size = check(udid, report, inner, deadline)
+                if wait:
+                    time.sleep(0.5)
+                else:
+                    # simctl can succeed with a black frame from an inactive screen.
+                    stage = "taking screenshot"
+                    shot.unlink(missing_ok=True)
+                    xcrun(deadline, "simctl", "io", udid, "screenshot",
+                          f"--display={display}", "--type=png", str(shot))
+                stage = "confirming display"
+                if check(udid, report, inner, deadline) != (display, size):
+                    raise Retry("active display changed")
+            except Retry as error:
+                reason = f"{stage}: {error}"
+                if reason != last:
+                    print(f"Duo {reason}", file=sys.stderr)
+                last = reason
+                time.sleep(min(0.35, max(0, deadline - time.monotonic())))
                 continue
             if wait:
                 print(f"Duo inner display {display} active at {size[0]} × {size[1]}")
             else:
                 with shot.open("rb") as stream:
                     header = stream.read(24)
-                if (header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR"
+                if (len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR"
                         or tuple(sorted(struct.unpack(">II", header[16:]))) != size):
                     sys.exit("The Duo screenshot did not match the active display")
                 shot.replace(output)
             return
-    sys.exit("Timed out waiting for the Duo's " + ("inner" if inner else "active") + " display")
+    target = "inner" if inner else "active"
+    sys.exit(f"Timed out waiting for the Duo's {target} display ({last})")
 
 
 if __name__ == "__main__":

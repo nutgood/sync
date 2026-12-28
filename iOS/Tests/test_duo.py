@@ -1,0 +1,127 @@
+"""Exercise the Duo capture handshake without requiring Xcode or a display."""
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Scripts"))
+import duo
+
+
+SIZES = {1: (1398, 2034), 3: (2007, 2853)}
+
+
+def report(active):
+    # Both panels can be lit during startup. The primary one can be inactive.
+    return json.dumps({"info": {"outcome": "success"}, "result": {"displays": [
+        {"type": {"integrated": {}}, "displayId": n, "nativeSize": size,
+         "primary": n == 1, "active": n == active, "backlightState": "activeOn"}
+        for n, size in SIZES.items()
+    ]}})
+
+
+def frame(display):
+    return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", *SIZES[display])
+
+
+class Capture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.image = Path(temp.name) / "shot.png"
+        self.seconds = 0
+        self.panels = iter(())
+        self.default = 1
+        self.frames = []
+        self.image_override = None
+        self.query_time = 1
+        self.capture_time = 1
+
+    def advance(self, seconds):
+        self.seconds += seconds
+
+    def xcrun(self, cmd, *, timeout, **kwargs):
+        self.assertFalse(self.image.exists(), "published a frame before confirmation")
+        path = Path(cmd[-1])
+        self.assertFalse(path.exists(), "reused a stale report or screenshot")
+        if cmd[1] == "devicectl":
+            delay = self.query_time
+            timeout = min(timeout, int(cmd[cmd.index("--timeout") + 1]))
+            panel = next(self.panels, self.default)
+            if panel is None:
+                raise subprocess.CalledProcessError(1, cmd)
+            path.write_text(report(panel) if isinstance(panel, int) else panel)
+        else:
+            self.assertEqual(cmd[1:5], ["simctl", "io", "test", "screenshot"])
+            delay = self.capture_time
+            self.frames.append(int(cmd[5].split("=")[1]))
+            path.write_bytes(self.image_override or frame(self.frames[-1]))
+        self.advance(min(delay, timeout))
+        if delay > timeout:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+    def capture(self, inner=False):
+        with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run", self.xcrun), \
+                contextlib.redirect_stderr(io.StringIO()):
+            clock.monotonic.side_effect = lambda: self.seconds
+            clock.sleep.side_effect = self.advance
+            duo.run("test", inner, self.image)
+
+    def test_slow_queries_and_screenshot_share_one_deadline(self):
+        self.query_time, self.capture_time = 14, 40
+        self.capture()
+        self.assertEqual(self.seconds, 68)
+        self.assertEqual(self.image.read_bytes(), frame(1))
+
+    def test_fold_while_capturing_discards_first_frame(self):
+        self.panels = iter([1, 3])
+        self.default = 3
+        self.capture()
+        self.assertEqual(self.frames, [1, 3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+
+    def test_transient_and_incomplete_reports(self):
+        self.panels = iter([0, "{", 1, None, 3])
+        self.default = 3
+        self.capture()
+        self.assertEqual(self.frames, [1, 3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+
+    def test_inner_never_accepts_outer(self):
+        with self.assertRaisesRegex(SystemExit, "outer display is still active"):
+            self.capture(inner=True)
+        self.assertEqual(self.frames, [])
+        self.assertFalse(self.image.exists())
+
+    def test_inner_waits_for_larger_panel(self):
+        self.panels = iter([1, 1])
+        self.default = 3
+        self.capture(inner=True)
+        self.assertEqual(self.frames, [3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+
+    def test_wrong_or_truncated_frame_is_rejected(self):
+        for image in (frame(3), frame(1)[:18]):
+            with self.subTest(image=image):
+                self.image_override = image
+                with self.assertRaisesRegex(SystemExit, "did not match"):
+                    self.capture()
+                self.assertFalse(self.image.exists())
+
+    def test_slow_confirmation_cannot_publish_or_extend_deadline(self):
+        self.query_time, self.capture_time = 20, 50
+        with self.assertRaisesRegex(SystemExit, "confirming display: devicectl timed out"):
+            self.capture()
+        self.assertEqual(self.seconds, 80)
+        self.assertFalse(self.image.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
