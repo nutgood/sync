@@ -112,14 +112,17 @@ async fn open(
     let scratch = tempfile::Builder::new()
         .prefix("verify-native-")
         .tempdir_in(cfg.tmp_dir())?;
-    let path = source.map(|s| s.root.as_str());
     match driver {
         #[cfg(target_os = "linux")]
         config::Driver::Filesystem { root, mount } => {
             let disk = disk::Disk::open(root, mount, base.record.identity, false)?;
-            let files =
-                crate::filesystem::native::Files::verify_restore(disk, space, path, scratch)
-                    .map_err(failure)?;
+            let files = crate::filesystem::native::Files::verify_restore(
+                disk,
+                space,
+                source.map(|s| (s.root.as_str(), s.mount)),
+                scratch,
+            )
+            .map_err(failure)?;
             Ok(Tree::Disk(files))
         }
         #[cfg(not(target_os = "linux"))]
@@ -136,7 +139,7 @@ async fn open(
             let keys = crate::blob::s3::native::Keys::open(
                 store.for_space(&space),
                 base.state.root.as_deref(),
-                path,
+                source.map(|s| s.root.as_str()),
                 scratch,
             )
             .await

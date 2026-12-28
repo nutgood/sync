@@ -33,20 +33,23 @@ fn root_at(path: &PathBuf, expected: Mount) -> Result<File, BlobError> {
     let root: File = fs::open(path, DIR, Mode::empty())
         .map_err(io::Error::from)?
         .into();
-    let ty = fs::fstatfs(&root).map_err(io::Error::from)?.f_type;
-    let mount = if ty == fs::NFS_SUPER_MAGIC {
-        Mount::Nfs
-    } else if matches!(ty as u32, 0xff534d42 | 0xfe534d42 | 0x517b) {
-        Mount::Smb
-    } else {
-        Mount::Local
-    };
-    if mount != expected {
+    if mount_kind(&root)? != expected {
         return Err(BlobError::Config(
             "storage pool mount type does not match configuration",
         ));
     }
     Ok(root)
+}
+
+pub(crate) fn mount_kind(root: &File) -> io::Result<Mount> {
+    let ty = fs::fstatfs(root)?.f_type;
+    Ok(if ty == fs::NFS_SUPER_MAGIC {
+        Mount::Nfs
+    } else if matches!(ty as u32, 0xff534d42 | 0xfe534d42 | 0x517b) {
+        Mount::Smb
+    } else {
+        Mount::Local
+    })
 }
 
 #[derive(Clone)]

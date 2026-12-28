@@ -95,7 +95,16 @@ fn native_import_server_access_external() {
 
 async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     let temp = tempfile::tempdir().unwrap();
-    pool_config(&mut opts, &temp, "native", mount.as_ref());
+    // Keep the managed objects and journals on local disk while the
+    // publication is across the NFS mount boundary. The SMB matrix uses
+    // the sibling layout so it does not assume per-directory POSIX modes.
+    let separate = named && mount.as_ref().is_none_or(|m| m.kind != "smb");
+    pool_config(
+        &mut opts,
+        &temp,
+        "native",
+        if separate { None } else { mount.as_ref() },
+    );
     let cfg = opts.config.as_mut().unwrap();
     cfg.spaces.allow_plaintext = true;
     cfg.spaces.home = Confidentiality::Plaintext;
@@ -110,10 +119,17 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     fs::write(root.join("Reports/May.txt"), b"read me").unwrap();
     let original = fs::read_to_string(&config).unwrap();
     if named {
+        let medium = if separate {
+            let kind = mount.as_ref().map_or("local", |m| m.kind);
+            fsync_server::pools::prepare_native_source(&root, kind).unwrap();
+            format!("mount='{kind}'\n")
+        } else {
+            String::new()
+        };
         fs::write(
             &config,
             format!(
-                "{original}\n[sources.media]\nname='Team files'\npool='library'\nroot={root:?}\n"
+                "{original}\n[sources.media]\nname='Team files'\npool='library'\nroot={root:?}\n{medium}"
             ),
         )
         .unwrap();
@@ -185,6 +201,15 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         assert!(archive.adopt_native(stale).await.is_err());
         change(&env, &other, a()).await.unwrap();
         other.delete().await.unwrap();
+        let used = guest
+            .sync
+            .create_space_with_confidentiality("In use", Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        put(&used, "/Already here.txt", b"private").await;
+        guest.flush().await;
+        assert!(change(&env, &used, a()).await.is_err());
+        assert!(!root.join("Already here.txt").exists());
         change(&env, &archive, a()).await.unwrap();
         assert_eq!(
             archive.storage_status().await.unwrap().import.as_deref(),
@@ -238,6 +263,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     guest.flush().await;
     let shared = guest.sync.space_by_id(id).await.unwrap();
     assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
+    assert!(shared.node("/.sync-staging").await.unwrap().is_none());
     assert_eq!(
         read(&shared, "/Reports/May.txt").await.as_deref(),
         Some(&b"read me"[..])

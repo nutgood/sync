@@ -228,7 +228,7 @@ pub(crate) async fn review(
     };
     tokio::task::spawn_blocking(move || {
         tokio::runtime::Handle::current().block_on(async move {
-            let tree = Tree::open_at(&st, target, None, Some(&source.root)).await?;
+            let tree = Tree::open_at(&st, target, None, Some(&source)).await?;
             let snapshot = tree.scan().await?;
             plan(space, &source, placement, tree.identity(), &snapshot)
         })

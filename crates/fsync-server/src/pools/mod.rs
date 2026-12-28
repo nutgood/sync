@@ -17,6 +17,12 @@ pub use moves::{Progress, Stage};
 pub use native::restore::{RestoreReview, verify_native_restore};
 #[cfg(target_os = "linux")]
 mod disk;
+#[cfg(target_os = "linux")]
+pub use crate::filesystem::native::prepare_native_source;
+#[cfg(target_os = "linux")]
+pub(crate) use config::Mount;
+#[cfg(target_os = "linux")]
+pub(crate) use disk::mount_kind;
 #[cfg(all(test, target_os = "linux"))]
 mod tests;
 

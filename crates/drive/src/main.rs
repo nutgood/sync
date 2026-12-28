@@ -100,6 +100,15 @@ enum Command {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Prepare a private staging directory on an existing mounted import.
+    #[cfg(target_os = "linux")]
+    PrepareNativeSource {
+        /// Verify the filesystem before writing anything.
+        #[arg(long, value_parser = ["nfs", "smb", "local"])]
+        mount: String,
+        /// Absolute path of the public directory to import.
+        root: PathBuf,
+    },
     /// Generate an administrator key into a new private file.
     AdminKey {
         #[arg(long)]
@@ -231,6 +240,12 @@ fn configure_storage(cli: &Cli, cfg: &mut Config) -> Result<(), Failure> {
 }
 
 async fn run(mut cli: Cli) -> Result<(), Failure> {
+    #[cfg(target_os = "linux")]
+    if let Some(Command::PrepareNativeSource { mount, root }) = cli.command {
+        fsync_server::pools::prepare_native_source(&root, &mount)?;
+        println!("Source ready. Keep .sync-staging private and include it in volume backups.");
+        return Ok(());
+    }
     if let Some(Command::AdminKey { out }) = cli.command {
         use std::io::Write;
         let mut options = fs::OpenOptions::new();

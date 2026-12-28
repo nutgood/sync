@@ -29,6 +29,8 @@ pub(super) struct Source {
     pub name: String,
     pub pool: String,
     pub root: String,
+    /// A separately mounted tree with an operator-prepared staging directory.
+    pub mount: Option<Mount>,
 }
 
 /// The operator explicitly pairs a public root with one owner and one
@@ -40,6 +42,8 @@ pub(super) struct Import {
     pub owner: String,
     pub pool: String,
     pub root: String,
+    /// A separately mounted tree with an operator-prepared staging directory.
+    pub mount: Option<Mount>,
     /// Seed the operator limit when the import is approved. Subsequent
     /// changes are audited and live in Sync Admin, like pool assignments.
     #[serde(default)]
@@ -61,6 +65,13 @@ impl Import {
             hash.update(&(part.len() as u64).to_be_bytes());
             hash.update(part.as_bytes());
         }
+        if let Some(mount) = self.mount {
+            hash.update(match mount {
+                Mount::Local => b"mount-local",
+                Mount::Nfs => b"mount-nfs",
+                Mount::Smb => b"mount-smb",
+            });
+        }
         *hash.finalize().as_bytes()
     }
 }
@@ -81,7 +92,7 @@ pub(super) enum Driver {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum Mount {
+pub(crate) enum Mount {
     Local,
     Nfs,
     Smb,
@@ -278,9 +289,17 @@ impl Settings {
         if self.sources.keys().any(|id| !valid_name(id)) {
             return Err(invalid("source IDs must match [a-z][a-z0-9-]{0,47}"));
         }
-        let fixed = self.imports.values().map(|s| (&s.name, &s.pool, &s.root));
-        let selectable = self.sources.values().map(|s| (&s.name, &s.pool, &s.root));
-        for (name, pool, path) in fixed.chain(selectable) {
+        let fixed = self
+            .imports
+            .values()
+            .map(|s| (&s.name, &s.pool, &s.root, s.mount));
+        let selectable = self
+            .sources
+            .values()
+            .map(|s| (&s.name, &s.pool, &s.root, s.mount));
+        #[cfg(target_os = "linux")]
+        let mut mounted = std::collections::BTreeSet::new();
+        for (name, pool, path, mount) in fixed.chain(selectable) {
             if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
                 return Err(invalid("supply a short display name for the imported root"));
             }
@@ -300,17 +319,27 @@ impl Settings {
                             "import an existing, separate absolute directory without symlinks or legacy library mappings",
                         ));
                     }
+                    if cfg.cluster && mount == Some(Mount::Local) {
+                        return Err(invalid("a local import cannot be shared by API replicas"));
+                    }
                     #[cfg(target_os = "linux")]
-                    crate::filesystem::native::check_source(private, root).map_err(|_| {
-                        invalid(
-                            "an imported directory and its private pool must use the same mount",
-                        )
-                    })?;
+                    if let Some(id) = crate::filesystem::native::check_source(private, root, mount).map_err(|_| {
+                        if mount.is_some() {
+                            invalid("verify the source mount type, then run drive prepare-native-source as the service user")
+                        } else {
+                            invalid("an imported directory and its private pool must use the same mount, or configure a separately prepared source mount")
+                        }
+                    })? && !mounted.insert(id) {
+                        return Err(invalid("a prepared native source may only be configured once"));
+                    }
                     #[cfg(not(target_os = "linux"))]
                     let _ = private;
                     paths.push(root.to_owned());
                 }
                 Driver::S3 { config } => {
+                    if mount.is_some() {
+                        return Err(invalid("a bucket prefix cannot have a mount type"));
+                    }
                     let mut external = config.clone();
                     external.prefix.clone_from(path);
                     external.validate()?;

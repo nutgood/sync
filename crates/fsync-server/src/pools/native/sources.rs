@@ -43,6 +43,7 @@ impl config::Source {
             owner: hex::encode(owner),
             pool: self.pool.clone(),
             root: self.root.clone(),
+            mount: self.mount,
             initial_server_access: limit,
         }
     }

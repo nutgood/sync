@@ -1,14 +1,17 @@
 //! Native spaces reuse the same descriptor-relative filesystem primitives
 //! as server libraries. The authoritative catalogue and history are now the
 //! Sync replica. A small private intent bridges the two renames on NFS.
+mod mount;
 use super::{
     error::{Fault, token},
     paths::{self, Stamp},
 };
+use crate::pools::Mount;
 use crate::pools::native::tree::{
     self, Checked, Digest, Disk, Failure, Revision, Snapshot, Staged,
 };
 use fsync_proto::filesystem::Kind;
+pub use mount::prepare_native_source;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -64,14 +67,43 @@ fn same_mount(private: &File, public: &File) -> Checked<()> {
     Ok(())
 }
 
-pub(crate) fn check_source(private: &Path, public: &Path) -> Checked<()> {
-    same_mount(&paths::root(private)?, &paths::root(public)?)
+/// Return the prepared volume identity so configuration can reject
+/// bind mounts which would otherwise give two publishers the same stage.
+pub(crate) fn check_source(
+    private: &Path,
+    public: &Path,
+    medium: Option<Mount>,
+) -> Checked<Option<String>> {
+    let root = paths::root(public)?;
+    if public
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case(mount::STAGING))
+    {
+        mount::reject_marker(&root)?;
+    }
+    match medium {
+        Some(medium) => mount::attached(&root, medium).map(|(_, id)| Some(id)),
+        None => {
+            same_mount(&paths::root(private)?, &root)?;
+            if let Ok(stage) = paths::dir(&root, mount::STAGING) {
+                mount::reject_marker(&stage)?;
+            }
+            Ok(None)
+        }
+    }
 }
 
-fn public_root(dir: &File, source: Option<&Path>, create: bool) -> Checked<File> {
+fn public_root(
+    dir: &File,
+    source: Option<&Path>,
+    medium: Option<Mount>,
+    create: bool,
+) -> Checked<File> {
     if let Some(source) = source {
         let root = paths::root(source).map_err(|_| Failure::Identity)?;
-        same_mount(dir, &root)?;
+        if medium.is_none() {
+            same_mount(dir, &root)?;
+        }
         Ok(root)
     } else {
         subdir(dir, "files", create)
@@ -108,6 +140,8 @@ pub(crate) struct Files {
     root: File,
     source: Option<PathBuf>,
     work: File,
+    stage: File,
+    medium: Option<Mount>,
     _guard: File,
     pub identity: String,
 }
@@ -117,7 +151,7 @@ impl Files {
         disk: Disk,
         space: [u8; 16],
         known: Option<&str>,
-        source: Option<&str>,
+        source: Option<(&str, Option<Mount>)>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
         Self::open_mode(
@@ -132,7 +166,7 @@ impl Files {
     pub(crate) fn verify_restore(
         disk: Disk,
         space: [u8; 16],
-        source: Option<&str>,
+        source: Option<(&str, Option<Mount>)>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
         Self::open_mode(disk, space, Open::VerifyRestore, source, scratch)
@@ -142,7 +176,7 @@ impl Files {
         disk: Disk,
         space: [u8; 16],
         mode: Open<'_>,
-        source: Option<&str>,
+        source: Option<(&str, Option<Mount>)>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
         let initialize = matches!(mode, Open::First);
@@ -165,10 +199,14 @@ impl Files {
         .map_err(|_| Failure::Unavailable)?
         .into();
         guard.try_lock().map_err(|_| Failure::Lease)?;
-        let source = source.map(PathBuf::from);
-        let root = public_root(&dir, source.as_deref(), initialize)?;
+        let medium = source.and_then(|(_, m)| m);
+        let source = source.map(|(path, _)| PathBuf::from(path));
+        let root = public_root(&dir, source.as_deref(), medium, initialize)?;
         let work = subdir(&dir, "publication", initialize)?;
-        let identity = Stamp::require(&root)?.identity;
+        let (stage, identity) = match medium {
+            Some(m) => mount::attached(&root, m)?,
+            None => (work.try_clone()?, Stamp::require(&root)?.identity),
+        };
         if matches!(mode, Open::Attached(s) if s != identity) {
             return Err(Failure::Identity);
         }
@@ -181,6 +219,8 @@ impl Files {
             return Err(Failure::Identity);
         }
         let files = Self {
+            stage,
+            medium,
             scratch,
             disk,
             space,
@@ -193,6 +233,10 @@ impl Files {
         if matches!(mode, Open::Attached(_)) {
             files.recover()?;
         }
+        if medium.is_some() && paths::list(&files.stage)? != (vec!["space.id".into()], 0) {
+            // Never import or discard an unexpected staging entry.
+            return Err(Failure::Identity);
+        }
         Ok(files)
     }
 
@@ -201,9 +245,15 @@ impl Files {
             .disk
             .native_root(&self.space, false)
             .map_err(|_| Failure::Identity)?;
-        let actual = public_root(&dir, self.source.as_deref(), false)?;
+        let actual = public_root(&dir, self.source.as_deref(), self.medium, false)?;
         let work = subdir(&dir, "publication", false)?;
-        if Stamp::require(&actual)?.identity != self.identity
+        let identity = if let Some(m) = self.medium {
+            same_mount(&actual, &self.root)?;
+            mount::attached(&actual, m)?.1
+        } else {
+            Stamp::require(&actual)?.identity
+        };
+        if identity != self.identity
             || !Stamp::require(&work)?.matches_identity(&Stamp::require(&self.work)?)
         {
             return Err(Failure::Identity);
@@ -211,12 +261,36 @@ impl Files {
         Ok(())
     }
 
+    fn check_path(&self, path: &str) -> Checked<()> {
+        if self.medium.is_some()
+            && path
+                .split('/')
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(mount::STAGING))
+        {
+            return Err(Failure::Unsupported);
+        }
+        Ok(())
+    }
+
+    fn child_dir(&self, parent: &File, name: &str) -> Checked<File> {
+        let dir = paths::dir(parent, name)?;
+        if name.eq_ignore_ascii_case(mount::STAGING) {
+            mount::reject_marker(&dir)?;
+        }
+        if self.medium.is_some() {
+            mount::public_entry(&self.stage, &dir)?;
+        }
+        Ok(dir)
+    }
+
     fn parent<'a>(&self, path: &'a str) -> Checked<(File, &'a str)> {
         self.mounted()?;
+        self.check_path(path)?;
         let (parent, name) = tree::parts(path)?;
         let mut dir = self.root.try_clone()?;
         for component in parent.split('/').filter(|s| !s.is_empty()) {
-            dir = paths::dir(&dir, component)?;
+            dir = self.child_dir(&dir, component)?;
         }
         Ok((dir, name))
     }
@@ -230,7 +304,7 @@ impl Files {
                 self.root.try_clone()?
             } else {
                 let (parent, name) = self.parent(&folder)?;
-                paths::dir(&parent, name)?
+                self.child_dir(&parent, name)?
             };
             let before = Stamp::require(&dir)?;
             let (names, skipped) = paths::list(&dir)?;
@@ -238,7 +312,11 @@ impl Files {
                 return Err(Failure::Incomplete);
             }
             for name in names {
+                if self.medium.is_some() && folder.is_empty() && name == mount::STAGING {
+                    continue;
+                }
                 let path = tree::child(&folder, &name)?;
+                self.check_path(&path)?;
                 let stamp = paths::current(&dir, &name)?.ok_or(Failure::Incomplete)?;
                 if stamp.kind == Kind::Folder {
                     todo.push(path.clone());
@@ -259,6 +337,7 @@ impl Files {
     /// second lookup. A missing ancestor also confirms a missing descendant.
     pub fn confirm_missing(&self, path: &str) -> Checked<()> {
         self.mounted()?;
+        self.check_path(path)?;
         tree::parts(path)?;
         let mut dir = self.root.try_clone()?;
         let mut parts = path.split('/').peekable();
@@ -269,7 +348,7 @@ impl Files {
                     return self.mounted();
                 }
                 Ok(Some(s)) if s.kind == Kind::Folder && parts.peek().is_some() => {
-                    dir = paths::dir(&dir, name)?;
+                    dir = self.child_dir(&dir, name)?;
                 }
                 _ => return Err(Failure::Incomplete),
             }
@@ -318,9 +397,10 @@ impl Files {
     }
 
     fn recover(&self) -> Checked<()> {
+        self.mounted()?;
         paths::unlink(&self.work, "preparing")?;
         // Only incoming contains our own bytes, which are durable in Sync.
-        paths::unlink(&self.work, "incoming")?;
+        paths::unlink(&self.stage, "incoming")?;
         let stamp = match paths::current(&self.work, "intent") {
             Ok(Some(s)) => s,
             Err(Fault::Missing) => return Ok(()),
@@ -333,31 +413,31 @@ impl Files {
         if !super::error::valid_token(key) {
             return Err(Failure::Identity);
         }
-        let old = match paths::current(&self.work, key) {
+        let old = match paths::current(&self.stage, key) {
             Ok(Some(s)) => s,
             Err(Fault::Missing) => return self.clear(),
             _ => return Err(Failure::Identity),
         };
         let (dir, name) = self.parent(&pending.path)?;
         match paths::current(&dir, name) {
-            Err(Fault::Missing) => paths::put_back(&self.work, key, &dir, name)?,
+            Err(Fault::Missing) => paths::put_back(&self.stage, key, &dir, name)?,
             Ok(Some(current))
                 if old.kind == Kind::File
                     && current.kind == Kind::File
-                    && digest(&paths::regular(&self.work, key, &old)?)? == pending.original
+                    && digest(&paths::regular(&self.stage, key, &old)?)? == pending.original
                     && Some(digest(&paths::regular(&dir, name, &current)?)?)
                         == pending.replacement =>
             {
-                paths::unlink(&self.work, key)?;
+                paths::unlink(&self.stage, key)?;
             }
             _ => {
                 // A concurrent writer won the public name. Preserve its
                 // displaced predecessor too. It will import on the next scan.
-                paths::put_back(&self.work, key, &dir, &format!("Recovered-{key}"))?;
+                paths::put_back(&self.stage, key, &dir, &format!("Recovered-{key}"))?;
             }
         }
         dir.sync_all()?;
-        self.work.sync_all()?;
+        self.stage.sync_all()?;
         self.clear()
     }
 
@@ -397,13 +477,13 @@ impl Files {
                 .as_ref()
                 .map(|stamp| paths::regular(&dir, name, stamp))
                 .transpose()?;
-            let mut stage = paths::exclusive(&self.work, "incoming")?;
+            let mut stage = paths::exclusive(&self.stage, "incoming")?;
             if std::io::copy(&mut data.reader()?, &mut stage)? != data.size {
                 return Err(Failure::Changed);
             }
             super::attributes::inherit_from(None, &stage, &dir, existing.as_ref())?;
             stage.sync_all()?;
-            self.work.sync_all()?;
+            self.stage.sync_all()?;
             Some(Stamp::require(&stage)?)
         } else {
             None
@@ -420,24 +500,24 @@ impl Files {
             if paths::current(&dir, name)?.as_ref() != Some(&original) {
                 return Err(Failure::Changed);
             }
-            paths::park(&dir, name, &self.work, &displaced)?;
-            self.work.sync_all()?;
+            paths::park(&dir, name, &self.stage, &displaced)?;
+            self.stage.sync_all()?;
             dir.sync_all()?;
-            let moved = paths::current(&self.work, &displaced)?.ok_or(Failure::Changed)?;
+            let moved = paths::current(&self.stage, &displaced)?.ok_or(Failure::Changed)?;
             if !moved.same_after_rename(&original)
-                || digest(&paths::regular(&self.work, &displaced, &moved)?)? != hash
+                || digest(&paths::regular(&self.stage, &displaced, &moved)?)? != hash
             {
                 self.recover()?;
                 return Err(Failure::Changed);
             }
         }
         let after = if let Some(stamp) = incoming {
-            if let Err(e) = paths::move_exclusive(&self.work, "incoming", &dir, name, &stamp) {
+            if let Err(e) = paths::move_exclusive(&self.stage, "incoming", &dir, name, &stamp) {
                 self.recover()?;
                 return Err(e.into());
             }
             dir.sync_all()?;
-            self.work.sync_all()?;
+            self.stage.sync_all()?;
             let actual = paths::current(&dir, name)?.ok_or(Failure::Changed)?;
             if !stamp.same_after_rename(&actual)
                 || Some(digest(&paths::regular(&dir, name, &actual)?)?) != next.map(|v| v.digest)
@@ -450,8 +530,8 @@ impl Files {
             None
         };
         if expected.is_some() {
-            paths::unlink(&self.work, &displaced)?;
-            self.work.sync_all()?;
+            paths::unlink(&self.stage, &displaced)?;
+            self.stage.sync_all()?;
             self.clear()?;
         }
         self.mounted()?;

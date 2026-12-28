@@ -177,7 +177,7 @@ impl Tree {
     }
 
     pub async fn open(lease: &work::Lease) -> Checked<Self> {
-        let source = lease.import.as_ref().map(|i| i.root.as_str());
+        let source = lease.import.as_ref();
         let tree = Self::open_at(&lease.st, lease.target, lease.root.as_deref(), source).await?;
         if lease.pending.is_none() {
             lease.bind(tree.identity().to_owned()).await?;
@@ -197,7 +197,7 @@ impl Tree {
         st: &AppState,
         target: Target,
         known: Option<&str>,
-        source: Option<&str>,
+        source: Option<&config::Import>,
     ) -> Checked<Self> {
         let scratch = tempfile::Builder::new()
             .prefix(&format!("native-{}-", hex::encode(target.space)))
@@ -214,7 +214,7 @@ impl Tree {
                     disk.clone(),
                     target.space,
                     known,
-                    source,
+                    source.map(|s| (s.root.as_str(), s.mount)),
                     scratch,
                 )?;
                 Ok(Self::Disk(files))
@@ -223,7 +223,7 @@ impl Tree {
                 let keys = crate::blob::s3::native::Keys::open(
                     s3.for_space(&target.space),
                     known,
-                    source,
+                    source.map(|s| s.root.as_str()),
                     scratch,
                 )
                 .await?;
