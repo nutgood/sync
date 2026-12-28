@@ -7,11 +7,16 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 export JOBS="${JOBS:-6}"
 export DRIVE_IOS_TARGET_DIR="${DRIVE_IOS_TARGET_DIR:-$PWD/target/drive-ios}"
 case "${1:-both}" in
-    all) phones=(iphone duo tablet) ;;
+    all) phones=(duo iphone tablet) ;;
     both) phones=(iphone duo) ;;
-    duo|duo-inner|iphone|tablet) phones=("$1") ;;
-    *) echo "Usage: $0 [all|both|iphone|duo|duo-inner|tablet]" >&2; exit 1 ;;
+    *) phones=("$@") ;;
 esac
+for phone in "${phones[@]}"; do
+    case "$phone" in
+        duo|duo-inner|iphone|tablet) ;;
+        *) echo "Usage: $0 [all|both|iphone|duo|duo-inner|tablet]" >&2; exit 1 ;;
+    esac
+done
 (
     if [[ -n ${DRIVE_IOS_RUSTUP_HOME:-} ]]; then
         export RUSTUP_HOME="$DRIVE_IOS_RUSTUP_HOME"
@@ -20,11 +25,15 @@ esac
     DRIVE_IOS_TEST=1 ./iOS/build.sh simulator
 )
 export DRIVE_IOS_APP="$PWD/iOS/build/Build/Products/Debug-iphonesimulator/Drive.app"
-# Select both packages for both commands. Building them separately compiles
-# the same dependencies twice with different features. Build the fixture
-# before booting the Simulator so it doesn't sit idle during compilation.
-host=(--locked -j "$JOBS" -p drive -p drive-desktop)
-cargo build "${host[@]}" --bin drive --tests
+# Compile the server and test with the same dependency features. Run the
+# resulting test binary directly so Cargo doesn't scan the workspace again
+# with a live Simulator competing for memory on hosted Macs.
+fixture=$(cargo build --locked -j "$JOBS" -p drive -p drive-desktop --bin drive --tests \
+    --message-format=json-render-diagnostics |
+    jq -ers '.[] | select(.target.name == "drive_desktop" and .profile.test and .executable) | .executable')
+test_name=auth::interop::native_ios_roundtrip
+# A Rust test filter matching zero tests would otherwise succeed.
+"$fixture" --ignored --exact "$test_name" --list | grep -Fx "$test_name: test"
 export DRIVE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/drive"
 export DRIVE_IOS_SCREENSHOTS="${DRIVE_IOS_SCREENSHOTS:-$PWD/iOS/build/screenshots}"
 mkdir -p "$DRIVE_IOS_SCREENSHOTS"
@@ -62,7 +71,7 @@ for phone in "${phones[@]}"; do
             echo "In Device Hub, select $name and click Open below the bezel." >&2
             python3 -B iOS/Scripts/duo.py --wait-inner
         fi
-        cargo test "${host[@]}" --lib native_ios_roundtrip -- --ignored --nocapture
+        "$fixture" --ignored --exact "$test_name" --nocapture
     )
     if [[ $phone == tablet ]]; then
         xcrun --sdk macosx swift iOS/Tests/headers.swift "$DRIVE_IOS_SCREENSHOTS"

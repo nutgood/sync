@@ -79,9 +79,11 @@ existing client or use your recovery file for encrypted spaces.
 
 ## Reproduce the integration test
 
-Run `./iOS/test.sh both` for iPhone 17 Pro and iPhone Duo with the two
-27.2 runtimes installed. Use `all` to also exercise the regular-width
-layout on iPad mini. The tablet test also switches between the sidebar
+The tests use Python 3 and `jq`. Run `./iOS/test.sh both` for iPhone 17 Pro
+and iPhone Duo with the two 27.2 runtimes installed. Use `all` to also
+exercise the regular-width layout on iPad mini. You can select several
+models, such as `./iOS/test.sh duo tablet`, and build the app just once.
+The tablet test also switches between the sidebar
 and compact tabs while a nested folder is open. All three runs navigate
 to Activity, Devices, Trash and Storage, then return to the same folder.
 The harness captures the native My Drive navigation bar and list headers
@@ -99,6 +101,9 @@ client. It checks sign-in, subfolders, collaborative edits, a move, a copy
 across confidentiality modes, relaunch and offline reading. The test driver
 is compiled only for the test configuration on Simulator. The unattended
 Duo run uses the simulator's initial posture and captures the active panel.
+If the active panel changes during capture, the test discards that frame
+and tries again. Run `python3 -B iOS/Tests/test_duo.py` to check these
+rules and the time limits without a simulator.
 
 For the inner display, run `./iOS/test.sh duo-inner`. Select the newly
 created **Drive test** device named in the terminal, then click **Open**
