@@ -16,6 +16,13 @@ export type { Transfers } from "./meter.js";
 
 /** Selected explicitly for new spaces and verified against each signed root. */
 export type Confidentiality = "e2ee" | "plaintext";
+/** Applies to enrolled people, including future sign-ups. Explicit grants take priority. */
+export type ServerAccess = "off" | "reader" | "writer";
+export interface ServerSharing {
+  limit: ServerAccess;
+  access: ServerAccess;
+  can_manage: boolean;
+}
 /** Sync acknowledges durable commits before exporting the native copy.
  * Native plaintext uses an explicitly approved writer with history access. */
 export interface StorageStatus {
@@ -30,6 +37,7 @@ export interface StorageStatus {
   writer: string | null;
   can_activate: boolean;
   import?: string;
+  server_sharing?: ServerSharing;
 }
 /** Exact listing returned by reviewNative. Keep the ticket unchanged. */
 export interface ImportPlan {
@@ -230,6 +238,8 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
     reviewNative: () => call<ImportPlan>("reviewNative"),
     /** Call only after explicit approval of the reviewed source. */
     adoptNative: (plan: ImportPlan) => call<StorageStatus>("adoptNative", {plan}),
+    /** Share a published plaintext import with everyone on this server, or revoke that grant. */
+    setServerAccess: (access: ServerAccess) => call<StorageStatus>("setServerAccess", {access}),
     sqlite: sqlite(invoke, space),
     list,
     /** Deliver the current directory and re-read it after changes. Returns an unsubscribe function. */

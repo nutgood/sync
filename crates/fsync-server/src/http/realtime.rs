@@ -399,6 +399,7 @@ struct Conn {
     events: EventQueue,
     ev_rx: mpsc::Receiver<Forwarded>,
     notes: AccountReceiver,
+    server_access: tokio::sync::watch::Receiver<()>,
     reauth: tokio::sync::watch::Receiver<u64>,
     next_generation: u64,
     pending: Option<Pending>,
@@ -422,6 +423,7 @@ impl Conn {
         );
         let notes = st.hub.account_bus(lookup.ctx.account_id);
         let reauth = handle.reauth_receiver();
+        let server_access = st.hub.server_access();
         let (events, ev_rx) = EventQueue::new(share.clone());
         let now = crate::runtime::time::Instant::now();
         Conn {
@@ -434,6 +436,7 @@ impl Conn {
             events,
             ev_rx,
             notes,
+            server_access,
             reauth,
             next_generation: 1,
             pending: None,
@@ -606,6 +609,15 @@ impl Conn {
                     self.on_event(ev).await;
                     // Nothing is read meanwhile, which is not the client's silence.
                     self.last_rx += start.elapsed();
+                    Flow::Continue
+                }
+                Ok(()) = self.server_access.changed() => {
+                    // The list is always fetched with regular authorization.
+                    // No space ID, location, role or name goes to this socket.
+                    self.send(encode(0, Frame::Notify(NotifyFrame {
+                        r#ref: String::new(),
+                        kind: "spaces_changed".into(),
+                    }))).await;
                     Flow::Continue
                 }
                 n = self.notes.recv() => {
@@ -1368,8 +1380,14 @@ impl Conn {
             }
             SpaceEvent::Removed { subject } => {
                 if *subject == self.session.account_id {
-                    self.subs.remove(&space);
+                    // A direct grant can give way to an existing server
+                    // grant. Recheck before dropping that subscription.
+                    self.reauthorize(&[space], true).await;
                 }
+            }
+            SpaceEvent::ServerAccessChanged => {
+                // An operator pause does not append a keyring entry.
+                self.reauthorize(&[space], false).await;
             }
             SpaceEvent::Deleted => {
                 self.subs.remove(&space);

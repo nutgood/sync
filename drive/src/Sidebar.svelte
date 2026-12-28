@@ -41,9 +41,9 @@
       {#each drive.roots as space (space.id)}
         {#if space.root}
           <button class="server-link" aria-current={activeRoot && space.id===selectedRoot ? "page":undefined}
-            title={space.root.name + (space.confidentiality==="plaintext"?" · Server-readable":" · End-to-end encrypted")}
+            title={space.root.name + (space.viaServer?" · Everyone on this server":space.confidentiality==="plaintext"?" · Server-readable":" · End-to-end encrypted")}
             onclick={()=>{if(space.root)drive.go("drive",[{space:space.id,node:space.root.id,name:space.root.name}]);}}>
-            {#if space.confidentiality==="plaintext"}<Server size={17}/>{:else}<LockKeyhole size={17}/>{/if}
+            {#if space.viaServer}<UsersRound size={17}/>{:else if space.confidentiality==="plaintext"}<Server size={17}/>{:else}<LockKeyhole size={17}/>{/if}
             <bdi>{space.root.name}</bdi>
           </button>
         {/if}

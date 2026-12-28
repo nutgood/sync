@@ -118,20 +118,41 @@ pub(super) async fn change(
             "Enable background workers before starting a storage operation.",
         ));
     }
-    run_write(st.meta.clone(), move |tx| -> Result<()> {
-        let now = st.now_ms();
-        let detail = st.pools.change(
-            tx,
-            owner,
-            id,
-            request.revision.as_deref(),
-            &request.change,
-            now,
-        )?;
-        journal::Event::new(&op, now, "Space storage", Some(owner), detail)?.record(tx)?;
-        Ok(())
-    })
-    .await?;
+    let sharing = matches!(request.change, Change::Sharing { .. });
+    let _sequencer = if sharing {
+        Some(st.hub.lock_spaces(&[id]).await)
+    } else {
+        None
+    };
+    admin
+        .state
+        .write_effects(move |tx| -> Result<_> {
+            let now = st.now_ms();
+            let detail = st.pools.change(
+                tx,
+                owner,
+                id,
+                request.revision.as_deref(),
+                &request.change,
+                now,
+            )?;
+            journal::Event::new(&op, now, "Space storage", Some(owner), detail)?.record(tx)?;
+            let mut effects = Vec::new();
+            if let Change::Sharing {
+                previous,
+                next,
+                access,
+            } = request.change
+                && (access <= previous) != (access <= next)
+            {
+                effects.push(fsync_server::Effect::Space(
+                    id,
+                    fsync_server::hub::SpaceEvent::ServerAccessChanged,
+                ));
+            }
+            Ok(((), effects))
+        })
+        .await?;
     admin.state.kicks.kick(Worker::StorageMoves);
     Ok(Json(json!({"ok":true})))
 }

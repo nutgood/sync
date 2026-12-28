@@ -952,6 +952,11 @@ pub fn append_tx(
     let mut effects = Vec::new();
     let mut all: BTreeSet<[u8; 16]> = works.keys().copied().collect();
     all.extend(fx.batches.keys().copied());
+    let server_changes: BTreeSet<_> = changes
+        .iter()
+        .filter(|c| c.kind == MemberKind::Server)
+        .map(|c| c.space)
+        .collect();
     for s in all {
         if let Some(w) = works.get(&s)
             && !w.applied.is_empty()
@@ -968,6 +973,9 @@ pub fn append_tx(
         // KEYRING push and never sees this request's batches (S-11.5).
         for subject in removed.remove(&s).unwrap_or_default() {
             effects.push(Effect::Space(s, SpaceEvent::Removed { subject }));
+        }
+        if server_changes.contains(&s) {
+            effects.push(Effect::Space(s, SpaceEvent::ServerAccessChanged));
         }
         if let Some(records) = fx.batches.remove(&s) {
             effects.push(Effect::Space(s, SpaceEvent::Batches { records }));

@@ -141,6 +141,8 @@ pub(crate) async fn list_space_page(
             // authorization path and the same snapshot for the whole page.
             let window = (page.limit + 1).clamp(64, 1000);
             let mut ids = Vec::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut common = Vec::new();
             for subject in subjects {
                 let mut buf = Vec::new();
                 let prefix = tables::account_space::prefix1(subject);
@@ -150,7 +152,12 @@ pub(crate) async fn list_space_page(
                     r = r.with_start(std::ops::Bound::Excluded(c.as_slice()));
                 }
                 for key in tables::account_space::T.scan_keys(tx, r, window, Dir::Asc)? {
-                    ids.push(tables::account_space::decode_key(&key)?.space_id);
+                    let id = tables::account_space::decode_key(&key)?.space_id;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if *subject == fsync_proto::keyring::SERVER_MEMBER.0 {
+                        common.push(id);
+                    }
+                    ids.push(id);
                 }
             }
             if shared {
@@ -160,7 +167,16 @@ pub(crate) async fn list_space_page(
             }
             let last = ids.last().copied();
             let done = ids.len() < window;
-            tx.prefetch(&mut ids.iter().flat_map(|id| space_keys(id, &s.account_id)))?;
+            let keys = ids.iter().flat_map(|id| space_keys(id, &s.account_id));
+            #[cfg(not(target_arch = "wasm32"))]
+            let keys = keys.chain(
+                common
+                    .iter()
+                    .take_while(|id| Some(**id) <= last)
+                    .flat_map(crate::pools::native::sharing::membership_keys),
+            );
+            let mut page_keys = keys;
+            tx.prefetch(&mut page_keys)?;
             for sid in ids {
                 let Some(row) =
                     space_visible_to_device(&chain, tx, &s.account_id, &s.device_id, &sid, now)?
@@ -460,6 +476,7 @@ pub async fn log_get(
             Ok(Ok(ev)) => match &*ev {
                 SpaceEvent::Batches { .. }
                 | SpaceEvent::LogAdvanced { .. }
+                | SpaceEvent::ServerAccessChanged
                 | SpaceEvent::Deleted => break,
                 _ => continue,
             },

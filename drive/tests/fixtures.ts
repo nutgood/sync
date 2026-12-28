@@ -10,6 +10,10 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
 const bin = resolve(process.env.DRIVE_BIN || "../target/release/drive");
+
+export function prepareNativeSource(root: string) {
+  execFileSync(bin, ["prepare-native-source", "--mount", "local", root], { stdio: "pipe" });
+}
 const web = resolve("dist");
 // Run the same browser flows with a readable home and ordinary device
 // enrollment. Tests of the optional OIDC-only flow set their policy explicitly.

@@ -240,7 +240,8 @@ impl Drive {
                         Event::SpaceUpdated { space, seq } => {
                             json!({"type":"changed", "space":space, "seq":seq.to_string()})
                         }
-                        Event::SpaceAdded { .. }
+                        Event::SpaceAccessChanged { .. }
+                        | Event::SpaceAdded { .. }
                         | Event::PinsChanged { .. }
                         | Event::WriteCommitted { .. }
                         | Event::Conflict { .. } => json!({"type":"changed"}),
@@ -327,6 +328,10 @@ enum Command {
     },
     ReviewNative {
         space: SpaceId,
+    },
+    SetServerAccess {
+        space: SpaceId,
+        access: fsync_client::ServerAccess,
     },
     AdoptNative {
         space: SpaceId,
@@ -796,6 +801,11 @@ impl Drive {
             }
             StorageStatus { space } => {
                 return Ok(json!(self.space(space).await?.storage_status().await?));
+            }
+            SetServerAccess { space, access } => {
+                return Ok(json!(
+                    self.space(space).await?.set_server_access(access).await?
+                ));
             }
             ReviewNative { space } => {
                 return Ok(json!(self.space(space).await?.review_native().await?));

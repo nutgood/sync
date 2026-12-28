@@ -471,6 +471,7 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
     inner.db.commit(b).await?;
     for c in membership_changes {
         inner.refresh_engine_status(&c);
+        inner.emit(Event::SpaceAccessChanged { space: c.id });
     }
     inner.pins.wake();
     inner.live.prune(inner);
@@ -703,6 +704,9 @@ pub(crate) async fn handle_notify(inner: &Inner, kind: &str, r: &str) -> Result<
         }
         "invite_accepted" => {
             crate::invites::complete_pending(inner).await?;
+        }
+        "spaces_changed" => {
+            resume::list(inner).await?;
         }
         "space_added" => {
             resume::list(inner).await?;
@@ -1137,7 +1141,10 @@ async fn realtime_session(
                         }
                         Frame::Notify(n) => {
                             let _ = handle_notify(inner, &n.kind, &n.r#ref).await;
-                            if n.kind == "space_added" {
+                            if n.kind == "space_added" || n.kind == "spaces_changed" {
+                                subscribed_ids.retain(|s| {
+                                    inner.space_cell(s).is_some_and(|c| c.rec.borrow().followed)
+                                });
                                 let new = pulls.follow(
                                     &subscribed_ids,
                                     SUBSCRIBE_PER_CONNECTION.saturating_sub(subscribed_ids.len()),

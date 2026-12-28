@@ -190,6 +190,7 @@ fn payload(event: &SpaceEvent) -> usize {
         SpaceEvent::LogAdvanced { .. }
         | SpaceEvent::KeyringRange { .. }
         | SpaceEvent::Removed { .. }
+        | SpaceEvent::ServerAccessChanged
         | SpaceEvent::Deleted => 0,
     }
 }

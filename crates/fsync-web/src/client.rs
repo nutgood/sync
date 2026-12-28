@@ -72,6 +72,10 @@ enum Command {
     ReviewNative {
         space: SpaceId,
     },
+    SetServerAccess {
+        space: SpaceId,
+        access: fsync_client::ServerAccess,
+    },
     AdoptNative {
         space: SpaceId,
         plan: fsync_client::ImportPlan,
@@ -248,7 +252,9 @@ impl BrowserClient {
             };
             let value = match event {
                 Event::StatusChanged(s) => json!({"type":"status","status":status(&s)}),
-                Event::SpaceAdded { space } | Event::SpaceUpdated { space, .. } => {
+                Event::SpaceAccessChanged { space }
+                | Event::SpaceAdded { space }
+                | Event::SpaceUpdated { space, .. } => {
                     json!({"type":"changed","space":space})
                 }
                 Event::WriteCommitted { space, intent, seq } => {
@@ -401,6 +407,12 @@ impl BrowserClient {
             StorageStatus { space } => {
                 Ok(json!(s.space_by_id(space).await?.storage_status().await?))
             }
+            SetServerAccess { space, access } => Ok(json!(
+                s.space_by_id(space)
+                    .await?
+                    .set_server_access(access)
+                    .await?
+            )),
             ReviewNative { space } => Ok(json!(s.space_by_id(space).await?.review_native().await?)),
             AdoptNative { space, plan } => {
                 Ok(json!(s.space_by_id(space).await?.adopt_native(plan).await?))

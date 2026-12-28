@@ -18,6 +18,15 @@ use zeroize::Zeroizing;
 
 const KEY: &[u8] = b"native/server-key/1/";
 
+/// Read a page of memberships in one metadata round trip, even when
+/// the same user can see many server-wide imports.
+pub(crate) fn membership_keys(space: &Space) -> [(Table, Vec<u8>); 2] {
+    [
+        (Table::Member, t::member::key(space, &SERVER_MEMBER.0)),
+        (Table::Host, [adoption::IMPORT, space].concat()),
+    ]
+}
+
 fn signed(
     tx: &mut (impl ReadTx + ?Sized),
     space: &Space,

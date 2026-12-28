@@ -722,6 +722,7 @@ pub(crate) async fn commit_entries(
     // Duties created by this commit, by epoch: written after the loop so a checkpoint
     // later in the same run settles them too.
     let mut new_duties: std::collections::BTreeMap<u32, BreakDuty> = Default::default();
+    let mut access_changed = false;
     for (bytes, applied) in &ver.settled {
         let n = applied.n;
         b.put(table::KEYRING, keyring_key(&s, n), bytes.clone());
@@ -747,12 +748,18 @@ pub(crate) async fn commit_entries(
             );
         }
         match &applied.applied {
+            Applied::MemberAdd { .. }
+            | Applied::MemberRemove { .. }
+            | Applied::MemberChange { .. } => {
+                access_changed = true;
+            }
             Applied::Genesis {
                 owner,
                 namespace,
                 parent,
                 ..
             } => {
+                access_changed = true;
                 rec.owner = *owner;
                 rec.namespace = namespace.clone();
                 rec.parent = *parent;
@@ -864,6 +871,9 @@ pub(crate) async fn commit_entries(
     *cell.rec.borrow_mut() = rec;
     *cell.view.borrow_mut() = Some(view);
     inner.refresh_engine_status(cell);
+    if access_changed {
+        inner.emit(crate::events::Event::SpaceAccessChanged { space: s });
+    }
     Ok((true, pending))
 }
 

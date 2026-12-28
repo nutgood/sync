@@ -761,7 +761,9 @@ impl Worker {
                 Event::EnrollmentRequested { .. } => {
                     self.enrollment_revision = self.enrollment_revision.saturating_add(1);
                 }
-                Event::SpaceUpdated { .. } | Event::SpaceAdded { .. } => {
+                Event::SpaceAccessChanged { .. }
+                | Event::SpaceUpdated { .. }
+                | Event::SpaceAdded { .. } => {
                     self.schedule(Duration::from_millis(300));
                 }
                 Event::WriteCommitted { .. }

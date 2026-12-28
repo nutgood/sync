@@ -77,6 +77,12 @@ pub enum Event {
         /// Usage across this account's namespaces.
         account: fsync_proto::api::AccountUsage,
     },
+    /// Refresh the space and its permissions. A membership change can
+    /// arrive without a new file or a change to the log position.
+    SpaceAccessChanged {
+        /// Space whose verified membership or visibility changed.
+        space: SpaceId,
+    },
     /// A space is now followed.
     SpaceAdded {
         /// Space.

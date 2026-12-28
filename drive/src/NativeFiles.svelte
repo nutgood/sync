@@ -1,9 +1,12 @@
 <script lang="ts">
   import { CircleAlert, CircleCheck, Clock3, FolderSync, LockKeyhole } from "@lucide/svelte";
   import { message, type Bridge } from "./bridge";
-  import type { ImportPlan, Space, StorageStatus } from "./types";
+  import ServerSharing from "./ServerSharing.svelte";
+  import { audienceLabel } from "./serverAccess";
+  import type { ImportPlan, Space, StorageStatus, ServerAccess } from "./types";
   import { readable } from "./common";
   import Button from "./ui/Button.svelte";
+  import CopyButton from "./ui/CopyButton.svelte";
   import Modal from "./ui/Modal.svelte";
   import Spinner from "./ui/Spinner.svelte";
 
@@ -13,6 +16,7 @@
   let status=$state.raw<StorageStatus>();
   let plan=$state.raw<ImportPlan>();
   let reviewing=$state(false);
+  let importHelp=$state(false);
   let scan=0;
   const source=$derived(status?.import);
   let open=$state(false);
@@ -20,6 +24,9 @@
   let stale=$state(false);
   let error=$state("");
   let refresh=$state(0);
+  let notice=$state("");
+  let editingShare=$state(false);
+  const sharing=$derived(status?.server_sharing);
   const plain=$derived(space.confidentiality==="plaintext");
   const title=$derived(plain ? "External files" : "Protected files");
   const phase=$derived(status?.state);
@@ -68,7 +75,7 @@
     return ()=>{ stopped=true; clearTimeout(timer); document.removeEventListener("visibilitychange",read); };
   });
 
-  function close() { open=false; error=""; plan=undefined; reviewing=false; scan++; }
+  function close() { open=false; importHelp=false; error=""; notice=""; plan=undefined; reviewing=false; scan++; }
 
   async function review() {
     if (!source || busy || !online || stale) return;
@@ -91,8 +98,19 @@
     if (approval && source) void review();
   }
 
+  async function share(access:ServerAccess) {
+    if (!sharing?.can_manage || busy || !online || stale || sharing.access===access) return;
+    busy=true; error=""; notice="";
+    try {
+      status=await bridge.call("setServerAccess",{space:spaceId,access});
+      changed();
+      notice=access==="off" ? "Server sharing is off." : "Server sharing updated.";
+    } catch (err) { error=message(err); }
+    finally { busy=false; }
+  }
+
   async function enable() {
-    if (!approval || busy || !online || stale || (source && !plan)) return;
+    if (!approval || importHelp || busy || !online || stale || (source && !plan)) return;
     busy=true; error="";
     try {
       status=source && plan
@@ -116,6 +134,9 @@
         {:else}<CircleAlert size={14}/>{/if}
         {label}
       </span>
+      {#if sharing && sharing.access!=="off"}
+        <span class="mark">Everyone · {audienceLabel(sharing)}</span>
+      {/if}
     </button>
   </div>
   {#if open}
@@ -136,16 +157,25 @@
         {:else}
           <strong><bdi>{space.root?.name || "My Drive"}</bdi></strong>
         {/if}
-        {#if approval}
+        {#if approval && !source && plain && !space.parent && phase==="awaiting_approval"}
+          <details bind:open={importHelp}>
+            <summary>Import an existing folder instead</summary>
+            <p>Leave this space empty. Give its ID to your server admin so they can offer you a folder. Review the import here once it’s ready.</p>
+            <code>{spaceId}</code>
+            <CopyButton text={spaceId} label="Copy space ID" class="small"/>
+          </details>
+        {/if}
+        {#if approval && !importHelp}
           {#if phase==="paused"}<p>Publication is paused. Approving will {status.writer ? "restore the writer’s access" : "create a replacement writer"}. Files edited while paused will be checked again.</p>{/if}
           {#if source}
-            <p>Drive will import the existing files and keep both locations in sync. Anyone with access to the original folder or bucket can still read and change the files.</p>
+            <p>Drive will import the existing files and keep both locations in sync. Anyone with access to the original folder or bucket keeps that access.</p>
+            <p>The import starts private. Once it is published, open External files to share it with everyone on this server.</p>
           {:else}
             <p>Drive will publish regular files and folders in their original format. Anyone with access to the folder or bucket can read them, even outside Drive.</p>
           {/if}
           <p>External edits, renames and deletions will sync back here. A dedicated service account will have write access to this space and its history until you revoke it under Service accounts.</p>
           <p>Cloud documents and app data stay in Sync. Turning off access later leaves existing external copies in place.</p>
-        {:else}
+        {:else if !approval}
           <p>{plain ? "Regular files and folders sync both ways. The folder or bucket has its own access permissions. Cloud documents and app data stay in Sync." : "The storage pool receives a protected .fsync file for each regular file. Names stay hidden. An authorized client is required to read a copy."}</p>
           <dl>
             <dt>Saved in Sync</dt><dd>Revision {status.head}</dd>
@@ -166,11 +196,18 @@
             <p role="alert">{status.reason || "The last check failed."} The server will retry automatically.</p>
           {/if}
         {/if}
+        {#if sharing && (space.role==="owner" || sharing.access!=="off")}
+          {#key spaceId+sharing.access+sharing.limit+sharing.can_manage}
+            <ServerSharing {sharing} bind:editing={editingShare} owner={space.role==="owner"} disabled={!online || busy || stale} save={share}/>
+          {/key}
+          {#if notice}<p role="status">{notice}</p>{/if}
+        {/if}
         {#if !online || stale}<p role="status">Reconnect to check the latest publication status.</p>{/if}
         {#if error}<p role="alert">{error}</p>{/if}
+        {#if !editingShare}
         <footer>
           <Button onclick={close} disabled={busy}>{approval ? "Cancel" : "Close"}</Button>
-          {#if approval}
+          {#if approval && !importHelp}
             {#if source && !plan}
               <Button class="primary" onclick={review} disabled={!online || busy || stale || reviewing}>Check again</Button>
             {:else}
@@ -182,6 +219,7 @@
             <Button onclick={()=>refresh++} disabled={!online}>Check again</Button>
           {/if}
         </footer>
+        {/if}
       </div>
     </Modal>
   {/if}
@@ -198,6 +236,10 @@
   .details { display:grid; gap:15px; line-height:1.5; overflow-wrap:anywhere }
   .details p, dl { margin:0; color:var(--muted); font-size:14px }
   dl { display:grid; grid-template-columns:1fr 1fr; gap:10px 15px; padding:16px; background:var(--hover); border-radius:12px; font-size:13px }
+  details { padding:12px 14px; border-radius:12px; background:var(--hover); font-size:13px }
+  summary { font-weight:600; cursor:pointer }
+  details p { margin-top:10px }
+  details code { display:block; margin:10px 0; user-select:all; font-size:12px }
   .details .route { color:inherit; font-size:16px; font-weight:600 }
   .reviewing { display:flex; gap:8px; align-items:center }
   dd { text-align:right; margin:0; font-weight:600; font-variant-numeric:tabular-nums }

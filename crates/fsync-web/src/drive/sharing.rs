@@ -75,7 +75,7 @@ impl Drive {
                     } else {
                         None
                     };
-                    members.push(json!({"id":m.member, "link":is_link, "machine":m.kind == MemberKind::Machine,
+                    members.push(json!({"id":m.member, "link":is_link, "machine":m.kind == MemberKind::Machine, "server":m.kind == MemberKind::Server,
                         "role":m.role, "saved":saved, "inherited":m.inherited,
                         "me":m.member.0 == account_id.0,"safety":m.safety_number}));
                 }

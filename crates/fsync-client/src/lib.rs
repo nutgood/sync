@@ -135,6 +135,8 @@ pub struct SpaceInfo {
     pub parent: Option<SpaceId>,
     /// This account's role.
     pub role: Role,
+    /// The verified local membership uses the grant to everyone on this server.
+    pub via_server: bool,
     /// Checkpoint role.
     pub checkpointer: bool,
     /// Verified seq.
@@ -898,12 +900,16 @@ impl Sync {
 
     /// `GET /v1/spaces`, merged with the local state (C-3.5).
     pub async fn spaces(&self) -> Result<Vec<SpaceInfo>, Error> {
-        self.inner.ready_identity()?;
+        let me = MemberId::from(self.inner.ready_identity()?.account_id());
         let listed = sync_loop::refresh_spaces(&self.inner).await?;
         let mut out = Vec::new();
         for sum in listed {
             if let Some(c) = self.inner.space_cell(&sum.space_id) {
-                out.push(space_info(&c, Some(&sum), None));
+                let via_server = c.view().is_some_and(|v| {
+                    v.local_member(&self.inner, &me)
+                        .is_some_and(|m| m.kind == MemberKind::Server)
+                });
+                out.push(space_info(&c, Some(&sum), via_server));
             }
         }
         Ok(out)
@@ -1229,7 +1235,7 @@ fn verified_info(inner: &Inner, c: &SpaceCell, me: &MemberId) -> Option<SpaceInf
     if member.expires.is_some_and(|t| t <= now) {
         return None;
     }
-    let mut info = space_info(c, None, None);
+    let mut info = space_info(c, None, member.kind == MemberKind::Server);
     info.owner = v.state.owner();
     info.parent = v.state.parent();
     info.namespace = v.state.namespace().to_owned();
@@ -1241,7 +1247,7 @@ fn verified_info(inner: &Inner, c: &SpaceCell, me: &MemberId) -> Option<SpaceInf
 fn space_info(
     c: &SpaceCell,
     sum: Option<&fsync_proto::api::SpaceSummary>,
-    name: Option<String>,
+    via_server: bool,
 ) -> SpaceInfo {
     let rec = c.rec();
     let view = c.view();
@@ -1250,7 +1256,8 @@ fn space_info(
         confidentiality: view.as_ref().map(|v| v.state.confidentiality()),
         space_id: c.id,
         namespace: rec.namespace.clone(),
-        name,
+        name: None,
+        via_server,
         owner: rec.owner,
         parent: rec.parent,
         role: me_role.map(|r| r.0).unwrap_or(Role::Reader),

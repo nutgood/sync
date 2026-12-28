@@ -25,7 +25,8 @@
   let busy = $state(false);
   let error = $state("");
   let links = $derived(access?.members.filter(m => m.link) ?? []);
-  let people = $derived(access?.members.filter(m => !m.link && !m.me && !m.inherited) ?? []);
+  const server = $derived(access?.members.find(m => m.server));
+  let people = $derived(access?.members.filter(m => !m.server && !m.link && !m.me && !m.inherited) ?? []);
   let loading = 0;
 
   async function load() {
@@ -96,11 +97,12 @@
       message: member.link
         ? "Revoke this link? It will stop working for future reads. Copies already downloaded remain accessible."
         : member.machine ? "Remove access for this service? It keeps any copies it already made."
+        : server ? "Remove this person’s individual permission? They may still have " + (server.role==="writer" ? "edit" : "view") + " access through Everyone on this server."
         : "Remove this person from this share? They keep copies they already downloaded.",
       run: async () => {
         if (member.link) await bridge.call("removeLink", { space: space!, member: member.id });
         else await bridge.call("removeMember", { space: space!, account: member.id });
-        success(member.link ? "Link revoked" : "Access removed");
+        success(member.link ? "Link revoked" : server && !member.machine ? "Individual permission removed" : "Access removed");
       },
     };
   }
@@ -214,6 +216,12 @@
     </section>
     {/if}
     {#if space}
+      {#if server}
+        <section class="vertical">
+          <h3>Everyone on this server</h3>
+          <p>The owner granted {server.role==="writer" ? "editing" : "viewing"} access to this space and its history. Check External files to see whether the server has paused access.</p>
+        </section>
+      {/if}
       <section class="vertical">
         <div class="section-line">
           <h3>{people.some(m => m.machine) ? "People, services and invitations" : "People and invitations"}</h3>

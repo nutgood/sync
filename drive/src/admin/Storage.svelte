@@ -4,6 +4,8 @@
   import { binarySize, short } from "../common";
   import { count, errorText, timestamp, type AdminApi } from "./api";
   import Button from "../ui/Button.svelte";
+  import ImportSettings, { type ImportChange, type Source, type Selected } from "./ImportSettings.svelte";
+  import { audienceLabel } from "../serverAccess";
   import Modal from "../ui/Modal.svelte";
   import Spinner from "../ui/Spinner.svelte";
 
@@ -20,9 +22,11 @@
   };
   type Space={
     id:string;namespace:string;confidentiality:Profile;home:boolean;parent:string|null;
+    import?:Selected|null;
     created_ms:number;assignment:Assignment|null;operation:Operation|null;publication:Publication|null;
   };
   type Page={
+    sources?:Source[];
     pools:{name:string;medium:"nfs"|"smb"|"s3"|"local"}[];
     policy:{allow_e2ee:boolean;allow_plaintext:boolean};
     inherited:Defaults;overrides:Defaults;workers:boolean;
@@ -48,6 +52,7 @@
   let disposed=false;
   const current=$derived(page?.spaces.find(s=>s.id===selected));
   const options=$derived(page?.pools??[]);
+  const available=$derived(page?.sources?.filter(s=>s.pool===current?.assignment?.pool) ?? []);
   const unchanged=$derived(destination===current?.assignment?.pool && layout===current.assignment.layout);
   const path=$derived("/users/"+id+"/storage");
   const medium={local:"Local disk",s3:"S3",nfs:"NFS",smb:"SMB"};
@@ -97,7 +102,7 @@
     configuring=true;
     issue="";
   }
-  async function submit(action:Command|"save"|"measure") {
+  async function submit(action:Command|"save"|"measure"|ImportChange) {
     if (busy||!page) return;
     busy=true;
     issue="";
@@ -110,13 +115,16 @@
         close();
         inform("Defaults saved for new spaces");
       } else if(current) {
-        const change=action==="review"||action==="measure"
+        const change=typeof action==="object" ? action : action==="review"||action==="measure"
           ? {action:"review",destination:action==="measure"?null:assignment(destination,layout)}
           : action==="start" && current.publication
             ? {action:"disconnect",head:current.publication.head,published:current.publication.published}
             : {action};
         if (change.action==="disconnect" && !consent) return;
         await api.request(path+"/"+current.id,"POST",{change,revision:current.operation?.revision??null});
+        if(typeof action==="object") {
+          inform(action.action==="attach" ? "Import offered to the owner in Drive" : action.action==="withdraw" ? "Import withdrawn" : "Sharing limit saved");
+        }
         if(action==="start") inform("Moving to "+current.operation?.destination?.pool);
         if(action==="dismiss" || action==="start") destination="";
         consent=false;
@@ -152,13 +160,16 @@
           {const op=$derived(s.operation)}
           <button class="space-row" onclick={()=>selectSpace(s)} aria-label={"Manage storage for "+s.namespace+" "+label(s)+" "+short(s.id)}>
             <span class="space-icon">{#if s.home}<House size={18}/>{:else if s.parent}<FolderTree size={18}/>{:else}<Database size={18}/>{/if}</span>
-            <span class="name"><strong>{s.namespace}</strong><small>{label(s)} · {short(s.id)}</small></span>
+            <span class="name"><strong><bdi>{s.import?.name ?? s.namespace}</bdi></strong><small>{label(s)} · {short(s.id)}</small></span>
             <span class={["visibility",{readable:s.confidentiality==="plaintext"}]}>
               {#if s.confidentiality==="plaintext"}<Server size={14}/>{:else}<LockKeyhole size={14}/>{/if}
               {mode(s.confidentiality)}
             </span>
             <span class="location"><strong>{name(s.assignment)}</strong>
               {#if op&&op.stage!=="complete"}<small class={{attention:op.stage==="failed"}}>{stage[op.stage]}</small>
+              {:else if s.publication?.server_sharing && s.publication.server_sharing.access!=="off"}
+                <small>Everyone · {audienceLabel(s.publication.server_sharing)}</small>
+              {:else if s.import?.withdraw}<small>Waiting for owner review</small>
               {:else if s.publication}<small>Native · {phase[s.publication.state]}</small>
               {:else if op}<small>{binarySize(op.reviewed_bytes)} measured</small>
               {:else}<small>Managed</small>{/if}
@@ -169,7 +180,7 @@
       </div>
     {:else}<div class="op-empty">No active spaces on this page.</div>{/if}
     <div class="op-footer">
-      <span>Choose a space to measure stored objects{page.pools.length?" or review a move":""}.</span>
+      <span>{page.sources?.length ? "Choose an empty native space to offer a folder. Match the space ID with the owner first." : "Choose a space to measure stored objects"+(page.pools.length?" or review a move":"")+"."}</span>
       {#if cursors.length>1||page.next}<div class="op-actions">
         <Button icon={ChevronLeft} disabled={cursors.length<2} onclick={()=>void load(cursors.length-2)}>Previous</Button>
         <Button icon={ChevronRight} disabled={!page.next} onclick={()=>{if(page?.next) void load(cursors.length,page.next);}}>Next</Button>
@@ -239,6 +250,11 @@
           {#if visible.state==="awaiting_approval"}<small>Only the owner can approve external file access from Drive.</small>{/if}
           <button class="text-button" onclick={()=>load()} disabled={busy}>Refresh status</button>
         </div>
+        {#if current.confidentiality==="plaintext" && !current.parent && (current.import || (!op && visible.state==="awaiting_approval"))}
+          {#key [current.id,current.import?.withdraw,visible.server_sharing?.limit,visible.server_sharing?.access].join("/")}
+            <ImportSettings sources={available} selected={current.import} sharing={visible.server_sharing} {busy} workers={page.workers} {submit}/>
+          {/key}
+        {/if}
       {/if}
       {#if op}
         <div class="report" aria-live="polite">
@@ -281,6 +297,9 @@
         {/if}
         {#if op.destination?.layout==="native"}{@render explanation(current.confidentiality)}{/if}
         {#if op.source?.layout==="native"}
+          {#if current.publication?.server_sharing && current.publication.server_sharing.access!=="off"}
+            <p class="op-warning">The owner must turn off server sharing in Drive before disconnecting this source.</p>
+          {/if}
           <p class="op-warning">Stop outside writers and check pending changes. The old external files will stay in place with their existing permissions. Later changes there will no longer sync.</p>
           <label class="ack"><input type="checkbox" disabled={busy} bind:checked={consent}/>I have checked the external files and am ready to disconnect them.</label>
         {/if}
@@ -312,7 +331,7 @@
       <div class="modal-actions">
         {#if op?.stage==="ready"||op?.stage==="reviewing"}
           <Button disabled={busy} onclick={()=>submit("dismiss")}>Discard review</Button>
-          {#if op.stage==="ready"}<Button class="primary" disabled={busy||!page.workers||(op.source?.layout==="native"&&!consent)} onclick={()=>submit("start")}>{op.source?.layout==="native"?"Disconnect and move":"Start move"}</Button>{/if}
+          {#if op.stage==="ready"}<Button class="primary" disabled={busy||!page.workers||(op.source?.layout==="native"&&(!consent||(current.publication?.server_sharing?.access??"off")!=="off"))} onclick={()=>submit("start")}>{op.source?.layout==="native"?"Disconnect and move":"Start move"}</Button>{/if}
         {:else if op?.stage==="copying"}
           <Button disabled={busy} onclick={()=>submit("pause")}>Pause move</Button>
           <Button class="primary" disabled={busy} onclick={close}>Close</Button>

@@ -19,7 +19,7 @@ export class DriveState {
   storagePolicy = $state.raw<SpacePolicy>();
   plaintextOnly = $state(false);
   upgradePending = $state(false);
-  roots = $derived([...this.spaces.values()].filter(s=>s.owned && !s.parent && s.id!==this.session.home));
+  roots = $derived([...this.spaces.values()].filter(s=>(s.owned || s.viaServer) && !s.parent && s.id!==this.session.home));
   get home() { return this.session.home; }
   entries = $state.raw<Item[]>();
   private workerStatus = $state.raw<SyncStatus | null>(null);
@@ -110,6 +110,13 @@ export class DriveState {
           this.upgradePending = data.upgradePending === true;
           if (before === statusRevision) this.workerStatus = data.status;
           if(loc.library)return;
+          // An open tab can lose a grant without a file change. Leave the
+          // folder and remove obsolete breadcrumbs, including on Back.
+          if (!viewer && loc.path.some(part=>part.space!==home && !map.has(part.space))) {
+            this.loc = this.pages[this.index] = {view:"shared",path:[]};
+            this.query = "";
+            return;
+          }
           const offline = !viewer && loc.view === "offline" && !loc.path.length && !all
             ? await bridge.call("offline") : undefined;
           const entries = offline ? offline.items.flatMap(({entry, space}) => {

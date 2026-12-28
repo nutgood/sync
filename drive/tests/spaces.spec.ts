@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, choose, dialog, field, heading, open, screenshot, sync } from "./actions";
-import { expect, finishSetup, Instance, test } from "./fixtures";
+import { expect, finishSetup, Instance, prepareNativeSource, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
 async function host(allowVault = true, storage?:string, operator?:string) {
@@ -324,4 +324,135 @@ test("native files import requires a fresh review of the operator-selected sourc
       expect(existsSync(join(pool,"spaces",id,"files"))).toBe(false);
     } finally { await close(); }
   } finally { rmSync(temp,{recursive:true,force:true}); }
+});
+
+test("an admin offers a mount and the owner shares it with current and future users", async ({page,browser}) => {
+  test.skip(process.platform!=="linux","Native filesystem tests require Linux");
+  test.setTimeout(165_000);
+  const temp=mkdtempSync(join(tmpdir(),"drive-mount-"));
+  const pool=join(temp,"private"), source=join(temp,"media");
+  const config=join(temp,"storage.toml"), operator=join(temp,"operator");
+  const key=randomBytes(32).toString("hex");
+  const admin=await browser.newContext({viewport:{width:1440,height:920}});
+  const guest=await browser.newContext({viewport:{width:1440,height:920}});
+  const existing=await browser.newContext({viewport:{width:1440,height:920}});
+  try {
+    mkdirSync(pool);
+    mkdirSync(join(source,"Reports"),{recursive:true});
+    writeFileSync(join(source,"Reports","May.txt"),"From the NAS");
+    prepareNativeSource(source);
+    writeFileSync(config,'[defaults]\nplaintext = {pool="studio", layout="native"}\n'+
+      '[pools.studio]\ndriver="filesystem"\nmount="local"\nroot='+JSON.stringify(pool)+
+      '\n[sources.media]\nname="Studio archive"\npool="studio"\nmount="local"\nroot='+JSON.stringify(source)+'\n');
+    writeFileSync(operator,key+"\n",{mode:0o600});
+    const {drive,provider,close}=await host(true,config,operator);
+    try {
+      await readable(page,drive.origin);
+      await create(page,"Team files",false);
+      const publication=page.locator(".publication button");
+      await expect(publication).toContainText("Review access");
+      await publication.click();
+      await dialog(page).getByText("Import an existing folder instead").click();
+      const id=await dialog(page).locator("code").innerText();
+      expect(id).toMatch(/^[a-f0-9]{32}$/);
+      await expect(button(page,"Copy space ID")).toBeVisible();
+      await button(page,"Cancel").click();
+      const op=await admin.newPage();
+      await op.goto(drive.origin+"/admin/");
+      await field(op,"Administrator key").fill(key);
+      await button(op,"Sign in to admin").click();
+      await expect(heading(op,"Overview")).toBeVisible();
+      await op.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
+      await op.getByRole("link",{name:/Details for/}).click();
+      await op.getByRole("button",{name:/Manage storage for .* Space /}).click();
+      await expect(dialog(op).locator("code")).toHaveText(id);
+      await op.getByRole("combobox",{name:"Folder or bucket"}).selectOption("media");
+      await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("writer");
+      await expect(dialog(op)).not.toContainText(temp);
+      await screenshot(op,"mount-admin");
+      await button(op,"Offer import to owner").click();
+      await expect(button(op,"Withdraw offer")).toBeVisible();
+
+      await expect(publication).toContainText("Review import",{timeout:20_000});
+      await publication.click();
+      await expect(dialog(page)).toContainText("Studio archive");
+      await expect(dialog(page).locator("dd")).toHaveText(["1","1","12 B"]);
+      await button(page,"Import and allow access").click();
+      await expect(dialog(page)).toHaveCount(0);
+      await expect(publication).toContainText("Published",{timeout:30_000});
+      await expect(open(page,"Reports")).toBeVisible();
+      provider.subject="existing";
+      provider.email="existing@example.org";
+      const waiting=await existing.newPage();
+      await readable(waiting,drive.origin);
+      await button(waiting,"Shared").click();
+      await expect(open(waiting,"Team files")).toHaveCount(0);
+      await publication.click();
+      const access=field(page,"Everyone on this server");
+      await expect(access).toHaveValue("off");
+      await access.selectOption("reader");
+      await expect(button(page,"Share with everyone")).toBeDisabled();
+      await dialog(page).getByRole("checkbox").check();
+      await screenshot(page,"mount-owner");
+      await button(page,"Share with everyone").click();
+      await expect(publication).toContainText("Everyone · Can view");
+      await expect(open(waiting,"Team files")).toBeVisible({timeout:20_000});
+
+      // A different OIDC user joins after approval. No invitation or link.
+      provider.email="sam@example.org";
+      provider.subject="sam";
+      const other=await guest.newPage();
+      await readable(other,drive.origin);
+      await button(other,"Team files").click();
+      await expect(heading(other,"Team files")).toBeVisible();
+      await open(other,"Reports").click();
+      await expect(open(other,"May.txt")).toBeVisible();
+      await expect(button(other,"Upload")).toHaveCount(0);
+      const downloaded=await bytes(other,()=> action(other,"May.txt","Download"));
+      expect(downloaded.data.toString()).toBe("From the NAS");
+      await screenshot(other,"mount-reader");
+
+      await access.selectOption("writer");
+      await dialog(page).getByRole("checkbox").check();
+      await expect(dialog(page)).toContainText("deletions");
+      await button(page,"Share with everyone").click();
+      await expect(publication).toContainText("Everyone · Can edit");
+      await expect(button(other,"Upload")).toBeEnabled({timeout:25_000});
+      await add(other,"June.txt","From the team");
+      await sync(other);
+      const june=join(source,"Reports","June.txt");
+      await expect.poll(()=>existsSync(june),{timeout:25_000}).toBe(true);
+      expect(readFileSync(june,"utf8")).toBe("From the team");
+
+      await button(op,"Refresh status").click();
+      await expect(dialog(op)).toContainText("Can edit");
+      await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("reader");
+      await button(op,"Save sharing limit").click();
+      await expect(dialog(op)).toContainText("Paused");
+      await expect(publication).toContainText("Everyone · Paused");
+      await expect(open(waiting,"Team files")).toHaveCount(0);
+      await expect(open(other,"June.txt")).toHaveCount(0);
+      await expect(button(other,"Team files")).toHaveCount(0);
+      await op.getByRole("combobox",{name:"Server sharing limit"}).selectOption("writer");
+      await expect(button(op,"Save sharing limit")).toBeDisabled();
+      await dialog(op).getByRole("checkbox").check();
+      await button(op,"Save sharing limit").click();
+      await expect(publication).toContainText("Everyone · Can edit");
+      await expect(open(waiting,"Team files")).toBeVisible();
+      await access.selectOption("off");
+      await button(page,"Stop sharing with everyone").click();
+      await expect(dialog(page)).toContainText("Server sharing is off.");
+      await expect(open(waiting,"Team files")).toHaveCount(0);
+      await other.reload();
+      await button(other,"Shared").click();
+      await expect(open(other,"Team files")).toHaveCount(0);
+      await expect(button(other,"Team files")).toHaveCount(0);
+      expect(readFileSync(june,"utf8")).toBe("From the team");
+    } finally { await close(); }
+  } finally {
+    await guest.close();
+    await existing.close();
+    await admin.close();
+    rmSync(temp,{recursive:true,force:true});
+  }
 });

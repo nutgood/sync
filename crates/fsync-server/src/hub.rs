@@ -69,6 +69,9 @@ pub enum SpaceEvent {
     Removed { subject: [u8; 32] },
     /// The space was deleted.
     Deleted,
+    /// Recheck subscribers and signal a visibility change to online
+    /// accounts, without sending this space's identity to nonmembers.
+    ServerAccessChanged,
 }
 
 impl SpaceEvent {
@@ -86,6 +89,7 @@ impl SpaceEvent {
             SpaceEvent::LogAdvanced { .. }
             | SpaceEvent::KeyringRange { .. }
             | SpaceEvent::Removed { .. }
+            | SpaceEvent::ServerAccessChanged
             | SpaceEvent::Deleted => 0,
         };
         size_of::<SpaceEvent>() + payload
@@ -171,6 +175,7 @@ struct Shared {
     sequencers: Arc<Sequencers>,
     spaces: Arc<Bus<[u8; 16], SpaceEvent>>,
     accounts: Arc<Bus<[u8; 32], Notify>>,
+    server_access: watch::Sender<()>,
     conns: Mutex<HashMap<ConnId, ConnEntry>>,
     next_conn: AtomicU64,
 }
@@ -204,6 +209,7 @@ impl Hub {
             sequencers: Arc::default(),
             spaces: Bus::new(SPACE_BUS_CAPACITY, SPACE_BUS_MAX_BYTES),
             accounts: Bus::new(ACCOUNT_BUS_CAPACITY, ACCOUNT_BUS_MAX_BYTES),
+            server_access: watch::channel(()).0,
             conns: Mutex::default(),
             next_conn: AtomicU64::new(1),
         }))
@@ -224,8 +230,17 @@ impl Hub {
         self.0.accounts.subscribe(a)
     }
 
+    /// Coalesce changes to all-user imports. Never enumerate accounts or
+    /// store one notification per account.
+    pub(crate) fn server_access(&self) -> watch::Receiver<()> {
+        self.0.server_access.subscribe()
+    }
+
     /// Publishes a space event to current subscribers (none: dropped).
     pub fn publish_space(&self, s: [u8; 16], e: SpaceEvent) {
+        if matches!(e, SpaceEvent::ServerAccessChanged) {
+            self.0.server_access.send_replace(());
+        }
         let e = e.compact();
         let bytes = e.bytes();
         self.0.spaces.publish(&s, e, bytes);
