@@ -26,6 +26,7 @@ while (( SECONDS < end )); do
             [[ "$name" =~ ^[a-z-]+$ ]] || exit 1
             if [[ "$last" != "$name" ]]; then
                 image="$DRIVE_IOS_SCREENSHOTS/$DRIVE_PHONE-$name.png"
+                started=$SECONDS
                 if [[ "$DRIVE_PHONE" == duo || "$DRIVE_PHONE" == duo-inner ]]; then
                     python3 -B "$(dirname "$0")/duo.py" "$image"
                 else
@@ -33,6 +34,10 @@ while (( SECONDS < end )); do
                 fi
                 test -s "$image"
                 touch "$cache/captured-$name"
+                elapsed=$((SECONDS - started))
+                if (( elapsed >= 10 )); then
+                    echo "$DRIVE_PHONE $name screenshot took ${elapsed}s"
+                fi
                 last=$name
             fi
             ;;

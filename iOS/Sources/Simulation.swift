@@ -49,13 +49,17 @@ import SwiftUI
         try Data(line.utf8).write(to: cache.appendingPathComponent("progress"), options: .atomic)
     }
 
-    private static func wait(_ label: String, until ready: () -> Bool) async throws {
+    private static func wait(_ label: String, timeout: Duration = .seconds(35), until ready: () -> Bool) async throws {
         stage = label
-        for _ in 0..<350 {
-            if ready() { return }
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while !ready() {
+            guard clock.now < deadline else {
+                stage = "timeout waiting for \(label)"
+                throw Failure.check
+            }
             try await Task.sleep(for: .milliseconds(100))
         }
-        throw Failure.check
     }
 
     private static func shot(_ name: String) async throws {
@@ -63,7 +67,12 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(850))
         try record("capture " + name)
         let saved = cache.appendingPathComponent("captured-" + name)
-        try await wait(name) { fm.fileExists(atPath: saved.path) }
+        // The host still has to launch simctl and write the PNG. On a busy
+        // runner this can take longer than the app's own navigation checks.
+        try await wait("host capture of \(name)", timeout: .seconds(90)) {
+            fm.fileExists(atPath: saved.path)
+        }
+        stage = name
     }
 
     private static func show(_ panel: FilePanel, in parent: String, app: DriveStore, named name: String) async throws {
@@ -219,7 +228,10 @@ import SwiftUI
                 try await shot(compact ? "compact" : "expanded")
             }
         }
-        guard app.trails[.offline] == [.folder(design.id)], app.error == nil else { throw Failure.check }
+        stage = "offline folder path"
+        guard app.trails[.offline] == [.folder(design.id)] else { throw Failure.check }
+        stage = "final app error check"
+        guard app.error == nil else { throw Failure.check }
     }
 
     private static func play(_ movie: Item, app: DriveStore) async throws {
