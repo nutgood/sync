@@ -49,7 +49,7 @@ struct State {
     reason: Option<String>,
 }
 
-fn layout(tx: &mut dyn ReadTx, space: &Space) -> Result<Layout, StoreError> {
+fn layout(tx: &mut (impl ReadTx + ?Sized), space: &Space) -> Result<Layout, StoreError> {
     Ok(get::<Assignment>(tx, BINDING, space)?
         .map(|a| a.layout)
         .unwrap_or_default())

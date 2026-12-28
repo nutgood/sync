@@ -39,7 +39,7 @@ struct Item {
 }
 
 pub(crate) fn requested(
-    tx: &mut dyn ReadTx,
+    tx: &mut (impl ReadTx + ?Sized),
     auth: &SpaceAuth,
     head: &t::HeadRow,
 ) -> Result<Option<u64>, StoreError> {

@@ -269,12 +269,18 @@ pub(super) async fn send(
         .await;
         crate::log::guard(inner, cell, result).await?;
     }
+    drop(st);
     if cell.rec().seq == response.seq && cell.rec().head == response.head {
         inner.emit(Event::AccountUsageUpdated {
             space: cell.id,
             seq: response.seq,
             account: response.account,
         });
+        if response.inventory_at == Some(response.seq) {
+            // As on catch-up, a failed publication is retried independently
+            // of the verified write. The server asks again on the next pull.
+            let _ = crate::native::inventory(inner, cell, response.seq).await;
+        }
     }
     Ok(true)
 }

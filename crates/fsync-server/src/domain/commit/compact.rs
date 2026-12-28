@@ -185,6 +185,7 @@ fn receipt(
         .get(tx, &tables::log::key(&c.space, c.seq))?
         .map(|row| B64(row.batch));
     Ok(CommitResponse {
+        inventory_at: c.inventory_at,
         seq: c.seq,
         head: Head(c.head),
         record,

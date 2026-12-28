@@ -1888,6 +1888,73 @@ fn native_external() {
     }
 }
 
+/// Drive's fast sender accepts the verified commit receipt without doing
+/// a space pull. It must still supply the protected file list, including
+/// when the server committed the bytes but the first response was lost.
+#[cfg(target_os = "linux")]
+#[test]
+fn compact_protected_receipt() {
+    use fsync_e2e::{Action, Matcher, calls};
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = TestOptions::default();
+        pool_config(&mut opts, &dir, "native", None);
+        let env = TestEnv::start(opts).await;
+        let owner = env
+            .account(
+                &env.person("compact-vault@example.org"),
+                "Desktop",
+                DeviceOpts {
+                    run: false,
+                    ..DeviceOpts::http_only()
+                },
+            )
+            .await;
+        let vault = owner
+            .sync
+            .home("Vault", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        owner.flush().await;
+        for (name, replay) in [("/first.txt", false), ("/second.txt", true)] {
+            let file = put(&vault, name, b"private inline file").await;
+            if replay {
+                let dropped = owner
+                    .net
+                    .on_http(Matcher::call(calls::COMMIT), |_, response| {
+                        assert_eq!(response.status, 200);
+                        Action::Drop
+                    });
+                assert!(vault.flush().await.is_err());
+                owner.net.remove(dropped);
+            }
+            owner.net.clear_calls();
+            vault.flush().await.unwrap();
+            assert_eq!(owner.net.count(calls::COMMIT), 1);
+            assert_eq!(owner.net.count(calls::SPACE_GET), 0);
+            let sent = owner
+                .net
+                .other_calls()
+                .into_iter()
+                .filter(|(_, path)| path.ends_with("/storage/inventory"))
+                .count();
+            assert_eq!(sent, 1);
+            let status = published(&env, &vault).await;
+            assert!(status.writer.is_none());
+            let on_disk = disk_root(&dir, None)
+                .join("spaces")
+                .join(vault.id().to_string())
+                .join("files")
+                .join(file.protected_filename().unwrap());
+            assert!(
+                std::fs::read(on_disk)
+                    .unwrap()
+                    .starts_with(fsync_proto::native::MAGIC)
+            );
+        }
+    });
+}
+
 #[cfg(target_os = "linux")]
 async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
     use fsync_client::Publication;

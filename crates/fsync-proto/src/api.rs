@@ -1474,6 +1474,10 @@ pub struct CommitResponse {
     /// Exact batch at this position, if it is still in the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<B64>,
+    /// Like the space summary, request a protected file listing only for
+    /// this verified position. Managed and plaintext stores omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_at: Option<u64>,
     /// Never disclose the space owner's totals to another writer.
     pub account: AccountUsage,
 }

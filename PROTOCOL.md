@@ -1807,6 +1807,7 @@ interface SpaceSummary {
   keyring_n: number        // newest keyring index
   keyring_hash: Hex
   oldest_seq: number       // oldest batch still retained
+  inventory_at?: number    // protected file listing requested at seq
   region: string
 }
 ```
@@ -1944,6 +1945,7 @@ interface CommitResponse {
   seq: number
   head: Hex
   record?: B64
+  inventory_at?: number
   account: Usage["account"]
 }
 ```
@@ -1951,6 +1953,8 @@ interface CommitResponse {
 The position and head identify this batch. The `record` field holds the exact signed batch bytes if the server still has them. The `account` field gives the caller's usage, reserved bytes, quota and plan at the time of the transaction. A guest writer sees their own totals.
 
 Before the client accepts a receipt, it must make sure that the record matches what it sent and that it follows the client's last verified head. Apply the same signature, log and membership rules as for a log read. If the record is missing or inconsistent, read the log and use the normal checkpoint rules. The account totals alone cannot confirm a write.
+
+An [encrypted native space](docs/space-storage.md#encrypted-spaces) can request a file inventory in the receipt or the space summary. Act on `inventory_at` only when it equals the local verified sequence and the heads match. A failed inventory upload delays publication to external storage. The signed write stays committed.
 
 If the reply is lost, retry the same signed bytes and files. For an authorized replay, the server returns the original position and current usage without another charge for storage. If another change advances the log first, the server can return `head_conflict`. Read and verify the log before you reconsider the pending changes. Never send a new signature for a write that might already have succeeded. Normal log and storage errors also apply.
 

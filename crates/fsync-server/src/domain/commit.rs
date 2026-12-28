@@ -141,6 +141,8 @@ pub struct Committed {
     pub head: [u8; 32],
     /// An idempotent replay (SI-16): nothing was written.
     pub replay: bool,
+    /// An inline receipt skips the summary read that normally requests this.
+    inventory_at: Option<u64>,
 }
 
 /// Server codes of proto's shared spec 6.4 checks (S-9.2 steps 7-10).
@@ -348,8 +350,25 @@ fn check_batch_tx(
         // Idempotent replay (SI-16): no state change, no event. The space must still be
         // visible to the caller.
         let need = if discard { Need::Owner } else { Need::Read };
-        authorize_space(&state.chains, tx, &caller.principal, space, need, now)?;
+        let auth = authorize_space(&state.chains, tx, &caller.principal, space, need, now)?;
+        // If the first response was lost, the writer may still owe an
+        // inventory. Never ask for a stale position or one already covered.
+        #[cfg(not(target_arch = "wasm32"))]
+        let inventory_at = if at_head
+            && state.pools.enabled()
+            && let Some(head) = auth.head.as_ref().filter(|h| h.seq == prev.seq)
+        {
+            crate::pools::native::protected::requested(tx, &auth, head)?
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let inventory_at = {
+            let _ = auth;
+            None
+        };
         return Ok(Checked::Replay(Committed {
+            inventory_at,
             space,
             seq: prev.seq,
             head: prev.head,
@@ -650,9 +669,20 @@ fn apply_batch_tx(
     head_row.head = new_head.0;
     tables::space_head::T.put(tx, &tables::space_head::key(&space), &head_row)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if state.pools.enabled() && crate::pools::native::wake(tx, &space, now)? {
-        fx.notifies.push(Effect::Kick(Worker::NativeFiles));
-    }
+    let inventory_at = if !state.pools.enabled() {
+        None
+    } else if auth.space.confidentiality == fsync_proto::Confidentiality::E2ee {
+        // The protected publisher cannot run against the previous inventory.
+        // Accepting the final page queues it with the new head.
+        crate::pools::native::protected::requested(tx, &auth, &head_row)?
+    } else {
+        if crate::pools::native::wake(tx, &space, now)? {
+            fx.notifies.push(Effect::Kick(Worker::NativeFiles));
+        }
+        None
+    };
+    #[cfg(target_arch = "wasm32")]
+    let inventory_at = None;
     let len = i64::try_from(batch_bytes.len()).unwrap_or(i64::MAX);
     tables::ns_used::T.add(tx, &tables::ns_used::key(&owner, &ns), len)?;
     tables::writer_used::T.add(
@@ -680,6 +710,7 @@ fn apply_batch_tx(
         seq,
         head: new_head.0,
         replay: false,
+        inventory_at,
     })
 }
 
