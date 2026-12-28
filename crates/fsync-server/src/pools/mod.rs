@@ -355,6 +355,11 @@ impl Pools {
         self.names.values()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_imports(&self) -> bool {
+        !self.imports.is_empty()
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         !self.names.is_empty()
     }

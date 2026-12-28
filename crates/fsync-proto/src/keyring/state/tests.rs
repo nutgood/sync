@@ -1853,3 +1853,128 @@ fn preverified_signature_skips_only_the_signature() {
         KeyringError::Signer(SignerError::UnknownAccount)
     );
 }
+
+#[test]
+fn server_grant_is_owner_only_scoped_and_verified_at_the_signed_prefix() {
+    let owner = Account::person(1);
+    let admin = Account::person(2);
+    let mut person = Account::person(3);
+    let machine = Account::machine(4, owner.id);
+    let reader = Account::person(5);
+    let pending = Dev::new(6);
+    self_enroll(&mut person, &pending);
+    let chains = Chains::of(&[&owner, &admin, &person, &machine, &reader]);
+    let rec = MemberRecord::server(KeyId([9; 32]), Role::Writer);
+    let grant = add(rec.clone(), vec![sek(0)], None);
+    let mut vault = root(&[(&owner, Role::Owner)], &chains, 1);
+    vault.expect_err(grant.clone(), &owner, &chains);
+    let mut genesis = genesis_body(
+        vec![
+            owner.record(Role::Owner, false),
+            admin.record(Role::Admin, false),
+            reader.record(Role::Reader, false),
+        ],
+        None,
+        2,
+    );
+    genesis.confidentiality = Confidentiality::Plaintext;
+    let mut s = Space::create(genesis, &owner, &chains).unwrap();
+    s.apply(plain_epoch(&s.state, None, None), &owner, &chains)
+        .unwrap();
+    s.expect_err(grant.clone(), &admin, &chains);
+    for invalid in [
+        MemberRecord {
+            role: Role::Admin,
+            checkpointer: true,
+            ..rec.clone()
+        },
+        MemberRecord {
+            inherited: true,
+            ..rec.clone()
+        },
+        MemberRecord {
+            member: MemberId::from(person.id),
+            ..rec.clone()
+        },
+        MemberRecord {
+            checkpointer: true,
+            ..rec.clone()
+        },
+        MemberRecord {
+            first_epoch: 1,
+            ..rec.clone()
+        },
+    ] {
+        s.expect_err(add(invalid, vec![sek(0)], None), &owner, &chains);
+    }
+    s.apply(grant, &owner, &chains).unwrap();
+    let space_id = s.state.space_id();
+    let batch = |a: &Account, k: u32| Batch {
+        ops: vec![],
+        sig: Bytes::default(),
+        root: Hash32::default(),
+        suite: 1,
+        seen_seq: 0,
+        space_id,
+        device_id: a.dev.id,
+        seen_head: HEAD_0,
+        account_id: a.id,
+        device_seq: 1,
+        keyring_len: k,
+    };
+    let b = batch(&person, 3);
+    let denied = Err(BatchError::NotWriter);
+    assert_eq!(
+        s.state
+            .check_batch_author_for(&batch(&person, 2), &person.state),
+        denied
+    );
+    assert_eq!(s.state.check_batch_author_for(&b, &person.state), Ok(()));
+    assert_eq!(s.state.check_batch_author_for(&b, &admin.state), denied);
+    assert_eq!(
+        s.state.check_batch_author_for(
+            &Batch {
+                device_id: pending.id,
+                ..b.clone()
+            },
+            &person.state
+        ),
+        denied
+    );
+    assert_eq!(
+        s.state
+            .check_batch_author_for(&batch(&machine, 3), &machine.state),
+        denied
+    );
+    assert_eq!(
+        s.state
+            .check_batch_author_for(&batch(&reader, 3), &reader.state),
+        denied
+    );
+    assert_eq!(s.state.role_at(3, &MemberId::from(person.id)), None);
+    let change = KeyringBody::Member(MemberBody::Change {
+        record: MemberRecord {
+            role: Role::Reader,
+            ..rec.clone()
+        },
+    });
+    s.expect_err(change.clone(), &admin, &chains);
+    s.apply(change, &owner, &chains).unwrap();
+    let restored = KeyringState::from_snapshot(&s.state.to_snapshot()).unwrap();
+    assert_eq!(
+        restored.check_batch_author_for(&batch(&person, 4), &person.state),
+        denied
+    );
+    assert_eq!(restored.check_batch_author_for(&b, &person.state), Ok(()));
+    let remove = KeyringBody::Member(MemberBody::Remove { member: rec.member });
+    s.expect_err(remove.clone(), &admin, &chains);
+    s.apply(remove, &owner, &chains).unwrap();
+    s.apply(
+        plain_epoch(&s.state, None, Some(kem_public(77))),
+        &owner,
+        &chains,
+    )
+    .unwrap();
+    assert!(s.state.server_access_at(6).is_none());
+    assert!(s.state.server_access_at(3).is_some());
+}

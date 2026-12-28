@@ -15,7 +15,13 @@ from drill_support import containers, docker, e2e_binary, provision_s3, wait_for
 
 
 def check(executable, env, metadata, medium, layout, mode, assignment):
-    if (metadata, medium) == ("sqlite", "disk"):
+    if assignment == "shared":
+        case = "server_sharing::native_import_server_access"
+        args = []
+        if (metadata, medium) != ("sqlite", "disk"):
+            case += "_external"
+            args = ["--ignored"]
+    elif (metadata, medium) == ("sqlite", "disk"):
         if layout == "native":
             case = f"native_{mode}_disk"
         else:
@@ -85,7 +91,10 @@ def run():
             cases = [("managed", "named"), ("native", "named")]
             if medium not in mounts:
                 cases.insert(0, ("managed", "default"))
-            for (layout, assignment), mode in itertools.product(cases, ("e2ee", "plaintext")):
+            scenarios = list(itertools.product(cases, ("e2ee", "plaintext")))
+            if medium != "s3":
+                scenarios.append((("native", "shared"), "plaintext"))
+            for (layout, assignment), mode in scenarios:
                 case = (metadata, medium, layout, mode, assignment)
                 name = "storage_" + "_".join(case)
                 result = "untested"

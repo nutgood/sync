@@ -51,6 +51,12 @@ pub enum Change {
     Review {
         destination: Option<Assignment>,
     },
+    /// Set an upper bound for the owner's signed server-wide grant.
+    Sharing {
+        previous: fsync_proto::native::ServerAccess,
+        next: fsync_proto::native::ServerAccess,
+        access: fsync_proto::native::ServerAccess,
+    },
     Start,
     /// Explicitly leave the old external files where they are. Requires
     /// acknowledging both sides of the replication boundary.
@@ -215,6 +221,14 @@ impl Pools {
         let existing = get::<Job>(tx, moves::JOB, &space)?;
         if existing.as_ref().map(|job| job.progress.revision.as_str()) != revision {
             return Err(ControlError::Stale);
+        }
+        if let Change::Sharing {
+            previous,
+            next,
+            access,
+        } = *cmd
+        {
+            return native::sharing::set_limit(tx, &space, previous, next, access);
         }
         let current = get::<Assignment>(tx, BINDING, &space)?;
         let stamp = hex::encode(

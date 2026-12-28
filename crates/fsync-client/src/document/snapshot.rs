@@ -299,9 +299,8 @@ pub(crate) async fn stage(
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
     if !cell.rec.borrow().followed
         || !view
-            .state
-            .role_at(view.state.len(), &crate::MemberId::from(local.account_id()))
-            .is_some_and(crate::Role::can_write)
+            .local_member(inner, &crate::MemberId::from(local.account_id()))
+            .is_some_and(|m| m.role.can_write())
     {
         return Err(Error::InvalidArgument(
             "A writer must snapshot pending document changes before checkpointing.".into(),

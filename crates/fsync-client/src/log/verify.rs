@@ -250,6 +250,16 @@ pub(crate) async fn verify_record(
             }
         }
     }
+    // A device may have enrolled after its account chain was cached.
+    if view
+        .state
+        .member_at(pre.keyring_len, &MemberId::from(pre.account_id))
+        .is_none()
+        && view.state.server_access_at(pre.keyring_len).is_some()
+        && !chain.held_server_share_key(&pre.device_id)
+    {
+        chain = fetch_chain(inner, &pre.account_id, Auth::Session).await?;
+    }
     let batch = verify_batch_static(bytes, &ctx.space, view.state.min_suite(), |_, d, _| {
         chain
             .device(d)
@@ -268,7 +278,7 @@ pub(crate) async fn verify_record(
     }
     // Step 3: role at keyring_len (writer, admin or owner; machines are never admins).
     view.state
-        .check_batch_author(&batch)
+        .check_batch_author_for(&batch, &chain)
         .map_err(|e| ctx.tamper(seq, batch_error_check(&e), e.to_string()))?;
     // Step 3a: every op in the newest epoch at keyring_len.
     check_epoch(&view.state, &batch).map_err(|_| {

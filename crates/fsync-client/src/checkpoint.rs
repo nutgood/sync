@@ -784,9 +784,8 @@ pub(crate) async fn object(
     }
     let writer = match (inner.identity.borrow().as_ref(), cell.view()) {
         (Some(id), Some(v)) => v
-            .state
-            .role_at(v.state.len(), &MemberId::from(id.account_id()))
-            .is_some_and(fsync_proto::keyring::Role::can_write),
+            .local_member(inner, &MemberId::from(id.account_id()))
+            .is_some_and(|m| m.role.can_write()),
         _ => false,
     };
     rec.objections.push(n);

@@ -101,7 +101,7 @@ pub(crate) async fn add_member_checked(
     check: impl Fn(&SpaceCell) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let id = inner.ready_identity()?;
-    let with_descs = record.kind != MemberKind::Link;
+    let with_descs = record.kind.is_account();
     if with_descs {
         prepare(inner, &s).await?;
     } else {
@@ -133,7 +133,7 @@ pub(crate) async fn add_member_checked(
         rec.inherited = false;
         if with_history {
             rec.first_epoch = 0;
-            let rc = recipient(d0.state.confidentiality(), inner, &rec).await?;
+            let rc = recipient(&d0.state, inner, &rec).await?;
             let keys = Deriver::new(inner)
                 .epoch_keys(&s, e)
                 .ok_or(Error::KeyUnavailable)?;
@@ -181,7 +181,7 @@ pub(crate) async fn add_member_checked(
             .await?;
         }
         let mut drafts = vec![d0];
-        if rec.kind != MemberKind::Link {
+        if rec.kind.is_account() {
             for d in descs {
                 let Some(c) = inner.space_cell(d) else {
                     continue;
@@ -281,7 +281,7 @@ pub(crate) async fn remove_member_checked(
                 continue;
             };
             let mut dd = Draft::of(&c)?;
-            if r.kind != MemberKind::Link
+            if r.kind.is_account()
                 && dd
                     .state
                     .member_at(dd.state.len(), &member)

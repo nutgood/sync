@@ -19,6 +19,73 @@ impl Space {
         self.checked_storage(self.inner.api.storage_status(self.id).await?)
     }
 
+    /// Set the owner-signed grant for present and future people on this
+    /// server. It includes history, excludes separately shared subspaces,
+    /// and never authorizes machines, unapproved devices or public links.
+    /// Explicit individual grants take priority. Off rotates the epoch.
+    pub async fn set_server_access(
+        &self,
+        access: crate::ServerAccess,
+    ) -> Result<StorageStatus, Error> {
+        use fsync_proto::{
+            ids,
+            keyring::{MemberRecord, SERVER_MEMBER},
+        };
+        let owner = self.inner.ready_identity()?.account_id();
+        self.flush().await?;
+        let status = self.storage_status().await?;
+        let sharing = status.server_sharing.as_ref().ok_or_else(|| {
+            Error::InvalidArgument(
+                "Wait for a native import to finish its first publication.".into(),
+            )
+        })?;
+        let cell = self.cell()?;
+        let view = cell.view().ok_or(Error::KeyUnavailable)?;
+        if view.state.confidentiality() != Confidentiality::Plaintext
+            || view.state.parent().is_some()
+            || view.state.owner() != owner
+            || status.layout != Layout::Native
+            || !sharing.can_manage
+            || access > sharing.limit
+        {
+            return Err(Error::InvalidArgument(
+                "Check the sharing limit in Sync Admin and use the owner's primary device.".into(),
+            ));
+        }
+        let existing = view.state.server_access_at(view.state.len());
+        let previous = existing
+            .and_then(|m| crate::ServerAccess::for_role(m.role))
+            .unwrap_or_default();
+        if previous != sharing.access {
+            return Err(Error::InvalidArgument(
+                "Server access changed. Sync and review it again.".into(),
+            ));
+        }
+        if access == previous {
+            return Ok(status);
+        }
+        match (existing, access.role()) {
+            (None, Some(role)) => {
+                let offer = self.inner.api.server_recipient(self.id, true).await?;
+                if offer.space_id != self.id {
+                    return Err(Error::Protocol(
+                        "Server recipient belongs to another space.".into(),
+                    ));
+                }
+                let record = MemberRecord::server(ids::key_id(&offer.public.0), role);
+                crate::membership::add_member(&self.inner, self.id, record, true, None).await?;
+            }
+            (Some(_), Some(role)) => {
+                crate::membership::set_role(&self.inner, self.id, SERVER_MEMBER, role).await?;
+            }
+            (Some(_), None) => {
+                crate::membership::remove_member(&self.inner, self.id, SERVER_MEMBER).await?;
+            }
+            (None, None) => return Ok(status),
+        }
+        self.storage_status().await
+    }
+
     /// Inspect the configured source without importing it. Present the
     /// returned label, counts, byte total and external write access for review.
     pub async fn review_native(&self) -> Result<crate::ImportPlan, Error> {

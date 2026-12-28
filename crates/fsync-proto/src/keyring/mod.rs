@@ -93,15 +93,27 @@ pub enum MemberKind {
     Machine,
     /// A share link.
     Link,
+    /// Enrolled people on this server. Only for an imported plaintext root.
+    Server,
 }
 
+/// A reserved, non-account subject. Each grant has its own fresh KEM key.
+/// It has no signing key, login, bearer token or entry on an account chain.
+pub const SERVER_MEMBER: MemberId = MemberId([0; 32]);
+
 impl MemberKind {
+    /// Only accounts have a chain, can sign entries and inherit membership.
+    pub fn is_account(self) -> bool {
+        matches!(self, Self::Person | Self::Machine)
+    }
+
     /// The wire string.
     pub fn as_str(self) -> &'static str {
         match self {
             MemberKind::Person => "person",
             MemberKind::Machine => "machine",
             MemberKind::Link => "link",
+            MemberKind::Server => "server",
         }
     }
 }
@@ -118,6 +130,7 @@ impl Decode for MemberKind {
             "person" => Ok(MemberKind::Person),
             "machine" => Ok(MemberKind::Machine),
             "link" => Ok(MemberKind::Link),
+            "server" => Ok(MemberKind::Server),
             _ => Err(DecodeError::Invalid("unknown member kind")),
         }
     }
@@ -215,6 +228,24 @@ fn validate_record(r: &MemberRecord) -> Result<()> {
         (r.kind == MemberKind::Link) == r.link.is_some(),
         "link keys present iff kind = link",
     )?;
+    ensure(
+        (r.kind == MemberKind::Server) == (r.member == SERVER_MEMBER),
+        "the server audience has a reserved subject",
+    )?;
+    if r.kind == MemberKind::Server {
+        ensure(
+            matches!(r.role, Role::Reader | Role::Writer)
+                && !r.inherited
+                && !r.checkpointer
+                && !r.key_id.is_zero()
+                && r.key_gen == 0
+                && r.chain_len == 0
+                && r.expires.is_none()
+                && r.byte_limit.is_none()
+                && r.first_epoch == 0,
+            "server access is a direct reader or writer with history",
+        )?;
+    }
     if r.role.is_admin() {
         ensure(
             r.kind == MemberKind::Person,
@@ -272,6 +303,24 @@ cbor_map!(MemberRecord {
 } validate = validate_record);
 
 impl MemberRecord {
+    /// A dedicated non-account recipient for an owner-approved import.
+    pub fn server(key_id: KeyId, role: Role) -> Self {
+        Self {
+            kind: MemberKind::Server,
+            member: SERVER_MEMBER,
+            role,
+            key_id,
+            link: None,
+            key_gen: 0,
+            chain_len: 0,
+            first_epoch: 0,
+            expires: None,
+            inherited: false,
+            checkpointer: false,
+            byte_limit: None,
+        }
+    }
+
     fn suite_prefixed(&self) -> Vec<&[u8]> {
         match &self.link {
             None => Vec::new(),
@@ -408,6 +457,10 @@ pub struct GenesisBody {
 
 fn validate_genesis(g: &GenesisBody) -> Result<()> {
     ensure(!g.members.is_empty(), "genesis needs members")?;
+    ensure(
+        g.members.iter().all(|r| r.kind != MemberKind::Server),
+        "server access requires a separate owner grant",
+    )?;
     ensure(
         sorted_unique_by(&g.members, |m| m.member),
         "genesis members not sorted by member or duplicated",

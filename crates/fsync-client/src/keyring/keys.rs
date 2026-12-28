@@ -96,6 +96,9 @@ pub(crate) struct Deriver<'a> {
     pub inner: &'a Inner,
     pub id: Option<Rc<Identity>>,
     pub pending: Option<(SpaceId, Rc<KeyringView>)>,
+    // Only alive during this keyring commit. Normal epoch keys persist
+    // for offline use, never a reusable group or signing credential.
+    server: Option<(SpaceId, fsync_proto::ids::KeyId, Rc<KemKeyPair>)>,
     depth: Cell<u32>,
 }
 
@@ -105,6 +108,7 @@ impl<'a> Deriver<'a> {
             inner,
             id: inner.identity.borrow().clone(),
             pending: None,
+            server: None,
             depth: Cell::new(0),
         }
     }
@@ -112,6 +116,82 @@ impl<'a> Deriver<'a> {
     pub(crate) fn with_pending(mut self, s: SpaceId, v: Rc<KeyringView>) -> Self {
         self.pending = Some((s, v));
         self
+    }
+
+    /// Fetch the device-bound recipient only on first join or rotation.
+    /// A direct member (including the publisher) uses its own normal wraps.
+    pub(crate) async fn load_server_key(
+        &mut self,
+        s: &SpaceId,
+        view: &KeyringView,
+    ) -> Result<(), crate::Error> {
+        use fsync_crypto::wrap::KemWrapAd;
+        let Some(record) = view.state.server_access_at(view.state.len()) else {
+            return Ok(());
+        };
+        let Some(id) = self.id.as_ref() else {
+            return Ok(());
+        };
+        let account = id.account_id();
+        if self.inner.link.borrow().is_some()
+            || view
+                .state
+                .member_at(view.state.len(), &MemberId::from(account))
+                .is_some()
+        {
+            return Ok(());
+        }
+        // A reader may have no entries of their own in the space's log.
+        // Restore the local device approval even in that case.
+        crate::account::chain::load_chain(self.inner, &account).await?;
+        if view
+            .state
+            .current_epoch()
+            .is_some_and(|e| self.cached(s, e).is_some())
+        {
+            return Ok(());
+        }
+        let grant = match self.inner.api.server_grant(*s).await {
+            Ok(g) if g.key_id == record.key_id => g,
+            result => {
+                // A page boundary can land on a grant that was revoked
+                // and replaced, or superseded by direct membership. Only
+                // skip that *historical* key, never a missing current one.
+                let base = self.inner.space_cell(s).and_then(|cell| cell.base());
+                if self
+                    .inner
+                    .api
+                    .space_get(s, base)
+                    .await
+                    .is_ok_and(|head| head.keyring_n >= view.state.len())
+                {
+                    return Ok(());
+                }
+                return Err(result.err().unwrap_or_else(|| {
+                    crate::Error::Protocol("Server access changed while joining this space.".into())
+                }));
+            }
+        };
+        let ad = KemWrapAd::ServerShareToDevice {
+            space_id: s.0,
+            key_id: grant.key_id.0,
+            account_id: account.0,
+            device_id: id.device_id().0,
+        };
+        let seed = kem_unwrap(&id.creds.keys.kem, &grant.wrapped.0, &ad)?;
+        let pair = KemKeyPair::from_seed(&KeySeed::from_slice(&seed[..])?);
+        if fsync_proto::ids::key_id(pair.public_key().as_bytes()) != record.key_id {
+            return Err(crate::Error::Protocol(
+                "The recipient does not match the owner's grant.".into(),
+            ));
+        }
+        self.server = Some((*s, record.key_id, Rc::new(pair)));
+        Ok(())
+    }
+
+    fn server_key(&self, s: &SpaceId, key: &fsync_proto::ids::KeyId) -> Option<Rc<KemKeyPair>> {
+        let (space, key_id, pair) = self.server.as_ref()?;
+        (space == s && key_id == key).then(|| pair.clone())
     }
 
     fn view(&self, s: &SpaceId) -> Option<Rc<KeyringView>> {
@@ -194,6 +274,16 @@ impl<'a> Deriver<'a> {
         if let Some(k) = self.step_link(s, body) {
             return Some(k);
         }
+        if let Some(w) = body
+            .wraps
+            .iter()
+            .find(|w| w.member == fsync_proto::keyring::SERVER_MEMBER)
+            && let Some(kp) = self.server_key(s, &w.key_id)
+        {
+            let ad = w.ad(s, body.epoch, MemberKind::Server, WrapUse::Epoch);
+            let k = kem_unwrap(&kp, &w.wrapped, &ad).ok()?;
+            return SpaceEpochKey::from_slice(&k[..]).ok();
+        }
         let id = self.id.as_ref()?;
         let me = MemberId::from(id.account_id());
         let w = body.wraps.iter().find(|w| w.member == me)?;
@@ -215,7 +305,14 @@ impl<'a> Deriver<'a> {
 
     /// The private key this client holds for a member record of `member`: an account key
     /// generation, or the link key (C-8.4 steps 2, 5).
-    fn record_key(&self, r: &fsync_proto::keyring::MemberRecord) -> Option<Rc<KemKeyPair>> {
+    fn record_key(
+        &self,
+        s: &SpaceId,
+        r: &fsync_proto::keyring::MemberRecord,
+    ) -> Option<Rc<KemKeyPair>> {
+        if r.kind == MemberKind::Server {
+            return self.server_key(s, &r.key_id);
+        }
         if let Some(link) = self.inner.link.borrow().as_ref()
             && r.member == link.link_id
         {
@@ -234,7 +331,7 @@ impl<'a> Deriver<'a> {
             let KeyringBody::Member(MemberBody::Add(a)) = &entry.body else {
                 continue;
             };
-            let Some(kp) = self.record_key(&a.record) else {
+            let Some(kp) = self.record_key(s, &a.record) else {
                 continue;
             };
             for kw in &a.wraps {
@@ -325,6 +422,16 @@ impl<'a> Deriver<'a> {
         wraps: &[fsync_proto::keyring::MemberWrap],
         parent_wrap: Option<&fsync_proto::keyring::ParentWrap>,
     ) -> Option<BridgeKey> {
+        if let Some(w) = wraps
+            .iter()
+            .find(|w| w.member == fsync_proto::keyring::SERVER_MEMBER)
+            && let Some(kp) = self.server_key(s, &w.key_id)
+        {
+            let ad = w.ad(s, e1, MemberKind::Server, WrapUse::Bridge);
+            if let Ok(k) = kem_unwrap(&kp, &w.wrapped, &ad) {
+                return BridgeKey::from_slice(&k[..]).ok();
+            }
+        }
         if let Some(link) = self.inner.link.borrow().clone()
             && let Some(w) = wraps.iter().find(|w| w.member == link.link_id)
         {
@@ -337,10 +444,10 @@ impl<'a> Deriver<'a> {
             let KeyringBody::Member(MemberBody::Add(a)) = &entry.body else {
                 continue;
             };
-            if a.record.kind != MemberKind::Link {
+            if a.record.kind.is_account() {
                 continue;
             }
-            if let Some(kp) = self.record_key(&a.record) {
+            if let Some(kp) = self.record_key(s, &a.record) {
                 for kw in &a.wraps {
                     if kw.r#type == WrapType::Bridge
                         && kw.epoch == e1

@@ -284,6 +284,50 @@ pub(crate) fn space_keys(space: &[u8; 16], member: &[u8; 32]) -> [(Table, Vec<u8
     ]
 }
 
+/// No fallback for a person with an explicit grant, even if their current
+/// device lacks its key. Machines and unapproved devices cannot use the
+/// audience. Keep space discovery and authorization on the same predicate.
+fn membership(
+    chain: &AccountState,
+    tx: &mut (impl ReadTx + ?Sized),
+    row: &SpaceRow,
+    account: &[u8; 32],
+    device: &[u8; 16],
+    space: &[u8; 16],
+    now: Ms,
+) -> Result<Option<MemberRow>, StoreError> {
+    if let Some(m) = tables::member::T.get(tx, &tables::member::key(space, account))? {
+        return Ok(match m.kind.as_str() {
+            "person" => Some(m),
+            "machine" if m.expiry_ms.is_none_or(|e| e > now) => Some(m),
+            _ => None,
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if chain.account_id().0 == *account {
+        return crate::pools::native::sharing::member(
+            tx,
+            space,
+            row,
+            chain,
+            &fsync_proto::ids::DeviceId(*device),
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (chain, device, row);
+    Ok(None)
+}
+
+fn holds_membership(chain: &AccountState, device: &[u8; 16], member: &MemberRow) -> bool {
+    let device = fsync_proto::ids::DeviceId(*device);
+    if member.kind == "server" {
+        return chain.server_share_holder(&device);
+    }
+    member
+        .key_id
+        .is_some_and(|k| chain.holds_key(&device, &fsync_proto::ids::KeyId(k)))
+}
+
 /// The authorization helper used by every space-scoped call (server.md S-8):
 /// 1. space missing or deleted → `not_found`;
 /// 2. link: must be this space's link member, `Need::Read` only (else `not_found`);
@@ -339,23 +383,21 @@ pub fn authorize_space(
             })
         }
         Principal::Session { session, .. } => {
-            let member = tables::member::T
-                .get(tx, &tables::member::key(&space_id, &session.account_id))?
-                .filter(|m| m.kind != "link")
-                .ok_or_else(|| ApiError::new(ErrorCode::NotMember))?;
-            if member.kind == "machine" && member.expiry_ms.is_some_and(|e| e <= now) {
-                return Err(ApiError::new(ErrorCode::NotMember));
-            }
             let chain = chains
                 .load(tx, &session.account_id)?
                 .ok_or_else(ApiError::unauthorized)?;
-            let holds = member.key_id.is_some_and(|k| {
-                chain.holds_key(
-                    &fsync_proto::ids::DeviceId(session.device_id),
-                    &fsync_proto::ids::KeyId(k),
-                )
-            });
-            if !holds {
+            let member = membership(
+                &chain,
+                tx,
+                &space,
+                &session.account_id,
+                &session.device_id,
+                &space_id,
+                now,
+            )?
+            .filter(|m| m.kind != "server" || session.kind == tables::AccountKind::Person)
+            .ok_or_else(|| ApiError::new(ErrorCode::NotMember))?;
+            if !holds_membership(&chain, &session.device_id, &member) {
                 return Err(ApiError::new(ErrorCode::KeyNotHeld));
             }
             let role = if space.owner == session.account_id {
@@ -404,19 +446,10 @@ pub fn space_visible_to_device(
     else {
         return Ok(None);
     };
-    let Some(m) = tables::member::T.get(tx, &tables::member::key(space_id, account))? else {
-        return Ok(None);
-    };
-    if m.kind == "link" || (m.kind == "machine" && m.expiry_ms.is_some_and(|e| e <= now)) {
-        return Ok(None);
-    }
-    let holds = m.key_id.is_some_and(|k| {
-        chain.holds_key(
-            &fsync_proto::ids::DeviceId(*device),
-            &fsync_proto::ids::KeyId(k),
-        )
-    });
-    Ok(holds.then_some(space))
+    let member = membership(chain, tx, &space, account, device, space_id, now)?;
+    Ok(member
+        .filter(|m| holds_membership(chain, device, m))
+        .map(|_| space))
 }
 
 /// Every space id in the mount tree rooted at `root` (root first, breadth-first).

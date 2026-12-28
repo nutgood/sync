@@ -209,7 +209,7 @@ async fn secret_wraps(
         if r.kind != MemberKind::Person || !r.role.is_admin() {
             continue;
         }
-        let rc = recipient(d.state.confidentiality(), inner, &r).await?;
+        let rc = recipient(&d.state, inner, &r).await?;
         let mut w = MemberWrap {
             key_id: r.key_id,
             member: r.member,

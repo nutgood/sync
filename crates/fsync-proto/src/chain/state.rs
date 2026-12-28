@@ -894,6 +894,28 @@ impl AccountState {
         })
     }
 
+    /// A signed-in, enrolled human device. An unapproved device, the
+    /// sessionless enrollment authority and machines cannot use a server share.
+    pub fn server_share_holder(&self, device: &DeviceId) -> bool {
+        self.machine_owner().is_none()
+            && !self.plaintext_issuer(device)
+            && (self.is_primary_holder(device)
+                || self
+                    .keys()
+                    .any(|k| k.plaintext_only() && self.holds_key(device, &k.key_id)))
+    }
+
+    /// Historical counterpart for replay of signed edits. Device validity
+    /// at the log prefix is checked separately, as for a direct member.
+    pub fn held_server_share_key(&self, device: &DeviceId) -> bool {
+        self.machine_owner().is_none()
+            && !self.plaintext_issuer(device)
+            && (self.device_held_key(device, &self.primary, 0)
+                || self
+                    .keys()
+                    .any(|k| k.plaintext_only() && self.device_held_key(device, &k.key_id, 0)))
+    }
+
     /// The primary key's ID.
     pub fn primary_key_id(&self) -> KeyId {
         self.primary

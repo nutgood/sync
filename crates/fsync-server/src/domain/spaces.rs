@@ -124,24 +124,42 @@ pub(crate) async fn list_space_page(
             .chains
             .load(tx, &s.account_id)?
             .ok_or_else(ApiError::unauthorized)?;
-        let prefix = tables::account_space::prefix1(&s.account_id);
+        // Merge the two sorted indexes before pagination, using the same
+        // exclusive cursor. Direct shares that overlap a server grant appear
+        // only once. Ordinary installations still need one range scan.
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared = st.pools.has_imports()
+            && chain.server_share_holder(&fsync_proto::ids::DeviceId(s.device_id));
+        #[cfg(target_arch = "wasm32")]
+        let shared = false;
+        let indexes = [s.account_id, fsync_proto::keyring::SERVER_MEMBER.0];
+        let subjects = &indexes[..if shared { 2 } else { 1 }];
         let mut out = Vec::new();
-        let mut cursor: Option<Vec<u8>> =
-            after.map(|a| tables::account_space::key(&s.account_id, &a));
+        let mut cursor = after;
         'outer: loop {
-            let mut buf = Vec::new();
-            let mut r = KeyRange::prefix(&prefix, &mut buf);
-            if let Some(c) = &cursor {
-                r = r.with_start(std::ops::Bound::Excluded(c.as_slice()));
-            }
             // Fetch visibility and head rows in batches. Keep the normal
             // authorization path and the same snapshot for the whole page.
             let window = (page.limit + 1).clamp(64, 1000);
-            let keys = tables::account_space::T.scan_keys(tx, r, window, Dir::Asc)?;
-            let ids = keys
-                .iter()
-                .map(|k| tables::account_space::decode_key(k).map(|k| k.space_id))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut ids = Vec::new();
+            for subject in subjects {
+                let mut buf = Vec::new();
+                let prefix = tables::account_space::prefix1(subject);
+                let mut r = KeyRange::prefix(&prefix, &mut buf);
+                let start = cursor.map(|sid| tables::account_space::key(subject, &sid));
+                if let Some(c) = &start {
+                    r = r.with_start(std::ops::Bound::Excluded(c.as_slice()));
+                }
+                for key in tables::account_space::T.scan_keys(tx, r, window, Dir::Asc)? {
+                    ids.push(tables::account_space::decode_key(&key)?.space_id);
+                }
+            }
+            if shared {
+                ids.sort_unstable();
+                ids.dedup();
+                ids.truncate(window);
+            }
+            let last = ids.last().copied();
+            let done = ids.len() < window;
             tx.prefetch(&mut ids.iter().flat_map(|id| space_keys(id, &s.account_id)))?;
             for sid in ids {
                 let Some(row) =
@@ -165,10 +183,10 @@ pub(crate) async fn list_space_page(
                     break 'outer;
                 }
             }
-            if keys.len() < window {
+            if done {
                 break;
             }
-            cursor = keys.last().cloned();
+            cursor = last;
         }
         Ok::<_, ApiError>(out)
     })

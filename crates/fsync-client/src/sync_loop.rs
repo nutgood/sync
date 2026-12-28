@@ -496,6 +496,13 @@ pub(crate) async fn load_spaces(inner: &Inner) -> Result<(), Error> {
             .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("space: {e}"))))?;
         let cell = SpaceCell::new(s, rec);
         if let Some(view) = crate::keyring::load_view(inner, &s).await? {
+            // A group reader may never have signed a record here. Replay
+            // their own cached enrollment as well as the authors' chains.
+            if view.state.server_access_at(view.state.len()).is_some()
+                && let Ok(id) = inner.ready_identity()
+            {
+                crate::account::chain::load_chain(inner, &id.account_id()).await?;
+            }
             *cell.view.borrow_mut() = Some(Rc::new(view));
         }
         inner.spaces.borrow_mut().insert(s, cell.clone());

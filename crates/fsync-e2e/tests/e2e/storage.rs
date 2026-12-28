@@ -2417,3 +2417,6 @@ fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
         assert!(first_read.unwrap() == rows[0].1);
     });
 }
+
+#[cfg(target_os = "linux")]
+mod server_sharing;

@@ -33,6 +33,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/spaces/{space_id}/storage/import",
             get(review).post(prepare_import),
+        )
+        .route(
+            "/v1/spaces/{space_id}/storage/server-recipient",
+            get(server_recipient).post(prepare_server_recipient),
+        )
+        .route(
+            "/v1/spaces/{space_id}/storage/server-grant",
+            get(server_grant),
         );
     let routes = routes.route_layer(Extension(BodyLimit::new(SPACE_CREATE_MAX)));
     #[cfg(not(target_arch = "wasm32"))]
@@ -220,5 +228,47 @@ async fn inventory(
     let body = a.json::<fsync_proto::native::Inventory>()?;
     Ok(super::json(
         &crate::pools::native::protected::accept(&st, a.principal, id, body).await?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn server_recipient(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::sharing::recipient(&st, a.principal, id).await?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn prepare_server_recipient(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::sharing::prepare(&st, a.principal, id).await?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn server_grant(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::sharing::grant(&st, a.principal, id).await?,
     ))
 }

@@ -217,7 +217,7 @@ pub fn member_accounts(
         }
         let rows = tables::member::T.scan(tx, r, 1000, Dir::Asc)?;
         for (k, m) in &rows {
-            if m.kind != "link" {
+            if matches!(m.kind.as_str(), "person" | "machine") {
                 out.push(tables::member::decode_key(k)?.subject_id);
             }
         }
@@ -381,6 +381,11 @@ fn check_batch_tx(
             ApiError::unauthorized().detail("batch device is not current in the account chain")
         );
     }
+    if auth.member.as_ref().is_some_and(|m| m.kind == "server")
+        && !chain.server_share_holder(&batch.device_id)
+    {
+        return Err(ApiError::new(ErrorCode::KeyNotHeld));
+    }
     let me = AccountId(session.account_id);
     let signature = SignatureCheck {
         batch_hash,
@@ -419,7 +424,7 @@ fn check_batch_tx(
         .map_err(map_batch_error)?
     };
     keyring
-        .check_batch_author(&verified)
+        .check_batch_author_for(&verified, &chain)
         .map_err(map_batch_error)?;
     // Step 8 runs before step 7 (note server-spaces-2): a batch signed against an older
     // keyring is `stale_keyring` (spec 6.4 step 2) even when an epoch rotation since then

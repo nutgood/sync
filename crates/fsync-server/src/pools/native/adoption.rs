@@ -5,7 +5,7 @@ use super::*;
 use fsync_proto::native::ImportPlan;
 use tree::{Checked, Digest, Failure, Snapshot, Tree};
 
-const IMPORT: &[u8] = b"native/import/1/";
+pub(super) const IMPORT: &[u8] = b"native/import/1/";
 const FRESH: &str = "Import into a new, unshared plaintext space without files or history.";
 const CHANGED: &str = "The source or destination changed. Review the import again.";
 
@@ -13,6 +13,8 @@ const CHANGED: &str = "The source or destination changed. Review the import agai
 pub(super) struct Binding {
     location: Digest,
     pub pending: Option<ImportPlan>,
+    #[serde(default)]
+    pub limit: fsync_proto::native::ServerAccess,
 }
 
 impl Binding {
@@ -21,7 +23,10 @@ impl Binding {
     }
 }
 
-pub(super) fn binding(tx: &mut dyn ReadTx, space: &Space) -> Result<Option<Binding>, StoreError> {
+pub(super) fn binding(
+    tx: &mut (impl ReadTx + ?Sized),
+    space: &Space,
+) -> Result<Option<Binding>, StoreError> {
     get(tx, IMPORT, space)
 }
 
@@ -161,6 +166,11 @@ fn plan(
     let mut hash = blake3::Hasher::new_derive_key("sync native import review 1");
     hash.update(&source.fingerprint(&space));
     hash.update(&placement.to_be_bytes());
+    // Preserve pending approvals from releases before server sharing.
+    if source.initial_server_access != fsync_proto::native::ServerAccess::Off {
+        serde_json::to_writer(&mut hash, &source.initial_server_access)
+            .map_err(|_| Failure::Unsupported)?;
+    }
     serde_json::to_writer(&mut hash, &(&source.name, identity, snapshot))
         .map_err(|_| Failure::Unsupported)?;
     let mut files = 0;
@@ -236,6 +246,7 @@ pub(super) fn pin(
         &Binding {
             location: source.fingerprint(&space),
             pending: Some(plan.clone()),
+            limit: source.initial_server_access,
         },
     )?;
     Ok(())

@@ -117,21 +117,24 @@ struct Access {
     account: AccountId,
 }
 
-fn member(
+fn member<'a>(
     inner: &Inner,
-    view: &KeyringView,
+    view: &'a KeyringView,
     account: AccountId,
     writer: bool,
-) -> Option<(crate::KeyId, u32)> {
+) -> Option<&'a fsync_proto::keyring::MemberRecord> {
     let k = view.state.len();
-    let m = view.state.member_at(k, &MemberId::from(account))?;
+    let m = view
+        .state
+        .member_at(k, &MemberId::from(account))
+        .or_else(|| view.state.server_access_at(k))?;
     if m.kind == MemberKind::Link
         || m.expires.is_some_and(|t| t <= inner.now_ms() / 1000)
         || (writer && !m.role.can_write())
     {
         return None;
     }
-    Some((m.key_id, m.key_gen))
+    Some(m)
 }
 
 fn active_device(
@@ -141,13 +144,17 @@ fn active_device(
     device: DeviceId,
     writer: bool,
 ) -> bool {
-    let Some((key, generation)) = member(inner, view, account, writer) else {
+    let Some(m) = member(inner, view, account, writer) else {
         return false;
     };
     inner.chain(&account).is_some_and(|chain| {
         chain.len() >= view.state.min_chain_len(&account, view.state.len())
-            && chain.holds_key(&device, &key)
-            && chain.device_held_key(&device, &key, generation)
+            && if m.kind == MemberKind::Server {
+                chain.server_share_holder(&device)
+            } else {
+                chain.holds_key(&device, &m.key_id)
+                    && chain.device_held_key(&device, &m.key_id, m.key_gen)
+            }
     })
 }
 
@@ -161,11 +168,11 @@ fn access(inner: &Inner, space: SpaceId, writer: bool) -> Result<Access, Error> 
         return Err(Error::KeyUnavailable);
     }
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
-    let (key, generation) = member(inner, &view, account, writer).ok_or(Error::KeyUnavailable)?;
+    let m = member(inner, &view, account, writer).ok_or(Error::KeyUnavailable)?;
     // A cold replica may not have replayed its own account chain yet. It
     // must at least possess the precise account key named by the grant.
-    if id.akey(&key, generation).is_none()
-        || (inner.chain(&account).is_some()
+    if (m.kind != MemberKind::Server && id.akey(&m.key_id, m.key_gen).is_none())
+        || ((m.kind == MemberKind::Server || inner.chain(&account).is_some())
             && !active_device(inner, &view, account, device, writer))
     {
         return Err(Error::KeyUnavailable);

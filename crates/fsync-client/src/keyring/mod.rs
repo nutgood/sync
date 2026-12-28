@@ -15,9 +15,7 @@ use fsync_proto::keyring::state::{
     Applied, AppliedEntry, AtMinChainLen, KeyRefError, KeyringError, KeyringState, SignerError,
     check_key_ref_for, check_mounted_genesis_any,
 };
-use fsync_proto::keyring::{
-    History, KeyringBody, KeyringEntry, MemberBody, MemberKind, MemberRecord,
-};
+use fsync_proto::keyring::{History, KeyringBody, KeyringEntry, MemberBody, MemberRecord};
 use futures::future::LocalBoxFuture;
 
 use crate::account::chain::{Validity, device_validity, fetch_chain, load_chain};
@@ -398,15 +396,15 @@ async fn check_key_refs(
     match (&applied.applied, &entry.body) {
         (Applied::Genesis { members, .. }, _) => {
             for m in members {
-                if m.kind != MemberKind::Link {
+                if m.kind.is_account() {
                     refs.push((AccountId::from(m.member), m.clone()));
                 }
             }
         }
-        (Applied::MemberAdd { record, .. }, _) if record.kind != MemberKind::Link => {
+        (Applied::MemberAdd { record, .. }, _) if record.kind.is_account() => {
             refs.push((AccountId::from(record.member), record.clone()));
         }
-        (Applied::MemberChange { after, .. }, _) if after.kind != MemberKind::Link => {
+        (Applied::MemberChange { after, .. }, _) if after.kind.is_account() => {
             refs.push((AccountId::from(after.member), after.clone()));
         }
         (Applied::AccountKey { account_id, .. }, KeyringBody::AccountKey(b)) => {
@@ -841,7 +839,8 @@ pub(crate) async fn commit_entries(
     }
     // Epoch keys made obtainable by these entries (C-8.4: persisted in the same commit).
     let view = Rc::new(ver.view);
-    let d = Deriver::new(inner).with_pending(s, view.clone());
+    let mut d = Deriver::new(inner).with_pending(s, view.clone());
+    d.load_server_key(&s, &view).await?;
     let mut newly = Vec::new();
     if let Some(cur) = view.state.current_epoch() {
         for e in 0..=cur {

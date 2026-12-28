@@ -1,6 +1,7 @@
 //! A space's immutable objects remain its recovery copy. This module
 //! publishes an independent tree and imports external edits through Sync.
 mod adoption;
+pub(crate) mod sharing;
 pub(super) use adoption::check_imports;
 pub(crate) use adoption::review;
 pub(crate) mod protected;
@@ -181,6 +182,11 @@ pub(super) fn report(
         writer: state.writer,
         can_activate: false,
         import: None,
+        server_sharing: if native && plain && row.parent.is_none() {
+            sharing::status(tx, &space, state.published.is_some())?
+        } else {
+            None
+        },
     })
 }
 
@@ -201,15 +207,21 @@ pub(crate) async fn status(
             auth.head.map_or(0, |h| h.seq),
             now,
         )?;
-        if matches!(
+        let inactive = matches!(
             result.state,
             Publication::AwaitingApproval | Publication::Paused
-        ) && auth.role == "owner"
+        );
+        if auth.role == "owner"
+            && (inactive || result.server_sharing.is_some())
             && let Principal::Session { session, .. } = &principal
         {
-            result.can_activate = st.chains.load(tx, &auth.space.owner)?.is_some_and(|c| {
+            let primary = st.chains.load(tx, &auth.space.owner)?.is_some_and(|c| {
                 c.is_primary_holder(&fsync_proto::ids::DeviceId(session.device_id))
             });
+            if let Some(sharing) = &mut result.server_sharing {
+                sharing.can_manage = primary;
+            }
+            result.can_activate = inactive && primary;
             if result.can_activate {
                 result.import =
                     adoption::proposal(&st, tx, &space, auth.space.owner)?.map(|s| s.name.clone());
@@ -386,6 +398,7 @@ pub(super) fn detach(
         ..State::default()
     };
     fresh.schedule(tx, space, None)?;
+    sharing::detach(tx, space)?;
     adoption::detach(tx, space)?;
     clear_index(tx, space)?;
     Ok(())

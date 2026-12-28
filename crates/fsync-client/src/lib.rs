@@ -35,7 +35,9 @@ pub mod live;
 mod log;
 pub mod machine;
 mod native;
-pub use fsync_proto::native::{ImportPlan, Layout, Publication, StorageStatus};
+pub use fsync_proto::native::{
+    ImportPlan, Layout, Publication, ServerAccess, ServerSharing, StorageStatus,
+};
 mod membership;
 mod meta;
 pub mod metadata;
@@ -917,7 +919,7 @@ impl Sync {
             .spaces
             .borrow()
             .values()
-            .filter_map(|c| verified_info(c, &me, self.inner.now_ms() / 1000))
+            .filter_map(|c| verified_info(&self.inner, c, &me))
             .collect())
     }
 
@@ -1217,12 +1219,13 @@ fn parse_invite_ref(link: &str) -> Result<InviteId, Error> {
     InviteId::from_hex(id).ok_or_else(|| Error::InvalidArgument("bad invitation ID".into()))
 }
 
-fn verified_info(c: &SpaceCell, me: &MemberId, now: u64) -> Option<SpaceInfo> {
+fn verified_info(inner: &Inner, c: &SpaceCell, me: &MemberId) -> Option<SpaceInfo> {
+    let now = inner.now_ms() / 1000;
     if !c.rec.borrow().followed {
         return None;
     }
     let v = c.view()?;
-    let member = v.state.member_at(v.state.len(), me)?;
+    let member = v.local_member(inner, me)?;
     if member.expires.is_some_and(|t| t <= now) {
         return None;
     }
@@ -1474,7 +1477,7 @@ impl Space {
     pub fn verified_info(&self) -> Result<SpaceInfo, Error> {
         let c = self.cell()?;
         let me = MemberId::from(self.inner.ready_identity()?.account_id());
-        verified_info(&c, &me, self.inner.now_ms() / 1000).ok_or(Error::KeyUnavailable)
+        verified_info(&self.inner, &c, &me).ok_or(Error::KeyUnavailable)
     }
 
     /// The verified local membership and the current directory name.
@@ -1754,7 +1757,9 @@ impl Space {
                 role: r.role,
                 inherited: r.inherited,
                 checkpointer: r.checkpointer || r.role.is_admin(),
-                safety_number: (r.kind != MemberKind::Link)
+                safety_number: r
+                    .kind
+                    .is_account()
                     .then(|| safety_number(&me, &AccountId::from(r.member))),
             })
             .collect())
@@ -2024,9 +2029,8 @@ impl Space {
         }
         if let Some(v) = c.view()
             && !v
-                .state
-                .role_at(v.state.len(), &MemberId::from(id.account_id()))
-                .is_some_and(Role::can_write)
+                .local_member(&self.inner, &MemberId::from(id.account_id()))
+                .is_some_and(|m| m.role.can_write())
         {
             return Err(Error::InvalidArgument(
                 "this account cannot write in this space".into(),

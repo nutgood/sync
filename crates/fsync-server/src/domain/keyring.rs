@@ -390,6 +390,9 @@ fn check_new_record(
             }
             check_k10(profile, state, tx, r, None)
         }
+        MemberKind::Server => Err(ApiError::invalid(
+            "a server grant requires an approved native import",
+        )),
         MemberKind::Link => {
             if r.inherited {
                 return Err(ApiError::invalid("links are never inherited (K11)"));
@@ -728,7 +731,7 @@ pub fn append_tx(
             tables::ns_spaces::T.add(tx, &tables::ns_spaces::key(namespace), 1)?;
             for m in members {
                 put_member(tx, &space, m, 0)?;
-                if m.kind != MemberKind::Link {
+                if m.kind.is_account() {
                     notifies.push(Effect::notify(
                         m.member.0,
                         NotifyKind::SpaceAdded,
@@ -1748,19 +1751,33 @@ fn kind_rules(
             let KeyringBody::Member(MemberBody::Add(add)) = &pe.entry.body else {
                 return Err(ApiError::internal("member add without an add body"));
             };
-            check_new_record(
-                after.confidentiality(),
-                state,
-                tx,
-                record,
-                Some(signer_chain),
-                now,
-            )?;
+            if record.kind == MemberKind::Server {
+                #[cfg(target_arch = "wasm32")]
+                return Err(ApiError::invalid("native imports are unavailable"));
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::pools::native::sharing::check(
+                    state,
+                    tx,
+                    space,
+                    record,
+                    signer_chain,
+                    &pe.entry.device_id,
+                )?;
+            } else {
+                check_new_record(
+                    after.confidentiality(),
+                    state,
+                    tx,
+                    record,
+                    Some(signer_chain),
+                    now,
+                )?;
+            }
             if record.kind == MemberKind::Person {
                 complete_invite(tx, space, record, invite_id.as_ref().map(|i| i.0), now)?;
             }
             put_member(tx, space, record, n)?;
-            if record.kind != MemberKind::Link {
+            if record.kind.is_account() {
                 notifies.push(Effect::notify(
                     record.member.0,
                     NotifyKind::SpaceAdded,
@@ -1794,6 +1811,10 @@ fn kind_rules(
                 None => tables::account_space::T
                     .delete(tx, &tables::account_space::key(&before.member.0, space))?,
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if before.kind == MemberKind::Server {
+                crate::pools::native::sharing::forget(tx, space)?;
+            }
             removed.entry(*space).or_default().push(before.member.0);
             changes.push(Change {
                 pos,
@@ -1808,7 +1829,18 @@ fn kind_rules(
             Ok(())
         }
         Applied::MemberChange { before, after: rec } => {
-            if before.kind != MemberKind::Link {
+            #[cfg(not(target_arch = "wasm32"))]
+            if rec.kind == MemberKind::Server {
+                crate::pools::native::sharing::check(
+                    state,
+                    tx,
+                    space,
+                    rec,
+                    signer_chain,
+                    &pe.entry.device_id,
+                )?;
+            }
+            if before.kind.is_account() {
                 check_k10(after.confidentiality(), state, tx, rec, None)?;
             }
             if rec.role == Role::Owner || before.role == Role::Owner {
@@ -2026,7 +2058,7 @@ fn propagation_rules(
     // Every direct person/machine change reaches every descendant.
     for c in changes
         .iter()
-        .filter(|c| !c.inherited && c.kind != MemberKind::Link)
+        .filter(|c| !c.inherited && c.kind.is_account())
     {
         let mut desc = active_tree(tx, c.space)?;
         desc.retain(|d| *d != c.space);

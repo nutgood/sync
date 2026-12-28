@@ -626,6 +626,31 @@ impl Api {
             .await
     }
 
+    pub(crate) async fn server_recipient(
+        &self,
+        id: SpaceId,
+        prepare: bool,
+    ) -> Result<fsync_proto::native::ServerRecipient, Error> {
+        let path = format!("/v1/spaces/{id}/storage/server-recipient");
+        let request = if prepare {
+            Req::new(Method::Post, path).idem(crate::retry::idempotency_key()?)
+        } else {
+            Req::new(Method::Get, path)
+        };
+        self.json_resp(request).await
+    }
+
+    pub(crate) async fn server_grant(
+        &self,
+        id: SpaceId,
+    ) -> Result<fsync_proto::native::ServerGrant, Error> {
+        self.json_resp(Req::new(
+            Method::Get,
+            format!("/v1/spaces/{id}/storage/server-grant"),
+        ))
+        .await
+    }
+
     pub(crate) async fn review_native(&self, id: SpaceId) -> Result<crate::ImportPlan, Error> {
         self.json_resp(Req::new(
             Method::Get,

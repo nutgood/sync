@@ -382,7 +382,7 @@ pub async fn space_usage(
             }
             let rows = tables::member::T.scan(tx, r, 1000, Dir::Asc)?;
             for (k, m) in &rows {
-                if m.kind == "link" {
+                if !matches!(m.kind.as_str(), "person" | "machine") {
                     continue;
                 }
                 let w = tables::member::decode_key(k)?.subject_id;

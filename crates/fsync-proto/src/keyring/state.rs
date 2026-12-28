@@ -665,7 +665,7 @@ impl KeyringState {
         let mut min_chain = BTreeMap::new();
         for m in &g.members {
             members.insert(m.member, vec![(0u32, Some(m.clone()))]);
-            if m.kind != MemberKind::Link {
+            if m.kind.is_account() {
                 min_chain.insert(AccountId::from(m.member), vec![(0u32, m.chain_len)]);
             }
         }
@@ -781,7 +781,7 @@ impl KeyringState {
             KeyringKind::Checkpoint => self.is_checkpointer_at(k, &signer),
             KeyringKind::AccountKey => self
                 .member_at(k, &signer)
-                .is_some_and(|r| r.kind != MemberKind::Link),
+                .is_some_and(|r| r.kind.is_account()),
             _ => self.role_at(k, &signer).is_some_and(Role::is_admin),
         };
         if ok {
@@ -859,11 +859,27 @@ impl KeyringState {
                     },
                 ))
             }
-            KeyringBody::Member(MemberBody::Add(a)) => self.rule_member_add(a, n),
+            KeyringBody::Member(MemberBody::Add(a)) => {
+                if a.record.kind == MemberKind::Server
+                    && (self.confidentiality != Confidentiality::Plaintext
+                        || self.parent.is_some()
+                        || e.account_id != self.owner
+                        || a.invite_id.is_some()
+                        || a.wraps.is_empty())
+                {
+                    return Err(rule(
+                        "only the owner can share a plaintext root with the server",
+                    ));
+                }
+                self.rule_member_add(a, n)
+            }
             KeyringBody::Member(MemberBody::Remove { member }) => {
                 let before = self
                     .current_member(member)
                     .ok_or(rule("removal of a non-member"))?;
+                if before.kind == MemberKind::Server && e.account_id != self.owner {
+                    return Err(rule("only the owner can revoke server access"));
+                }
                 if before.role == Role::Owner {
                     return Err(rule("the owner cannot be removed"));
                 }
@@ -879,6 +895,13 @@ impl KeyringState {
                 let before = self
                     .current_member(&record.member)
                     .ok_or(rule("change of a non-member"))?;
+                if before.kind == MemberKind::Server
+                    && (e.account_id != self.owner || before.key_id != record.key_id)
+                {
+                    return Err(rule(
+                        "only the owner can change the server role, keeping its key",
+                    ));
+                }
                 if before.kind != record.kind {
                     return Err(rule("a change keeps the member kind"));
                 }
@@ -1196,7 +1219,7 @@ impl KeyringState {
                     i.completed_n = Some(n);
                     i.completed_by = Some(r.member);
                 }
-                if r.kind != MemberKind::Link {
+                if r.kind.is_account() {
                     Arc::make_mut(&mut self.min_chain)
                         .entry(AccountId::from(r.member))
                         .or_default()
@@ -1329,6 +1352,16 @@ impl KeyringState {
             .rev()
             .find(|(n, _)| *n < k)
             .and_then(|(_, r)| r.as_ref())
+    }
+
+    /// The owner-authorized server audience at a verified prefix. This
+    /// never turns a nonmember into a signer of the keyring itself.
+    pub fn server_access_at(&self, k: u32) -> Option<&MemberRecord> {
+        self.member_at(k, &super::SERVER_MEMBER).filter(|m| {
+            m.kind == MemberKind::Server
+                && self.parent.is_none()
+                && self.confidentiality == Confidentiality::Plaintext
+        })
     }
 
     /// Every member as of prefix `k`, ordered by member ID.
@@ -1474,6 +1507,31 @@ impl KeyringState {
         match self.member_at(b.keyring_len, &m) {
             Some(r) if r.role.can_write() => Ok(()),
             _ => Err(BatchError::NotWriter),
+        }
+    }
+
+    /// Check an edit using its verified personal account chain. Explicit
+    /// records take precedence, including deliberate read-only grants.
+    /// Callers must also check the device signature and device validity.
+    pub fn check_batch_author_for(
+        &self,
+        b: &Batch,
+        chain: &AccountState,
+    ) -> Result<(), BatchError> {
+        match self.check_batch_author(b) {
+            Err(BatchError::NotWriter)
+                if self
+                    .member_at(b.keyring_len, &MemberId::from(b.account_id))
+                    .is_none()
+                    && self
+                        .server_access_at(b.keyring_len)
+                        .is_some_and(|m| m.role == Role::Writer)
+                    && chain.account_id() == b.account_id
+                    && chain.held_server_share_key(&b.device_id) =>
+            {
+                Ok(())
+            }
+            other => other,
         }
     }
 
@@ -1824,7 +1882,7 @@ pub fn check_mounted_genesis(
     }
     let expected: Vec<MemberRecord> = parent
         .members_at(parent_k)
-        .filter(|r| r.kind != MemberKind::Link)
+        .filter(|r| r.kind.is_account())
         .map(|r| MemberRecord {
             link: None,
             inherited: true,

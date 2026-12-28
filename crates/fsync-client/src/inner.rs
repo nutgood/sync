@@ -52,6 +52,28 @@ pub(crate) struct KeyringView {
     pub entries: Vec<Rc<KeyringEntry>>,
 }
 
+impl KeyringView {
+    /// Only the signed role is trusted. A summary alone cannot authorize
+    /// offline access, and explicit grants take priority over the audience.
+    pub(crate) fn local_member(
+        &self,
+        inner: &Inner,
+        me: &crate::MemberId,
+    ) -> Option<&fsync_proto::keyring::MemberRecord> {
+        let k = self.state.len();
+        if let Some(record) = self.state.member_at(k, me) {
+            return Some(record);
+        }
+        let group = self.state.server_access_at(k)?;
+        let id = inner.ready_identity().ok()?;
+        if me.0 != id.account_id().0 || inner.link.borrow().is_some() {
+            return None;
+        }
+        let chain = inner.chain(&id.account_id())?;
+        chain.server_share_holder(&id.device_id()).then_some(group)
+    }
+}
+
 /// Why a space is not progressing (C-3.5 `Space::status`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum SpaceStatus {

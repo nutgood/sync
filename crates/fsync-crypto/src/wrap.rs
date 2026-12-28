@@ -150,6 +150,17 @@ pub enum KemWrapAd {
         /// Digest of the canonical purpose-specific binding.
         binding: [u8; 32],
     },
+    /// 0x0F, one native import's audience key for an enrolled device.
+    ServerShareToDevice {
+        /// Native plaintext root.
+        space_id: [u8; 16],
+        /// Unique key named by this owner grant.
+        key_id: [u8; 32],
+        /// Recipient's personal account.
+        account_id: [u8; 32],
+        /// Enrolled recipient device.
+        device_id: [u8; 16],
+    },
 }
 
 impl KemWrapAd {
@@ -170,11 +181,23 @@ impl KemWrapAd {
             KemWrapAd::ReferenceGenerationRecovery { .. } => 0x0C,
             KemWrapAd::ReferenceCurrent { .. } => 0x0D,
             KemWrapAd::ReferenceGeneration { .. } => 0x0E,
+            KemWrapAd::ServerShareToDevice { .. } => 0x0F,
         }
     }
 
     fn fields(&self, out: &mut Vec<u8>) {
         match *self {
+            KemWrapAd::ServerShareToDevice {
+                space_id,
+                key_id,
+                account_id,
+                device_id,
+            } => {
+                out.extend_from_slice(&space_id);
+                out.extend_from_slice(&key_id);
+                out.extend_from_slice(&account_id);
+                out.extend_from_slice(&device_id);
+            }
             KemWrapAd::ReferenceRecovery { binding }
             | KemWrapAd::ReferenceGenerationRecovery { binding }
             | KemWrapAd::ReferenceCurrent { binding }

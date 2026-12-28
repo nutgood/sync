@@ -624,7 +624,7 @@ pub struct DevbatchRow {
 /// `member` value (materialized keyring state).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberRow {
-    /// person | machine | link
+    /// person | machine | link | server
     pub kind: String,
     /// reader | writer | admin | owner
     pub role: String,

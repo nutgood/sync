@@ -28,6 +28,10 @@ pub(super) struct Import {
     pub owner: String,
     pub pool: String,
     pub root: String,
+    /// Seed the operator limit when the import is approved. Subsequent
+    /// changes are audited and live in Sync Admin, like pool assignments.
+    #[serde(default)]
+    pub initial_server_access: fsync_proto::native::ServerAccess,
 }
 
 pub(super) fn space(value: &str) -> Result<Space, StoreError> {

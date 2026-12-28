@@ -116,10 +116,33 @@ pub(crate) async fn chain_of(
 /// of `(key_id, key_gen)` in their verified chain after the C-8.2 account-key reference
 /// check; links through `LinkKeys.kem_public`.
 pub(crate) async fn recipient(
-    profile: fsync_proto::Confidentiality,
+    state: &KeyringState,
     inner: &Inner,
     r: &MemberRecord,
 ) -> Result<Recipient, Error> {
+    let profile = state.confidentiality();
+    if r.kind == MemberKind::Server {
+        if profile != fsync_proto::Confidentiality::Plaintext || state.parent().is_some() {
+            return Err(Error::InvalidArgument(
+                "Only a plaintext import can be shared with this server.".into(),
+            ));
+        }
+        let offer = inner.api.server_recipient(state.space_id(), false).await?;
+        if offer.space_id != state.space_id()
+            || fsync_proto::ids::key_id(&offer.public.0) != r.key_id
+        {
+            return Err(Error::Protocol(
+                "The server recipient changed during approval.".into(),
+            ));
+        }
+        return Ok(Recipient {
+            member: r.member,
+            key_id: r.key_id,
+            key_gen: 0,
+            public: KemPublicKey::from_bytes(&offer.public.0)?,
+            link: false,
+        });
+    }
     if r.kind == MemberKind::Link {
         let l = r
             .link
@@ -192,7 +215,7 @@ pub(crate) async fn push_epoch(
         if r.inherited {
             continue;
         }
-        let rc = recipient(draft.state.confidentiality(), inner, &r).await?;
+        let rc = recipient(&draft.state, inner, &r).await?;
         if r.first_epoch < e {
             bridge.push(rc.clone());
         }

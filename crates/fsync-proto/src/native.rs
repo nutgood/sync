@@ -36,6 +36,71 @@ pub enum Publication {
     Failed,
 }
 
+/// The operator's limit or the owner's signed grant for one imported root.
+/// The server suspends a grant that exceeds its limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerAccess {
+    /// Disabled. Imports are private by default.
+    #[default]
+    Off,
+    /// Everyone with an enrolled personal device may read.
+    Reader,
+    /// People may also sign their own edits.
+    Writer,
+}
+
+impl ServerAccess {
+    /// The corresponding keyring role. Never grants administrative access.
+    pub fn role(self) -> Option<crate::keyring::Role> {
+        use crate::keyring::Role;
+        match self {
+            Self::Off => None,
+            Self::Reader => Some(Role::Reader),
+            Self::Writer => Some(Role::Writer),
+        }
+    }
+
+    /// Interpret only roles supported by server sharing.
+    pub fn for_role(role: crate::keyring::Role) -> Option<Self> {
+        use crate::keyring::Role;
+        match role {
+            Role::Reader => Some(Self::Reader),
+            Role::Writer => Some(Self::Writer),
+            _ => None,
+        }
+    }
+}
+
+/// Sharing of an approved native import, separate from its publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerSharing {
+    /// Operator limit. Setting a limit never grants access by itself.
+    pub limit: ServerAccess,
+    /// Current owner-signed grant, including a suspended grant.
+    pub access: ServerAccess,
+    /// Whether the caller can sign a grant or revoke one.
+    pub can_manage: bool,
+}
+
+/// The public recipient of a single server grant. This is not a bearer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerRecipient {
+    /// Imported space.
+    pub space_id: SpaceId,
+    /// Fresh KEM public key. Its digest must match the signed member record.
+    pub public: B64,
+}
+
+/// Device-specific delivery of the dedicated audience key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ServerGrant {
+    /// Key ID of the owner-signed server member.
+    pub key_id: crate::ids::KeyId,
+    /// Sealed to the session device and bound to this account, space and grant.
+    pub wrapped: B64,
+}
+
 /// Information available to authenticated members of a space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageStatus {
@@ -63,6 +128,9 @@ pub struct StorageStatus {
     /// receives this field, and only before approving the initial import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<String>,
+    /// Present for an imported root after its first successful publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_sharing: Option<ServerSharing>,
 }
 
 /// A read-only listing, bound to the exact source, space and entry revisions.

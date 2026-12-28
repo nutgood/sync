@@ -253,7 +253,7 @@ fn followed(inner: &Inner, space: SpaceId) -> Option<Rc<SpaceCell>> {
         return None;
     }
     let v = c.view()?;
-    let m = v.state.member_at(v.state.len(), &member)?;
+    let m = v.local_member(inner, &member)?;
     if m.expires.is_some_and(|exp| exp <= inner.now_ms() / 1000) {
         return None;
     }

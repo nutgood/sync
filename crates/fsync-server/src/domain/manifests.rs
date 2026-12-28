@@ -1110,7 +1110,8 @@ fn current_member(
     Ok(tables::member::T
         .get(tx, &tables::member::key(t, account))?
         .is_some_and(|m| {
-            m.kind != "link" && !(m.kind == "machine" && m.expiry_ms.is_some_and(|e| e <= now))
+            matches!(m.kind.as_str(), "person" | "machine")
+                && !(m.kind == "machine" && m.expiry_ms.is_some_and(|e| e <= now))
         }))
 }
 

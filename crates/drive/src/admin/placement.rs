@@ -108,7 +108,12 @@ pub(super) async fn change(
     let owner = parse::<32>(&owner)?;
     let id = parse::<16>(&id)?;
     let st = admin.state.clone();
-    if !st.cfg.workers.enabled && !matches!(request.change, Change::Dismiss | Change::Pause) {
+    if !st.cfg.workers.enabled
+        && !matches!(
+            request.change,
+            Change::Dismiss | Change::Pause | Change::Sharing { .. }
+        )
+    {
         return Err(bad(
             "Enable background workers before starting a storage operation.",
         ));

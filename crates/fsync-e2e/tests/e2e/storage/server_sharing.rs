@@ -1,0 +1,323 @@
+//! A live import, with ordinary clients and a real directory outside the
+//! managed store. No provisioning of individual recipients or public link.
+use super::*;
+use crate::util::read;
+use ServerAccess::{Off, Reader, Writer};
+use fsync_client::{PutOptions, Role, ServerAccess, Space, Sync};
+use fsync_server::{
+    pools::{Change, ControlError},
+    run_write,
+};
+use std::fs;
+
+async fn server_key(env: &TestEnv, id: SpaceId) -> [u8; 32] {
+    run_read(env.server.server().state().meta.clone(), move |tx| {
+        tables::member::T.get(
+            tx,
+            &tables::member::key(&id.0, &fsync_proto::keyring::SERVER_MEMBER.0),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .key_id
+    .unwrap()
+}
+
+async fn listed(sync: &Sync, id: SpaceId) -> bool {
+    let count = sync
+        .spaces()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|s| s.space_id == id)
+        .count();
+    assert!(count <= 1);
+    count == 1
+}
+
+async fn limit(
+    env: &TestEnv,
+    space: &Space,
+    previous: ServerAccess,
+    next: ServerAccess,
+    access: ServerAccess,
+) -> Result<String, ControlError> {
+    let st = env.server.server().state().clone();
+    let owner = space.verified_info().unwrap().owner.0;
+    let id = space.id().0;
+    run_write(st.meta.clone(), move |tx| {
+        st.pools.change(
+            tx,
+            owner,
+            id,
+            None,
+            &Change::Sharing {
+                previous,
+                next,
+                access,
+            },
+            st.now_ms(),
+        )
+    })
+    .await
+}
+
+#[test]
+fn native_import_server_access() {
+    run_local(scenario(TestOptions::default(), None));
+}
+
+#[test]
+#[ignore = "use disposable metadata or a dedicated test mount"]
+fn native_import_server_access_external() {
+    run_local(scenario(external_options(), test_mount()));
+}
+
+async fn scenario(mut opts: TestOptions, mount: Option<Mounted>) {
+    let temp = tempfile::tempdir().unwrap();
+    pool_config(&mut opts, &temp, "native", mount.as_ref());
+    let cfg = opts.config.as_mut().unwrap();
+    cfg.spaces.allow_plaintext = true;
+    cfg.spaces.home = Confidentiality::Plaintext;
+    cfg.spaces.plaintext_login = true;
+    let config = cfg.storage_file.clone().unwrap();
+    let env = TestEnv::start(opts.clone()).await;
+    let owner = env
+        .account(
+            &env.person("owner@example.org"),
+            "Owner",
+            DeviceOpts::http_only(),
+        )
+        .await;
+    let guest = env
+        .account(
+            &env.person("guest@example.org"),
+            "Guest",
+            DeviceOpts::http_only(),
+        )
+        .await;
+    let archive = owner
+        .sync
+        .create_space_with_confidentiality("Team files", Confidentiality::Plaintext)
+        .await
+        .unwrap();
+    let id = archive.id();
+    assert!(archive.set_server_access(Reader).await.is_err());
+    let root = mount
+        .as_ref()
+        .map_or(&temp, |m| &m.dir)
+        .path()
+        .join("mounted");
+    fs::create_dir_all(root.join("Reports")).unwrap();
+    fs::write(root.join("Reports/May.txt"), b"read me").unwrap();
+    let original = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{original}\n[imports.{id}]\nname='Team files'\nowner='{}'\npool='library'\nroot={root:?}\n", owner.account())).unwrap();
+    drop(archive);
+    let guest = guest.stop().await;
+    let owner = owner.stop().await;
+    opts.initial_offset_ms = env.server.clock.offset_ms();
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+    let env = TestEnv {
+        server: Rc::new(server.restart(opts.clone()).await.unwrap()),
+    };
+    let owner = owner.start(&env).await;
+    let guest = guest.start(&env).await;
+    let archive = owner.sync.space_by_id(id).await.unwrap();
+    let plan = archive.review_native().await.unwrap();
+    assert_eq!((plan.files, plan.folders, plan.bytes), (1, 1, 7));
+    assert!(!listed(&guest.sync, id).await);
+    archive.adopt_native(plan).await.unwrap();
+    assert!(archive.set_server_access(Reader).await.is_err());
+    let private = published(&env, &archive).await.server_sharing.unwrap();
+    assert_eq!((private.limit, private.access), (Off, Off));
+    assert!(private.can_manage);
+    assert!(archive.set_server_access(Reader).await.is_err());
+    assert!(!listed(&guest.sync, id).await);
+    limit(&env, &archive, Off, Reader, Off).await.unwrap();
+    assert!(archive.set_server_access(Writer).await.is_err());
+    assert!(!listed(&guest.sync, id).await);
+    let status = archive.set_server_access(Reader).await.unwrap();
+    assert_eq!(status.server_sharing.unwrap().access, Reader);
+    assert!(listed(&guest.sync, id).await);
+    guest.flush().await;
+    let shared = guest.sync.space_by_id(id).await.unwrap();
+    assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
+    assert_eq!(
+        read(&shared, "/Reports/May.txt").await.as_deref(),
+        Some(&b"read me"[..])
+    );
+    assert!(
+        !shared
+            .storage_status()
+            .await
+            .unwrap()
+            .server_sharing
+            .unwrap()
+            .can_manage
+    );
+    assert!(shared.set_server_access(Writer).await.is_err());
+    assert!(
+        shared
+            .put(
+                "/wrong.txt",
+                PutSource::Bytes(b"wrong".to_vec()),
+                PutOptions::default()
+            )
+            .await
+            .is_err()
+    );
+    // Private native roots, vaults, unapproved clients and machine identities are excluded.
+    let vault = owner
+        .sync
+        .create_space_with_confidentiality("Private", Confidentiality::E2ee)
+        .await
+        .unwrap();
+    assert!(vault.set_server_access(Reader).await.is_err());
+    assert!(!listed(&guest.sync, vault.id()).await);
+    let (machine, _) = crate::machines::service(&env, &owner).await;
+    assert!(!listed(&machine, id).await);
+    drop(machine);
+    // Give a person a direct reader grant before the group becomes writable.
+    let reader = env
+        .account(
+            &env.person("observer@example.org"),
+            "Observer",
+            DeviceOpts::http_only(),
+        )
+        .await;
+    // Wait for actual membership, since an existing audience member
+    // can read the probe even while an invitation is still pending.
+    let inv = archive
+        .share(
+            "/",
+            crate::sharing::opts(
+                "observer@example.org",
+                Role::Reader,
+                true,
+                fsync_client::Delivery::Instance,
+            ),
+        )
+        .await
+        .unwrap();
+    reader
+        .sync
+        .accept_invite(&inv.invite_id.to_hex(), None)
+        .await
+        .unwrap();
+    archive
+        .complete_invite_for(inv.invite_id, reader.account())
+        .await
+        .unwrap();
+    let first_key = server_key(&env, id).await;
+    // No owner involvement when someone joins later, including an OIDC-only device.
+    owner.net.set_offline(true);
+    let newcomer = env.person("later@example.org");
+    let later = env.device(&newcomer, "New", DeviceOpts::http_only()).await;
+    later.sync.sign_in_plaintext().await.unwrap();
+    let phone = env
+        .device(&newcomer, "Second", DeviceOpts::http_only())
+        .await;
+    phone.sync.sign_in_plaintext().await.unwrap();
+    assert!(phone.sync.plaintext_only());
+    phone.flush().await;
+    let folder = phone.sync.space_by_id(id).await.unwrap();
+    assert_eq!(read(&folder, "/Reports/May.txt").await.unwrap(), b"read me");
+    assert!(!listed(&phone.sync, vault.id()).await);
+    owner.net.set_offline(false);
+    // The operator can suspend and restore, but cannot silently promote.
+    assert!(limit(&env, &archive, Reader, Off, Off).await.is_err());
+    limit(&env, &archive, Reader, Off, Reader).await.unwrap();
+    assert!(shared.storage_status().await.is_err());
+    assert!(!listed(&guest.sync, id).await);
+    limit(&env, &archive, Off, Writer, Reader).await.unwrap();
+    assert!(listed(&guest.sync, id).await);
+    guest.flush().await;
+    assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
+    archive.set_server_access(Writer).await.unwrap();
+    guest.flush().await;
+    assert_eq!(shared.verified_info().unwrap().role, Role::Writer);
+    reader.flush().await;
+    assert!(listed(&reader.sync, id).await);
+    let direct = reader.sync.space_by_id(id).await.unwrap();
+    assert_eq!(direct.verified_info().unwrap().role, Role::Reader);
+    assert!(
+        direct
+            .put(
+                "/not-allowed",
+                PutSource::Bytes(vec![0]),
+                PutOptions::default()
+            )
+            .await
+            .is_err()
+    );
+    guest.net.set_offline(true);
+    put(&shared, "/Reports/June.txt", b"offline edit").await;
+    guest.net.set_offline(false);
+    guest.flush().await;
+    published(&env, &archive).await;
+    assert_eq!(
+        fs::read(root.join("Reports/June.txt")).unwrap(),
+        b"offline edit"
+    );
+    fs::write(root.join("Reports/June.txt"), b"on disk").unwrap();
+    published(&env, &archive).await;
+    phone.flush().await;
+    assert_eq!(
+        read(&folder, "/Reports/June.txt").await.unwrap(),
+        b"on disk"
+    );
+    put(&folder, "/Phone.txt", b"second device").await;
+    phone.flush().await;
+    owner.flush().await;
+    assert_eq!(
+        read(&archive, "/Phone.txt").await.unwrap(),
+        b"second device"
+    );
+    // Revocation rotates the space keys, without changing the NAS.
+    archive.set_server_access(Off).await.unwrap();
+    assert!(listed(&reader.sync, id).await);
+    reader.flush().await;
+    assert_eq!(read(&direct, "/Phone.txt").await.unwrap(), b"second device");
+    drop(direct);
+    drop(reader.stop().await);
+    assert!(!listed(&phone.sync, id).await);
+    assert!(!listed(&guest.sync, id).await);
+    assert!(folder.storage_status().await.is_err());
+    assert_eq!(fs::read(root.join("Reports/June.txt")).unwrap(), b"on disk");
+    put(&archive, "/Private.txt", b"owner").await;
+    owner.flush().await;
+    archive.set_server_access(Reader).await.unwrap();
+    let second_key = server_key(&env, id).await;
+    assert_ne!(first_key, second_key);
+    guest.flush().await;
+    assert_eq!(read(&shared, "/Private.txt").await.unwrap(), b"owner");
+    assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
+    // Both the admin ceiling and the signed grant survive a server restart.
+    drop((folder, archive, shared, vault));
+    drop(phone.stop().await);
+    drop(later.stop().await);
+    drop(owner.stop().await);
+    let guest = guest.stop().await;
+    opts.initial_offset_ms = env.server.clock.offset_ms();
+    let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server still borrowed"));
+    let env = TestEnv {
+        server: Rc::new(server.restart(opts).await.unwrap()),
+    };
+    let guest = guest.start(&env).await;
+    guest.net.set_offline(true);
+    let folder = guest.sync.space_by_id(id).await.unwrap();
+    assert_eq!(folder.verified_info().unwrap().role, Role::Reader);
+    guest.net.set_offline(false);
+    let fresh = env
+        .account(
+            &env.person("another@example.org"),
+            "Fresh",
+            DeviceOpts::http_only(),
+        )
+        .await;
+    fresh.flush().await;
+    let fresh = fresh.sync.space_by_id(id).await.unwrap();
+    assert_eq!(read(&fresh, "/Reports/May.txt").await.unwrap(), b"read me");
+    assert_eq!(read(&fresh, "/Private.txt").await.unwrap(), b"owner");
+}

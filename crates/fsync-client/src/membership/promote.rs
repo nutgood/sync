@@ -12,9 +12,7 @@ use fsync_proto::ids::{
     self, AccountId, EdgesHash, HEAD_0, Hash32, MOVED_MARKER, NodeId, NodeTag, SpaceId, VersionId,
 };
 use fsync_proto::keyring::state::{AtMinChainLen, KeyringState};
-use fsync_proto::keyring::{
-    CheckpointBody, GenesisBody, KeyringBody, MemberKind, MemberRecord, WrapUse,
-};
+use fsync_proto::keyring::{CheckpointBody, GenesisBody, KeyringBody, MemberRecord, WrapUse};
 use fsync_proto::log::Batch;
 use fsync_proto::op::{
     MountBody, MountPlain, MovedBody, MovedPlain, OpPlain, PayloadBody, VersionBody, VersionPlain,
@@ -185,7 +183,7 @@ async fn build(
     let members: Vec<MemberRecord> = pview
         .state
         .members_at(pview.state.len())
-        .filter(|r| r.kind != MemberKind::Link)
+        .filter(|r| r.kind.is_account())
         .map(|r| MemberRecord {
             inherited: true,
             first_epoch: 0,
