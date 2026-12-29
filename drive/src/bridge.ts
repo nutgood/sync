@@ -5,6 +5,8 @@ import { writable } from "svelte/store";
 import { emptyTransfers } from "./transfers";
 import type { CallMap, DriveEvent, Packet, Reply, RequestData, WorkerMessage } from "./types";
 
+type Link = {port: Worker | MessagePort; host: Worker | SharedWorker};
+
 export function message(err: unknown) {
   return err instanceof Error ? err.message : String(err);
 }
@@ -24,8 +26,11 @@ const compileHelper = () => compileModule(new URL("./wasm/sync_bg.wasm",import.m
 export class Bridge {
   readonly transfers = writable(emptyTransfers());
   readonly tabs = writable(1);
-  private worker: Worker | MessagePort | null = null;
-  private host?: SharedWorker | Worker;
+  private link?: Link;
+  // Connections that no worker has answered yet.
+  private dialing: Link[] = [];
+  private redial?: ReturnType<typeof setTimeout>;
+  private booted = false;
   private id?: string;
   private life = new AbortController();
   private helpers = new Helpers(compileHelper, () =>
@@ -33,77 +38,120 @@ export class Bridge {
   private verifiers = new Helpers(compileHelper, () =>
     new Worker(new URL("./transfer.worker.ts",import.meta.url),{type:"module",name:"Drive download verifier"}));
   private latest = new Map<string, DriveEvent>();
-  private failure: Error = new WorkerStartError();
+  private failure?: Error;
+  private answered!: () => void;
+  private refused!: (reason: Error) => void;
+  // Settles once a worker answers. Nothing is sent before that, so a lost
+  // connection can never swallow a request or a one-use reload pass.
+  readonly connected = new Promise<void>((resolve, reject) => { this.answered = resolve; this.refused = reject; });
   private next = 0;
   private pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void; progress?:(n:number)=>void }>();
   private listeners = new Set<(event: DriveEvent) => void>();
 
   constructor(private options:{session?:string; viewer?:boolean}={}) {
+    this.connected.catch(() => {});
     // Links are isolated, including when opened by an authenticated user.
     if (!options.viewer && canShareTabs()) {
-      const id = options.session ?? crypto.randomUUID();
-      try {
-        this.host = new SharedWorker(new URL("./worker.ts", import.meta.url), { type:"module", name:syncOrigin+"#"+id });
-        this.worker = this.host.port;
-        this.id = id;
-      } catch { /* Some private browsers disable shared workers. */ }
+      this.id = options.session ?? crypto.randomUUID();
+      try { this.dial(1000); return; }
+      catch { this.id = undefined; } // Some private browsers disable shared workers.
     }
-    if (!this.worker) {
-      try {
-        this.worker = this.host = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: syncOrigin });
-      } catch { return; }
-    }
-    // A tab can outlive the hashed worker or WASM bundle on the server.
-    // Distinguish failed startup from a crash while a draft is open.
-    let booted = false;
-    this.worker.onmessage = ({ data }: MessageEvent<Reply>) => {
-      if ("boot" in data) {
-        booted = data.boot;
-        if (!booted) this.stop(new WorkerStartError());
-        return;
-      }
-      if ("tabs" in data) { this.tabs.set(data.tabs); return; }
-      if ("storage" in data) {
-        const vault = new Worker(new URL("./keys.worker.ts",import.meta.url),{type:"module",name:syncOrigin});
-        vault.postMessage(data.storage,[data.storage]);
-        return;
-      }
-      if ("scan" in data) {
-        if (data.scan) this.helpers.connect(data.scan);
-        else this.helpers.close();
-        return;
-      }
-      if ("verify" in data) {
-        if (data.verify) this.verifiers.connect(data.verify);
-        else this.verifiers.close();
-        return;
-      }
-      if ("transfers" in data) {
-        this.transfers.set(data.transfers);
-        return;
-      }
-      if ("event" in data) {
-        const e = data.event;
-        if (e.type==="status" || e.type==="staging" || e.type==="progress") this.latest.set(e.type,e);
-        if (e.type === "paused" || e.type === "reauth") this.latest.set("paused",e);
-        if (e.type === "resumed") this.latest.delete("paused");
-        if (e.type === "fatal" || e.type === "signedOut") this.latest.set("fatal",e);
-        this.listeners.forEach(fn => fn(e));
-        return;
-      }
-      const waiter = this.pending.get(data.id);
-      if ("transferred" in data) { waiter?.progress?.(data.transferred); return; }
-      if (data.error) {
-        const {retryAfter} = data;
-        waiter?.reject(Object.assign(data.offline ? new OfflineError(data.error) : data.rejected ? new RejectedError(data.error) : data.cancelled ? new CancelledError(data.error) : new Error(data.error),{retryAfter}));
-      }
-      else waiter?.resolve(data.value);
+    try {
+      const host = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: syncOrigin });
+      this.listen({host,port:host});
+    } catch { this.stop(new WorkerStartError()); }
+  }
+
+  // The last tab to leave ends its worker. A connection made just before that
+  // is lost without any event. Connect again if nobody answers, but keep the
+  // earlier connections: a worker that is still loading would otherwise lose
+  // its only tab and start over.
+  private dial(patience: number) {
+    const host = new SharedWorker(new URL("./worker.ts", import.meta.url), { type:"module", name:syncOrigin+"#"+this.id });
+    this.listen({host,port:host.port});
+    this.redial = setTimeout(() => {
+      if (patience >= 64_000) return this.stop(new WorkerStartError());
+      try { this.dial(patience*2); }
+      catch { this.stop(new WorkerStartError()); }
+    },patience);
+  }
+
+  private listen(link: Link) {
+    const {port,host} = link;
+    this.dialing.push(link);
+    port.onmessage = ({ data }: MessageEvent<Reply>) => {
+      if ("hello" in data) this.adopt(link);
+      else if (link === this.link) this.receive(data);
     };
-    this.host!.onerror = this.worker.onmessageerror = () => {
-      if (!booted) { this.stop(new WorkerStartError()); return; }
+    host.onerror = port.onmessageerror = () => {
+      // A tab can outlive the hashed worker or WASM bundle on the server.
+      // Distinguish failed startup from a crash while a draft is open.
+      if (!this.booted) { this.stop(new WorkerStartError()); return; }
       this.listeners.forEach(fn => fn({ type: "fatal", message: "The drive worker stopped unexpectedly." }));
       this.stop();
     };
+  }
+
+  private adopt(link: Link) {
+    if (this.failure || this.link) return;
+    clearTimeout(this.redial);
+    this.link = link;
+    for (const other of this.dialing) if (other !== link) this.release(other);
+    this.dialing = [];
+    this.answered();
+  }
+
+  private release({port}: Link) {
+    if ("terminate" in port) { port.terminate(); return; }
+    port.postMessage({detach:true} satisfies WorkerMessage);
+    port.close();
+  }
+
+  private receive(data: Reply) {
+    if ("hello" in data) return;
+    if ("boot" in data) {
+      this.booted = data.boot;
+      if (!this.booted) this.stop(new WorkerStartError());
+      return;
+    }
+    if ("tabs" in data) { this.tabs.set(data.tabs); return; }
+    if ("storage" in data) {
+      const vault = new Worker(new URL("./keys.worker.ts",import.meta.url),{type:"module",name:syncOrigin});
+      vault.postMessage(data.storage,[data.storage]);
+      return;
+    }
+    if ("scan" in data) {
+      if (data.scan) this.helpers.connect(data.scan);
+      else this.helpers.close();
+      return;
+    }
+    if ("verify" in data) {
+      if (data.verify) this.verifiers.connect(data.verify);
+      else this.verifiers.close();
+      return;
+    }
+    if ("transfers" in data) {
+      this.transfers.set(data.transfers);
+      return;
+    }
+    if ("event" in data) {
+      const e = data.event;
+      if (e.type==="status" || e.type==="staging" || e.type==="progress") this.latest.set(e.type,e);
+      if (e.type === "paused" || e.type === "reauth") this.latest.set("paused",e);
+      if (e.type === "resumed") this.latest.delete("paused");
+      if (e.type === "fatal" || e.type === "signedOut") this.latest.set("fatal",e);
+      this.listeners.forEach(fn => fn(e));
+      // The worker has already let go of this tab and won't answer it again.
+      if (e.type === "signedOut") this.stop(new Error(e.message));
+      return;
+    }
+    const waiter = this.pending.get(data.id);
+    if ("transferred" in data) { waiter?.progress?.(data.transferred); return; }
+    if (data.error) {
+      const {retryAfter} = data;
+      waiter?.reject(Object.assign(data.offline ? new OfflineError(data.error) : data.rejected ? new RejectedError(data.error) : data.cancelled ? new CancelledError(data.error) : new Error(data.error),{retryAfter}));
+    }
+    else waiter?.resolve(data.value);
   }
 
   static async describe(id:string) {
@@ -115,7 +163,7 @@ export class Bridge {
   async publish() {
     if (!this.id) return;
     const lease = await advertise(this.id,this.life.signal);
-    this.worker?.postMessage({lease} satisfies WorkerMessage);
+    this.link?.port.postMessage({lease} satisfies WorkerMessage);
   }
 
   async handoff() {
@@ -161,7 +209,8 @@ export class Bridge {
   }
 
   private async send<T>(packet: Omit<Packet,"id">, signal?: AbortSignal, progress?:(n:number)=>void): Promise<T> {
-    const worker = this.worker;
+    if (!this.link) await this.connected;
+    const worker = this.link?.port;
     if (!worker) throw this.failure;
     signal?.throwIfAborted();
     const id = ++this.next;
@@ -185,18 +234,16 @@ export class Bridge {
   }
 
   stop(reason = new Error("Drive is locked.")) {
-    if (!this.worker) return;
+    if (this.failure) return;
     this.failure = reason;
     this.life.abort();
-    if ("terminate" in this.worker) this.worker.terminate();
-    else {
-      this.worker.postMessage({detach:true} satisfies WorkerMessage);
-      this.worker.close();
-    }
+    clearTimeout(this.redial);
+    for (const link of this.link ? [this.link] : this.dialing) this.release(link);
     this.helpers.close();
     this.verifiers.close();
-    this.worker = null;
-    this.host = undefined;
+    this.link = undefined;
+    this.dialing = [];
+    this.refused(reason);
     this.listeners.clear();
     for (const job of this.pending.values()) job.reject(reason);
     this.pending.clear();

@@ -150,6 +150,8 @@
       if (pass) {
         unclaimed=pass;
         await waitForUpdate(client,pass);
+        // Never spend the pass on a connection that nobody answers.
+        await client.connected;
         if (hidden) return;
         if (Date.now()>=pass.leftAt+reloadWindow) throw new Error("Reload expired.");
         unclaimed=undefined;

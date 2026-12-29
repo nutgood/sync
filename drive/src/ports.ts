@@ -86,6 +86,8 @@ export class Connections {
         if (!this.clients.size) (self as unknown as SharedWorkerGlobalScope).close();
       });
       this.clients.add(client);
+      // Tell the tab that its connection arrived, long before WASM loads.
+      client.send({hello:true});
       void ready.then(boot=>client.send({boot}));
     };
     if ("onconnect" in self) {
