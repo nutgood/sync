@@ -41,18 +41,28 @@ jobs:
       # Every command below selects the whole workspace, so Cargo resolves the
       # same features and reuses this build.
       - name: Test the Rust workspace
+        shell: bash
         run: |
           python3 scripts/test-plan-capacity.py
           python3 scripts/test-transfer-results.py
           python3 scripts/test-space-transfer-results.py
           python3 scripts/test-reference-results.py
           cargo test --locked --workspace --no-fail-fast
+          cargo test --locked --workspace --example sqlite_bench | tee "$RUNNER_TEMP/sqlite-bench.log"
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/sqlite-bench.log"
       - name: Test shared objects and small writes with readable spaces
+        shell: bash
         run: |
+          # Cargo exits successfully when a filter no longer matches any tests.
+          log="$RUNNER_TEMP/plaintext.log"
           FSYNC_TEST_PROFILE=plaintext cargo test --locked --workspace --test e2e -- \
-            references:: compact:: --test-threads=4
+            references:: compact:: --test-threads=4 | tee "$log"
+          for group in references compact; do
+            grep -Eq "^test ${group}::.* [.]{3} ok$" "$log"
+          done
           for profile in e2ee plaintext; do
-            FSYNC_TEST_PROFILE="$profile" cargo test --locked --workspace --example albums
+            FSYNC_TEST_PROFILE="$profile" cargo test --locked --workspace --example albums | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"
           done
       - name: Install the storage drill packages
         run: |
@@ -128,9 +138,15 @@ jobs:
           python3 -m venv drill
           drill/bin/python -m pip install --require-hashes -r "$GITHUB_WORKSPACE/scripts/requirements.txt"
       - name: Check shared budgets and FoundationDB transaction boundaries
+        shell: bash
         run: |
-          cargo test --locked -p fsync-server --features foundationdb --lib --test scale -- \
-            store::foundation:: cluster::foundation:: ratelimit::
+          # Cluster cases need live services and run in the next step.
+          log="$RUNNER_TEMP/foundation.log"
+          cargo test --locked -p fsync-server --features foundationdb --lib -- \
+            store::foundation:: ratelimit:: | tee "$log"
+          for group in store::foundation ratelimit; do
+            grep -Eq "^test ${group}::.* [.]{3} ok$" "$log"
+          done
       - name: Verify signed writes, log loss, paired backup, restore and replica behavior
         shell: bash
         run: |
@@ -222,6 +238,9 @@ jobs:
           cd drive
           npm ci --include=dev --no-audit --no-fund
           node_modules/.bin/playwright install --with-deps chromium
+      - name: Check the published benchmark report offline
+        working-directory: drive
+        run: npm run report:check
       - name: Test the Rust clients in WebAssembly
         run: ./drive.sh test-wasm
       - name: Build the SDK package and check every release archive
