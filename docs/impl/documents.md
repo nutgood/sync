@@ -258,36 +258,47 @@ and are the only ones that decide whether a signed update is valid.
 | Limit | Value |
 |---|---|
 | One update, and the canonical visible state | 512 KiB each |
-| Snapshot with the whole history | 4,000,000 bytes |
+| Snapshot with the whole history, in portable form | 4,000,000 bytes |
 | Peers, changes, operations | 4,096, 100,000 and 8 million |
 | Text runs, fields, list items | 16,384 each |
-| Portable cost of the history | 100,663,296 units (96 × 1,048,576) |
+| Portable cost of an update, and of the history before it | 100,663,296 units (96 × 1,048,576) each |
 
 **Portable cost.** Loro run-length encodes operations, so a short update can
 expand to a great many of them. The [cost scan](../../crates/fsync-document/src/cost.rs)
 reads the encoded columns before the engine does and adds a fixed amount for
-each change, operation, key and value. One unit is about one byte of the memory
-Loro 1.21.2 estimates for the operation on a 32-bit host. An update is rejected
-as too large when its cost and the cost of the history before it pass the
-limit. This happens on every device alike, without loading the update, and the
-log continues with the next operation. Typing and deleting one character at a
-time costs about 90 units per character, so the limit leaves room for roughly a
-million such edits. The snapshot size usually ends a history first.
+each change, operation, key, value and dependency. One unit is about one byte of
+the memory Loro 1.21.2 estimates for the history on a 32-bit host. An update is
+rejected as too large when its own cost or that of the history before it passes
+the limit. This happens on every device alike, without loading the update, and
+the log continues with the next operation. Typing and deleting one character at
+a time costs about 90 units per character, so the limit leaves room for roughly
+a million such edits. The snapshot size usually ends a history first.
 
-A snapshot may cost up to twice the limit. Its document opens and can be read
-or copied, but accepts no further changes.
+The two costs are not added together. The last change of a document can
+therefore take its history over the limit, to at most twice as much. Such a
+document opens and can be read or copied, but accepts no further changes.
 
-**Snapshot size.** Loro lists the dependencies of a change in the order of a
-hash map, which differs between hosts. For a change that follows several other
-authors, the snapshot length is therefore counted as if they were sorted by
-peer ID. The stored bytes can be up to 128 KiB longer than the counted length.
+Each operation of another author on which a change depends costs 128 units
+once, and each dependency 4 more. The first covers the node that it adds to the
+causal graph. Without it, an update of 120 KB could take more than 20 MB of
+memory and hardly cost anything.
+
+**Portable form.** Loro lists the dependencies of a change, and the entries of a
+map nested in a value, in the order of a hash map. That order differs between
+hosts, and it changes the length of the encoding. Before a history is measured
+and stored, both are sorted, by peer ID and by key, and the tables of peers and
+keys are numbered again to match. The result is an ordinary Loro update with the
+same changes, which any build can read. Equal histories have equal bytes on
+every device, so the size limit is exact and needs no margin. The bytes of
+signed updates never change.
 
 **Local failures.** Loro has a separate memory budget of 512 MiB per engine,
 inside the process. It estimates memory from the size of its own types, so one
-history needs up to 1.6 times as much on a 64-bit host as in WebAssembly. The
-cost limit keeps every valid history well below the budget. Reaching it anyway,
-running out of randomness or a panic in the engine says nothing about the
-update. Verification then stops with an error, keeps the last verified state
+history needs up to 1.8 times as much on a 64-bit host as its cost in units. The
+cost limit keeps every valid history below 85% of the budget, where the engine
+would begin to reorganize its history. Reaching the budget anyway, running out
+of randomness, a panic in the engine or an unreadable export says nothing about
+the update. Verification then stops with an error, keeps the last verified state
 and can be retried. WebAssembly cannot recover from a panic and ends instead.
 
 ### Compatibility with earlier builds
@@ -298,27 +309,30 @@ before writing documents close to the limits.
 
 | Earlier build | Difference |
 |---|---|
-| 96 MiB engine budget, where reaching it was an invalid update | Everything it could load stays valid, on every platform, except in the dependency case below. The cost is otherwise never more than the 32-bit estimate it used. Native builds reached the budget at 62–100% of the cost at which browsers did, and new builds follow the browsers. Their estimate also included current values, so a history just over it can now be accepted. |
+| 96 MiB engine budget, where reaching it was an invalid update | Everything it could load stays valid on every platform, because the cost is never more than the 32-bit estimate it used. That includes the last update it accepted before a document closed. Native builds reached the budget at 55–100% of the cost at which browsers did, and new builds follow the browsers. |
 | 512 MiB engine budget without a cost limit | It accepts updates over the cost limit, which are now rejected. Ordinary editing does not produce them. |
-| Either | A snapshot within a few bytes of 4,000,000 can be judged differently if changes follow several authors. Earlier builds disagreed with each other there as well. |
+| Cost limit with a margin for the order of dependencies | It added up to 16 bytes for each dependency of a change that follows several authors. With ten authors who edit at the same time, it rejected every change from about 25,000 on, far below the real size limit. It also added the cost of an update to that of its history. New builds accept both. |
+| Any | A snapshot within a few bytes of 4,000,000 can be judged differently if changes follow several authors. Earlier builds disagreed with each other there as well. |
 
-- Dependencies on other authors were not part of the earlier estimate. They
-  cost 32 units each. A history of 100,000 changes that each follow one other
-  author spends 3% of the limit on them, so one that was already that close
-  to the earlier budget can now be rejected.
+- An update that every earlier build rejected can now be valid. The 96 MiB budget
+  applied to the sum of update and history until the history alone took 85% of
+  it, and to the update almost alone from there on. New builds always use the
+  second rule. It keeps all accepted updates, but not all rejections. This needs
+  a history and an update that cost more than 100 million units together.
 - Earlier native builds recorded an update as invalid when the engine panicked
   on it, while browsers stopped. Both now stop, so an update that triggers an
   engine defect blocks its space until a build with a fix is installed.
-- An earlier build could accept one last update that took a history over its
-  budget and then fail to open the document. New builds reject that update.
+- Snapshots of earlier builds can be up to 128 KiB longer than the size limit.
+  They still open. The next change stores them in portable form.
+- Encodings that only a modified writer produces are judged as the engine judges
+  them. That includes a reserved bit in operation tags and an unused table of
+  tree positions. The one difference is a table that would expand to more than
+  the cost limit in bytes, which is too large.
 - Two devices that already recorded different results keep them until they
   adopt a common checkpoint. Replaying a log with new rules cannot repair that.
-- Updates with nested maps are only seen in a history whose writer is not this
-  client, since visible values must be strings. Their encoded length can still
-  vary between hosts once a block has more than 127 distinct keys. Two devices
-  could then disagree at exactly the snapshot limit.
 - Loading a history near the cost limit takes well over 100 MiB on a 64-bit
-  host, and an edit of an older revision holds two engines.
+  host, and up to about 370 MiB if its last change took it over the limit. An
+  edit of an older revision holds two engines.
 - Copying a document into a new space keeps the exact update limit. It can
   fail with a limit error when one field or list item nearly fills an update.
   The source is unchanged. A history break allows for this case.
