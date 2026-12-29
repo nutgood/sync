@@ -6,7 +6,7 @@ use fsync_client::{
 };
 use fsync_e2e::{DeviceOpts, TestDevice, TestEnv, run_local};
 use fsync_proto::{ErrorCode, ids::Hash32};
-use fsync_server::{Config, testing::TestOptions};
+use fsync_server::{Config, domain::references::measurement, testing::TestOptions};
 use std::time::Duration;
 
 fn options() -> TestOptions {
@@ -1388,7 +1388,7 @@ fn a_single_cleanup_page_preserves_a_restored_photo_and_its_new_link() {
             run_read(state.meta.clone(), |tx| {
                 tx.scan(
                     Table::Reference,
-                    KeyRange::prefix(&[14], &mut Vec::new()),
+                    KeyRange::prefix(&measurement::CLEANUP, &mut Vec::new()),
                     9,
                     Dir::Asc,
                 )
@@ -2341,7 +2341,7 @@ fn replaced_media_is_held_once_per_manifest_until_purge() {
             let db = env.server.server().state().meta.clone();
             run_read(db, |tx| {
                 let mut end = Vec::new();
-                let range = store::KeyRange::prefix(&[13], &mut end);
+                let range = store::KeyRange::prefix(&measurement::MEDIA, &mut end);
                 let rows = tx.scan(store::Table::Reference, range, 64, store::Dir::Asc)?;
                 Ok::<_, StoreError>(rows.len())
             })

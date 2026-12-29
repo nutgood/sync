@@ -11,7 +11,15 @@ use fsync_proto::{
     keyring::Role,
     references::*,
 };
-use fsync_server::{Config, domain::references::cleanup_page, run_write, testing::TestOptions};
+use fsync_server::{
+    Config,
+    domain::references::{
+        cleanup_page,
+        measurement::{CLEANUP, GENERATION_DELIVERY},
+    },
+    run_write,
+    testing::TestOptions,
+};
 use support::{NS, Sp, keyring_append, space_create};
 
 const ID: LibraryId = LibraryId([1; 16]);
@@ -387,14 +395,27 @@ async fn cleanup_packs_short_jobs_within_one_library_and_one_row_budget() {
     use fsync_server::{StoreError, run_read, store::Table};
     let g = Graph::start(TestOptions::default()).await;
     let db = g.h.srv.server().state().meta.clone();
-    let job = |id: u8, n: u64| [&[14][..], &[id; 16], &n.to_be_bytes(), &[30]].concat();
+    let job = |id: u8, n: u64| {
+        [
+            &CLEANUP[..],
+            &[id; 16],
+            &n.to_be_bytes(),
+            &GENERATION_DELIVERY,
+        ]
+        .concat()
+    };
     run_write(db.clone(), move |tx| {
         let batches = [(2, 1, 2), (2, 2, 2), (2, 3, 1), (3, 1, 3)]
             .into_iter()
             .chain((1..=9).map(|event| (4, event, 1)))
             .chain([(5, 1, 75), (5, 2, 75)]);
         for (id, event, count) in batches {
-            let prefix = [&[30][..], &[id; 16], &u64::to_be_bytes(event)].concat();
+            let prefix = [
+                &GENERATION_DELIVERY[..],
+                &[id; 16],
+                &u64::to_be_bytes(event),
+            ]
+            .concat();
             tx.put(Table::Reference, &job(id, event), &prefix)?;
             for i in 0..count {
                 tx.put(Table::Reference, &[&prefix[..], &[i]].concat(), b"expired")?;
@@ -439,7 +460,15 @@ async fn cleanup_splits_failed_jobs_and_drains_expired_cursors() {
         ]
         .concat()
     };
-    let job = |id: u8| [&[14][..], &[id; 16], &1u64.to_be_bytes(), &[30]].concat();
+    let job = |id: u8| {
+        [
+            &CLEANUP[..],
+            &[id; 16],
+            &1u64.to_be_bytes(),
+            &GENERATION_DELIVERY,
+        ]
+        .concat()
+    };
     run_write(db.clone(), move |tx| {
         for i in 0..1000 {
             tx.put(Table::Transient, &cursor(now - 1, i), b"expired")?;
@@ -449,13 +478,19 @@ async fn cleanup_splits_failed_jobs_and_drains_expired_cursors() {
         // valid work on either side of it in the same library.
         tx.put(Table::Reference, &job(2), b"malformed")?;
         for event in [0u64, 2] {
-            let key = [&[14][..], &[2; 16], &event.to_be_bytes(), &[30]].concat();
-            let prefix = [&[30][..], &[2; 16], &event.to_be_bytes()].concat();
+            let key = [
+                &CLEANUP[..],
+                &[2; 16],
+                &event.to_be_bytes(),
+                &GENERATION_DELIVERY,
+            ]
+            .concat();
+            let prefix = [&GENERATION_DELIVERY[..], &[2; 16], &event.to_be_bytes()].concat();
             tx.put(Table::Reference, &key, &prefix)?;
             tx.put(Table::Reference, &[&prefix[..], &[0]].concat(), b"expired")?;
         }
         for id in [3, 4] {
-            let prefix = [&[30][..], &[id; 16], &1u64.to_be_bytes()].concat();
+            let prefix = [&GENERATION_DELIVERY[..], &[id; 16], &1u64.to_be_bytes()].concat();
             tx.put(Table::Reference, &job(id), &prefix)?;
             for i in 0..300u64 {
                 tx.put(
@@ -475,7 +510,20 @@ async fn cleanup_splits_failed_jobs_and_drains_expired_cursors() {
             .is_err()
     );
     run_read(db.clone(), |tx| {
-        let key = [&[30][..], &[2; 16], &0u64.to_be_bytes(), &[0]].concat();
+        let rows = tx.scan(
+            Table::Reference,
+            KeyRange::prefix(&GENERATION_DELIVERY, &mut Vec::new()),
+            1024,
+            Dir::Asc,
+        )?;
+        assert_eq!(rows.len(), 602);
+        let key = [
+            &GENERATION_DELIVERY[..],
+            &[2; 16],
+            &0u64.to_be_bytes(),
+            &[0],
+        ]
+        .concat();
         assert!(tx.get(Table::Reference, &key)?.is_some());
         Ok::<_, StoreError>(())
     })
@@ -501,7 +549,7 @@ async fn cleanup_splits_failed_jobs_and_drains_expired_cursors() {
         assert!(
             tx.scan(
                 Table::Reference,
-                KeyRange::prefix(&[30], &mut end),
+                KeyRange::prefix(&GENERATION_DELIVERY, &mut end),
                 1,
                 Dir::Asc
             )?

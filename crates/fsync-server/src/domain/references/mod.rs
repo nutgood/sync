@@ -26,6 +26,10 @@ pub mod measurement {
     pub const PATHS: [u8; 1] = [super::db::PATHS];
     /// Pending cleanup jobs.
     pub const CLEANUP: [u8; 1] = [super::db::CLEANUP];
+    /// Retained media references.
+    pub const MEDIA: [u8; 1] = [super::db::MEDIA];
+    /// Delivery rows for one generation of a reference.
+    pub const GENERATION_DELIVERY: [u8; 1] = [super::db::GENERATION_DELIVERY];
 }
 
 use self::db::*;
