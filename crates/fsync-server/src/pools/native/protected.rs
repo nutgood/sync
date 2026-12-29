@@ -387,7 +387,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
         return Ok(None);
     };
     let tree = Tree::open(lease).await?;
-    let mut files = tree.scan().await?;
+    let mut files = lease.listing(tree.scan()).await?;
     let mut after = None::<Vec<u8>>;
     loop {
         let rows = run_read(lease.st.meta.clone(), move |tx| {

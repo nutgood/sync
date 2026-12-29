@@ -67,7 +67,7 @@ Use a distinct label of 1–128 ASCII letters, digits, dots, hyphens or undersco
 
 These steps apply to every metadata backend, including a single server with SQLite. On `SIGTERM` or Ctrl-C the process:
 
-1. Stops accepting connections and answers new requests on open connections with 503. It closes realtime sockets with code 1001 and ends long polls with an empty page. It stops periodic maintenance.
+1. Stops accepting connections and answers new requests on open connections with 503. It closes realtime sockets with code 1001 and ends long polls with an empty page. It stops periodic maintenance. [Native storage passes](space-storage.md#when-sync-checks-a-tree) stop before their next change.
 2. Keeps its database admission while running uploads, downloads and commits finish, for up to `FSYNC_SHUTDOWN_TIMEOUT_SECS`, 40 by default. The standalone server also accepts `shutdown_timeout_secs` at the top of its configuration file. A database session lost during this time interrupts the remaining requests.
 3. Interrupts what is left, releases admission and exits. Clients see 503 or a closed connection. An interrupted write can still have been committed, so resolve it with the original idempotency key.
 

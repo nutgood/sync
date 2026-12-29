@@ -2379,6 +2379,11 @@ row). Process scheduled spaces in groups of up to four concurrently. Back off a
 failed evaluation from one minute up to six hours. Stop the pass after 32
 consecutive failures.
 
+`NativeFiles` has no turns. Its loop fills free slots on every tick, kick and
+finished pass. A slot belongs to the blocking thread, so it outlives the loop
+and a lost coordination session. See
+[when Sync checks a tree](../../space-storage.md#when-sync-checks-a-tree).
+
 | Worker | Interval | Work (all times via Clock) |
 | --- | --- | --- |
 | Reservations | 60 s | `reservation_expiry` rows `<= now`: release `bytes - consumed`, delete (spec 11.2, 24 h) |

@@ -248,3 +248,18 @@ fn import_roots_are_distinct_from_private_data_and_from_each_other() {
     cfg.private_paths.push(secret);
     assert!(config::Settings::load(&cfg).is_err());
 }
+
+#[test]
+fn the_native_scan_limit_is_optional_and_bounded() {
+    let (_dir, cfg, _db) = fixture();
+    let load = |rules: &str| {
+        configure(&cfg, rules);
+        config::Settings::load(&cfg).and_then(|s| s.native.idle_ms())
+    };
+    assert_eq!(load("").unwrap(), 60_000);
+    assert_eq!(load("[native]\nscan_seconds = 5").unwrap(), 5_000);
+    assert_eq!(load("[native]\nscan_seconds = 86400").unwrap(), 86_400_000);
+    for bad in ["scan_seconds = 4", "scan_seconds = 86401", "interval = 9"] {
+        assert!(load(&format!("[native]\n{bad}")).is_err(), "{bad}");
+    }
+}

@@ -110,7 +110,7 @@ impl Coordination {
         let _ = phase.wait_for(|phase| *phase != Phase::Running).await;
     }
 
-    fn stopping(&self) -> bool {
+    pub(crate) fn stopping(&self) -> bool {
         *self.phase.borrow() != Phase::Running
     }
 
@@ -216,11 +216,22 @@ async fn next_beat(
     }
 }
 
-/// How long sockets get to finish their current message and send a close frame.
-/// A client that does not read must not hold up a restart.
+/// How long sockets get to finish their current message and send a close frame, and
+/// native storage passes to release their spaces. A client that does not read or a
+/// mount that hangs must not hold up a restart.
 const SOCKETS: Duration = Duration::from_secs(5);
 /// How long interrupted requests get to report the interruption.
 const FLUSH: Duration = Duration::from_secs(2);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn passes_idle(state: &AppState) -> bool {
+    crate::pools::native::idle(state)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn passes_idle(_: &AppState) -> bool {
+    true
+}
 
 /// Drive the HTTP server through a bounded shutdown. `http` ends after the shutdown
 /// signal, once no connection is left. The caller releases admission afterwards.
@@ -235,12 +246,17 @@ pub(crate) async fn serve(
     let drained = async {
         result = Some(http.as_mut().await);
         // An upgraded socket is no longer a connection of the HTTP server.
-        let _ = tokio::time::timeout(SOCKETS, async {
-            while state.realtime.activity().connections > 0 {
+        let settled = tokio::time::timeout(SOCKETS, async {
+            while state.realtime.activity().connections > 0 || !passes_idle(state) {
                 sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
+        if settled.is_err() && !passes_idle(state) {
+            tracing::warn!(
+                "native storage did not respond during shutdown; its spaces resume within two minutes"
+            );
+        }
     };
     let expired = async {
         coordination.draining().await;

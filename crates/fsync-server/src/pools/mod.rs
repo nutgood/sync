@@ -184,6 +184,8 @@ pub struct Pools {
     configured: BTreeMap<Account, Defaults>,
     #[cfg(not(target_arch = "wasm32"))]
     imports: native::sources::Catalog,
+    #[cfg(not(target_arch = "wasm32"))]
+    passes: native::Passes,
 }
 
 impl Pools {
@@ -207,6 +209,7 @@ impl Pools {
         let mut pools = Self {
             defaults: settings.defaults.clone(),
             imports: native::sources::Catalog::new(settings)?,
+            passes: native::Passes::new(settings.native.idle_ms()?),
             ..Self::default()
         };
         for (name, driver) in &settings.pools {

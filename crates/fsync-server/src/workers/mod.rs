@@ -130,7 +130,7 @@ impl Kicks {
         self.0[w.index()].notify_one();
     }
 
-    async fn wait(&self, w: Worker) {
+    pub(crate) async fn wait(&self, w: Worker) {
         self.0[w.index()].notified().await;
     }
 }
@@ -190,6 +190,11 @@ impl Workers {
             .iter()
             .map(|&w| {
                 let me = self.clone();
+                // Passes over slow storage overlap instead of taking turns.
+                #[cfg(not(target_arch = "wasm32"))]
+                if w == Worker::NativeFiles {
+                    return tokio::spawn(crate::pools::native::serve(me.state));
+                }
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(w.interval());
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

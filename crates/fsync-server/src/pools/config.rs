@@ -19,6 +19,31 @@ pub(super) struct Settings {
     pub imports: BTreeMap<String, Import>,
     #[serde(default)]
     pub sources: BTreeMap<String, Source>,
+    #[serde(default)]
+    pub native: Native,
+}
+
+/// How native trees are checked for changes made outside Sync.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Native {
+    /// The longest pause between two checks of an unchanged tree.
+    pub scan_seconds: u32,
+}
+
+impl Default for Native {
+    fn default() -> Self {
+        Self { scan_seconds: 60 }
+    }
+}
+
+impl Native {
+    pub fn idle_ms(&self) -> Result<crate::Ms, StoreError> {
+        if !(5..=86_400).contains(&self.scan_seconds) {
+            return Err(invalid("scan_seconds must be between 5 and 86400"));
+        }
+        Ok(crate::Ms::from(self.scan_seconds) * 1000)
+    }
 }
 
 /// A named, operator-allowlisted mount or bucket prefix. Only id, label

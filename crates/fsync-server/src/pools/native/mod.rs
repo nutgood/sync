@@ -11,7 +11,8 @@ mod reconcile;
 mod replica;
 pub(super) mod restore;
 mod work;
-pub(crate) use work::{run, wake};
+pub(in crate::pools) use work::Passes;
+pub(crate) use work::{idle, run, serve, wake};
 pub(crate) mod tree;
 
 use super::*;
@@ -47,6 +48,11 @@ struct State {
     listing: Option<tree::Digest>,
     checked_ms: Option<u64>,
     reason: Option<String>,
+    /// Unchanged checks and failures in a row, for the pause before the next.
+    #[serde(default)]
+    quiet: u8,
+    #[serde(default)]
+    failures: u8,
 }
 
 fn layout(tx: &mut (impl ReadTx + ?Sized), space: &Space) -> Result<Layout, StoreError> {
@@ -365,6 +371,8 @@ pub(crate) async fn activate(
         }
         if !state.enabled || state.lease.is_none() {
             state.reason = None;
+            state.failures = 0;
+            state.quiet = 0;
             state.enabled = true;
             state.schedule(tx, &space, Some(scheduled))?;
         }

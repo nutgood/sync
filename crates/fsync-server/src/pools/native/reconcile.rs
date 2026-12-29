@@ -622,6 +622,7 @@ impl Pass<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Scan {
     pub seq: Option<u64>,
     pub listing: Option<Digest>,
@@ -650,7 +651,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         return protected::publish(lease).await.map(Scan::untracked);
     }
     let tree = Tree::open(lease).await?;
-    let disk = tree.scan().await?;
+    let disk = lease.listing(tree.scan()).await?;
     lease.accept(&tree, &disk).await?;
     // The mount guard, authenticated writer, full listing and signed
     // Sync head are all still checked. Skip only redundant replica work.

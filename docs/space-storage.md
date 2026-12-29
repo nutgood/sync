@@ -458,14 +458,15 @@ times.
 
 **External files** or **Protected files** shows the durable head, the last completely published
 revision and the last check. Publication is independent of an offline
-device's pending writes. Workers normally recheck an active tree every five
-seconds. A failed check schedules a retry. A renewable two-minute lease
-limits a publication pass to one API worker per space. A pass that
-finishes behind a newer head schedules a follow-up immediately.
+device's pending writes. A renewable two-minute lease limits a publication
+pass to one API worker per space. A pass that finishes behind a newer head
+schedules a follow-up immediately.
 
-The plaintext writer retains its replica and pending operations. It
-streams verified bytes from the immutable store without retaining a
-second download cache. Up to eight independent files of at most 1 MiB
+The plaintext writer retains its replica. It drops changes that an earlier
+pass left unsent, for example after a crash or while another server held
+the lease, and compares the tree again. Its replica is rebuilt from the
+server in that case. The writer streams verified bytes from the immutable
+store without retaining a second download cache. Up to eight independent files of at most 1 MiB
 are staged concurrently. Larger files stream individually. External
 imports can group up to 64 new siblings and 8 MiB in one operation.
 Replacements use their own base revisions. An unchanged full listing
@@ -479,6 +480,38 @@ against disposable probe objects. Single-part native PUTs have a 5 GiB
 limit including the protected envelope. Reject unsupported providers or
 use a managed layout. Scans currently keep a directory inventory in
 memory. Measure large directories on the intended hardware.
+
+#### When Sync checks a tree
+
+A change in Sync starts a pass at once. Outside changes are found by listing
+the whole tree. After finding a change, Sync checks again five seconds later.
+Each check without a change doubles the pause, up to one minute. An outside
+edit to a quiet tree can therefore take up to a minute to appear in Drive,
+plus the time to list the tree. Set a different limit in the
+[pool configuration](#named-storage-pools), from 5 to 86400 seconds:
+
+```toml
+[native]
+scan_seconds = 300
+```
+
+A tree that takes long to list also waits four times as long as its last
+listing took, at most one hour. This applies even with a shorter
+`scan_seconds`. It keeps a bucket with a million objects from being listed
+without a break. A failed check is retried after ten seconds, then less
+often, up to once a minute.
+
+A server process works on up to four spaces per volume at the same time. A
+volume is a pool, or an import with its own `mount` setting. Eight passes
+run at once in total. While these are busy, any volume without a running
+pass can still start one, up to 16 in total. A mount that stops responding
+or a long first import does not delay spaces on other volumes. Four such
+passes on one volume do delay the other spaces on that same volume.
+
+On shutdown, running passes stop before their next change and release their
+space, so the next process continues at once. A pass that waits for an
+unresponsive mount holds up shutdown for at most eight seconds. Its space
+resumes when the lease expires, within two minutes of the last renewal.
 
 ## Moving a space
 
