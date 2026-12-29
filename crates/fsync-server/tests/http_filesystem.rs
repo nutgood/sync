@@ -714,6 +714,32 @@ editors=[]
 }
 
 #[tokio::test]
+async fn restores_of_one_item_with_different_keys_copy_it_once() {
+    // The next cleanup is a day away, so an abandoned copy stays on disk.
+    let (temp, h, owner, request) = replaced_film("scan_seconds=86400").await;
+    let send = |key: &'static str| keyed(&h, &owner, key, &request);
+    let (one, two, three) = tokio::join!(send("first"), send("second"), send("third"));
+    let mut results = [one, two, three];
+    results.sort_by_key(|r| r.status);
+    let [saved, others @ ..] = results;
+    assert_eq!(saved.ok()["entry"]["size"], FILM);
+    for other in others {
+        other.expect(409, "head_conflict");
+    }
+    let sizes = |dir: &str| -> Vec<u64> {
+        let mut sizes: Vec<_> = fs::read_dir(temp.path().join("state").join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .collect();
+        sizes.sort();
+        sizes
+    };
+    // The file which was replaced, kept for a while in case it changes.
+    assert_eq!(sizes("work"), [8]);
+    assert_eq!(sizes("objects"), [8, FILM as u64, FILM as u64]);
+}
+
+#[tokio::test]
 async fn a_folder_with_changed_permissions_moves_to_trash_in_one_request() {
     use std::os::unix::fs::PermissionsExt;
     const FILES: usize = 20;

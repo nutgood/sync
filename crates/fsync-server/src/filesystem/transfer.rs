@@ -248,10 +248,10 @@ impl Copies {
     }
 }
 
-/// Keep exactly one finalizer or prefix reader per upload handle, and one
-/// copy per idempotency key. A disconnected HTTP request may still be
-/// publishing. Its retry must see the committed receipt instead of opening
-/// the stage or copying a retained version a second time.
+/// Keep exactly one finalizer or prefix reader per upload handle, one copy
+/// per idempotency key and one restore per item. A disconnected HTTP request
+/// may still be publishing. Its retry must see the committed receipt instead
+/// of opening the stage or copying a retained version a second time.
 #[derive(Default)]
 pub(super) struct Gates<T> {
     gates: Mutex<std::collections::HashMap<String, std::sync::Weak<T>>>,
@@ -328,6 +328,32 @@ fn step(
 }
 
 impl Mount {
+    /// Wait for the same upload or request to finish, and then for any other
+    /// restore of the same item. A second restore, from another tab or with a
+    /// new key, must see the new revision instead of copying once more. The
+    /// item always comes last, so two requests cannot wait for each other.
+    /// Upload handles are hex, so the other names cannot match one of them.
+    pub(super) async fn queue(
+        &self,
+        request: &Action,
+        ticket: Option<&Ticket>,
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let same = match (request, ticket) {
+            (Action::Finish { upload, .. }, _) => Some(upload.clone()),
+            (_, Some(ticket)) => Some(ticket.scope()),
+            _ => None,
+        };
+        let item = match request {
+            Action::Restore { target, .. } => Some(format!("restore:{}", target.node)),
+            _ => None,
+        };
+        let mut held = Vec::new();
+        for name in [same, item].into_iter().flatten() {
+            held.push(self.finishes.acquire(&name).await);
+        }
+        held
+    }
+
     pub(super) async fn dispatch(
         &self,
         state: &AppState,
@@ -363,22 +389,11 @@ impl Mount {
         }
         // The task owns the entire reservation lifetime. Even if an HTTP
         // client disconnects mid-copy it releases all temporary pins.
-        // Upload handles are hex, so a request key cannot name one of them.
-        let queue = match (&request, &ticket) {
-            (Action::Finish { upload, .. }, _) => Some(upload.clone()),
-            (_, Some(ticket)) => Some(ticket.scope()),
-            _ => None,
-        };
-        let gate = if let Some(name) = queue {
-            let started = std::time::Instant::now();
-            let permit = self.finishes.acquire(&name).await;
-            if started.elapsed() >= std::time::Duration::from_millis(100) {
-                crate::auth::session::lookup_session(state, session.token_hash).await?;
-            }
-            Some(permit)
-        } else {
-            None
-        };
+        let started = std::time::Instant::now();
+        let gate = self.queue(&request, ticket.as_ref()).await;
+        if started.elapsed() >= std::time::Duration::from_millis(100) {
+            crate::auth::session::lookup_session(state, session.token_hash).await?;
+        }
         let state = state.clone();
         let session = session.clone();
         let mount = self.clone();
