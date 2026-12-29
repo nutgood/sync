@@ -2,7 +2,7 @@ import type { Download } from "./host";
 import type { SqlParameter, SqlValue } from "./sqlite";
 import type { Result } from "./wire";
 
-type SqlAction = {kind: string; params?: unknown[]; read?: boolean; create?: boolean};
+type SqlAction = {kind: string; params?: unknown[]};
 type Encoded = number | string | null | {buffer: number} | {integer: string} | {real: string};
 
 // The shortest decimal form identifies every finite double exactly.
@@ -37,16 +37,6 @@ function decode(value: Encoded, buffers: Uint8Array[]): SqlValue {
   if ("buffer" in value) return buffers[value.buffer] as Uint8Array<ArrayBuffer>;
   if ("integer" in value) return BigInt(value.integer);
   return value.real === "inf" ? Infinity : value.real === "-inf" ? -Infinity : Number(value.real);
-}
-
-export function changesDatabase(request: unknown) {
-  const action = request as SqlAction;
-  switch (action.kind) {
-    case "run": return !action.read;
-    case "open": return !!action.create;
-    case "commitMigration": case "resolve": case "adjust": case "publish": return true;
-    default: return false;
-  }
 }
 
 export async function executeSql(

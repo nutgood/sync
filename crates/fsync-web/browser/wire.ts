@@ -37,9 +37,30 @@ export type Action = { op: string } & Record<string, unknown>;
 export type Call = {
   id: number; action: Action; files?: Blob[] | Blob; sink?: MessagePort;
 };
+
+type SqlAction = {kind: string; read?: boolean; create?: boolean};
+export function changesDatabase(request: unknown) {
+  const action = request as SqlAction;
+  switch (action.kind) {
+    case "run": return !action.read;
+    case "open": return !!action.create;
+    case "commitMigration": case "resolve": case "adjust": case "publish": return true;
+    default: return false;
+  }
+}
+/** Requests with a durable local commit. A caller that repeats one of
+ * these after losing the reply could apply the same change twice. */
+export function savesLocally({op, action}: Action) {
+  return op === "write" || op === "putBlob" || op === "discard" || op === "forgetRemoved" ||
+    (op === "sql" && changesDatabase(action));
+}
+
 export type ToWorker = { init: DeviceConfig; wasm: string; lease?: string } | Call | { cancel: number } | { close: true };
 export type Failure = { name: string; message: string };
 export type FromWorker =
+  /** First reply to a connection. False means that this worker is shutting
+   * down. The document can connect again once it has exited. */
+  | { joined: boolean }
   | { id: number; result: Result<unknown> }
   | { id: number; error: Failure }
   | { id: number; prepared: number }

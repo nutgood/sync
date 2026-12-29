@@ -43,8 +43,10 @@ export type ProviderUnlock = {mode:Protection; password?: CryptoKey};
 
 // Bind the persistent storage format to an application and its API origin.
 // Existing embedders must keep the same domain across upgrades.
+// A positive patience (ms) lets every open wait for an outgoing writer.
 export function storage(domain: string, syncOrigin: string,
-  busy = "This device is already open in another worker.") {
+  busy = "This device is already open in another worker.", patience = 0) {
+  const inUse = () => Object.assign(new Error(busy), {name: "DeviceBusyError"});
   function derivation(purpose: string, instance: string, user: string, salt = "") {
     return {
       name: "PBKDF2", iterations: 600_000, hash: "SHA-256",
@@ -118,13 +120,15 @@ export function storage(domain: string, syncOrigin: string,
   async function exclusive(name: string, restoring: boolean) {
     if (!navigator.locks) throw new Error("This device needs Web Locks to open local storage safely.");
     // A reload can reach storage before the outgoing worker has released
-    // its lock. Queue only a claimed handoff. A new login still fails fast.
-    const wait = restoring ? new AbortController() : undefined;
-    const timer = wait && setTimeout(() => wait.abort(new Error(busy)), 3000);
+    // its lock. Queue a claimed handoff, or any open if the embedder asks
+    // for it. A new Drive login still fails fast.
+    const limit = patience || (restoring ? 3000 : 0);
+    const wait = limit ? new AbortController() : undefined;
+    const timer = wait && setTimeout(() => wait.abort(inUse()), limit);
     try {
       await new Promise<void>((resolve, reject) => {
         navigator.locks.request(name, wait ? { signal: wait.signal } : { ifAvailable: true }, lock => {
-          if (!lock) throw new Error(busy);
+          if (!lock) throw inUse();
           resolve();
           // The worker remains the sole writer for its entire lifetime.
           return new Promise<void>(() => {});

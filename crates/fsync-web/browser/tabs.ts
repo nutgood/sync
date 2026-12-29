@@ -1,7 +1,9 @@
 import { holdTab } from "./lease.js";
-import { replicaName, type DeviceConfig } from "./wire.js";
+import { replicaName, type DeviceConfig, type FromWorker, type ToWorker } from "./wire.js";
 
-export async function launch(config: DeviceConfig) {
+type Link = {host: Worker | SharedWorker; port: Worker | MessagePort; lease?: string; dispose(): void};
+
+async function launch(config: DeviceConfig): Promise<Link> {
   // Password-protected replicas get an independent unlock every time.
   if (!config.password && typeof SharedWorker === "function" && navigator.locks) {
     const life = new AbortController();
@@ -15,4 +17,64 @@ export async function launch(config: DeviceConfig) {
   }
   const host = new Worker(new URL("./worker.ts", import.meta.url), {type: "module", name: "Sync"});
   return {host, port: host, lease: undefined, dispose() { host.terminate(); }};
+}
+
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+// Resolves to whether the worker accepted this document. Undefined means
+// that it never replied.
+function greet({host, port, lease}: Link, config: DeviceConfig, wasm: string,
+  receive: (message: FromWorker) => void, patience: number | undefined) {
+  return new Promise<boolean | undefined>((resolve, reject) => {
+    const timer = patience === undefined ? undefined : setTimeout(() => resolve(undefined), patience);
+    const fail = (message: string, name = "Error") => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error(message), {name}));
+    };
+    host.onerror = () => fail("Sync worker stopped unexpectedly.");
+    port.onmessageerror = () => fail("Could not receive a Sync response.");
+    port.onmessage = ({data}: MessageEvent<FromWorker>) => {
+      if ("fatal" in data) return fail(data.fatal.message, data.fatal.name);
+      if (!("joined" in data)) return receive(data);
+      clearTimeout(timer);
+      port.onmessage = ({data}: MessageEvent<FromWorker>) => receive(data);
+      resolve(data.joined);
+    };
+    port.postMessage({init: config, lease, wasm} satisfies ToWorker);
+  });
+}
+
+// A shared worker outlives its last document while it finishes local saves.
+// It refuses new documents until it exits. A connection made in the instant
+// before that exit can also be lost without any event, so ask again.
+export async function join(config: DeviceConfig, wasm: string, receive: (message: FromWorker) => void) {
+  const leaving = performance.now() + 10_000;
+  let patience = 4000;
+  let silent: Link | undefined;
+  for (let refused = 0; ;) {
+    let link: Link | undefined;
+    try {
+      link = await launch(config);
+      // Connect again before letting go. A worker whose script is still
+      // loading would otherwise lose its only document and start over.
+      silent?.dispose();
+      silent = undefined;
+      const joined = await greet(link, config, wasm, receive, link.lease ? patience : undefined);
+      if (joined) return link;
+      if (joined === false) {
+        if (performance.now() > leaving)
+          throw Object.assign(new Error("This device is still closing in another tab."), {name: "DeviceBusyError"});
+        link.dispose();
+        await pause(Math.min(50 * 2 ** refused++, 500));
+      } else {
+        if (patience > 30_000) throw new DOMException("Sync did not start in time.", "TimeoutError");
+        patience *= 2;
+        silent = link;
+      }
+    } catch (error) {
+      silent?.dispose();
+      link?.dispose();
+      throw error;
+    }
+  }
 }

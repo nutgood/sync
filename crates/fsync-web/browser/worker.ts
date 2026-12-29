@@ -4,13 +4,18 @@ import { BrowserClient, initSync } from "./wasm/sync";
 import { compileModule } from "./helpers";
 import { installHost, type Download } from "./host";
 import { listen, shared, type Peer } from "./peers";
-import { storage, supportsKeyStorage } from "./store";
-import { changesDatabase, executeSql } from "./sqlite-worker";
+import { sleep } from "./network";
+import { storage, supportsKeyStorage, type Replica } from "./store";
+import { executeSql } from "./sqlite-worker";
 import { Verifiers } from "./verify";
-import { replicaName, type Call, type DeviceConfig, type FromWorker, type Result } from "./wire";
+import {
+  changesDatabase, replicaName, savesLocally,
+  type Call, type DeviceConfig, type Failure, type FromWorker, type Result,
+} from "./wire";
 
 const peers = new Set<Peer>();
 let engine: BrowserClient;
+let replica: Replica;
 let host: ReturnType<typeof installHost>;
 let identity: string;
 let initialized: Promise<void> | undefined;
@@ -25,6 +30,21 @@ function failure(error: unknown) {
   return error instanceof Error ? {name: error.name, message: error.message} :
     {name: "SyncError", message: "Sync request failed"};
 }
+// Stop at once, exactly as if the browser had ended this worker. Every
+// local commit is atomic and the outbox resumes on the next open.
+function abandon(fatal: Failure, except?: Peer) {
+  closing = true;
+  for (const peer of peers) if (peer !== except) peer.send({fatal});
+  self.close();
+}
+// A trap leaves the engine in an undefined state, and a shared worker does
+// not report it to its documents. Requests would otherwise wait forever.
+const crash = {name: "Error", message: "Sync worker stopped unexpectedly."};
+self.addEventListener("error", () => abandon(crash));
+self.addEventListener("unhandledrejection", ({reason}) => {
+  if (reason instanceof WebAssembly.RuntimeError) abandon(crash);
+});
+
 function broadcast(message: FromWorker) {
   for (const peer of peers) if (peer.joined) peer.send(message);
 }
@@ -41,21 +61,36 @@ async function token(fresh: boolean) {
   return null;
 }
 
-async function initialize(peer: Peer, config: DeviceConfig, wasm: string) {
+// Any connected tab can lend an unlock worker. The first one may close
+// while the replica is still opening.
+async function unlock(origin: string, instance: string, user: string) {
+  let failure: unknown = new Error("Could not unlock the local Sync device.");
+  for (const peer of [...peers]) {
+    try { return await peer.unlock(origin, instance, user); }
+    catch (error) { failure = error; }
+  }
+  throw failure;
+}
+
+async function initialize(config: DeviceConfig, wasm: string) {
   const {origin, namespace, clientId, label, account, password} = config;
   initSync({module: await compileModule(new URL(wasm))});
-  const {Replica} = storage("sync", origin);
+  // After a reload or an update another worker may still be shutting down.
+  // Allow longer than its shutdownLimit before reporting a busy device.
+  const {Replica} = storage("sync", origin, undefined, 5000);
   const instance = JSON.stringify([origin, namespace, clientId]);
   const user = "oidc:" + account;
   const delegated = shared && !await supportsKeyStorage();
-  const replica = await Replica.open(
-    delegated ? () => peer.unlock(origin, instance, user) :
+  const opened = replica = await Replica.open(
+    delegated ? () => unlock(origin, instance, user) :
       {mode: password ? "password" : "automatic", password},
     instance, user, async () => {},
   );
   host = installHost({
-    origin, store: () => replica,
-    token, sessionIdToken: () => token(false),
+    origin, store: () => opened,
+    // A device proof can renew the session by itself. A failing callback
+    // must not block that, or the local replica of an offline device.
+    token, sessionIdToken: () => token(false).catch(() => null),
     closing: () => closing, initializing: () => !running,
     scanner() {
       if (!upload || upload.peer.closed) throw new Error("No upload worker available.");
@@ -75,10 +110,7 @@ function start(result: Result<unknown>) {
   ready = result;
   running = engine.run((raw: string) => broadcast({event: JSON.parse(raw)}))
     .catch(error => {
-      if (!closing) {
-        broadcast({fatal: failure(error)});
-        self.close();
-      }
+      if (!closing) abandon(failure(error));
     });
 }
 
@@ -144,6 +176,23 @@ async function execute(
       });
     } finally { upload = undefined; }
   }
+  if (action.op === "exportPending") {
+    const target: Download = {chunks: [], signal};
+    const {value} = await run(target) as Result<[string, number][]>;
+    const body = new Blob(target.chunks);
+    let offset = 0;
+    const exported = value.map(([name, size]) => ({name, data: body.slice(offset, offset += size)}));
+    if (offset !== body.size) throw new Error("The local file export was incomplete.");
+    return {value: exported};
+  }
+  if (action.op === "forgetRemoved") {
+    const result = await run(); // Confirms the removal.
+    if (running || closing) throw new Error("This device is still active.");
+    closing = true;
+    try { await replica.ordered(() => replica.forgetRemoved()); }
+    catch (error) { closing = false; throw error; }
+    return result;
+  }
   if (sink) {
     const pool = new Verifiers({
       get closed() { return signal.aborted || peer.closed; },
@@ -183,8 +232,15 @@ function schedule(peer: Peer, data: Call) {
   const id = data.id;
   const controller = new AbortController();
   let started = false;
+  let saved: (() => void) | undefined;
+  if (savesLocally(data.action)) {
+    const save = new Promise<void>(resolve => { saved = resolve; });
+    peer.saves.add(save);
+    void save.then(() => peer.saves.delete(save));
+  }
   function finish() {
     peer.jobs.delete(id);
+    saved?.();
     if (peer.closed) peer.release();
   }
   peer.jobs.set(id, () => {
@@ -203,9 +259,12 @@ function schedule(peer: Peer, data: Call) {
       const result = await execute(peer, data, controller.signal);
       peer.send({id, result});
       if (result.write) broadcast({event: {type: "changed", space: result.write.space}});
+      if (data.action.op === "forgetRemoved")
+        abandon({name: "DeviceRemovedError", message: "This device was cleared in another tab. Open Sync again."}, peer);
       if (data.action.op === "discard") broadcast({event: {type: "changed", space: data.action.space as string}});
     } catch (error) {
-      peer.send({id, error: failure(error)});
+      if (error instanceof WebAssembly.RuntimeError) abandon(crash);
+      else peer.send({id, error: failure(error)});
     } finally { finish(); }
   };
   // Serialize users of the scanner pool. Local queries need no scanner
@@ -237,17 +296,24 @@ function schedule(peer: Peer, data: Call) {
   else void task();
 }
 
+// Keep this below the document's own deadline in connection.ts.
+const shutdownLimit = 2000;
 async function disconnect(peer: Peer) {
   if (!peers.delete(peer)) return;
+  const last = !peers.size;
+  if (last) closing = true;
   for (const cancel of peer.jobs.values()) cancel();
   if (upload?.peer === peer) host.releaseSlots();
-  if (!peers.size) {
-    closing = true;
-    engine?.shutdown();
-    await running;
-    peer.close();
-    self.close();
-  } else peer.close();
+  if (last) engine?.shutdown();
+  // Report saves that were past cancellation. Then let the engine finish,
+  // but never let a stalled request or token provider hold the writer lock.
+  // Ending this worker early is as safe as a browser crash.
+  await Promise.race([
+    Promise.all([...peer.saves, last ? running : undefined]),
+    sleep(shutdownLimit),
+  ]);
+  peer.close();
+  if (last) self.close();
 }
 
 listen(peer => {
@@ -255,14 +321,21 @@ listen(peer => {
   peer.receive(data => {
     if ("close" in data) return void disconnect(peer);
     if ("init" in data) {
+      if (closing) {
+        peers.delete(peer);
+        peer.send({joined: false});
+        peer.close();
+        return;
+      }
       try {
-        if (closing || peer.joined || (shared && data.init.password))
+        if (peer.joined || (shared && data.init.password))
           throw new Error("Could not join this Sync worker.");
         const name = replicaName(data.init);
         if (initialized && name !== identity) throw new Error("Different Sync replica.");
         peer.watch(data.lease);
         identity = name;
-        initialized ??= initialize(peer, data.init, data.wasm);
+        peer.send({joined: true});
+        initialized ??= initialize(data.init, data.wasm);
         void initialized.then(() => {
           if (!peers.has(peer)) return;
           peer.session = engine.session();
@@ -277,6 +350,7 @@ listen(peer => {
       }
     } else if (peer.joined) {
       if ("cancel" in data) peer.jobs.get(data.cancel)?.();
+      else if (closing) peer.send({id: data.id, error: {name: "AbortError", message: "Sync is closing."}});
       else schedule(peer, data);
     }
   }, () => void disconnect(peer));

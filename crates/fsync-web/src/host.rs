@@ -134,8 +134,22 @@ impl IdTokenSource for Browser {
             .await
             .map_err(|e| HostError::Other(message(e)))?
             .as_string()
-            .ok_or(HostError::Cancelled)
+            .ok_or_else(signed_out)
     }
+}
+
+/// Drive opens its own sign-in dialog and reports this as a cancelled step.
+#[cfg(feature = "drive")]
+fn signed_out() -> HostError {
+    HostError::Cancelled
+}
+
+/// The SDK must not make a missing sign-in look like an aborted request.
+#[cfg(not(feature = "drive"))]
+pub(crate) const SIGNED_OUT: &str = "Sign in again to continue.";
+#[cfg(not(feature = "drive"))]
+fn signed_out() -> HostError {
+    HostError::Other(SIGNED_OUT.into())
 }
 
 // Dropping a JS promise alone leaves fetch alive. If a read is cancelled
@@ -586,7 +600,6 @@ pub async fn read_to(mut stream: ReadStream, sink: &JsValue) -> Result<u64, fsyn
     stream.read_to(&mut Destination(sink)).await
 }
 
-#[cfg(feature = "sqlite")]
 pub(crate) async fn receive(sink: &JsValue, data: &[u8]) -> Result<(), fsync_client::Error> {
     Destination(sink).write(data).await?;
     Ok(())

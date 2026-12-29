@@ -83,6 +83,10 @@ export type Pending = WriteId & {
   state: "queued" | "uploading" | "ready" | "sent" | "blocked";
   pendingBytes: number;
   blocked: string | null;
+  /** Kept only for recovery. Later writes can sync past it. */
+  recoveryOnly: boolean;
+  /** Staged files that sync.exportPending can return. */
+  files: number;
 };
 export type Entry = {
   id: string;
@@ -352,7 +356,7 @@ export type Sync = Awaited<ReturnType<typeof openSync>>;
 export async function openSync(options: Options) {
   const watches = new Watches(options.onError);
   const lifetime = new AbortController();
-  const {invoke, close} = await connect({...options,
+  const {invoke, close, detach} = await connect({...options,
     onEvent(event) {
       watches.change(event);
       options.onEvent?.(event);
@@ -397,6 +401,21 @@ export async function openSync(options: Options) {
     refreshPins: () => call<Pins>("refreshPins"),
     /** Release a selection by ID even when its original path is unavailable. */
     unpin: ({space, node}: Pick<Pin, "space" | "node">) => call<null>("unpin", {space, node}),
+    /** All unsettled writes on this device, including those in spaces you can
+     * no longer open. Also works after this device was removed. */
+    pending: () => call<Pending[]>("pendingWrites"),
+    /** Copy the staged content of a write that cannot sync. Leaves the write in place. */
+    exportPending: ({space, intent}: WriteId) =>
+      call<{name: string; data: Blob}[]>("exportPending", {space, intent}),
+    /** After begin() returns "removed", delete this device's local replica and
+     * close the client in every tab. Export pending writes first. They cannot
+     * be recovered afterwards. Then call openSync again to enroll a new device. */
+    async forgetRemoved() {
+      await call<null>("forgetRemoved");
+      lifetime.abort();
+      watches.close();
+      detach();
+    },
     discard: ({space, intent}: WriteId) => call<null>("discard", {space, intent}),
     space: async (name: string, confidentiality?: Confidentiality) =>
       openSpace(invoke, await call<string>("space", {name, confidentiality}), watches, lifetime.signal),

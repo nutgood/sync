@@ -15,6 +15,8 @@ export function listen(attach: (peer: Peer) => void) {
 export class Peer {
   readonly life = new AbortController();
   readonly jobs = new Map<number, () => void>();
+  /** Unfinished requests that may already have reached the local store. */
+  readonly saves = new Set<Promise<void>>();
   session?: BrowserClient;
   sql = Promise.resolve();
   get joined() { return !!this.session; }

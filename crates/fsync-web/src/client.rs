@@ -5,7 +5,8 @@ use std::{cell::RefCell, collections::HashMap};
 
 use fsync_client::{
     AccountStatus, EnrollmentOutcome, EnrollmentRequest, Error, Event, HostError, KeyChoice,
-    ManifestId, Node, NodeId, NodeKind, PutOptions, SpaceId, Sync, Transfer, VersionId,
+    ManifestId, Node, NodeId, NodeKind, PendingWrite, PutOptions, SpaceId, Sync, Transfer,
+    VersionId,
 };
 use futures::future::{Either, select};
 use serde::Deserialize;
@@ -31,8 +32,24 @@ pub struct BrowserClient {
     databases: crate::sql::Databases,
 }
 
+fn named(name: &str, message: &str) -> JsValue {
+    let err = js_sys::Error::new(message);
+    err.set_name(name);
+    err.into()
+}
+
+fn removed() -> JsValue {
+    named(
+        "DeviceRemovedError",
+        "This device was removed. Export any pending writes, then clear it before enrolling again.",
+    )
+}
+
 fn error(e: Error) -> JsValue {
-    let name = match e {
+    let name = match &e {
+        Error::Host(HostError::Other(reason)) if reason == host::SIGNED_OUT => {
+            "SignInRequiredError"
+        }
         Error::Host(HostError::Cancelled) => "AbortError",
         Error::Offline => "OfflineError",
         Error::VersionGone | Error::NotFound => "NotFoundError",
@@ -48,9 +65,21 @@ fn error(e: Error) -> JsValue {
         Error::InvalidArgument(reason) => reason.clone(),
         _ => e.to_string(),
     };
-    let err = js_sys::Error::new(&message);
-    err.set_name(name);
-    err.into()
+    named(name, &message)
+}
+
+fn pending(space: SpaceId, write: &PendingWrite) -> Value {
+    json!({
+        "space":space, "intent":write.intent.to_string(), "label":write.label,
+        "state":write.state, "pendingBytes":write.pending_bytes,
+        "blocked":write.blocked.as_ref().map(|code| code.as_str()),
+        "recoveryOnly":write.recovery_only, "files":write.staged_files
+    })
+}
+
+fn intent(id: &str) -> Result<u64, Error> {
+    id.parse()
+        .map_err(|_| Error::InvalidArgument("Invalid write ID".into()))
 }
 
 #[derive(Deserialize)]
@@ -117,6 +146,12 @@ enum Command {
     Pending {
         space: SpaceId,
     },
+    PendingWrites,
+    ExportPending {
+        space: SpaceId,
+        intent: String,
+    },
+    ForgetRemoved,
     Discard {
         space: SpaceId,
         intent: String,
@@ -205,6 +240,7 @@ impl BrowserClient {
     ) -> Result<String, JsValue> {
         let action: Command = serde_json::from_str(request)
             .map_err(|_| js_sys::Error::new("Invalid Sync request"))?;
+        self.refuse_removed(&action).await?;
         let tracked = matches!(
             action,
             Command::Read { .. }
@@ -285,8 +321,12 @@ impl BrowserClient {
                 Event::Conflict { space, node } => {
                     json!({"type":"conflict","space":space,"node":node})
                 }
-                Event::DeviceRemoved | Event::DeviceVerificationRequired => {
-                    return Err(js_sys::Error::new("This device needs to sign in again.").into());
+                Event::DeviceRemoved => return Err(removed()),
+                Event::DeviceVerificationRequired => {
+                    return Err(named(
+                        "SignInRequiredError",
+                        "This device needs to sign in again.",
+                    ));
                 }
                 Event::Tamper { space, .. } => json!({"type":"verificationFailed","space":space}),
                 Event::EnrollmentRequested { .. } => json!({"type":"enrollment"}),
@@ -310,6 +350,29 @@ impl BrowserClient {
             #[cfg(feature = "sqlite")]
             databases: crate::sql::Databases::default(),
         }
+    }
+
+    /// A removed device keeps its replica only to recover pending writes.
+    /// Enrolling into it would mix the old local state with a new identity.
+    async fn refuse_removed(&self, action: &Command) -> Result<(), JsValue> {
+        let recovery = matches!(
+            action,
+            Command::Begin
+                | Command::Status
+                | Command::PendingWrites
+                | Command::ExportPending { .. }
+                | Command::ForgetRemoved
+        );
+        if !recovery && self.is_removed().await.map_err(error)? {
+            return Err(removed());
+        }
+        Ok(())
+    }
+
+    /// Reads the local marker only. An existing identity is not checked here.
+    async fn is_removed(&self) -> Result<bool, Error> {
+        Ok(self.sync.account_status() == AccountStatus::NoAccount
+            && self.sync.devices().removed().await?)
     }
 
     async fn node(&self, space: SpaceId, path: &str) -> Result<Node, Error> {
@@ -444,24 +507,38 @@ impl BrowserClient {
             }
             Pending { space } => {
                 let writes = s.space_by_id(space).await?.pending().await?;
-                Ok(Value::Array(
-                    writes
-                        .iter()
-                        .map(|p| {
-                            json!({
-                                "space":space, "intent":p.intent.to_string(), "label":p.label,
-                                "state":p.state, "pendingBytes":p.pending_bytes,
-                                "blocked":p.blocked.as_ref().map(|code|code.as_str())
-                            })
-                        })
-                        .collect(),
-                ))
+                Ok(writes.iter().map(|p| pending(space, p)).collect())
             }
-            Discard { space, intent } => {
-                let id = intent
-                    .parse()
-                    .map_err(|_| Error::InvalidArgument("Invalid write ID".into()))?;
-                s.space_by_id(space).await?.cancel_pending(id).await?;
+            PendingWrites => {
+                let writes = s.pending_writes().await?;
+                Ok(writes.iter().map(|(space, p)| pending(*space, p)).collect())
+            }
+            ExportPending { space, intent: id } => {
+                let files = s
+                    .stream_pending_files(space, intent(&id)?, async |_, chunk| {
+                        host::receive(&payload, chunk).await
+                    })
+                    .await?;
+                if files.is_empty() {
+                    return Err(Error::InvalidArgument(
+                        "This change has no staged files to export.".into(),
+                    ));
+                }
+                Ok(json!(files))
+            }
+            // The worker clears the store. It holds the writer lock and has
+            // to close afterwards, since this engine still caches old state.
+            ForgetRemoved => {
+                if !self.is_removed().await? {
+                    return Err(Error::InvalidArgument(
+                        "This device is still active. Only a removed device can be cleared.".into(),
+                    ));
+                }
+                Ok(Value::Null)
+            }
+            Discard { space, intent: id } => {
+                let space = s.space_by_id(space).await?;
+                space.cancel_pending(intent(&id)?).await?;
                 Ok(Value::Null)
             }
             List { space, path } => {
