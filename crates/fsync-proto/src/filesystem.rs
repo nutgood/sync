@@ -313,7 +313,8 @@ pub enum SkipReason {
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
-    /// Report blockers to importing this library as a native space. Owner only.
+    /// Report blockers to importing this library as a native space. Owner
+    /// only. Repeat while the reply says that the check is running.
     ReviewMigration,
     /// Request storage and retention information. Owner only.
     Usage,
@@ -455,6 +456,10 @@ pub enum Reply {
         review: MigrationReview,
         /// Whether a directory-only import would strand data or access.
         blocked: bool,
+        /// The check is still walking the library. The totals are partial.
+        /// Send the same action again for the result.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        running: bool,
     },
     /// Storage statistics visible to the owner.
     Usage {

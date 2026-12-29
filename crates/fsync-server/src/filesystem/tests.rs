@@ -2696,7 +2696,10 @@ fn migration_reports_legacy_blockers_without_mutating_the_source_or_index() {
     symlink(d, root.join("link")).unwrap();
     let cursor = db.cursor().unwrap();
     let changes = db.db.total_changes();
-    let Reply::Migration { review, blocked } = db.review_migration().unwrap() else {
+    let Reply::Migration {
+        review, blocked, ..
+    } = db.review_migration().unwrap()
+    else {
         panic!()
     };
     assert!(blocked);
@@ -2709,7 +2712,10 @@ fn migration_reports_legacy_blockers_without_mutating_the_source_or_index() {
     assert_eq!((review.ignored, review.unsupported), (1, 1));
     assert!(!review.changed, "{review:?}");
     fs::write(root.join("different"), b"unindexed").unwrap();
-    let Reply::Migration { review, blocked } = db.review_migration().unwrap() else {
+    let Reply::Migration {
+        review, blocked, ..
+    } = db.review_migration().unwrap()
+    else {
         panic!()
     };
     assert!(blocked && review.changed);
@@ -2925,6 +2931,76 @@ fn pages_name_their_own_snapshot_and_trash_ignores_unrelated_changes() {
     db.purge(None, Some(revision)).unwrap();
     assert!(page(0, true, 0).0.is_empty());
     assert!(page(0, true, 0).2 > scope);
+}
+
+#[tokio::test]
+async fn a_long_migration_check_outlives_its_requests() {
+    use std::time::Duration;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(10)).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::create_dir(d.join("photos").join(name)).unwrap();
+        fs::write(d.join("photos").join(name).join("file"), "12345").unwrap();
+    }
+    for id in db.scan_children(0).unwrap() {
+        db.scan(id).unwrap();
+    }
+    let slot = Arc::new(tokio::sync::Mutex::new(super::Slot {
+        index: d.join("index"),
+        info: db.info.clone(),
+        clock: db.clock.clone(),
+        current: Some(db),
+    }));
+    let reviews = super::migration::Reviews::default();
+    let short = Duration::from_millis(20);
+    // The walk cannot take a step while another operation is running.
+    let busy = slot.clone().lock_owned().await;
+    for _ in 0..3 {
+        let Reply::Migration {
+            running, blocked, ..
+        } = reviews.poll(&slot, short).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(running && blocked);
+        // Every retry joined the same walk.
+        assert_eq!(Arc::weak_count(&slot), 1);
+    }
+    drop(busy);
+    let long = Duration::from_secs(30);
+    let (one, two) = tokio::join!(reviews.poll(&slot, long), reviews.poll(&slot, long));
+    let one = one.unwrap();
+    assert_eq!(one, two.unwrap());
+    let Reply::Migration {
+        review,
+        blocked,
+        running,
+    } = one
+    else {
+        panic!()
+    };
+    assert!(!running && !blocked);
+    assert_eq!((review.files, review.folders, review.bytes), (3, 3, 15));
+    // A finished result is not reused for the next check.
+    fs::write(d.join("photos/a/file"), "changed").unwrap();
+    let next = reviews.poll(&slot, long).await.unwrap();
+    assert!(matches!(
+        next,
+        Reply::Migration {
+            blocked: true,
+            running: false,
+            ..
+        }
+    ));
+    // A failure is reported once and does not prevent another check.
+    let db = slot.lock().await.current.take();
+    assert!(matches!(
+        reviews.poll(&slot, long).await,
+        Err(Fault::Offline)
+    ));
+    slot.lock().await.current = db;
+    assert!(reviews.poll(&slot, long).await.is_ok());
 }
 
 #[test]

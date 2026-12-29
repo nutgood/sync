@@ -46,7 +46,7 @@ export type Page={kind:"page";revision:number;scope?:number;entries:NativeEntry[
 export type Response =
   | Page
   | {kind:"usage";usage:Usage}
-  | {kind:"migration";review:MigrationReview;blocked:boolean}
+  | {kind:"migration";review:MigrationReview;blocked:boolean;running?:boolean}
   | {kind:"uploads";uploads:PendingUpload[]}
   | {kind:"checksums";checksums:string[]}
   | {kind:"changes";reset:boolean;revision:number;more:boolean;changes:Change[]}

@@ -1,11 +1,22 @@
 //! Advisory, owner-only migration check. Never run recovery, expire
 //! uploads, reconcile the catalog or copy history as a side effect.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use fsync_proto::filesystem::{Kind, MigrationReview};
+use tokio::sync::{Mutex, watch};
+
 use super::{
-    ApiError, ApiResult, AppState, Catalog, Mount, ROOT, Reply, SessionCtx,
+    Catalog, ROOT, Reply, Slot,
     error::{Fault, Result},
     paths::{self, Stamp},
 };
-use fsync_proto::filesystem::{Kind, MigrationReview};
+
+/// Answer well before a client or a proxy gives up on the request.
+pub(super) const WAIT: Duration = Duration::from_secs(10);
+/// Stop walking for an owner who left, and never hand out an old result.
+const ABANDONED: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Scan {
@@ -109,6 +120,7 @@ impl Scan {
         Reply::Migration {
             blocked: self.review.blocked(),
             review: self.review,
+            running: false,
         }
     }
 }
@@ -121,30 +133,128 @@ impl Catalog {
     }
 }
 
-impl Mount {
-    pub(super) async fn review_migration(
-        &self,
-        state: &AppState,
-        session: &SessionCtx,
-    ) -> ApiResult<Reply> {
-        // A long traversal holds the library lock for at most one directory
-        // at a time. Normal reads and writes can proceed between steps.
-        let mut scan = Scan::default();
-        loop {
-            let (next, done) = self
-                .with_slot(state, session, move |slot| {
-                    let db = slot.current.as_ref().ok_or(Fault::Offline)?;
-                    let done = scan.step(db)?;
-                    Ok((scan, done))
-                })
-                .await?;
-            if done {
-                if state.now_ms() >= session.expires_ms {
-                    return Err(ApiError::unauthorized());
-                }
-                return Ok(next.reply());
-            }
-            scan = next;
+/// One walk per library, independent of the request which started it. A
+/// large tree takes longer than any single request may wait, and a retry
+/// must join the walk instead of starting over.
+#[derive(Default)]
+pub(super) struct Reviews(std::sync::Mutex<Option<Job>>);
+
+struct Job {
+    asked: Arc<std::sync::Mutex<Instant>>,
+    state: watch::Receiver<State>,
+}
+
+#[derive(Default)]
+struct State {
+    seen: MigrationReview,
+    done: Option<Finished>,
+}
+
+struct Finished {
+    at: Instant,
+    result: std::sync::Mutex<Result<Reply>>,
+    delivered: AtomicBool,
+}
+impl Finished {
+    /// Everyone who waited for this walk gets its result. A request sent
+    /// afterwards wants a fresh one.
+    fn deliver(&self) -> Result<Reply> {
+        self.delivered.store(true, Ordering::Relaxed);
+        let mut result = self.result.lock().unwrap();
+        match &*result {
+            Ok(reply) => Ok(reply.clone()),
+            Err(_) => std::mem::replace(&mut *result, Err(Fault::Offline)),
         }
     }
+    fn usable(&self) -> bool {
+        self.at.elapsed() < ABANDONED && !self.delivered.load(Ordering::Relaxed)
+    }
+}
+
+impl Reviews {
+    /// The caller has already checked that the user owns the library.
+    pub(super) async fn poll(&self, catalog: &Arc<Mutex<Slot>>, wait: Duration) -> Result<Reply> {
+        let mut state = {
+            let mut job = self.0.lock().unwrap();
+            let current = job.as_ref().filter(|job| {
+                // A closed channel without a result is a worker which stopped.
+                let state = job.state.borrow();
+                match &state.done {
+                    Some(finished) => finished.usable(),
+                    None => job.state.has_changed().is_ok(),
+                }
+            });
+            if let Some(job) = current {
+                *job.asked.lock().unwrap() = Instant::now();
+                job.state.clone()
+            } else {
+                let (send, state) = watch::channel(State::default());
+                let asked = Arc::new(std::sync::Mutex::new(Instant::now()));
+                tokio::spawn(walk(Arc::downgrade(catalog), asked.clone(), send));
+                *job = Some(Job {
+                    asked,
+                    state: state.clone(),
+                });
+                state
+            }
+        };
+        let progress = state.clone();
+        match tokio::time::timeout(wait, state.wait_for(|s| s.done.is_some())).await {
+            Ok(Ok(state)) => match &state.done {
+                Some(finished) => finished.deliver(),
+                None => Err(Fault::Offline),
+            },
+            Ok(Err(_)) => Err(Fault::Offline),
+            // An older client knows only the summary. Partial totals must
+            // read as a blocker, never as a clean library.
+            Err(_) => Ok(Reply::Migration {
+                review: MigrationReview {
+                    changed: true,
+                    ..progress.borrow().seen.clone()
+                },
+                blocked: true,
+                running: true,
+            }),
+        }
+    }
+}
+
+async fn walk(
+    catalog: Weak<Mutex<Slot>>,
+    asked: Arc<std::sync::Mutex<Instant>>,
+    state: watch::Sender<State>,
+) {
+    // Hold the library lock for at most one directory at a time. Normal
+    // reads and writes proceed between steps.
+    let mut scan = Scan::default();
+    let result = loop {
+        if asked.lock().unwrap().elapsed() > ABANDONED {
+            return;
+        }
+        let Some(catalog) = catalog.upgrade() else {
+            return;
+        };
+        let slot = catalog.lock_owned().await;
+        let step = tokio::task::spawn_blocking(move || {
+            let db = slot.current.as_ref().ok_or(Fault::Offline)?;
+            let done = scan.step(db)?;
+            Ok::<_, Fault>((scan, done))
+        })
+        .await
+        .unwrap_or(Err(Fault::Offline));
+        match step {
+            Ok((finished, true)) => break Ok(finished.reply()),
+            Ok((next, false)) => {
+                state.send_modify(|s| s.seen = next.review.clone());
+                scan = next;
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let finished = Finished {
+        at: Instant::now(),
+        result: std::sync::Mutex::new(result),
+        delivered: AtomicBool::new(false),
+    };
+    state.send_modify(|s| s.done = Some(finished));
 }

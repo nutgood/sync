@@ -72,7 +72,7 @@ export class Unconfirmed extends Error {
 }
 
 type Progress=(done:number,total:number)=>void;
-async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal){
+export async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal){
   for(let i=0;;i++){
     signal?.throwIfAborted();
     try{return await fn();}

@@ -96,6 +96,7 @@ struct Mount {
     progress: Arc<transfer::Gates<receive::Progress>>,
     inbound: Arc<receive::Slots<16>>,
     verifier: Arc<Mutex<()>>,
+    reviews: Arc<migration::Reviews>,
 }
 
 impl Service {
@@ -130,6 +131,7 @@ impl Service {
                         progress: Arc::default(),
                         inbound: Arc::default(),
                         verifier: Arc::default(),
+                        reviews: Arc::default(),
                     },
                 );
             }

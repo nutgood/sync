@@ -958,3 +958,30 @@ test("a refused library change says what to fix",async({page,drive,context})=>{
     await expect(field(page,"File contents")).toHaveValue("Changed");
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
+
+test("a long migration check reports its progress until it completes",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-review-"));
+  let release!:()=>void;
+  const gate=new Promise<void>(resolve=>release=resolve);
+  try{
+    await inspectWorker(page);
+    await configure(page,drive,base,"managed");
+    let requests=0;
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(route.request().postDataJSON()?.op!=="reviewMigration")return route.continue();
+      const response=await route.fetch(),reply=await response.json();
+      if(++requests===1)return route.fulfill({response,json:{...reply,running:true,blocked:true}});
+      await gate;
+      return route.fulfill({response,json:reply});
+    });
+    await button(page,"Library storage").click();
+    await button(page,"Check migration").click();
+    const check=page.getByRole("region",{name:"Migration check"});
+    await expect(check).toContainText("checked so far");
+    await expect(check).not.toContainText("Keep this library connected");
+    await expect(button(page,"Check migration again")).toHaveCount(0);
+    release();
+    await expect(check).toContainText("No migration blockers found");
+    expect(requests).toBe(2);
+  }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
+});

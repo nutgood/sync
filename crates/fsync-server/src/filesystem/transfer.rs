@@ -282,7 +282,13 @@ impl Mount {
         ticket: Option<Ticket>,
     ) -> ApiResult<Reply> {
         if matches!(request, Action::ReviewMigration) {
-            return self.review_migration(state, session).await;
+            let reply = self
+                .reviews
+                .poll(&self.catalog, super::migration::WAIT)
+                .await?;
+            // The walk can outlast the session which asked for it.
+            crate::auth::session::lookup_session(state, session.token_hash).await?;
+            return Ok(reply);
         }
         if let Action::List {
             parent,

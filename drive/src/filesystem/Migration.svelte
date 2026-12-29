@@ -3,12 +3,13 @@
   import { readable } from "../common";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
-  import { reason, type LibraryClient } from "./client";
+  import { reason, retry, type LibraryClient } from "./client";
   import type { MigrationReview } from "./types";
 
   let {client}:{client:LibraryClient}=$props();
   let review=$state.raw<MigrationReview>();
   let blocked=$state(true);
+  let running=$state(false);
   let error=$state("");
   let refresh=$state(0);
   $effect(()=>{
@@ -16,11 +17,18 @@
     let active=true;
     error="";
     review=undefined;
-    void client.request({op:"reviewMigration"},"migration").then(result=>{
-      if (!active) return;
-      blocked=result.blocked;
-      review=result.review;
-    }).catch(e=>{if(active)error=reason(e);});
+    running=false;
+    void (async()=>{
+      try{
+        // A large library takes longer than one request. The server keeps
+        // checking between them and replies with the counts so far.
+        do{
+          const result=await retry(()=>client.request({op:"reviewMigration"},"migration"));
+          if(!active)return;
+          ({blocked,review,running=false}=result);
+        }while(running);
+      }catch(e){if(active)error=reason(e);}
+    })();
     return ()=>{active=false;};
   });
 </script>
@@ -28,8 +36,11 @@
 <section aria-label="Migration check">
   {#if error}
     <div role="alert">{error} Keep the current library connected until the check completes.</div>
-  {:else if !review}
+  {:else if !review || running}
     <div role="status"><Spinner size={16}/>Checking the library and its history…</div>
+    {#if review}
+      <p>{review.files.toLocaleString()} files · {review.folders.toLocaleString()} folders checked so far. Large libraries can take a while.</p>
+    {/if}
   {:else}
     <div class={["heading",{blocked}]} role="status">
       {#if blocked}<CircleAlert size={18}/>Keep this library connected
@@ -58,7 +69,7 @@
   {/if}
   <footer>
     This check leaves the library unchanged.
-    {#if review || error}
+    {#if (review && !running) || error}
       <IconButton label="Check migration again" onclick={()=>refresh++}><RefreshCw size={15}/></IconButton>
     {/if}
   </footer>
