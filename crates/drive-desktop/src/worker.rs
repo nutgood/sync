@@ -34,6 +34,7 @@ mod editor;
 #[cfg(test)]
 mod finder_tests;
 pub(crate) mod locations;
+mod quota;
 mod ranges;
 mod spaces;
 mod status;
@@ -241,7 +242,7 @@ enum Notice {
     Stopped,
     Paired(u64, Result<EnrollmentOutcome>),
     Scanned(Result<Outcome>),
-    Usage(u64, u64),
+    Usage(u64, u64, u64),
     RangeReady(String, u64, Result<Vec<u8>>),
     StorageRead(u64, NodeId, fsync_client::SpaceId, Result<Value>),
     Refreshed(Result<()>),
@@ -315,10 +316,13 @@ struct Worker {
     control: Rc<Control>,
     scanning: bool,
     refreshing: bool,
+    /// A retry requested while an earlier refresh was still running.
+    retry_next: bool,
     scheduled: Option<Instant>,
     last_good: Option<u64>,
     verified: usize,
     usage: Option<(u64, u64)>,
+    quota: quota::Watch,
     pending: Value,
     rates: status::Rates,
     prev: Value,
@@ -369,10 +373,12 @@ impl Worker {
             control: Rc::default(),
             scanning: false,
             refreshing: false,
+            retry_next: false,
             scheduled: None,
             last_good: None,
             verified: 0,
             usage: None,
+            quota: Default::default(),
             pending: json!([]),
             rates: Default::default(),
             prev: Value::Null,
@@ -670,6 +676,7 @@ impl Worker {
     }
     fn refresh(&mut self, retry: bool) -> Result<()> {
         if self.refreshing {
+            self.retry_next |= retry;
             return Ok(());
         }
         let sync = self.session()?.clone();
@@ -688,9 +695,6 @@ impl Worker {
             }
             .await;
             let _ = tx.send(Notice::Refreshed(result));
-            if let Ok(u) = sync.usage().await {
-                let _ = tx.send(Notice::Usage(u.account.used, u.account.quota));
-            }
         });
         Ok(())
     }
@@ -768,10 +772,15 @@ impl Worker {
                 | Event::SpaceAdded { .. } => {
                     self.schedule(Duration::from_millis(300));
                 }
-                Event::WriteCommitted { .. }
-                | Event::Conflict { .. }
-                | Event::WriteBlocked { .. } => {
+                Event::WriteCommitted { .. } | Event::Conflict { .. } => {
                     self.schedule(Duration::from_millis(400));
+                }
+                Event::WriteBlocked { code, .. } => {
+                    self.schedule(Duration::from_millis(400));
+                    // Know how full the account was, to notice freed space.
+                    if code == fsync_client::ProtoErrorCode::QuotaExceeded {
+                        self.read_usage()?;
+                    }
                 }
                 Event::Tamper { .. } => {
                     self.detail = Some("Verification failed. Sync has stopped.".into())
@@ -802,9 +811,13 @@ impl Worker {
             Notice::Refreshed(reply) => {
                 self.refreshing = false;
                 self.schedule(Duration::ZERO);
+                self.read_usage()?;
+                if std::mem::take(&mut self.retry_next) {
+                    self.refresh(true)?;
+                }
                 reply?;
             }
-            Notice::Usage(used, quota) => self.usage = Some((used, quota)),
+            Notice::Usage(ticket, used, quota) => self.usage_read(ticket, used, quota)?,
             Notice::RangeReady(ticket, id, result) => self.range_ready(ticket, id, result)?,
             Notice::StorageRead(id, node, space, result) => {
                 // A slow network request can finish after logout, a pool
@@ -825,6 +838,9 @@ impl Worker {
                 };
                 if let Some(job) = job {
                     self.finder_completed(job, &data);
+                }
+                if data["fault"] == "quota" {
+                    self.finder_needs_space()?;
                 }
                 self.respond(id, Ok(json!({"finder":data})))?;
             }

@@ -75,6 +75,7 @@ impl Worker {
             self.activity()?;
         }
         self.start_scan()?;
+        self.watch_usage()?;
         if let (Some(s), Some(home)) = (&self.conn, &self.home) {
             let status = s.status();
             if status.pending_batches > 0 || !status.blocked.is_empty() {

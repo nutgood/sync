@@ -139,3 +139,123 @@ fn finder_works_while_a_location_is_being_added() {
         assert_eq!(node.read_all().await.unwrap(), b"after");
     });
 }
+
+/// Fill the account from this Mac until a new file cannot be sent.
+async fn full(s: &Setup, worker: &mut Worker, rx: &mut Notices) -> (u64, u64) {
+    s.put("/old.bin", &noise(1, 400_000)).await;
+    s.mac.flush().await;
+    let used = s.mac.sync.usage().await.unwrap().account.used;
+    s.env
+        .server
+        .set_account_quota(s.mac.account().0, used + 10_000)
+        .await;
+    let file = s.data().parent().unwrap().join("new.bin");
+    fs::write(&file, noise(2, 300_000)).unwrap();
+    let create = json!({"op":"create","parent":ROOT,"name":"new.bin","folder":false});
+    worker
+        .handle(1, finder("new", create, Some(file)))
+        .await
+        .unwrap();
+    until(worker, rx, |w| w.finder_jobs.is_empty()).await;
+    assert!(!worker.awaits_space());
+    worker.refresh(false).unwrap();
+    until(worker, rx, |w| !w.refreshing && w.usage.is_some()).await;
+    assert!(worker.awaits_space());
+    worker.usage.unwrap()
+}
+
+fn noise(seed: u8, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    blake3::Hasher::new()
+        .update(&[seed])
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
+#[test]
+fn emptying_trash_reports_the_free_space_and_sends_what_waited_for_it() {
+    fsync_e2e::run_local(async {
+        let s = Setup::new().await;
+        let (mut worker, mut rx, _) = ready(&s);
+        let before = full(&s, &mut worker, &mut rx).await;
+        s.other
+            .node("/old.bin")
+            .await
+            .unwrap()
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        s.web.flush().await;
+        s.mac.try_flush().await.ok();
+        let trash = worker.handle(2, Command::Trash).await.unwrap().unwrap();
+        let preview = Command::PreviewTrash {
+            node: None,
+            snapshot: trash["snapshot"].as_str().unwrap().into(),
+        };
+        let plan = worker.handle(3, preview).await.unwrap().unwrap();
+        let discard = Command::DiscardTrash {
+            confirmation: plan["deletion"]["confirmation"].as_str().unwrap().into(),
+        };
+        worker.handle(4, discard).await.unwrap().unwrap();
+        // The first attempt comes before the server has credited the space.
+        until(&mut worker, &mut rx, |w| !w.refreshing).await;
+        s.env.server.run_maintenance_once().await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while worker.refreshing || worker.awaits_space() || worker.usage == Some(before) {
+            assert!(Instant::now() < deadline, "the write still waits");
+            worker.watch_usage().unwrap();
+            let step = Duration::from_millis(100);
+            if let Ok(Some(notice)) = tokio::time::timeout(step, rx.recv()).await {
+                worker.notice(notice).await.unwrap();
+            }
+        }
+        let after = worker.usage.unwrap();
+        assert!(after.0 < before.0, "{after:?} {before:?}");
+        s.web.flush().await;
+        let sent = s.other.node("/new.bin").await.unwrap().unwrap();
+        assert_eq!(sent.read_all().await.unwrap(), noise(2, 300_000));
+    });
+}
+
+#[test]
+fn space_freed_elsewhere_is_noticed_while_something_waits_for_it() {
+    fsync_e2e::run_local(async {
+        let s = Setup::new().await;
+        let (mut worker, mut rx, _) = ready(&s);
+        let (used, quota) = full(&s, &mut worker, &mut rx).await;
+        // Nothing changed yet. A reading alone must not start a retry.
+        worker.usage_poll_due();
+        worker.watch_usage().unwrap();
+        let notice = next(&mut rx).await;
+        assert!(matches!(notice, Notice::Usage(..)));
+        worker.notice(notice).await.unwrap();
+        assert!(!worker.refreshing);
+        // The next reading is not due yet.
+        worker.watch_usage().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err()
+        );
+        s.env
+            .server
+            .set_account_quota(s.mac.account().0, quota + 1_000_000)
+            .await;
+        worker.usage_poll_due();
+        worker.watch_usage().unwrap();
+        until(&mut worker, &mut rx, |w| !w.refreshing && !w.awaits_space()).await;
+        assert_eq!(worker.usage.unwrap(), (used, quota + 1_000_000));
+        s.web.flush().await;
+        assert!(s.other.node("/new.bin").await.unwrap().is_some());
+        // An idle account is never polled.
+        worker.usage_poll_due();
+        while tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .is_ok()
+        {}
+        worker.watch_usage().unwrap();
+        assert!(rx.try_recv().is_err());
+    });
+}

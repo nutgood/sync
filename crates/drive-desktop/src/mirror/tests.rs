@@ -16,7 +16,7 @@ pub(crate) struct Setup {
     _tmp: TempDir,
     pub path: PathBuf,
     pub mac: TestDevice,
-    env: TestEnv,
+    pub env: TestEnv,
     pub web: TestDevice,
     pub other: Space,
     pub mirror: Mirror,

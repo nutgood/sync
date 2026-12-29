@@ -75,6 +75,8 @@ impl Worker {
         self.require_trash_access()?;
         let result = self.space()?.discard_trash(plan).await;
         self.schedule(Duration::ZERO);
+        // Even an incomplete deletion can free the space a write waits for.
+        self.space_freed()?;
         result?;
         Ok(())
     }
