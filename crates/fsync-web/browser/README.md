@@ -41,10 +41,16 @@ before the request. Import `fromLogin` and set
 This stops sending an expired grant during a long transfer. If your
 app provides its own callback, return `null` when no valid grant is
 available. A request with `fresh` requires a new interactive sign-in.
+If the callback rejects, `onTokenError` receives the error and an enrolled
+device can still open its local data or renew its session by itself.
 
 On first use, handle recovery setup or approve this device from another
 client before opening a space. Never log recovery or sign-in material.
 Keep the account, namespace, client ID and origin stable across reloads.
+If `begin` returns `removed`, save any `sync.pending()` writes with
+`sync.exportPending(write)`. Then call `sync.forgetRemoved()` and open Sync
+again to enroll a new device. Errors have a stable `name`, such as
+`DeviceBusyError` when another tab still holds a device that cannot be shared.
 
 `put` completes at the durable local save. `flush` additionally waits for
 the space's writes on the server. Keep the client open for background

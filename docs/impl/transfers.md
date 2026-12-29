@@ -89,6 +89,8 @@ The app supplies the user, [sign-in grant](../browser-apps.md#add-a-first-party-
 and UI callbacks. Use a stable account identifier. `getToken` returns a
 token for this account or `null` if none is available. `fresh` requests
 a new sign-in. An existing device can open its saved replica offline.
+If the callback fails, `onTokenError` receives the error. Sync continues
+with the device's own proof where a token is optional.
 
 For a single Sync identity login or OIDC exchange, import `fromLogin`
 from the SDK. Record `const start = Date.now()` before the request.
@@ -103,7 +105,9 @@ Keep the same origin, account, client ID and namespace across reloads.
 An optional `password` protects the local device and must be supplied on
 each open. Automatic protection lets supported tabs share a worker.
 With password protection or without worker sharing, close the other
-writer before reopening the same replica.
+writer before reopening the same replica. `openSync` waits a few seconds
+for a tab that is reloading or closing, then rejects with a
+`DeviceBusyError` if the replica is still in use.
 
 | `state.phase` | Next step |
 | --- | --- |
@@ -111,7 +115,19 @@ writer before reopening the same replica.
 | `backup` | Show `state.text` privately. Ask the user for the two `state.groups` and call `sync.confirm([[number, answer], …])`. Number from one, including the prefix. |
 | `newDevice` | Call `sync.requestEnrollment()` or restore with `sync.recover(key)`. |
 | `pairing` | Show the code and fingerprint. On an existing device, compare both and check the requesting app before using `sync.approve(request)` from `sync.enrollments()`. On the new device call `sync.awaitEnrollment()`. |
-| `removed` | Stop using the removed device and return to the application's account recovery flow. |
+| `removed` | This browser was removed from the account. Offer the user a copy of the changes in `sync.pending()` with `sync.exportPending(write)`. After explicit confirmation, `sync.forgetRemoved()` deletes the old replica and closes it in every tab. Call `openSync` again to enroll a new device. |
+
+Check `error.name` to decide what to do about a failure.
+
+| `error.name` | Meaning |
+| --- | --- |
+| `AbortError` | The request was cancelled or the client closed. |
+| `DeviceBusyError` | Another tab or worker holds the replica. Close it or try again. |
+| `DeviceRemovedError` | This device was removed, or another tab cleared it. Open Sync again and handle its phase. |
+| `OfflineError` | The server cannot be reached. Local changes stay queued. |
+| `SignInRequiredError` | The server needs a new sign-in and `getToken` returned `null`. |
+| `UnknownOutcomeError` | The client closed before confirming a local change. Check the saved data before repeating it. |
+| `NotFoundError`, `QuotaExceededError`, `VerificationError` | The content is missing, storage is full or the data failed verification. |
 
 Handle the phase returned by each step. Do not log recovery material, tokens
 or enrollment details. The [two-device test](../../drive/tests/benchmark/sdk.ts)
@@ -220,8 +236,13 @@ devices may still make concurrent edits. Check `stat().conflict`.
   commit begins, await the result. Use `sync.discard(write)` for a
   cancellable queued write. Discarding a batch affects every file in it.
   `sync.retry()` retries blocked operations. Neither undoes a published edit.
+* `sync.pending()` lists unsettled writes in every space. If a write is
+  blocked, `sync.exportPending(write)` returns its staged files as
+  `{name, data}` with a Blob in memory. The write stays in the queue.
 * Release subscriptions and call `await sync.close()` when finished.
   Closing releases this connection and keeps its replica on the device.
+  It reports local saves already in progress and gives up on a stalled
+  network after about two seconds. The outbox resumes on the next open.
 
 ### Offline storage
 
@@ -266,8 +287,9 @@ Route writes through the handle. `query` reads the current local snapshot.
 On a space change, refresh the database and inspect `db.state.conflicts`.
 Counter increments from separate devices add together. Register, set
 and text rules have different merge behavior. BLOBs cross the worker
-boundary as typed arrays and large integers use `bigint`. For schema
-support, row identity, import, conflict handling and payload limits, see
+boundary as typed arrays and large integers use `bigint`. Bind a whole
+number as a `REAL` with `{real: value}`. This is required from 2^53 to
+2^63, where a plain number could be a rounded integer. For schema support, row identity, import, conflict handling and payload limits, see
 [SQLite sync](sqlite.md) and the [working example](../../crates/fsync-web/example/library.ts).
 
 For a large independent attachment, use `space.putBlob(name, blob)`.
