@@ -55,6 +55,27 @@ fn latest<T: Clone, K: Ord>(v: &[T], key: impl Fn(&T) -> K) -> Vec<T> {
     m.into_values().collect()
 }
 
+/// The size of a commit run as a key, so runs of another size keep their own rows.
+/// Round 0 starts on a fresh log, and only the client has a verification cap.
+fn commit_size(c: &CommitRec) -> Option<(u64, u64, u64)> {
+    c.plan.map(|p| {
+        (
+            p.seconds.to_bits(),
+            if c.round > 0 { p.prefill } else { 0 },
+            if c.path == "client verify" {
+                p.verify_cap
+            } else {
+                0
+            },
+        )
+    })
+}
+
+/// A count that older results do not have.
+fn recorded(n: Option<u64>) -> String {
+    n.map_or("not recorded".into(), int)
+}
+
 fn ds_order(k: &DatasetKey) -> (String, u64, u32, String) {
     (k.shape.clone(), k.nodes, k.target, k.variant.clone())
 }
@@ -156,14 +177,64 @@ impl Environments {
             }
             s.push('\n');
         }
-        let _ = writeln!(
-            s,
-            "Tree format 1, `PARAMS_V1` = {{min 1024, target 4096, max 16384}} (variants: \
-             min = target/4, max = 4·target). Generator seed `0xF0705EED`, STK `0x11×32`, DK \
-             `0x22×32`, SEK `0x33×32` (PT-11.2)."
-        );
         s
     }
+}
+
+/// The recorded tree parameters and generator seed of each measured dataset (PT-11.8).
+/// Other records name only their dataset, so they cannot say which of two different builds
+/// they measured. Refuses such results.
+fn datasets(
+    all: &[Measured<BuildRec>],
+    latest: &[Measured<BuildRec>],
+    used: BTreeSet<&DatasetKey>,
+) -> Result<String, BenchError> {
+    let mut groups: Vec<([String; 3], Vec<String>)> = Vec::new();
+    for key in used {
+        let name = format!(
+            "{} {} @{}{}",
+            key.shape,
+            nodes(key.nodes),
+            key.target,
+            key.variant
+        );
+        let build = latest.iter().find(|b| b.key == *key);
+        let values = match build {
+            None => ["not recorded"; 3].map(String::from),
+            Some(b) => {
+                if all.iter().filter(|o| o.key == *key).any(|o| {
+                    (o.params, o.seed) != (b.params, b.seed)
+                        || o.format.is_some_and(|f| b.format.is_some_and(|g| f != g))
+                }) {
+                    return Err(BenchError::Usage(format!(
+                        "build.jsonl has builds of {name} with different parameters, seeds or \
+                         formats. Keep their results in separate directories"
+                    )));
+                }
+                let p = b.params;
+                [
+                    recorded(b.format),
+                    format!("{} · {} · {}", p.min, p.target, p.max),
+                    format!("`{:#X}`", b.seed),
+                ]
+            }
+        };
+        match groups.iter_mut().find(|(v, _)| *v == values) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((values, vec![name])),
+        }
+    }
+    let mut s = String::new();
+    if !groups.is_empty() {
+        s.push_str(
+            "| Datasets | Tree format | Page bytes min · target · max | Generator seed |\n\
+             | --- | --- | --- | --- |\n",
+        );
+    }
+    for ([format, params, seed], names) in groups {
+        let _ = writeln!(s, "| {} | {format} | {params} | {seed} |", names.join(", "));
+    }
+    Ok(s)
 }
 
 fn summary5(s: &crate::stats::Summary) -> String {
@@ -201,7 +272,19 @@ fn no_effect_text(x: &ReducerRec) -> String {
 
 /// Renders from loaded results.
 pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
-    let builds = latest(&r.build, |b| ds_order(&b.key));
+    // A rebuild without `--verify` keeps the checked build of the same tree.
+    let mut builds = BTreeMap::new();
+    for b in &r.build {
+        let old: Option<&Measured<BuildRec>> = builds.get(&ds_order(&b.key));
+        if !old
+            .is_some_and(|o| o.verify.is_some() && b.verify.is_none() && o.root_hash == b.root_hash)
+        {
+            builds.insert(ds_order(&b.key), b.clone());
+        }
+    }
+    let builds: Vec<_> = builds.into_values().collect();
+    // The workload size is part of each key. A shorter run gets its own row and never
+    // replaces a full measurement.
     let reads = latest(&r.reads, |x| {
         (
             ds_order(&x.key),
@@ -223,6 +306,8 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
                 .iter()
                 .position(|c| *c == x.cache)
                 .unwrap_or(9),
+            x.ops,
+            x.warmup,
         )
     });
     let cps = latest(&r.checkpoint, |c| (ds_order(&c.key), c.k));
@@ -237,9 +322,10 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
             c.round,
             c.ops_per_batch,
             c.writers,
+            commit_size(c),
         )
     });
-    let red = latest(&r.reducer, |x| ds_order(&x.key));
+    let red = latest(&r.reducer, |x| (ds_order(&x.key), x.items, x.warmup));
     let cases = latest(&r.cases, |c| (ds_order(&c.key), c.case.clone()));
     let used: BTreeSet<&str> = builds
         .iter()
@@ -261,6 +347,15 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
         "Generated by `fsync-bench report` from the JSON-lines results.\n"
     );
     s.push_str(&envs.header());
+    let measured = builds
+        .iter()
+        .map(|x| &x.key)
+        .chain(reads.iter().map(|x| &x.key))
+        .chain(cps.iter().map(|x| &x.key))
+        .chain(red.iter().map(|x| &x.key))
+        .chain(cases.iter().map(|x| &x.key))
+        .collect();
+    s.push_str(&datasets(&r.build, &builds, measured)?);
     s.push('\n');
 
     // ---------------------------------------------------------------- M1
@@ -363,7 +458,7 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
     let _ = writeln!(s, "\n## 2. Page reads per operation (M2)\n");
     let _ = writeln!(
         s,
-        "| Shape | Nodes | Operation | Cache | Pages/op mean · p50 · p99 · max | Round trips/op mean | KiB/op mean | Latency p50 · p99 | Notes |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| Shape | Nodes | Operation | Cache | Operations (warm-up) | Pages/op mean · p50 · p99 · max | Round trips/op mean | KiB/op mean | Latency p50 · p99 | Notes |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for x in reads.iter().filter(|x| x.key.target == 4096) {
         let mark = envs.mark([x.run.as_str()]);
@@ -372,11 +467,13 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
         x.latency_us = x.latency_us.clamped();
         let _ = writeln!(
             s,
-            "| {}{mark} | {} | {} | {} | {} · {} · {} · {} | {} | {} | {} · {} | {} |",
+            "| {}{mark} | {} | {} | {} | {} ({}) | {} · {} · {} · {} | {} | {} | {} · {} | {} |",
             x.key.shape,
             nodes(x.key.nodes),
             x.op,
             x.cache,
+            int(x.ops),
+            recorded(x.warmup),
             sig3(x.pages.mean),
             int(x.pages.p50),
             int(x.pages.p99),
@@ -424,7 +521,7 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
     let _ = writeln!(s, "\n## 4. Write rate (M4)\n");
     let _ = writeln!(
         s,
-        "| Path | Ops/batch | Writers | Log prefill | Batches/s | Ops/s | Latency p50 · p99 | Sig verify (server: core share; client: time share) | Batch bytes |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| Path | Ops/batch | Writers | Log prefill | Measured | Batches/s | Ops/s | Latency p50 · p99 | Sig verify (server: core share; client: time share) | Batch bytes |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for c in &commits {
         let mark = envs.mark([c.run.as_str()]);
@@ -441,11 +538,13 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
         };
         let _ = writeln!(
             s,
-            "| {}{mark} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}{mark} | {} | {} | {} | {} batches in {} | {} | {} | {} | {} | {} |",
             c.path,
             int(c.ops_per_batch),
             c.writers,
             int(c.prefill),
+            int(c.batches),
+            dur(c.secs),
             sig3(c.batches_per_sec),
             sig3(c.ops_per_sec),
             lat,
@@ -460,10 +559,13 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
     for x in red.iter().filter(|x| x.key.target == 4096) {
         let _ = writeln!(
             s,
-            "| reducer warm @ {} {}{} | 1 | 1 | – | – | {} ({} items/s) | – | – | {} pages, {} KiB read/input; {} |",
+            "| reducer warm @ {} {}{} | 1 | 1 | – | {} items in {}, warm-up {} | – | {} ({} items/s) | – | – | {} pages, {} KiB read/input; {} |",
             x.key.shape,
             nodes(x.key.nodes),
             envs.mark([x.run.as_str()]),
+            int(x.items),
+            dur(x.secs),
+            recorded(x.warmup),
             sig3(x.inputs_per_sec),
             sig3(x.items_per_sec),
             sig3(x.pages_per_input),
@@ -476,7 +578,7 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
     let _ = writeln!(s, "\n## 5. Page-size variants (M5)\n");
     let _ = writeln!(
         s,
-        "| Shape | Target | Nodes | Height | Open path pages cold mean · p50 · warm mean | Open path KiB cold | Checkpoint bytes/op @ K=1e4 | Edges/op @ K=1e4 | Pages total | Total ciphertext |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| Shape | Target | Nodes | Height | Opens cold · warm | Open path pages cold mean · p50 · warm mean | Open path KiB cold | Checkpoint bytes/op @ K=1e4 | Edges/op @ K=1e4 | Pages total | Total ciphertext |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for b in builds.iter().filter(|b| b.key.variant.is_empty()) {
         let k = &b.key;
@@ -489,13 +591,15 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
         let read = |cache: &str| {
             reads
                 .iter()
-                .find(|x| x.key == *k && x.op == "open path" && x.cache == cache)
+                .filter(|x| x.key == *k && x.op == "open path" && x.cache == cache)
+                .max_by_key(|x| (x.ops, x.warmup))
         };
+        let opens = |cache: &str| read(cache).map_or("–".into(), |x| int(x.ops));
         let rd = |cache: &str| read(cache).map(|x| (x.pages.mean, x.bytes.mean, x.pages.p50));
         let cp = cps.iter().find(|c| c.key == *k && c.k == 10_000);
         let _ = writeln!(
             s,
-            "| {}{} | {} | {} | {} | {} · {} · {} | {} | {} | {} | {} | {} |",
+            "| {}{} | {} | {} | {} | {} · {} | {} · {} · {} | {} | {} | {} | {} | {} |",
             k.shape,
             envs.mark(
                 [&b.run]
@@ -508,6 +612,8 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
             int(u64::from(k.target)),
             nodes(k.nodes),
             b.height,
+            opens("cold"),
+            opens("warm"),
             rd("cold").map_or("–".into(), |x| sig3(x.0)),
             rd("cold").map_or("–".into(), |x| int(x.2)),
             rd("warm").map_or("–".into(), |x| sig3(x.0)),
@@ -556,6 +662,7 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::results::{CommitPlan, ParamsRec, VerifyRec};
     use crate::stats::Summary;
 
     fn measured<T>(run: &str, rec: T) -> Measured<T> {
@@ -581,10 +688,74 @@ mod tests {
         }
     }
 
+    const PLAN: CommitPlan = CommitPlan {
+        seconds: 60.0,
+        prefill: 1_000_000,
+        verify_cap: 4096,
+    };
+
+    fn build(run: &str, target: u32) -> Measured<BuildRec> {
+        let rec = BuildRec {
+            key: DatasetKey {
+                shape: "drive".into(),
+                nodes: 10_000_000,
+                target,
+                variant: String::new(),
+            },
+            format: Some(1),
+            params: ParamsRec {
+                min: target / 4,
+                target,
+                max: target * 4,
+            },
+            seed: 0xF070_5EED,
+            leaf_entries: 1,
+            node_entries: 1,
+            listing_entries: 0,
+            height: 1,
+            pages_per_level: vec![1],
+            levels: Vec::new(),
+            all_plaintext: Summary::default(),
+            all_ciphertext: Summary::default(),
+            manifests: 0,
+            edges: 0,
+            gen_secs: 0.0,
+            build_secs: 1.0,
+            depth: Summary::default(),
+            largest_folder: 0,
+            folders: 0,
+            root_hash: "aa".into(),
+            verify: None,
+        };
+        measured(run, rec)
+    }
+
+    fn read(cache: &str, ops: u64, warmup: Option<u64>, mean: f64) -> Measured<ReadRec> {
+        let pages = Summary {
+            n: ops,
+            mean,
+            ..Summary::default()
+        };
+        let rec = ReadRec {
+            key: build("a", 4096).rec.key,
+            op: "open path".into(),
+            cache: cache.into(),
+            ops,
+            warmup,
+            pages,
+            bytes: Summary::default(),
+            latency_us: Summary::default(),
+            calls: Summary::default(),
+            notes: String::new(),
+        };
+        measured("a", rec)
+    }
+
     fn commit(run: &str, round: u32, batches_per_sec: f64) -> Measured<CommitRec> {
         let rec = CommitRec {
             path: "server HTTP".into(),
             round,
+            plan: Some(PLAN),
             ops_per_batch: 16,
             writers: 1,
             prefill: 0,
@@ -631,13 +802,105 @@ mod tests {
         let md = render_results(&r, "").unwrap();
         assert!(md.contains("| Item | Environment 2 |"));
         assert!(
-            md.contains("| server HTTP [1] | 16 | 1 | 0 | 111 |"),
+            md.contains("| server HTTP [1] | 16 | 1 | 0 | 1 batches in 1.00 s | 111 |"),
             "{md}"
         );
-        assert!(md.contains("| server HTTP [2] | 16 | 1 | 0 | 333 |"));
+        assert!(md.contains("| server HTTP [2] | 16 | 1 | 0 | 1 batches in 1.00 s | 333 |"));
 
         r.env.remove(0);
         assert!(render_results(&r, "").is_err());
+    }
+
+    /// A short run after a full one keeps its own rows. Only a run of the same size
+    /// replaces an earlier measurement.
+    #[test]
+    fn shorter_runs_never_replace_full_measurements() {
+        let short = CommitPlan {
+            seconds: 1.0,
+            ..PLAN
+        };
+        let mut small = commit("a", 0, 222.0);
+        small.rec.plan = Some(short);
+        let mut verified = build("a", 4096);
+        verified.rec.verify = Some(VerifyRec {
+            builder_equal: true,
+            replay_equal: true,
+            replay_ops: 5,
+            builder_secs: 1.0,
+            replay_secs: 1.0,
+        });
+        let reducer = |items, inputs_per_sec| {
+            let rec = ReducerRec {
+                key: build("a", 4096).rec.key,
+                items,
+                warmup: Some(10_000),
+                inputs: items,
+                inputs_per_sec,
+                items_per_sec: 1.0,
+                pages_per_input: 1.0,
+                bytes_per_input: 1.0,
+                no_effect: Vec::new(),
+                secs: 1.0,
+            };
+            measured("a", rec)
+        };
+        let r = Results {
+            env: vec![env("a", "2026-12-17 01:00 UTC", "abc1234")],
+            build: vec![verified, build("a", 4096), build("a", 8192)],
+            reads: vec![
+                read("cold", 10_000, Some(0), 11.0),
+                read("warm", 10_000, Some(10_000), 21.0),
+                read("warm", 10_000, Some(10_000), 22.0),
+                read("cold", 100, Some(0), 33.0),
+                read("warm", 10_000, Some(5), 44.0),
+            ],
+            reducer: vec![reducer(1_000_000, 555.0), reducer(1_000, 666.0)],
+            commit: vec![commit("a", 0, 111.0), small],
+            ..Results::default()
+        };
+        let md = render_results(&r, "").unwrap();
+        for row in [
+            "| cold | 10,000 (0) | 11.0 ·",
+            "| cold | 100 (0) | 33.0 ·",
+            "| warm | 10,000 (10,000) | 22.0 ·",
+            "| warm | 10,000 (5) | 44.0 ·",
+            "| 1,000,000 items in 1.00 s, warm-up 10,000 | – | 555 (",
+            "| 1,000 items in 1.00 s, warm-up 10,000 | – | 666 (",
+            "| 1 batches in 1.00 s | 111 |",
+            "| 1 batches in 1.00 s | 222 |",
+            "Builder equal, replay of 5 ops equal",
+            // The variant table compares the largest samples.
+            "| 4,096 | 10M | 1 | 10,000 · 10,000 | 11.0 · 0 · 22.0 |",
+        ] {
+            assert!(md.contains(row), "{row}\n{md}");
+        }
+        assert!(!md.contains("| 21.0 ·"), "{md}");
+    }
+
+    /// PT-11.8: the header shows the parameters of the measured builds, not of this one.
+    #[test]
+    fn header_uses_recorded_parameters() {
+        let mut old = build("a", 4096);
+        old.rec.format = None;
+        old.rec.seed = 0xABC;
+        old.rec.params.min = 512;
+        let mut r = Results {
+            env: vec![env("a", "2026-12-17 01:00 UTC", "abc1234")],
+            build: vec![old, build("a", 8192)],
+            ..Results::default()
+        };
+        let md = render_results(&r, "").unwrap();
+        for row in [
+            "| drive 10M @4096 | not recorded | 512 · 4096 · 16384 | `0xABC` |",
+            "| drive 10M @8192 | 1 | 2048 · 8192 · 32768 | `0xF0705EED` |",
+        ] {
+            assert!(md.contains(row), "{row}\n{md}");
+        }
+        assert!(!md.contains("1024"), "{md}");
+        // Reads of this dataset could belong to either build.
+        r.build.push(build("a", 4096));
+        let e = render_results(&r, "").unwrap_err().to_string();
+        assert!(e.contains("drive 10M @4096"), "{e}");
     }
 
     /// PT-11.8: every table is present, numbers use the required formats, later records
@@ -665,6 +928,7 @@ mod tests {
             op: "open path".into(),
             cache: "cold".into(),
             ops: 1,
+            warmup: None,
             pages: sum,
             bytes: sum,
             latency_us: sum,
@@ -699,6 +963,7 @@ mod tests {
             ReducerRec {
                 key: key.clone(),
                 items: 900,
+                warmup: Some(10_000),
                 inputs: 1000,
                 inputs_per_sec: 5000.0,
                 items_per_sec: 4500.0,
@@ -722,8 +987,14 @@ mod tests {
             assert!(md.contains(h), "{h}");
         }
         assert!(
-            md.contains("| drive | 10M | open path | cold | 3,974 · 3,079 · 14,567 · 16,923 |")
+            md.contains("| drive | 10M | open path | cold | 1 (not recorded) | 3,974 · 3,079 · 14,567 · 16,923 |")
         );
+        assert!(
+            md.contains("| 900 items in 200 ms, warm-up 10,000 |"),
+            "{md}"
+        );
+        // Nothing here says how the tree was built.
+        assert!(md.contains("| drive 10M @4096 | not recorded | not recorded | not recorded |"));
         assert!(!md.contains("| old |"));
         assert!(md.contains("| 1,234 | 16,400 | 3,700 | 1.00 MiB | 2.50 s |"));
         // W1 shows how many inputs had no effect (finding: throughput of no-ops).

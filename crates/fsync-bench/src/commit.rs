@@ -42,7 +42,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::BenchError;
-use crate::results::CommitRec;
+use crate::results::{CommitPlan, CommitRec};
 use crate::stats::Dist;
 
 /// Bytes of every op's `ct` (PT-11.6 "ops of 256 B"; E-9.4 padding makes 256 the minimum).
@@ -817,8 +817,9 @@ async fn run_point(
     let ls = lat.summary();
     Ok((
         CommitRec {
-            // `run` numbers its rounds.
+            // `run` numbers its rounds and adds its plan.
             round: 0,
+            plan: None,
             path: if via_http {
                 "server HTTP".into()
             } else {
@@ -1024,6 +1025,11 @@ async fn run_async(
     let max_writers = opts.writers.iter().copied().max().unwrap_or(1).max(1) as usize;
     let mut b = Bench::start(&opts.dir, max_writers, 0).await?;
     let view = ClientView::new(&b)?;
+    let plan = Some(CommitPlan {
+        seconds: opts.seconds,
+        prefill: opts.prefill,
+        verify_cap: opts.verify_cap as u64,
+    });
     let mut rounds = vec![0u64];
     if opts.prefill > 0 {
         rounds.push(opts.prefill);
@@ -1045,6 +1051,7 @@ async fn run_async(
                 let (mut rec, log) =
                     point(&mut b, false, ops, writers, opts.seconds, opts.verify_cap).await?;
                 rec.round = round;
+                rec.plan = plan;
                 eprintln!(
                     "W3 in-process ops={ops} writers={writers} prefill={}: {:.0} batches/s",
                     rec.prefill, rec.batches_per_sec
@@ -1062,6 +1069,7 @@ async fn run_async(
                     sink(&CommitRec {
                         path: "client verify".into(),
                         round,
+                        plan,
                         ops_per_batch: ops,
                         writers: writers as u64,
                         prefill: rec.prefill,
@@ -1088,6 +1096,7 @@ async fn run_async(
                 let (mut rec, _) =
                     point(&mut b, true, ops, writers as usize, opts.seconds, 0).await?;
                 rec.round = round;
+                rec.plan = plan;
                 eprintln!(
                     "W3 HTTP ops={ops} writers={writers} prefill={}: {:.0} batches/s",
                     rec.prefill, rec.batches_per_sec

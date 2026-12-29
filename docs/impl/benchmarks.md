@@ -352,7 +352,8 @@ consecutive log lengths, so they come from a single commit run.
 
 The raw results were not kept. Current versions record the build and machine at the start
 of each run and refuse results without them. The report marks each row with its environment
-if there are several. It writes a new file, so copy the tables you need into this one.
+if there are several. It also shows the size of every sample and keeps a shorter rerun
+beside the full one. It writes a new file, so copy the tables you need into this one.
 
 ```sh
 export CARGO_TARGET_DIR=$PWD/target/bench

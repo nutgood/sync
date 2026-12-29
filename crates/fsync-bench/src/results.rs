@@ -78,6 +78,9 @@ pub struct LevelRec {
 pub struct BuildRec {
     /// Dataset.
     pub key: DatasetKey,
+    /// Tree format. Absent in older results.
+    #[serde(default)]
+    pub format: Option<u64>,
     /// Parameters.
     pub params: ParamsRec,
     /// Generator seed.
@@ -144,6 +147,9 @@ pub struct ReadRec {
     pub cache: String,
     /// Operations measured.
     pub ops: u64,
+    /// Unmeasured operations that filled the cache first. Absent in older results.
+    #[serde(default)]
+    pub warmup: Option<u64>,
     /// Pages read per operation.
     pub pages: Summary,
     /// Ciphertext bytes read per operation.
@@ -163,6 +169,9 @@ pub struct ReducerRec {
     pub key: DatasetKey,
     /// Stream items (mix entries; a create counts once).
     pub items: u64,
+    /// Unmeasured opens that filled the cache first. Absent in older results.
+    #[serde(default)]
+    pub warmup: Option<u64>,
     /// Reducer inputs applied.
     pub inputs: u64,
     /// Inputs per second.
@@ -211,6 +220,17 @@ pub struct CheckpointRec {
     pub verify_secs: f64,
 }
 
+/// Requested size of a commit run. The measured size varies slightly between runs.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommitPlan {
+    /// Seconds per server point.
+    pub seconds: f64,
+    /// Log length at the start of round 1.
+    pub prefill: u64,
+    /// Most batches the client verifies per point.
+    pub verify_cap: u64,
+}
+
 /// W3 / W4 result (M4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommitRec {
@@ -218,6 +238,9 @@ pub struct CommitRec {
     pub path: String,
     /// Round of its run: 0 on a fresh log, 1 after the prefill.
     pub round: u32,
+    /// What the run asked for. Absent in older results.
+    #[serde(default)]
+    pub plan: Option<CommitPlan>,
     /// Ops per batch.
     pub ops_per_batch: u64,
     /// Concurrent writer devices.

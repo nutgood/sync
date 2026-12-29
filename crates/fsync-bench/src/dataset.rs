@@ -372,6 +372,7 @@ pub fn build(opts: &BuildOpts) -> Result<BuildRec, BenchError> {
     }
     Ok(BuildRec {
         key,
+        format: Some(fsync_prolly::FORMAT_V1),
         params: params.into(),
         seed: datagen::SEED,
         leaf_entries: root.count,

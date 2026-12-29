@@ -85,12 +85,20 @@ impl Meter {
         self.lat.record(lat.as_micros() as u64);
     }
 
-    fn rec(&self, key: &DatasetKey, op: &str, cache: CacheState, notes: String) -> ReadRec {
+    fn rec(
+        &self,
+        key: &DatasetKey,
+        op: &str,
+        cache: CacheState,
+        warmup: u64,
+        notes: String,
+    ) -> ReadRec {
         ReadRec {
             key: key.clone(),
             op: op.into(),
             cache: cache.as_str().into(),
             ops: self.pages.len(),
+            warmup: Some(warmup),
             pages: self.pages.summary(),
             bytes: self.bytes.summary(),
             latency_us: self.lat.summary(),
@@ -404,19 +412,14 @@ pub fn read_point(
         } else {
             op
         };
-        match cache {
-            CacheState::Cold => {}
+        let warmup = match cache {
+            CacheState::Cold => 0,
             // Load the pinned levels.
-            CacheState::Pinned => {
-                for j in 0..16 {
-                    one_read(ds, &st, warm_op, tw, j, &mut scratch).await?;
-                }
-            }
-            CacheState::Warm => {
-                for j in 0..o.warmup {
-                    one_read(ds, &st, warm_op, tw, j, &mut scratch).await?;
-                }
-            }
+            CacheState::Pinned => 16,
+            CacheState::Warm => o.warmup,
+        };
+        for j in 0..warmup {
+            one_read(ds, &st, warm_op, tw, j, &mut scratch).await?;
         }
         let mut m = Meter::new();
         let mut notes = Notes::default();
@@ -440,7 +443,7 @@ pub fn read_point(
             }
             j += 1;
         }
-        Ok(m.rec(&ds.meta.key, op.as_str(), cache, notes.text(op)))
+        Ok(m.rec(&ds.meta.key, op.as_str(), cache, warmup, notes.text(op)))
     })
 }
 
@@ -774,6 +777,7 @@ pub fn ops(ds: &Dataset, o: &OpsOpts) -> Result<(ReducerRec, Vec<CheckpointRec>)
         let rec = ReducerRec {
             key: ds.meta.key.clone(),
             items,
+            warmup: Some(o.warmup),
             inputs,
             inputs_per_sec: inputs as f64 / apply_secs.max(1e-9),
             items_per_sec: items as f64 / apply_secs.max(1e-9),
@@ -1045,7 +1049,8 @@ pub fn adversarial(ds: &Dataset, children: u64) -> Result<Vec<CaseRec>, BenchErr
             let leaf = cp.pages.iter().filter(|p| p.level == 0).count() as u64;
             out.push(CaseRec {
                 key: ds.meta.key.clone(),
-                case,
+                // A run of another size is another case and never replaces this one.
+                case: format!("{case}, run of {children}"),
                 pages: cp.pages.len() as u64,
                 max_page: d.summary().max,
                 rewritten: Some(cp.pages.len() as u64),
@@ -1121,6 +1126,7 @@ mod tests {
         let cold = get("open path", "cold");
         let warm = get("open path", "warm");
         assert_eq!(cold.ops, 200);
+        assert_eq!((cold.warmup, warm.warmup), (Some(0), Some(500)));
         assert!(cold.pages.mean >= f64::from(ds.meta.height));
         assert!(warm.pages.mean < cold.pages.mean);
         assert!(get("list largest", "cold").ops == 1);
@@ -1161,7 +1167,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(w1.items, 1000);
+            assert_eq!((w1.items, w1.warmup), (1000, Some(100)));
             assert!(w1.inputs >= 1000);
             assert_eq!(cps.len(), 3);
             assert!(cps[0].bytes < cps[2].bytes);

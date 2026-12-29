@@ -1557,7 +1557,7 @@ levels), **warm** (64 MiB LRU after 10,000 warm-up operations).
 fsync-bench build  --shape drive|music --nodes 1e9 --dir /data/bench/drive-1b [--target 4096]
 fsync-bench reads  --dir ... [--ops 10000]
 fsync-bench ops    --dir ... --k 1e3,1e4,1e5,1e6
-fsync-bench commit [--seconds 60]
+fsync-bench commit --dir ... [--seconds 60]
 fsync-bench report --results target/bench-results --out target/bench-report.md
 ```
 
@@ -1567,8 +1567,9 @@ Each command appends JSON lines to `target/bench-results/<command>.jsonl` (raw, 
 ### PT-11.8 `docs/impl/benchmarks.md` format
 
 Header: date, git commit, `rustc` version, CPU model, cores, RAM, disk, kernel, all recorded
-when a run starts (bench-4); tree format and params; the generator seed. Numbers: integers with thousands separators; times with 3
-significant digits and units; bytes in B, KiB, MiB, GiB (powers of 1024). Then these tables, one
+when a run starts (bench-4); tree format, params and generator seed of each measured
+dataset, as its build recorded them (bench-5). Numbers: integers with thousands
+separators; times with 3 significant digits and units; bytes in B, KiB, MiB, GiB (powers of 1024). Then these tables, one
 row per (shape, N) unless stated:
 
 ```
@@ -1576,18 +1577,18 @@ row per (shape, N) unless stated:
 | Shape | Nodes | Leaf entries | Height | Pages (leaf / branch) | Plaintext B/page mean · p50 · p90 · p99 · max | Ciphertext B/page mean | Total ciphertext | Build time |
 
 ## 2. Page reads per operation (M2)
-| Shape | Nodes | Operation | Cache | Pages/op mean · p50 · p99 · max | KiB/op mean | Latency p50 · p99 |
+| Shape | Nodes | Operation | Cache | Operations (warm-up) | Pages/op mean · p50 · p99 · max | KiB/op mean | Latency p50 · p99 |
 (Operation ∈ open path, list 100, list largest, list 100 + records, move; Cache ∈ cold, pinned, warm)
 
 ## 3. Checkpoint cost (M3)
 | Shape | Nodes | K ops | Pages written (L0 / L1 / L≥2) | Bytes written | Bytes/op | Edges to register | Seal time | Verify pages | Verify time |
 
 ## 4. Write rate (M4)
-| Path | Ops/batch | Writers | Log prefill | Batches/s | Ops/s | Latency p50 · p99 | Sig verify share |
+| Path | Ops/batch | Writers | Log prefill | Measured | Batches/s | Ops/s | Latency p50 · p99 | Sig verify share |
 (Path ∈ server in-process, server HTTP, client verify, reducer warm @ 10M/100M/1B)
 
 ## 5. Page-size variants (M5)
-| Target | Nodes | Height | Open path pages cold · warm | Checkpoint bytes/op @ K=1e4 | Edges/op | Pages total |
+| Target | Nodes | Height | Opens cold · warm | Open path pages cold · warm | Checkpoint bytes/op @ K=1e4 | Edges/op | Pages total |
 
 ## 6. Adversarial run (M6) and whole tree (M7)
 | Case | Pages | Max page B | Pages rewritten per insert | Bytes | Time |
@@ -2153,6 +2154,21 @@ Changes to bench-1 after review; generator bytes are pinned again by `testvector
    rerun replaces the earlier rounds and an interrupted run cannot shift them.
 3. **Output (PT-11.7).** `report` requires `--out` and refuses an existing file.
    `docs/impl/benchmarks.md` contains findings and edits that no results file holds.
+
+## Implementation note bench-5 (fsync-bench, visible sample sizes)
+
+1. **Smaller reruns (replaces part of bench-4 item 2).** The latest record of a point wins
+   only over records of the same requested size: operations and warm-up for reads, items
+   and warm-up for the reducer, and seconds, prefill and verification cap for commits. Other
+   sizes keep their own row, and the tables show each size. M6 case names include the size
+   of the run. The M5 table uses the largest sample. A build without `--verify` does not
+   replace a verified build with the same root.
+2. **Tree parameters (PT-11.8).** The header lists the tree format, page sizes and seed that
+   each dataset's build recorded. Datasets without a build record say so. `report` refuses
+   builds of one dataset with different values, because its other records do not say which
+   build they measured.
+3. **Older records** without a warm-up, requested size or tree format still load and show
+   "not recorded".
 
 ## Implementation note prolly-3 (opt-in compact checkpoint pages)
 
