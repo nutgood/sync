@@ -23,11 +23,12 @@
   import SaveCopy from "./SaveCopy.svelte";
   import Pending from "./Pending.svelte";
   import type { Dialog } from "./dialogs";
+  import type { Hold } from "../drive-state.svelte";
 
-  let {bridge,library,location,query,go,success,paused,renew,office}:{
+  let {bridge,library,location,query,go,success,paused,renew,office,hold}:{
     bridge:Bridge;library:Library;location:Location;query:string;go:(loc:Location)=>void;
     success:(message:string)=>void;paused:boolean;renew:()=>void;
-    office:(server:ServerDocuments,file?:NativeEntry)=>void;
+    office:(server:ServerDocuments,file?:NativeEntry)=>void;hold:Hold;
   }=$props();
   const browser=new Browser(untrack(()=>bridge),()=>library,()=>location,()=>paused,text=>success(text));
   const trash=$derived(location.trash);
@@ -313,9 +314,9 @@
 {/if}
 {#if dialog?.kind==="preview"}
   {const file=$derived(dialog.file)}
-  <FileView {browser} {file} {close} versions={()=>dialog={kind:"versions",file}}/>
+  <FileView {browser} {file} {hold} {close} versions={()=>dialog={kind:"versions",file}}/>
 {:else if dialog}
-  {#key dialog}<Details {browser} {dialog} {close} {library} {success}/>{/key}
+  {#key dialog}<Details {browser} {dialog} {hold} {close} {library} {success}/>{/key}
 {/if}
 {#if browser.conflict}
   {#key browser.conflict}<SaveCopy conflict={browser.conflict}/>{/key}

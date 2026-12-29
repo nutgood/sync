@@ -874,6 +874,58 @@ test("a large folder opens while other folders change",async({page,drive,context
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("Back asks before it discards unsaved text in a library",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    const root=await configure(page,drive,base);
+    const path=join(root,"Itineraries","Route.md");
+    await writeFile(path,"Original");
+    await open(page,"Itineraries").click();
+    await open(page,"Route.md").click();
+    // Without a change there is nothing to ask about.
+    await button(page,"Edit").click();
+    await page.goBack();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(heading(page,"Field archive")).toBeVisible();
+    await page.goForward();
+    await open(page,"Route.md").click();
+    await button(page,"Edit").click();
+    const text=field(page,"File contents");
+    await text.fill("Past the lighthouse");
+    for(let i=0;i<2;i++){
+      await page.goBack();
+      await expect(heading(page,"Discard your changes?")).toBeVisible();
+      await button(page,"Keep editing").click();
+      await expect(text).toHaveValue("Past the lighthouse");
+    }
+    await button(page,"Save").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(heading(page,"Itineraries")).toBeVisible();
+    expect(await readFile(path,"utf8")).toBe("Past the lighthouse");
+    await open(page,"Route.md").click();
+    await button(page,"Edit").click();
+    await text.fill("Never mind");
+    await page.goBack();
+    await button(page,"Discard changes").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(heading(page,"Field archive")).toBeVisible();
+    // The history is intact in both directions.
+    await page.goForward();
+    await expect(heading(page,"Itineraries")).toBeVisible();
+    await button(page,"More library actions").click();
+    await choose(page,"New text file");
+    await field(page,"Text").fill("A new note");
+    await page.goBack();
+    await button(page,"Keep editing").click();
+    await button(page,"Save file").click();
+    await expect(open(page,"Untitled.md")).toBeVisible();
+    expect(await readFile(join(root,"Itineraries","Untitled.md"),"utf8")).toBe("A new note");
+    expect(await readFile(path,"utf8")).toBe("Past the lighthouse");
+    await page.goBack();
+    await expect(heading(page,"Field archive")).toBeVisible();
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("a refused library change says what to fix",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{

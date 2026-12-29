@@ -7,6 +7,9 @@ import type { Session } from "./session";
 import type { Library } from "./filesystem/types";
 import { ROOT, type Folder, type Item, type Offline, type Space, type SpacePolicy, type StagedFile, type SyncStatus, type Usage } from "./types";
 
+// Keeps the current page until the holder calls its argument or releases it.
+export type Hold = (ask:(leave:()=>void)=>void)=>()=>void;
+
 // One instance per unlocked session. URLs and history carry only a page index.
 // All decrypted labels and the search term live in memory.
 export class DriveState {
@@ -55,6 +58,17 @@ export class DriveState {
   private tick = $state(0);
   private pages: Location[] = [];
   private index = 0;
+  private holder?: (leave:()=>void)=>void;
+  private released?: ()=>void;
+  readonly hold: Hold = ask => {
+    this.holder = ask;
+    return () => {
+      if (this.holder !== ask) return;
+      this.holder = undefined;
+      this.released?.();
+      this.released = undefined;
+    };
+  };
 
   readonly documents:Search;
   constructor(private readonly session: Session) {
@@ -169,6 +183,13 @@ export class DriveState {
         const request=++discovery;
         void bridge.call("filesystemSpaces").then(spaces=>{
           if(disposed || request!==discovery)return;
+          // Removing the open library would also remove its unsaved text.
+          // The server still refuses to save it without a grant.
+          const open=this.library;
+          if(this.holder && open && !spaces.some(s=>s.id===open.id)){
+            this.released=discover;
+            return;
+          }
           this.libraries=spaces;
           if(this.loc.library && !this.library)this.go("drive");
         }).catch(()=>{ /* Older and offline hosts still support local encrypted files. */ });
@@ -222,7 +243,18 @@ export class DriveState {
       });
       history.replaceState({page:0},"","/");
       const back = (e: PopStateEvent) => {
-        this.index = e.state?.page ?? 0;
+        const page = e.state?.page ?? 0;
+        if (this.holder) {
+          // The browser has already moved. Return to the page on screen,
+          // which arrives here again, and repeat the move once allowed.
+          const distance = page-this.index;
+          if (distance) {
+            history.go(-distance);
+            this.holder(() => history.go(distance));
+          }
+          return;
+        }
+        this.index = page;
         this.loc = this.pages[this.index] ?? this.pages[0];
         this.query = ""; this.drawer = false;
       };

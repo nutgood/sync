@@ -13,9 +13,11 @@
   import type { Dialog } from "./dialogs";
   import type { Library,Version } from "./types";
   import Move from "./Move.svelte";
+  import type { Hold } from "../drive-state.svelte";
+  import Unsaved from "./Unsaved.svelte";
 
-  let {browser,library,dialog,close,success}:{
-    browser:Browser;library:Library;dialog:Dialog;close:()=>void;success:(text:string)=>void;
+  let {browser,library,dialog,hold,close,success}:{
+    hold:Hold;browser:Browser;library:Library;dialog:Dialog;close:()=>void;success:(text:string)=>void;
   }=$props();
   const file=$derived("file" in dialog?dialog.file:undefined);
   const titles={info:"About this library",empty:"Empty library trash?",folder:"New folder",note:"New text file",
@@ -29,6 +31,9 @@
   let text=$state("");
   let error=$state("");
   let busy=$state(false);
+  let unsaved=$state<ReturnType<typeof Unsaved>>();
+  const draft=$derived(dialog.kind==="note" && !!text);
+  const dismiss=()=>draft?unsaved?.ask():close();
   let folder=$state<number>();
   let root=$state(false);
   let versions=$state.raw<Version[]>();
@@ -104,7 +109,7 @@
   {/if}
 {/snippet}
 
-<Modal title={migration?"Library migration":restore?"Restore version?":titles[dialog.kind]} onClose={close} {busy}
+<Modal title={migration?"Library migration":restore?"Restore version?":titles[dialog.kind]} onClose={dismiss} {busy}
   class={dialog.kind==="note"||dialog.kind==="versions"||dialog.kind==="info"?"library-wide":""}>
   <form onsubmit={submit}>
     {#if dialog.kind==="info"}
@@ -174,7 +179,7 @@
     {#if error}<div class="notice error" role="alert">{error}</div>{/if}
     <div class="modal-actions">
       {#if restore}<Button disabled={busy} onclick={()=>{restore=undefined;error="";}}>Back</Button>
-      {:else if dialog.kind!=="versions" && dialog.kind!=="info"}<Button disabled={busy} onclick={close}>Cancel</Button>{/if}
+      {:else if dialog.kind!=="versions" && dialog.kind!=="info"}<Button disabled={busy} onclick={dismiss}>Cancel</Button>{/if}
       {#if dialog.kind==="info" && library.access==="owner"}
         <Button onclick={()=>migration=!migration}>{migration ? "Back to storage" : "Check migration"}</Button>
       {/if}
@@ -185,6 +190,7 @@
     </div>
   </form>
 </Modal>
+{#if draft}<Unsaved bind:this={unsaved} {hold} {close} {busy}/>{/if}
 <style>
   form { display:flex; flex-direction:column; gap:16px; overflow-wrap:anywhere; min-width:0 }
   .host,.version { display:flex; align-items:center; gap:12px; font-size:14px; min-width:0 }

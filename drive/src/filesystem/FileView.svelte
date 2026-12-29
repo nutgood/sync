@@ -11,9 +11,11 @@
   import Modal from "../ui/Modal.svelte";
   import type { Browser } from "./browser.svelte";
   import type { NativeEntry } from "./types";
+  import type { Hold } from "../drive-state.svelte";
+  import Unsaved from "./Unsaved.svelte";
   import { display,reason } from "./client";
 
-  let {browser,file,close,versions}:{browser:Browser;file:NativeEntry;close:()=>void;versions:()=>void}=$props();
+  let {browser,file,hold,close,versions}:{browser:Browser;file:NativeEntry;hold:Hold;close:()=>void;versions:()=>void}=$props();
   // The library already checked the header before sending a template
   // here. Compound Word and PowerPoint files open in Office instead.
   const item=$derived(ambiguousTemplate(file.name)?{...display(file),media:"text/plain"}:display(file));
@@ -22,13 +24,14 @@
   const source=$derived(client.preview(file));
   const get=preview(()=>source,()=>item,false);
   const data=$derived(get());
-  let editing=$state(false),busy=$state(false),discard=$state(false);
+  let editing=$state(false),busy=$state(false);
   let text=$state(""),error=$state("");
   const sheet=$derived(type==="sheet" && editing?parseSheet(text,separator(item)):null);
   const dirty=$derived(editing && text!==data.text?.body);
+  let unsaved=$state<ReturnType<typeof Unsaved>>();
 
   function dismiss(){
-    if(dirty)discard=true;
+    if(dirty)unsaved?.ask();
     else close();
   }
   async function run(fn:()=>Promise<unknown>){
@@ -47,7 +50,6 @@
   }
 </script>
 
-<svelte:window onbeforeunload={e=>{if(dirty){e.preventDefault();e.returnValue=true;}}}/>
 <Modal title={file.name} onClose={dismiss} class="preview" {busy}>
   {#if editing}
     {#if sheet && !sheet.clipped}
@@ -77,15 +79,7 @@
     </div>
   </div>
 </Modal>
-{#if discard}
-  <Modal title="Discard your changes?" onClose={()=>discard=false}>
-    <p>These edits haven’t been saved to the server.</p>
-    <div class="modal-actions">
-      <Button onclick={()=>discard=false}>Keep editing</Button>
-      <Button class="danger" onclick={close}>Discard changes</Button>
-    </div>
-  </Modal>
-{/if}
+{#if dirty}<Unsaved bind:this={unsaved} {hold} {close} {busy}/>{/if}
 <style>
   textarea { min-height:min(54dvh,520px); line-height:1.6; font-family:ui-monospace,monospace }
   p.inline {font-size:12px;color:var(--muted)}
