@@ -230,6 +230,9 @@ impl Pass {
 }
 const COLLISION: &str = "Another item has this name. Rename one of them to resume sync.";
 const UNSUPPORTED: &str = "Can’t mirror this name or link safely. Rename it or use a regular file.";
+const UNREADABLE: &str = "Drive can’t read this item. Check its permissions to resume sync.";
+const PROTECTED: &str =
+    "Drive can’t change this item or its folder. Check the permissions to resume sync.";
 const MOVED: &str = "The same item moved in two places. Rename the local copy or move it back.";
 const SHARED: &str = if cfg!(target_os = "ios") {
     "This item was shared, so this offline copy no longer syncs. Open the shared item in Drive."
@@ -239,6 +242,22 @@ const SHARED: &str = if cfg!(target_os = "ios") {
 const PARKED: &str =
     "This item can’t move in Drive until its new folder syncs. Check the folder’s name.";
 const CONFLICT: &str = "Both copies changed. Drive kept the local changes in a conflict copy.";
+
+/// Permissions on one item. Every other item can still sync.
+fn protected<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 
 impl Mirror {
     pub async fn run(&self) -> Result<Outcome> {
@@ -295,7 +314,9 @@ impl Mirror {
         // First, so that a long list of other issues can't hide it.
         self.shared(&mut p).await?;
         for path in &p.scan.blocked {
-            p.out.warn(path, UNSUPPORTED)
+            let unreadable = p.scan.unreadable.contains(path);
+            p.out
+                .warn(path, if unreadable { UNREADABLE } else { UNSUPPORTED })
         }
         for item in p.cloud.items.values() {
             if !item.available && (item.file() || item.folder()) && item.selected {
@@ -425,11 +446,19 @@ impl Mirror {
                         p.skip.extend([b.path.clone(), at]);
                         continue;
                     }
-                    let name = self.root.preserve_conflict(&at, stamp)?;
+                    let Some(name) = protected(self.root.preserve_conflict(&at, stamp))? else {
+                        p.out.warn(&at, PROTECTED);
+                        p.skip.extend([b.path.clone(), at]);
+                        continue;
+                    };
                     self.db.remove(&ids, "conflict", &name, &at)?;
                     p.out.warn(&name, CONFLICT);
                 } else {
-                    let file = self.root.recover(&at, stamp)?;
+                    let Some(file) = protected(self.root.recover(&at, stamp))? else {
+                        p.out.warn(&at, PROTECTED);
+                        p.skip.extend([b.path.clone(), at]);
+                        continue;
+                    };
                     self.db.remove(
                         &ids,
                         if releasing { "released" } else { "removed" },
@@ -448,6 +477,14 @@ impl Mirror {
 
     async fn deletions(&self, p: &mut Pass) -> Result<bool> {
         let location = self.db.location().map(|l| l.id);
+        // An item that was renamed and can't be read is still here.
+        let hidden: Vec<_> = p
+            .bases
+            .values()
+            .filter(|b| p.place(b.id).is_none() && p.scan.hides(b.stamp))
+            .map(|b| b.path.clone())
+            .collect();
+        p.skip.extend(hidden);
         let mut missing: Vec<_> = p
             .bases
             .values()
@@ -636,7 +673,14 @@ impl Mirror {
                 if baseline.is_none() || local.is_none_or(|s| !s.matches(baseline.unwrap().stamp)) {
                     let stamp = match local {
                         Some(s) => s,
-                        None => self.root.mkdir(path)?,
+                        None => match protected(self.root.mkdir(path))? {
+                            Some(stamp) => stamp,
+                            None => {
+                                p.out.warn(path, PROTECTED);
+                                p.skip.insert(path.clone());
+                                continue;
+                            }
+                        },
                     };
                     self.db.record(
                         &Base {

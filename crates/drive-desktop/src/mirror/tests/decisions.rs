@@ -222,3 +222,124 @@ fn an_offline_approval_is_applied_once_drive_is_reachable() {
         assert_eq!(s.live().await, 1);
     })
 }
+
+fn allow(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn items_without_permission_are_named_and_never_read_as_deleted() {
+    run_local(async {
+        let s = Setup::new().await;
+        for path in [
+            "file", "renamed", "vault/a", "moved/a", "listed/a", "healthy",
+        ] {
+            s.put(&format!("/{path}"), path.as_bytes()).await;
+        }
+        s.settle().await;
+        allow(&s.path.join("file"), 0);
+        allow(&s.path.join("renamed"), 0);
+        allow(&s.path.join("vault"), 0);
+        allow(&s.path.join("listed"), 0o400);
+        // Unreadable under a new name.
+        fs::rename(s.path.join("renamed"), s.path.join("renamed2")).unwrap();
+        fs::rename(s.path.join("moved"), s.path.join("moved2")).unwrap();
+        allow(&s.path.join("moved2"), 0);
+        if fs::read(s.path.join("file")).is_ok() {
+            return; // Permissions don't apply to an administrator.
+        }
+        s.write("healthy", "edited");
+        // Longer than the grace period for a small deletion.
+        for _ in 0..2 {
+            let out = s.rest().await;
+            assert!(out.review.is_none(), "{:?}", out.review);
+            let named: BTreeSet<_> = out.issues.iter().map(|i| i.path.as_str()).collect();
+            let expected = ["file", "listed", "moved2", "renamed2", "vault"];
+            assert!(expected.iter().all(|p| {
+                named
+                    .iter()
+                    .any(|n| n == p || n.starts_with(&format!("{p}/")))
+            }));
+            assert!(out.issues.iter().all(|i| i.reason.contains("permissions")));
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+        }
+        assert_eq!(s.read("/healthy").await, b"edited");
+        for path in ["file", "renamed", "vault/a", "moved/a", "listed/a"] {
+            assert_eq!(s.read(&format!("/{path}")).await, path.as_bytes());
+        }
+        for path in ["file", "renamed2"] {
+            allow(&s.path.join(path), 0o600);
+        }
+        for path in ["vault", "moved2", "listed"] {
+            allow(&s.path.join(path), 0o700);
+        }
+        s.settle().await;
+        assert_eq!(s.read("/renamed2").await, b"renamed");
+        assert_eq!(s.read("/moved2/a").await, b"moved/a");
+        let trash = s.other.directory().await.unwrap();
+        assert!(trash.trash_roots().await.unwrap().is_empty());
+    })
+}
+
+#[test]
+fn a_write_protected_folder_does_not_stop_other_items() {
+    run_local(async {
+        let s = Setup::new().await;
+        for path in ["ro/old", "ro/gone", "ro/deep/a", "healthy"] {
+            s.put(&format!("/{path}"), path.as_bytes()).await;
+        }
+        s.settle().await;
+        allow(&s.path.join("ro"), 0o500);
+        if fs::write(s.path.join("ro/probe"), b"").is_ok() {
+            return;
+        }
+        let gone = s.other.node("/ro/gone").await.unwrap().unwrap();
+        gone.delete().await.unwrap();
+        let old = s.other.node("/ro/old").await.unwrap().unwrap();
+        old.rename("new").await.unwrap();
+        s.put("/ro/more/b", b"b").await;
+        s.put("/healthy", b"from the web").await;
+        let out = s.rest().await;
+        for path in ["ro/gone", "ro/old", "ro/more"] {
+            assert!(
+                out.issues.iter().any(|i| i.path == path),
+                "{:?}",
+                out.issues
+            );
+        }
+        assert_eq!(fs::read(s.path.join("healthy")).unwrap(), b"from the web");
+        allow(&s.path.join("ro"), 0o700);
+        s.settle().await;
+        assert_eq!(fs::read(s.path.join("ro/new")).unwrap(), b"ro/old");
+        assert_eq!(fs::read(s.path.join("ro/more/b")).unwrap(), b"b");
+        assert!(!s.path.join("ro/gone").exists());
+    })
+}
+
+#[test]
+fn a_broken_main_folder_does_not_stop_linked_locations() {
+    run_local(async {
+        let s = Setup::new().await;
+        let folder = s._tmp.path().join("Studio");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("logo"), b"logo").unwrap();
+        s.attach(&folder, "Studio").await;
+        s.put("/note", b"note").await;
+        assert!(s.locations().await.issues.is_empty());
+        // More levels than a scan accepts.
+        let mut deep = s.path.join("deep");
+        for _ in 0..130 {
+            deep.push("d");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(folder.join("logo"), b"edited").unwrap();
+        let out = s.locations().await;
+        assert_eq!(out.issues.len(), 1);
+        assert_eq!(out.issues[0].path, "Drive");
+        assert_eq!(s.read("/Studio/logo").await, b"edited");
+        assert!(out.items.iter().any(|i| i.path == "note" && i.local));
+        fs::remove_dir_all(s.path.join("deep")).unwrap();
+        assert!(s.locations().await.issues.is_empty());
+    })
+}

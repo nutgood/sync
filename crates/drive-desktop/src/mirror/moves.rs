@@ -670,8 +670,9 @@ impl Mirror {
                 },
                 Some(Step::Pull { id, to, path }) => {
                     let at = p.place(id).ok_or(Error::Changed)?;
-                    match self.root.rename(at, &to, p.scan.files[at]) {
-                        Ok(_) => {
+                    match protected(self.root.rename(at, &to, p.scan.files[at])) {
+                        Ok(None) => (id, PROTECTED.to_owned()),
+                        Ok(Some(_)) => {
                             let action = self.action(id, leaf(&to), "receivedMove");
                             self.db
                                 .rebase(&p.bases, &p.bases[&id].path, &path, action)?;

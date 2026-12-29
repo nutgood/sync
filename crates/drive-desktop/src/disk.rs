@@ -238,9 +238,21 @@ impl Stamp {
 pub struct Scan {
     pub files: BTreeMap<String, Stamp>,
     pub blocked: BTreeSet<String>,
+    /// Blocked because this account can't open them.
+    pub unreadable: BTreeSet<String>,
+    /// Inodes of unreadable items. One that was renamed isn't missing.
+    hidden: BTreeSet<(u64, bool)>,
     pub skipped: usize,
 }
 impl Scan {
+    pub fn hides(&self, stamp: Stamp) -> bool {
+        self.hidden.contains(&(stamp.inode, stamp.folder))
+    }
+    fn unreadable(&mut self, path: &str) {
+        self.files.remove(path);
+        self.blocked.insert(path.to_owned());
+        self.unreadable.insert(path.to_owned());
+    }
     pub fn blocked(&self, path: &str) -> bool {
         let mut part = path;
         while !part.is_empty() {
@@ -552,13 +564,40 @@ impl Root {
         })
         .await?
     }
+    /// One item must not hide the rest of the folder. Report an item that
+    /// can't be read. If it disappeared, the listing is out of date and the
+    /// scan starts over. A shortage of system resources says nothing about
+    /// this item, so it stops the scan.
+    fn entry<T>(result: Result<T>) -> Result<Option<T>> {
+        use rustix::io::Errno;
+        let error = match result {
+            Ok(value) => return Ok(Some(value)),
+            Err(Error::Io(e)) => e,
+            Err(e) => return Err(e),
+        };
+        match Errno::from_io_error(&error) {
+            Some(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::STALE) => Err(Error::Changed),
+            Some(Errno::MFILE | Errno::NFILE | Errno::NOMEM | Errno::INTR) | None => {
+                Err(error.into())
+            }
+            Some(_) => Ok(None),
+        }
+    }
     fn scan_dir(dev: u64, dir: &File, path: &str, depth: u32, scan: &mut Scan) -> Result<()> {
         if depth > 128 {
             return Err(message("Drive folders may be at most 128 levels deep."));
         }
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let before = Stamp::read(&dir.metadata()?);
-        let entries = list(dir)?;
+        let entries = if depth == 0 {
+            list(dir)?
+        } else if let Some(entries) = Self::entry(list(dir))? {
+            entries
+        } else {
+            scan.hidden.insert((before.inode, true));
+            scan.unreadable(path);
+            return Ok(());
+        };
         if depth != 0
             && entries
                 .iter()
@@ -582,13 +621,22 @@ impl Root {
                 scan.blocked.insert(rel);
                 continue;
             }
-            let st = at::statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            let stat = at::statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+            let Some(st) = Self::entry(stat.map_err(Error::from))? else {
+                scan.unreadable(&rel);
+                continue;
+            };
             let kind = FileType::from_raw_mode(st.st_mode);
             if !matches!(kind, FileType::RegularFile | FileType::Directory) {
                 scan.blocked.insert(rel);
                 continue;
             }
-            let f: File = at::openat(dir, name.as_str(), FILE_FLAGS, Mode::empty())?.into();
+            let file = at::openat(dir, name.as_str(), FILE_FLAGS, Mode::empty());
+            let Some(f) = Self::entry(file.map(File::from).map_err(Error::from))? else {
+                scan.hidden.insert((st.st_ino, kind == FileType::Directory));
+                scan.unreadable(&rel);
+                continue;
+            };
             let m = f.metadata()?;
             if m.dev() != dev || !(m.is_dir() || m.is_file() && m.nlink() == 1) {
                 scan.blocked.insert(rel);
@@ -963,6 +1011,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn files_that_disappear_during_a_scan_only_restart_it() {
+        use rustix::io::Errno;
+        let failed = |e: Errno| Root::entry::<()>(Err(e.into()));
+        assert!(matches!(failed(Errno::NOENT), Err(Error::Changed)));
+        assert!(matches!(failed(Errno::ACCESS), Ok(None)));
+        assert!(matches!(failed(Errno::IO), Ok(None)));
+        assert!(matches!(failed(Errno::MFILE), Err(Error::Io(_))));
+
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let path = temp.path().join("Drive");
+        let drive = Root::create(&path, &data).unwrap();
+        fs::write(path.join("kept"), b"kept").unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let editor = std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for i in 0..20 {
+                    fs::write(path.join(format!("tmp{i}")), b"").unwrap();
+                }
+                for i in 0..20 {
+                    fs::remove_file(path.join(format!("tmp{i}"))).unwrap();
+                }
+            }
+        });
+        for _ in 0..300 {
+            match drive.scan().await {
+                Ok(scan) => assert!(scan.files.contains_key("kept") && scan.blocked.is_empty()),
+                Err(e) => assert!(matches!(e, Error::Changed), "{e}"),
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        editor.join().unwrap();
     }
 
     #[tokio::test]

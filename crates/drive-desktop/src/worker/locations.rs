@@ -248,7 +248,8 @@ pub(crate) async fn scan(
 ) -> Result<Outcome> {
     let profile = db.profile()?.ok_or(Error::Detached)?;
     let binding = profile.binding.ok_or(Error::Detached)?;
-    let mut out = match Root::open(binding) {
+    let mut changed = false;
+    let main = match Root::open(binding) {
         Ok(root) => {
             Mirror {
                 root,
@@ -258,10 +259,28 @@ pub(crate) async fn scan(
                 control: control.clone(),
             }
             .run()
-            .await?
+            .await
         }
-        Err(e) if !profile.locations.is_empty() => {
-            let cloud = Cloud::read(&sync, &space, &profile.selection, &BTreeMap::new()).await?;
+        Err(e) => Err(e),
+    };
+    let mut out = match main {
+        Ok(out) => out,
+        // Other locations don't depend on the state of this folder. They do
+        // depend on the space, its index and the connection.
+        Err(Error::Changed) if !profile.locations.is_empty() && !control.stop.get() => {
+            changed = true;
+            Outcome::default()
+        }
+        Err(e @ (Error::Detached | Error::Io(_) | Error::Message(_)))
+            if !profile.locations.is_empty() =>
+        {
+            cloud::require_ready(&space)?;
+            let bases = if matches!(e, Error::Detached) {
+                BTreeMap::new()
+            } else {
+                db.bases()?
+            };
+            let cloud = Cloud::read(&sync, &space, &profile.selection, &bases).await?;
             Outcome {
                 items: cloud.items.into_values().collect(),
                 listing: Some(cloud.listing),
@@ -348,6 +367,10 @@ pub(crate) async fn scan(
                 });
             }
         }
+    }
+    if changed {
+        // Check the main folder again soon. Keep showing the last result.
+        return Err(Error::Changed);
     }
     for item in &mut out.items {
         if linked.contains(&item.top) {
