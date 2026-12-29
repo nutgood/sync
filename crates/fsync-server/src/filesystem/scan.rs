@@ -25,6 +25,17 @@ impl Stamp {
     }
 }
 
+/// Read a directory a second time, at most once per scan.
+fn relisted<'a>(
+    latest: &'a mut Option<HashSet<String>>,
+    dir: &File,
+) -> Result<&'a HashSet<String>> {
+    if latest.is_none() {
+        *latest = Some(paths::list(dir)?.0.into_iter().collect());
+    }
+    latest.as_ref().ok_or(Fault::State("missing listing"))
+}
+
 impl Catalog {
     pub fn mounted(&self) -> Result<()> {
         self.dirs.check(&self.info.root, &self.info.state)
@@ -203,7 +214,8 @@ impl Catalog {
     /// inode, kind, size, mtime and mode all match the vacated item.
     /// A live row is more certain than a deleted one, and the last row to
     /// change is more certain than one which held the inode before it.
-    fn relocated(&self, stamp: &Stamp, parent: u64) -> Result<Option<Item>> {
+    /// `names` is the current listing of `parent`.
+    fn relocated(&self, stamp: &Stamp, parent: u64, names: &[String]) -> Result<Option<Item>> {
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT {FIELDS} FROM items WHERE identity IN (?1,?2) AND trash IS NULL
             ORDER BY deleted IS NULL DESC,identity=?1 DESC,revision DESC LIMIT 16"
@@ -229,8 +241,14 @@ impl Catalog {
                 match self.directory(e.parent) {
                     Ok(old) => match paths::inspect(&old, &e.name) {
                         Err(Fault::Missing) => {}
-                        // The file is still under its old name.
-                        Ok(Some(other)) if other.identity == stamp.identity => return Ok(None),
+                        Ok(Some(other)) if other.identity == stamp.identity => {
+                            // The file is still under its old name, unless
+                            // the filesystem ignores case and only the
+                            // spelling of the name has changed.
+                            if e.parent != parent || names.binary_search(&e.name).is_ok() {
+                                return Ok(None);
+                            }
+                        }
                         // An application kept the previous file as a backup
                         // and saved a new one. The history belongs to the
                         // name in use, however the backup's name is sorted.
@@ -360,6 +378,7 @@ impl Catalog {
         dir: &File,
         name: &str,
         stamp: &Stamp,
+        names: &[String],
         checks: &mut super::checks::Batch,
     ) -> Result<u64> {
         let mut current = self.named(parent, name)?;
@@ -401,7 +420,7 @@ impl Catalog {
             current = None;
         }
         if current.is_none() {
-            current = self.relocated(stamp, parent)?;
+            current = self.relocated(stamp, parent, names)?;
             moved = current.is_some();
         }
         let mut changed = stamp.kind == Kind::File;
@@ -441,6 +460,21 @@ impl Catalog {
         Ok(())
     }
 
+    /// Another live item in the same folder is this exact file. Inspected
+    /// files have a single link, so it can only be the same directory entry.
+    fn spelled_again(&self, old: &Item, found: &Stamp) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE identity=? AND parent=? AND id<>?
+                AND deleted IS NULL)",
+            )?
+            .query_row(
+                params![found.identity, old.entry.parent, old.entry.node],
+                |r| r.get(0),
+            )?)
+    }
+
     pub fn reconcile(&self, parent: u64) -> Result<(u64, Vec<Skipped>)> {
         self.reconcile_with(parent, &mut super::checks::Batch::inline())
     }
@@ -462,24 +496,26 @@ impl Catalog {
         let (names, mut skipped) = paths::list(&dir)?;
         let mut seen = HashSet::with_capacity(names.len());
         self.atomic(|| {
-            for name in names {
-                if self.info.ignored(&name) {
-                    self.skip(parent, &name, &mut seen)?;
-                    notice(&name, SkipReason::Ignored);
+            for name in &names {
+                if self.info.ignored(name) {
+                    self.skip(parent, name, &mut seen)?;
+                    notice(name, SkipReason::Ignored);
                     skipped += 1;
                     continue;
                 }
-                let observed = match paths::inspect(&dir, &name) {
-                    Ok(Some(stamp)) => self.observe_slot(parent, &dir, &name, &stamp, checks),
+                let observed = match paths::inspect(&dir, name) {
+                    Ok(Some(stamp)) => {
+                        self.observe_slot(parent, &dir, name, &stamp, &names, checks)
+                    }
                     Ok(None) => {
-                        if let Some(item) = self.named(parent, &name)?
+                        if let Some(item) = self.named(parent, name)?
                             && self.draining(&item, &dir)?
                         {
                             seen.insert(item.entry.node);
                             continue;
                         }
-                        self.skip(parent, &name, &mut seen)?;
-                        notice(&name, SkipReason::Unsupported);
+                        self.skip(parent, name, &mut seen)?;
+                        notice(name, SkipReason::Unsupported);
                         skipped += 1;
                         continue;
                     }
@@ -490,10 +526,10 @@ impl Catalog {
                         seen.insert(id);
                     }
                     Err(Fault::Conflict | Fault::Missing | Fault::Io(_)) => {
-                        notice(&name, SkipReason::Unavailable);
+                        notice(name, SkipReason::Unavailable);
                         // A changing or temporarily inaccessible entry
                         // should not stop discovery of its siblings.
-                        if let Some(old) = self.named(parent, &name)? {
+                        if let Some(old) = self.named(parent, name)? {
                             seen.insert(old.entry.node);
                         }
                         skipped += 1;
@@ -507,6 +543,7 @@ impl Catalog {
             let ids = stmt
                 .query_map([parent], |r| r.get::<_, u64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut latest = None;
             for id in ids {
                 // An external rename may be awaiting an unlocked byte
                 // comparison. Do not report its old name as a deletion.
@@ -520,6 +557,16 @@ impl Catalog {
                         self.visibility(&old, true)?;
                         notice(&old.entry.name, SkipReason::Unsupported);
                         skipped += 1;
+                    }
+                    // An index may hold both spellings of one file. Confirm
+                    // that the old one did not just reappear, and keep its
+                    // history in Trash.
+                    Ok(Some(found))
+                        if names.binary_search(&old.entry.name).is_err()
+                            && self.spelled_again(&old, &found)?
+                            && !relisted(&mut latest, &dir)?.contains(&old.entry.name) =>
+                    {
+                        self.removed(&old, None)?
                     }
                     Ok(Some(_)) | Err(Fault::Conflict | Fault::Io(_)) => {
                         notice(&old.entry.name, SkipReason::Unavailable);

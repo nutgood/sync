@@ -808,6 +808,94 @@ fn a_backup_made_by_an_atomic_save_leaves_the_history_with_the_original() {
 }
 
 #[test]
+#[ignore = "set FSYNC_CASEFOLD_DIR to an empty directory that ignores case"]
+fn a_new_spelling_keeps_the_item_on_storage_that_ignores_case() {
+    let base = std::env::var_os("FSYNC_CASEFOLD_DIR").unwrap();
+    for history in ["managed", "full"] {
+        let (t, cfg) = setup();
+        let folded = tempfile::tempdir_in(&base).unwrap();
+        let d = folded.path();
+        fs::create_dir(d.join("data")).unwrap();
+        fs::create_dir(d.join("photos")).unwrap();
+        let cfg = cfg
+            .replace(t.path().to_str().unwrap(), d.to_str().unwrap())
+            .replace("full", history);
+        let db = open(d, &cfg, ManualClock::new(100)).unwrap();
+        let root = d.join("photos");
+        fs::write(root.join("IMG.JPG"), "a photo").unwrap();
+        assert!(
+            root.join("img.jpg").exists(),
+            "expected a casefolded directory"
+        );
+        fs::create_dir(root.join("Album")).unwrap();
+        fs::write(root.join("Album/page"), "a page").unwrap();
+        for id in db.scan_children(0).unwrap() {
+            db.scan(id).unwrap();
+        }
+        let names = || {
+            let Reply::Page { entries, .. } = db.page(0, false, 0, (0, vec![])).unwrap() else {
+                panic!()
+            };
+            let mut names: Vec<_> = entries.into_iter().map(|e| e.name).collect();
+            names.sort();
+            names
+        };
+        let listed = || {
+            let mut names: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let photo = db.named(0, "IMG.JPG").unwrap().unwrap().entry;
+        let album = db.named(0, "Album").unwrap().unwrap().entry;
+        // Another application takes the same two steps.
+        for (from, to) in [("IMG.JPG", "img.jpg"), ("Album", "ALBUM")] {
+            fs::rename(root.join(from), root.join("between")).unwrap();
+            fs::rename(root.join("between"), root.join(to)).unwrap();
+        }
+        assert_eq!(db.scan(0).unwrap(), 0);
+        assert_eq!(names(), ["ALBUM", "img.jpg"]);
+        let moved = db.named(0, "img.jpg").unwrap().unwrap().entry;
+        assert_eq!((moved.node, moved.version), (photo.node, photo.version));
+        let folder = db.named(0, "ALBUM").unwrap().unwrap().entry;
+        assert_eq!(folder.node, album.node);
+
+        // The same change from Drive.
+        let photo = db.relocate(moved.target(), 0, "Img.jpg".into()).unwrap();
+        assert_eq!((photo.node, &*photo.name), (moved.node, "Img.jpg"));
+        assert_eq!(photo.version, moved.version);
+        let folder = db.relocate(folder.target(), 0, "album".into()).unwrap();
+        assert_eq!(folder.node, album.node);
+        assert_eq!(listed(), ["Img.jpg", "album"]);
+        assert_eq!(content(&db, &photo), "a photo");
+        assert!(matches!(
+            db.mkdir(0, "IMG.jpg".into()),
+            Err(Fault::Conflict)
+        ));
+        assert_eq!(db.scan(0).unwrap(), 0);
+        assert_eq!(names(), ["Img.jpg", "album"]);
+
+        // An index from an earlier server holds both spellings.
+        fs::rename(root.join("Img.jpg"), root.join("between")).unwrap();
+        fs::rename(root.join("between"), root.join("IMG.JPG")).unwrap();
+        db.db
+            .execute("UPDATE items SET identity='1:2:3' WHERE id=?", [photo.node])
+            .unwrap();
+        assert_eq!(db.scan(0).unwrap(), 0);
+        assert_eq!(names(), ["IMG.JPG", "album"]);
+        let old = db.item(photo.node).unwrap().entry;
+        assert!(old.deleted.is_some());
+        assert_eq!(old.recoverable, history == "full");
+        // Nothing is left to stop the folder from moving to Trash.
+        assert_eq!(db.scan(folder.node).unwrap(), 0);
+        db.delete(folder.target()).unwrap();
+        assert_eq!(listed(), ["IMG.JPG"]);
+    }
+}
+
+#[test]
 fn only_full_reads_of_small_uncaptured_live_files_request_history() {
     for full in [true, false] {
         let (t, cfg) = setup();

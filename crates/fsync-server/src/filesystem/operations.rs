@@ -120,6 +120,9 @@ impl Catalog {
             return Ok(item.entry);
         }
         self.exclude_descendant(parent, target.node)?;
+        if self.same_entry(&item, parent, &name)? {
+            return self.respell(item, name);
+        }
         self.destination(parent, &name)?;
         Intent::new(
             Place::Live(item.entry.parent, item.entry.name),
@@ -128,6 +131,52 @@ impl Catalog {
             Some(target),
         )
         .commit(self)
+    }
+
+    /// On storage which ignores case, a new spelling of a name already
+    /// resolves to the item itself.
+    fn same_entry(&self, item: &Item, parent: u64, name: &str) -> Result<bool> {
+        if item.entry.parent != parent || self.info.ignored(name) {
+            return Ok(false);
+        }
+        paths::name(name)?;
+        Ok(self.named(parent, name)?.is_none()
+            && super::journal::at(&self.directory(parent)?, name)?
+                .is_some_and(|found| found.identity == item.stamp.identity))
+    }
+
+    /// Linux does nothing when both names of a rename resolve to one file.
+    /// Go through a visible temporary name in the same folder, so that an
+    /// interruption between these two journaled moves cannot hide the file.
+    fn respell(&self, item: Item, name: String) -> Result<Entry> {
+        let parent = item.entry.parent;
+        let between = format!("renaming-{}", token()?);
+        self.destination(parent, &between)?;
+        // Only the second move completes the request.
+        let ticket = self.ticket.take();
+        let step = |from: String, to: String, stamp, target| {
+            Intent::new(
+                Place::Live(parent, from),
+                Place::Live(parent, to),
+                stamp,
+                Some(target),
+            )
+            .commit(self)
+        };
+        let parked = step(
+            item.entry.name.clone(),
+            between.clone(),
+            item.stamp.clone(),
+            item.entry.target(),
+        )?;
+        let stamp = self.item(parked.node)?.stamp;
+        self.ticket.set(ticket);
+        step(between.clone(), name, stamp.clone(), parked.target()).inspect_err(|_| {
+            self.ticket.take();
+            if let Err(error) = step(between, item.entry.name, stamp, parked.target()) {
+                tracing::warn!(space=%self.info.id,%error,"interrupted rename keeps a temporary name");
+            }
+        })
     }
 
     /// Check a complete, stable view before moving a subtree to Trash.
