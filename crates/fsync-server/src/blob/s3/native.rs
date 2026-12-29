@@ -21,6 +21,8 @@ pub(super) struct Wire {
     objects: Arc<AmazonS3>,
     client: reqwest::Client,
     qualified: OnceCell<()>,
+    /// Whether a listing accepts every character of a prefix.
+    exact_prefixes: OnceCell<bool>,
 }
 
 impl Wire {
@@ -46,6 +48,7 @@ impl Wire {
             objects,
             client,
             qualified: OnceCell::new(),
+            exact_prefixes: OnceCell::new(),
         })
     }
 }
@@ -94,6 +97,42 @@ impl Wire {
             code if code.is_success() => Ok(()),
             _ => Err(Failure::Unavailable),
         }
+    }
+
+    /// Some S3 implementations disagree on escaping spaces and plus signs in
+    /// a ListObjects prefix and return an empty listing. Find one probe with
+    /// every kind of character before trusting such a prefix.
+    async fn exact_prefixes(&self, prefix: &Path, scratch: &std::path::Path) -> Checked<bool> {
+        self.exact_prefixes
+            .get_or_try_init(|| async {
+                let id = crate::ids::random_bytes::<16>().map_err(|_| Failure::Unavailable)?;
+                let folder = Path::parse(format!(
+                    "{prefix}/checks/{} + !\"#$%&'()*,:;<=>?@[]^`{{|}}\u{e9}\u{65e5}",
+                    hex::encode(id)
+                ))
+                .map_err(|_| Failure::Unsupported)?;
+                let key = folder.clone().join("probe");
+                let empty = Staged::new(scratch)?;
+                // A provider that rejects the name just keeps the slow path.
+                if self.request(&key, None, Some(&empty)).await.is_err() {
+                    let _ = self.objects.delete(&key).await;
+                    return Ok(false);
+                }
+                let tag = self
+                    .objects
+                    .head(&key)
+                    .await
+                    .map_err(|_| Failure::Unavailable)?
+                    .e_tag
+                    .ok_or(Failure::Unsupported)?;
+                let mut rows = self.objects.list(Some(&folder));
+                let listed = matches!(rows.next().await, Some(Ok(row)) if row.location == key)
+                    && rows.next().await.is_none();
+                self.request(&key, Some(&tag), None).await?;
+                Ok(listed)
+            })
+            .await
+            .copied()
     }
 
     async fn qualify(&self, prefix: &Path, scratch: &std::path::Path) -> Checked<()> {
@@ -274,18 +313,29 @@ impl Keys {
         Ok(snapshot)
     }
 
-    // Some S3 implementations disagree on escaping spaces and plus signs
-    // in a ListObjects prefix. Never interpret an error as an empty list.
-    // For these keys list the fixed private prefix, then compare path parts.
+    /// Never interpret an error or a misread prefix as an empty list. Without
+    /// exact prefixes, list the closest folder with a plain name instead and
+    /// compare path parts.
     async fn has_children(&self, root: &Path, key: &Path) -> Checked<bool> {
-        let ordinary = key
-            .as_ref()
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b));
-        let mut rows = self
-            .store
-            .objects
-            .list(Some(if ordinary { key } else { root }));
+        let plain = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
+        };
+        let prefix = if plain(key.as_ref())
+            || self
+                .wire
+                .exact_prefixes(&self.store.prefix, self.scratch.path())
+                .await?
+        {
+            key.clone()
+        } else {
+            let mut folder = key.as_ref();
+            while folder.len() > root.as_ref().len() && !plain(folder) {
+                folder = folder.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+            Path::parse(folder).map_err(|_| Failure::Unsupported)?
+        };
+        let mut rows = self.store.objects.list(Some(&prefix));
         while let Some(row) = rows.next().await {
             let other = row.map_err(|_| Failure::Incomplete)?.location;
             if other != *key && other.prefix_matches(key) {
@@ -422,3 +472,6 @@ impl Keys {
         Ok(Some(new))
     }
 }
+
+#[cfg(test)]
+mod tests;
