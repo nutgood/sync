@@ -85,6 +85,7 @@ impl Database {
     /// must fit one event. A failed import leaves the projection untouched.
     /// Incoming triggers are never invoked during row import.
     pub async fn import_sqlite(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.recover().await?;
         if !self.model.seen.is_empty() {
             return Err(Error::Schema(
                 "Import into a new database generation".into(),

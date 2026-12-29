@@ -168,6 +168,8 @@ pub struct Database {
     pending: usize,
     blocked: Vec<BlockedEntry>,
     receipts: Vec<receipts::Receipt>,
+    /// Digest of a write that may or may not have been saved.
+    uncertain: Option<[u8; 32]>,
     confirmed: Vec<u64>,
     generation: u32,
     newer: std::collections::BTreeMap<u32, Model>,
@@ -195,6 +197,7 @@ impl Database {
             pending: 0,
             blocked: Vec::new(),
             receipts: Vec::new(),
+            uncertain: None,
             confirmed: Vec::new(),
             generation: 0,
             newer: Default::default(),
@@ -265,11 +268,12 @@ impl Database {
     /// The previous projection remains usable if verification fails.
     pub async fn refresh(&mut self) -> Result<Status> {
         let reader = self.log.reader().await?;
-        if self.pending != 0 && self.acknowledge(&reader).await? {
+        let uncertain = self.uncertain.is_some();
+        if !uncertain && self.pending != 0 && self.acknowledge(&reader).await? {
             self.blocked = reader.blocked().to_vec();
             return Ok(self.status());
         }
-        let rebuild = self.pending != 0 || self.through > reader.verified();
+        let rebuild = uncertain || self.pending != 0 || self.through > reader.verified();
         let after = if rebuild { 0 } else { self.through };
         if !rebuild && reader.read(after, 1).await?.is_empty() {
             self.through = reader.verified();
@@ -304,6 +308,7 @@ impl Database {
         self.confirmed.extend(replay.confirmed);
         self.receipts = replay.receipts;
         self.rejected = replay.rejected;
+        self.uncertain = None;
         Ok(self.status())
     }
 
@@ -326,10 +331,15 @@ impl Database {
     /// Execute arbitrary local SQL against this snapshot. Evaluate triggers
     /// once. Validate the resulting projection before enqueueing one batch.
     /// A no-op or read-only callback produces no network traffic.
+    ///
+    /// Dropping the returned future does not undo a write the host has begun
+    /// to save. The next write through this handle, or [Self::refresh], picks
+    /// it up if it was saved. Queries show the previous snapshot until then.
     pub async fn transaction<T>(
         &mut self,
         job: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.recover().await?;
         if self.can_track()? {
             return self.tracked(job).await;
         }
@@ -363,6 +373,7 @@ impl Database {
     /// Write a chosen or new value, observing all current alternatives. Use
     /// this when the intended value already matches the displayed winner.
     pub async fn resolve(&mut self, row: &RowId, column: &str, value: Value) -> Result<Revision> {
+        self.recover().await?;
         let key = row.internal(&self.layout)?;
         let t = &self.layout.tables[key.table];
         let index = t
@@ -386,6 +397,7 @@ impl Database {
     /// can be saved. Like other conflict resolutions, this does not fire
     /// application triggers. A normal INSERT never replaces a hidden row.
     pub async fn repair(&mut self, row: &RowId, values: &[(&str, Value)]) -> Result<Revision> {
+        self.recover().await?;
         if !self
             .conflicts()
             .iter()
@@ -408,12 +420,14 @@ impl Database {
     /// Keep all joined contributions until every member has been withdrawn.
     /// Use [Self::choose] when only one of the records should survive.
     pub async fn combine(&mut self, row: &RowId) -> Result<Revision> {
+        self.recover().await?;
         let key = row.internal(&self.layout)?;
         self.commit(self.model.combine(&self.layout, key)?).await
     }
 
     /// Select one of several independently inserted rows with the same key.
     pub async fn choose(&mut self, row: &RowId, revision: Revision) -> Result<Revision> {
+        self.recover().await?;
         let key = row.internal(&self.layout)?;
         self.commit(self.model.retain(&self.layout, key, Some(revision))?)
             .await
@@ -424,6 +438,7 @@ impl Database {
     /// ordinary SQL UPDATE, including triggers and ON UPDATE actions. Other
     /// inserts stay at the old key. Repeat for additional alternatives.
     pub async fn move_insert(&mut self, row: &RowId, key: &[Value]) -> Result<()> {
+        self.recover().await?;
         if !self
             .conflicts()
             .iter()
@@ -438,6 +453,7 @@ impl Database {
     /// Selecting the displayed address also acknowledges the alternatives.
     /// A move of a visible row runs ordinary update triggers and cascades.
     pub async fn resolve_key(&mut self, row: &RowId, revision: Revision) -> Result<()> {
+        self.recover().await?;
         let target = self
             .conflicts()
             .iter()
@@ -514,6 +530,7 @@ impl Database {
     /// Other independent inserts keep their claim on the key. Use SQL DELETE
     /// for ordinary edits that need trigger or foreign-key effects.
     pub async fn discard(&mut self, row: &RowId) -> Result<Revision> {
+        self.recover().await?;
         let key = row.internal(&self.layout)?;
         self.commit(self.model.retain(&self.layout, key, None)?)
             .await

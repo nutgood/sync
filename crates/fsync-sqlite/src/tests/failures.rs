@@ -214,3 +214,43 @@ fn concurrent_bulk_inserts_above_the_page_budget_still_open() {
     assert_eq!(p.visible.len(), 24);
     change(&l, &m, A, "INSERT INTO t VALUES(-1,zeroblob(3900000))").unwrap();
 }
+
+/// A write whose saved copy this handle never saw, followed by another.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_forgotten_peer_makes_an_unseen_text_edit_concurrent() {
+    let l =
+        Layout::compile(
+            &Schema::new("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT, other INTEGER)")
+                .column("t", "body", Merge::Text),
+        )
+        .unwrap();
+    let mut handle = Model::default();
+    let seed = change(&l, &handle, A, "INSERT INTO t VALUES(1,'one',0)").unwrap();
+    handle.apply_local(&l, A, &seed).unwrap();
+    let mut replay = Model::default();
+    replay.apply(&l, A, &seed).unwrap();
+
+    let unseen = change(&l, &handle, A, "UPDATE t SET body='one two'").unwrap();
+    let next = "UPDATE t SET body='zero one',other=7";
+    let stale = change(&l, &handle, A, next).unwrap();
+    let mut broken = replay.clone();
+    broken.apply(&l, A, &unseen).unwrap();
+    assert!(matches!(
+        broken.apply(&l, A, &stale),
+        Err(Error::Document(_))
+    ));
+
+    handle.forget_peers();
+    let fresh = change(&l, &handle, A, next).unwrap();
+    for order in [
+        [(A, &unseen[..]), (A, &fresh[..])],
+        [(A, &fresh[..]), (A, &unseen[..])],
+    ] {
+        let (_, p) = merged(&l, &replay, &order);
+        assert_eq!(
+            p.db.one("SELECT body,other FROM t", [], true).unwrap().rows,
+            [[strv("zero one two"), Value::Integer(7)]]
+        );
+    }
+}

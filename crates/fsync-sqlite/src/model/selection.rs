@@ -158,6 +158,10 @@ impl Model {
 }
 
 impl Choices {
+    pub(super) fn parked(&mut self) -> &mut Versions {
+        &mut self.parked
+    }
+
     pub(super) fn unpack(&mut self, versions: &mut Versions) {
         versions.append(&mut self.parked);
     }

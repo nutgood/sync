@@ -726,6 +726,23 @@ impl Model {
         Delta::make(layout, vec![Mutation::Delete { key, births }])
     }
 
+    /// Continue every text document as a new peer. The next edit then cannot
+    /// repeat operation counters of a write this model has not seen.
+    pub(crate) fn forget_peers(&mut self) {
+        for cell in self
+            .rows
+            .values_mut()
+            .chain(self.retired.values_mut())
+            .chain(self.choices.values_mut().map(|c| c.parked()))
+            .flat_map(|versions| versions.values_mut())
+            .flatten()
+        {
+            if let Cell::Text { peer, .. } = cell {
+                *peer = None;
+            }
+        }
+    }
+
     /// Replay in causal order. A deleted birth stays absent. Delayed edits to
     /// it can never attach themselves to a later row reusing the same SQL key.
     /// Stage the entire delta first so malformed input has no partial effects.

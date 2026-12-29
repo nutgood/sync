@@ -278,6 +278,16 @@ queued changes. Keep that snapshot while the user edits. Refreshing behind
 an open form can turn a concurrent assignment into an overwrite of data
 the user never saw.
 
+**A cancelled write may still be saved.** Dropping the future of a write,
+for example after a timeout, stops waiting without undoing a commit the
+host has begun. Queries keep showing the earlier snapshot. If the client
+already lists the saved write, the next one through the same handle
+continues from it, without adding changes from other devices or handles to
+the snapshot. Otherwise the two merge like concurrent edits, and a later
+refresh or restart shows both. Repeating an increment counts it twice, and
+repeating an insert can leave two rows to choose from. Refresh and read the
+row before you retry.
+
 Success means the write is queued durably on this device. With background
 sync, use `db.subscribe()` to react to `Event::SpaceUpdated` and
 `Event::StatusChanged`.

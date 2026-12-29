@@ -280,6 +280,7 @@ impl Database {
     /// Returns false if there is no earlier copy to publish. If several
     /// grants took place, review the next copy before publishing again.
     pub async fn publish_current(&mut self) -> Result<bool> {
+        self.recover().await?;
         if !self.needs_publication() {
             return Ok(false);
         }
@@ -310,6 +311,7 @@ impl Database {
     /// the exact same initial state produce one logical baseline, so subsequent
     /// offline edits already have common ancestors. Empty seeds are allowed.
     pub async fn initialize(&mut self, sql: &str) -> Result<()> {
+        self.recover().await?;
         if !self.model.seen.is_empty() {
             return Err(Error::AlreadyInitialized);
         }
@@ -330,6 +332,7 @@ impl Database {
         rows: &Rows,
         sequences: &crate::sequence::Sequences,
     ) -> Result<()> {
+        self.recover().await?;
         if !self.model.seen.is_empty() {
             return Err(Error::AlreadyInitialized);
         }
