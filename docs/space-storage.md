@@ -755,7 +755,9 @@ Use the [browser comparison](impl/benchmarks/space-transfers.md) to measure
 peer visibility, save time, native publication and stored bytes for all
 four combinations of confidentiality and layout.
 
-The compatibility check builds the actual client at `9edf80f`, exchanges
+CI checks the default storage matrix on each push to `main` and each pull
+request. Run `scripts/test-storage-compat.sh` by hand before a release
+from a full checkout. The compatibility check builds the actual client at `9edf80f`, exchanges
 edits with an updated client against a temporary local server and verifies
 that the old client refuses to read or write an unsupported space even
 when it holds the same membership key. It requires that commit in local

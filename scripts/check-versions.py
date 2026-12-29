@@ -39,6 +39,10 @@ def main():
         for path in ("crates/fsync-web/browser/package.json", "drive/package.json",
                      "drive/package-lock.json")
     } | {
+        "charts/sync/Chart.yaml": one(r'^appVersion: "([^"]+)"$', "charts/sync/Chart.yaml"),
+    })
+    # Apple uses only the three numeric components, including for prereleases.
+    agree("The numeric version", re.split(r"[-+]", version, maxsplit=1)[0], {
         "iOS/Drive.xcodeproj/project.pbxproj":
             one(r"MARKETING_VERSION = ([^;]+);", "iOS/Drive.xcodeproj/project.pbxproj"),
     } | {

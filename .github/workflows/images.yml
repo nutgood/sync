@@ -31,6 +31,7 @@ jobs:
         run: |
           args=()
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/test-check-versions.py
           python3 scripts/check-versions.py "${args[@]}"
       - name: Render self-hosted profiles and rehearse publishing
         run: |
@@ -48,8 +49,11 @@ jobs:
           python3 scripts/test-space-transfer-results.py
           python3 scripts/test-reference-results.py
           cargo test --locked --workspace --no-fail-fast
-          cargo test --locked --workspace --example sqlite_bench | tee "$RUNNER_TEMP/sqlite-bench.log"
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/sqlite-bench.log"
+          for example in sqlite_bench protocol; do
+            log="$RUNNER_TEMP/$example.log"
+            cargo test --locked --workspace --example "$example" | tee "$log"
+            grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"
+          done
       - name: Test shared objects and small writes with readable spaces
         shell: bash
         run: |
@@ -71,6 +75,8 @@ jobs:
       - name: Run the live tests on PostgreSQL 19
         run: |
           "$RUNNER_TEMP/drill/bin/python" scripts/test-postgres.py
+      - name: Test managed and native spaces on disk and object storage
+        run: '"$RUNNER_TEMP/drill/bin/python" scripts/test-storage.py'
       - name: Verify file recovery with PostgreSQL 19
         shell: bash
         run: |
@@ -201,7 +207,7 @@ jobs:
           name: browser-inputs
           path: ${{ runner.temp }}/browser-inputs.tar
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
       - name: Save tested images
         if: github.event_name != 'pull_request'
         run: deploy/images/export.sh ${{ matrix.arch }} dist

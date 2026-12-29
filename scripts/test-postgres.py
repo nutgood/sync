@@ -60,6 +60,8 @@ ELSEWHERE = {
     "fsync_bench::storage::tests::replay_million_node_reports": "benchmark",
     "fsync_client_native::store::tests::crash_child_writer": "started by another test",
     "fsync_server::domain::references::workload::*": "benchmark",
+    "fsync_server::filesystem::tests::a_new_spelling_keeps_the_item_on_storage_that_ignores_case":
+        "needs a directory that ignores case",
     "fsync_server::filesystem::tests::native_nfs_round_trip": "needs an NFS mount",
     "fsync_server::hub::tests::hub_idle_memory": "benchmark",
     "garbage_collection::retired_chunks_under_load": "benchmark",
