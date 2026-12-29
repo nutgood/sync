@@ -312,8 +312,9 @@ rules for the whole share.
 
 Sync skips items with these names and everything inside them: `.nfs*`,
 `.snapshot`, `.snapshots`, `#recycle`, `@eaDir`, `~$*`, `.~lock.*#` and
-`.DS_Store`. The names are case-sensitive, and the list is fixed. The review
-doesn't count these items. This applies to local, NFS and SMB folders, not
+`.DS_Store`. The names are case-sensitive, and the list is fixed. The import
+review lists how many items matched each rule. A skipped folder counts once.
+They are not part of the file, folder and size totals. This applies to local, NFS and SMB folders, not
 to S3.
 
 Sync never deletes them. If you delete a folder in Drive that still contains
@@ -370,6 +371,29 @@ grant. This suspends the whole grant. The owner can choose a lower role or
 turn it off. Raising the limit again can restore a paused grant immediately.
 The limit alone cannot create a grant. You can change it for an existing
 import without restarting the API.
+
+#### Large and slow folders
+
+The review runs on the server and shows its progress. It continues if you
+close the window, and opening it again joins the same check. **Stop checking**
+ends it. Sync Admin shows the state of the check and why it failed, without
+paths.
+
+- A folder that changes while Sync lists it is listed again. If the source
+  stops responding, the check starts over for about a minute before it fails.
+- If the server restarts, an open review starts the check again from the
+  beginning. Otherwise it starts when the owner next opens the review.
+- A check that hangs on a mount can only stop once the mount answers. Until
+  then a new check of the same space waits for about a minute, then reports
+  that an earlier check is still stopping.
+- A check that took at least 10 seconds is not repeated when the owner
+  approves. Its result stays available for 15 minutes when they reopen the
+  window. Faster checks run again right before approval.
+
+The server always lists the source again before the first import. If anything
+differs from the approved review, it imports nothing and asks for another
+review. Pause outside writers from the review until the first import finishes.
+A large folder is listed at least twice. Only the review shows its progress.
 
 ### Attach an existing directory or S3 prefix
 
@@ -650,7 +674,12 @@ applications call `space.storageStatus()` and `space.enableNative()`. Obtain
 explicit owner consent before enabling an external writer. When status
 includes `import`, show the result of `space.review_native()` or
 `space.reviewNative()` and pass that same plan to `space.adopt_native(plan)`
-or `space.adoptNative(plan)` only after approval. Use
+or `space.adoptNative(plan)` only after approval. These calls wait for the
+whole check. To show progress or let the user stop it, call
+`space.import_review(command)` or `space.importReview(command)` with a start
+command. Then read it without a command about once a second while its state
+is `running`. Start it again if it was `interrupted`. The finished review
+holds the plan, and `skipped` counts the items it leaves out. Use
 `node.protected_filename()` and `node.read_protected_to()` in Rust to verify
 and open a protected copy using a locally synchronized client. Write to a
 temporary destination and publish it only after successful verification.
@@ -731,6 +760,13 @@ on `Event::SpaceAccessChanged` even when the file tree has not changed.
   `checkpointer` to false and `link`, `expires` and `byte_limit` to null.
   A grant cannot be part of genesis. Upgrade clients and API replicas
   before opting in.
+* `POST /v1/spaces/{space_id}/storage/import/review` starts, joins or stops
+  the check of an offered source. The body is `{"action":"start"}`,
+  `{"action":"restart"}` or `{"action":"cancel","id":"…"}`. `GET` returns its
+  progress. Only the owner's primary device can call either. Neither accepts
+  a path. `GET /import` still returns the plan itself for older clients. It
+  answers `503` if the check takes longer than 45 seconds, and a retry joins
+  the same check.
 * Under `/v1/spaces/{space_id}/storage`, `POST /server-recipient` prepares
   a per-space recipient. The owner signs its key ID and role.
   `GET /server-recipient` retrieves the public key for rotation.
