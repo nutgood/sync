@@ -163,7 +163,7 @@ pub(super) async fn verify_folder(
 pub(super) async fn background_folder(
     catalog: Arc<Mutex<Slot>>,
     parent: u64,
-) -> Result<(Vec<u64>, Vec<u64>)> {
+) -> Result<(Vec<u64>, Vec<(u64, u64)>)> {
     let mut batch = Batch::default();
     loop {
         let mut slot = catalog.clone().lock_owned().await;

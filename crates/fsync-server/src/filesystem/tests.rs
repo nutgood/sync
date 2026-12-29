@@ -2513,7 +2513,7 @@ fn restored_folder_replay_does_not_assign_old_versions_to_external_edits() {
     db.scan(0).unwrap();
     let folder = db.named(0, "box").unwrap().unwrap().entry;
     db.scan(folder.node).unwrap();
-    for node in db.capture_queue(folder.node, false).unwrap() {
+    for (node, _) in db.capture_queue(folder.node, false).unwrap() {
         let job = db.prepare_capture(node).unwrap().unwrap();
         let copied = job.copy();
         job.finish(&db, copied).unwrap();
@@ -2777,6 +2777,33 @@ fn uncaptured_items_move_to_trash_without_room_for_a_copy() {
     db.restore(gone.target(), None, None, None).unwrap();
     db.scan(0).unwrap();
     assert!(db.named(0, "small").unwrap().unwrap().entry.recoverable);
+}
+
+#[test]
+fn a_full_library_ends_the_capture_pass_without_starving_small_files() {
+    let mut pass = super::capture::Pass::default();
+    let mut tried = Vec::new();
+    // A hundred thousand uncaptured files, and room for up to 100 bytes.
+    for node in 0..100_000 {
+        if pass.admits(4096) {
+            tried.push(4096);
+            pass.settle("photos", node, 4096, Err(Fault::Full));
+        }
+    }
+    assert_eq!(tried, [4096]);
+    for size in [2048, 1500, 1000, 600, 500, 100, 90] {
+        if pass.admits(size) {
+            tried.push(size);
+            let result = if size > 100 { Err(Fault::Full) } else { Ok(()) };
+            pass.settle("photos", 0, size, result);
+        }
+    }
+    assert_eq!(tried, [4096, 2048, 1000, 500, 100, 90]);
+    assert_eq!(pass.refused, 4);
+    assert_eq!(pass.deferred, 100_005);
+    // Other failures concern one file only.
+    pass.settle("photos", 1, 50, Err(Fault::Conflict));
+    assert!(pass.admits(90));
 }
 
 #[test]

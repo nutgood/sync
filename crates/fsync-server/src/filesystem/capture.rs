@@ -49,6 +49,43 @@ impl Capture {
     }
 }
 
+/// Admission for one background pass. A full library has the same answer
+/// for every remaining file, so do not lock the catalog and log for each.
+/// Halve the size on every refusal to keep saving smaller files without
+/// trying more than a few dozen of them.
+#[derive(Default)]
+pub(super) struct Pass {
+    limit: Option<u64>,
+    pub refused: u64,
+    pub deferred: u64,
+}
+impl Pass {
+    pub fn admits(&mut self, size: u64) -> bool {
+        let fits = self.limit.is_none_or(|limit| size <= limit);
+        self.deferred += u64::from(!fits);
+        fits
+    }
+    pub fn settle(&mut self, id: &str, node: u64, size: u64, result: Result<()>) {
+        match result {
+            Err(e) if e.full() => {
+                self.limit = Some(size / 2);
+                self.refused += 1;
+                self.deferred += 1;
+            }
+            other => report(id, node, other),
+        }
+    }
+    pub fn finish(self, id: &str) {
+        if self.deferred > 0 {
+            tracing::warn!(
+                space = id,
+                files = self.deferred,
+                "no room for new file versions, retrying on the next scan"
+            );
+        }
+    }
+}
+
 impl Catalog {
     pub fn allocate(&self, kind: &str) -> Result<String> {
         if !self.db.is_autocommit() {
@@ -115,12 +152,12 @@ impl Catalog {
         }))
     }
 
-    pub fn capture_queue(&self, parent: u64, interactive: bool) -> Result<Vec<u64>> {
+    pub fn capture_queue(&self, parent: u64, interactive: bool) -> Result<Vec<(u64, u64)>> {
         if self.info.history != History::Full {
             return Ok(vec![]);
         }
         let mut stmt = self.db.prepare_cached(
-            "SELECT id FROM items WHERE parent=? AND NOT folder
+            "SELECT id,size FROM items WHERE parent=? AND NOT folder
             AND deleted IS NULL AND NOT unsupported AND size<=? AND NOT EXISTS
             (SELECT 1 FROM versions WHERE node=items.id AND version=items.version)
             ORDER BY id LIMIT ?",
@@ -131,13 +168,13 @@ impl Catalog {
             (i64::MAX, -1)
         };
         Ok(stmt
-            .query_map(params![parent, limit, n], |r| r.get(0))?
+            .query_map(params![parent, limit, n], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn capture_small(&self, parent: u64) -> Result<()> {
         let started = std::time::Instant::now();
-        for node in self.capture_queue(parent, true)? {
+        for (node, _) in self.capture_queue(parent, true)? {
             let result = self.prepare_capture(node).and_then(|job| {
                 if let Some(job) = job {
                     let copied = job.copy();
@@ -145,8 +182,9 @@ impl Catalog {
                 }
                 Ok(())
             });
+            let full = result.as_ref().is_err_and(Fault::full);
             report(&self.info.id, node, result);
-            if started.elapsed() > std::time::Duration::from_millis(40) {
+            if full || started.elapsed() > std::time::Duration::from_millis(40) {
                 break;
             }
         }
@@ -162,7 +200,9 @@ pub(super) fn report(id: &str, node: u64, result: Result<()>) {
                 node,
                 "busy file, retrying capture on a later scan"
             ),
-            _ => tracing::warn!(space=id,node,error=%e,"filesystem version capture deferred"),
+            // The background pass logs one summary for the whole library.
+            e if e.full() => tracing::debug!(space = id, node, "no room for this file version"),
+            e => tracing::warn!(space=id,node,error=%e,"filesystem version capture deferred"),
         }
     }
 }

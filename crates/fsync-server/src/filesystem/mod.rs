@@ -313,6 +313,7 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
     loop {
         let mut queue = VecDeque::from([ROOT]);
         let mut seen = HashSet::new();
+        let mut pass = capture::Pass::default();
         while let Some(parent) = queue.pop_front() {
             if !seen.insert(parent) {
                 continue;
@@ -322,13 +323,15 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
             match res {
                 Ok((children, files)) => {
                     queue.extend(children);
-                    for node in files {
+                    for (node, size) in files {
+                        if !pass.admits(size) {
+                            continue;
+                        }
                         let Some(catalog) = weak.upgrade() else {
                             return;
                         };
-                        if let Err(e) = capture_version(catalog, node, None).await {
-                            capture::report(&info.id, node, Err(e));
-                        }
+                        let result = capture_version(catalog, node, None).await;
+                        pass.settle(&info.id, node, size, result);
                     }
                 }
                 Err(error::Fault::Missing | error::Fault::Conflict) => {}
@@ -336,6 +339,7 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
             }
             tokio::task::yield_now().await;
         }
+        pass.finish(&info.id);
         loop {
             let Some(db) = weak.upgrade() else { return };
             let mut slot = db.lock_owned().await;
