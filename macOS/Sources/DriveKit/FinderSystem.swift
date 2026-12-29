@@ -71,11 +71,52 @@ package struct FinderRetry {
     }
 }
 
+/// A request can fail while Drive stays connected, for example after a brief
+/// server problem. No status change follows, so release held work after a
+/// delay. A cause that persists is tried less and less often.
+@MainActor
+package final class FinderRelease {
+    private let pause: @MainActor (Duration) async throws -> Void
+    private let release: @MainActor () -> Void
+    private var retry = FinderRetry()
+    private var waiting: Task<Void, Never>?
+    private var last: ContinuousClock.Instant?
+
+    package init(pause: @escaping @MainActor (Duration) async throws -> Void,
+                 release: @escaping @MainActor () -> Void) {
+        self.pause = pause
+        self.release = release
+    }
+
+    /// Requests refused before the next release share it.
+    package func refused(at now: ContinuousClock.Instant = .now) {
+        guard waiting == nil else { return }
+        if let last, last.duration(to: now) > .seconds(600) { retry = FinderRetry() }
+        last = now
+        let delay = retry.next()
+        let pause = self.pause
+        waiting = Task { [weak self] in
+            do { try await pause(delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.waiting = nil
+            self.release()
+        }
+    }
+
+    package func reset() {
+        waiting?.cancel()
+        waiting = nil
+        retry = FinderRetry()
+        last = nil
+    }
+}
+
 /// File Provider holds back work after these errors until the app reports
 /// that the cause is gone. Signalling enumerators does not release it.
 package struct FinderAvailability: Equatable {
     package static let held: [NSFileProviderError.Code] = [.serverUnreachable, .notAuthenticated, .insufficientQuota]
-    private let reachable, unlocked: Bool
+    package let reachable: Bool
+    private let unlocked: Bool
     private let free: UInt64?
 
     package init(_ status: Status) {

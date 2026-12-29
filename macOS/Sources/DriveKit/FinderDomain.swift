@@ -50,6 +50,11 @@ package final class FinderDomain {
     private var retry = FinderRetry()
     private var retrying: Task<Void, Never>?
     private var availability: FinderAvailability?
+    private lazy var held = FinderRelease(pause: system.pause) { [weak self] in
+        // Coming back online releases everything by itself.
+        guard let self, self.availability?.reachable != false else { return }
+        self.resolve([.serverUnreachable])
+    }
     private var recheck = false
     private var downloads = FinderDownloads()
     private var checking: Task<Void, Never>?
@@ -129,6 +134,11 @@ package final class FinderDomain {
                         guard let self, self.requestID == request else { return }
                         self.refreshDownloads()
                     }
+                }, refused: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.requestID == request else { return }
+                        self.held.refused()
+                    }
                 }) { ticket, bytes, total in
                     relay.report(ticket, bytes, total)
                 }
@@ -182,6 +192,7 @@ package final class FinderDomain {
         let next = FinderAvailability(status)
         let codes = next.resolved(since: availability)
         availability = next
+        if codes.contains(.serverUnreachable) { held.reset() }
         resolve(codes)
     }
 
@@ -231,6 +242,7 @@ package final class FinderDomain {
     }
 
     private func closeChannel() {
+        held.reset()
         host?.invalidate()
         host = nil
         connection?.invalidate()

@@ -12,11 +12,16 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
     private let progress: @Sendable (String, Int64, Int64) -> Void
 
     private let changed: @Sendable () -> Void
+    private let refused: @Sendable () -> Void
+    /// `refused` runs after a reply that makes the system hold a request back
+    /// although nobody cancelled it.
     package init(_ worker: Worker, changed: @escaping @Sendable () -> Void = {},
+                 refused: @escaping @Sendable () -> Void = {},
                  progress: @escaping @Sendable (String, Int64, Int64) -> Void = { _, _, _ in }) {
         self.worker = worker
         self.progress = progress
         self.changed = changed
+        self.refused = refused
     }
 
     package func materializedItemsChanged() {
@@ -44,19 +49,27 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                 defer { lock.withLock { jobs[ticket] = nil } }
                 do {
                     let query = try JSONDecoder().decode(FinderQuery.self, from: request)
-                    let data = try await withTaskCancellationHandler {
+                    let answer = try await withTaskCancellationHandler {
                         try await process(worker, ticket, query, file)
                     } onCancel: {
                         Task { @MainActor in _ = try? await worker.call("cancelFinder", ["ticket": ticket]) }
                     }
-                    reply(data)
+                    reply(try JSONEncoder().encode(answer))
+                    // Pausing Drive cancels requests the system still wants.
+                    if answer.fault == "unavailable" || (answer.fault == "cancelled" && !Task.isCancelled) { refused() }
                 } catch is CancellationError {
                     reply(Data(#"{"fault":"cancelled"}"#.utf8))
-                } catch { reply(failed) }
+                } catch {
+                    reply(failed)
+                    refused()
+                }
             }
             return true
         }
-        if !accepted { reply(failed) }
+        if !accepted {
+            reply(failed)
+            refused()
+        }
     }
 
     private func copy(_ input: FileHandle, to output: FileHandle, ticket: String, expected: UInt64) throws {
@@ -76,7 +89,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
         try output.synchronize()
     }
 
-    private func process(_ worker: Worker, _ ticket: String, _ query: FinderQuery, _ file: FileHandle?) async throws -> Data {
+    private func process(_ worker: Worker, _ ticket: String, _ query: FinderQuery, _ file: FileHandle?) async throws -> FinderReply {
         try Task.checkCancellation()
         let fm = FileManager.default
         let stage = fm.temporaryDirectory.appendingPathComponent("Drive-" + UUID().uuidString, isDirectory: true)
@@ -114,6 +127,6 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
             defer { try? source.close() }
             try copy(source, to: file, ticket: ticket, expected: count)
         }
-        return try JSONEncoder().encode(answer)
+        return answer
     }
 }

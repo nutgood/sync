@@ -91,6 +91,9 @@ impl Worker {
                 cmd,
                 CancelTransfer
                     | CancelRange { .. }
+                    // Uploading a location can take hours. Finder's requests
+                    // are independent jobs and must not wait for it.
+                    | Finder { .. }
                     | CancelFinder { .. }
                     | Activity
                     | Library

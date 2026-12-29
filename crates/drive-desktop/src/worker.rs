@@ -31,6 +31,8 @@ mod actions;
 mod activity;
 mod devices;
 mod editor;
+#[cfg(test)]
+mod finder_tests;
 pub(crate) mod locations;
 mod ranges;
 mod spaces;

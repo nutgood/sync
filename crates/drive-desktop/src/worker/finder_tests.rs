@@ -1,0 +1,141 @@
+//! Finder requests through the real command and notice loop.
+use super::*;
+use crate::{finder::Query, mirror::tests::Setup};
+use fsync_tree::ROOT;
+
+type Notices = mpsc::UnboundedReceiver<Notice>;
+
+#[derive(Clone, Default)]
+struct Output(Rc<RefCell<Vec<u8>>>);
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Output {
+    fn reply(&self, id: u64) -> Option<Value> {
+        self.0
+            .borrow()
+            .split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .find(|v| v["id"] == id)
+    }
+}
+
+fn ready(s: &Setup) -> (Worker, Notices, Output) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let output = Output::default();
+    let mut worker = Worker::new(s.data(), tx, Box::new(output.clone())).unwrap();
+    worker.conn = Some(s.mac.sync.clone());
+    worker.home = Some(s.mirror.space.clone());
+    worker.key = Some(Zeroizing::new([0; 32]));
+    worker.phase = "ready";
+    (worker, rx, output)
+}
+
+async fn next(rx: &mut Notices) -> Notice {
+    tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .expect("the worker went quiet")
+        .unwrap()
+}
+
+/// Handle notices until `done`. Returns immediately if it already holds.
+async fn until(worker: &mut Worker, rx: &mut Notices, done: impl Fn(&Worker) -> bool) {
+    while !done(worker) {
+        let notice = next(rx).await;
+        worker.notice(notice).await.unwrap();
+    }
+}
+
+fn finder(ticket: &str, query: Value, file: Option<PathBuf>) -> Command {
+    Command::Finder {
+        ticket: ticket.into(),
+        query: serde_json::from_value::<Query>(query).unwrap(),
+        file,
+    }
+}
+
+#[test]
+fn finder_works_while_a_location_is_being_added() {
+    fsync_e2e::run_local(async {
+        let s = Setup::new().await;
+        s.put("/notes.md", b"before").await;
+        s.settle().await;
+        let (mut worker, mut rx, output) = ready(&s);
+        let base = s.data().parent().unwrap().to_owned();
+        let movie = base.join("movie.mov");
+        fs::write(&movie, vec![7; 3 << 20]).unwrap();
+        let preview = Command::PreviewLocation { path: movie };
+        assert!(worker.handle(1, preview).await.unwrap().is_none());
+        until(&mut worker, &mut rx, |w| !w.linking).await;
+        let token = output.reply(1).unwrap()["result"]["token"].clone();
+        let add = Command::AddLocation {
+            token: token.as_str().unwrap().into(),
+            name: "movie.mov".into(),
+        };
+        assert!(worker.handle(2, add).await.unwrap().is_none());
+        assert!(worker.linking);
+
+        // Set the end of the upload aside, so it stays in progress.
+        let mut held = None;
+        let page = json!({"op":"page","parent":ROOT});
+        assert!(
+            worker
+                .handle(3, finder("list", page, None))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        while output.reply(3).is_none() {
+            match next(&mut rx).await {
+                linked @ Notice::Linked(..) => held = Some(linked),
+                other => worker.notice(other).await.unwrap(),
+            }
+        }
+        let listed = output.reply(3).unwrap()["result"]["finder"].clone();
+        let item = listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "notes.md")
+            .unwrap()
+            .clone();
+        let edited = base.join("edited");
+        fs::write(&edited, b"after").unwrap();
+        let write = json!({"op":"write","node":item["id"],"version":item["version"],
+            "metadata":item["metadata"]});
+        assert!(
+            worker
+                .handle(4, finder("save", write, Some(edited)))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        while output.reply(4).is_none() {
+            match next(&mut rx).await {
+                linked @ Notice::Linked(..) => held = Some(linked),
+                other => worker.notice(other).await.unwrap(),
+            }
+        }
+        assert!(worker.linking);
+        let saved = output.reply(4).unwrap()["result"]["finder"].clone();
+        assert!(saved["fault"].is_null(), "{saved}");
+        assert_eq!(saved["item"]["size"], 5);
+        // Everything else still waits for the location.
+        assert!(worker.handle(5, Command::Pause { on: true }).await.is_err());
+        if let Some(linked) = held {
+            worker.notice(linked).await.unwrap();
+        }
+        until(&mut worker, &mut rx, |w| !w.linking).await;
+        assert!(output.reply(2).unwrap()["result"]["node"].is_string());
+        s.mac.flush().await;
+        s.web.flush().await;
+        let node = s.other.node("/notes.md").await.unwrap().unwrap();
+        assert_eq!(node.read_all().await.unwrap(), b"after");
+    });
+}
