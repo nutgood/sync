@@ -17,17 +17,48 @@ impl Schema {
         let mut records = stmt.query([])?;
         while let Some(row) = records.next()? {
             let sql: String = row.get(0)?;
-            if ddl.len() + sql.len() + 2 > 256 * 1024 {
+            let end = terminator(&sql);
+            if ddl.len() + sql.len() + end.len() > 256 * 1024 {
                 return Err(Error::Schema("Schema exceeds 256 KiB".into()));
             }
             ddl.push_str(&sql);
-            ddl.push_str(";\n");
+            ddl.push_str(end);
         }
         if ddl.is_empty() {
             return Err(Error::Schema("No SQLite tables found".into()));
         }
         Ok(Self::new(ddl))
     }
+}
+
+/// How to end a stored statement. SQLite keeps a comment that follows a view
+/// or an index, which would swallow a plain semicolon. Only change the text
+/// in that case. It is part of the schema fingerprint, and a schema that
+/// already imports correctly must keep matching its existing database.
+fn terminator(sql: &str) -> &'static str {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let (skip, end, unterminated): (usize, &[u8], _) = match rest[0] {
+            b'-' if rest.starts_with(b"--") => (2, b"\n", "\n;\n"),
+            b'/' if rest.starts_with(b"/*") => (2, b"*/", "*/;\n"),
+            // A doubled quote reads as two adjacent strings.
+            b'\'' => (1, b"'", ";\n"),
+            b'"' => (1, b"\"", ";\n"),
+            b'`' => (1, b"`", ";\n"),
+            b'[' => (1, b"]", ";\n"),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let Some(n) = rest[skip..].windows(end.len()).position(|w| w == end) else {
+            return unterminated;
+        };
+        i += skip + n + end.len();
+    }
+    ";\n"
 }
 
 fn read_source(layout: &Layout, bytes: &[u8]) -> Result<(Rows, crate::sequence::Sequences)> {
@@ -106,5 +137,45 @@ mod tests {
         assert_eq!(view.visible, rows);
         assert!(Schema::from_sqlite(&image[..80]).is_err());
         assert!(Schema::from_sqlite(b"not an image").is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn import_statements_that_end_in_a_comment() {
+        let mut source = Engine::new("").unwrap();
+        for sql in [
+            "CREATE TABLE t(a TEXT DEFAULT '-- not a comment', \"/*\" INT)",
+            "CREATE INDEX i ON t(a) -- by name",
+            "CREATE VIEW v AS SELECT a FROM t -- newest first",
+            "CREATE VIEW w AS SELECT a FROM v /* unfinished",
+            "CREATE VIEW x AS SELECT a /* done */ FROM w",
+        ] {
+            source.conn.execute_batch(sql).unwrap();
+        }
+        let image = source.conn.serialize("main").unwrap().to_vec();
+        let schema = Schema::from_sqlite(&image).unwrap();
+        assert_eq!(schema.inspect().unwrap().len(), 1, "{}", schema.ddl);
+        let copy = Engine::new(&schema.ddl).unwrap();
+        assert_eq!(
+            copy.conn
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+    }
+
+    // Existing databases are bound to a fingerprint of this exact text.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn imported_schemas_keep_their_fingerprint() {
+        for sql in [
+            "CREATE TABLE t(a TEXT DEFAULT '-- it''s')",
+            "CREATE TABLE t(a) -- first\n, b)",
+            "CREATE VIEW v AS SELECT 1 /* note */",
+            "CREATE VIEW v AS SELECT [--], `/*`, 4-2, 4/2 FROM t",
+        ] {
+            assert_eq!(terminator(sql), ";\n", "{sql}");
+        }
     }
 }
