@@ -114,6 +114,17 @@ async function read(storage:Cache|undefined,signal:AbortSignal){
   return files;
 }
 
+// Drive asks only for the hashes in its own manifest, so an upgrade would
+// otherwise leave the whole previous engine in storage for good.
+async function prune(storage:Cache|undefined){
+  try {
+    for(const entry of await storage?.keys()??[]){
+      const path=new URL(entry.url).pathname;
+      if(!manifest.some(item=>key(item)===path)) await storage!.delete(entry);
+    }
+  } catch {/* The next start tries again. */}
+}
+
 async function fromHost(missing:Component[],signal:AbortSignal,received:Received){
   const files:EngineFiles=Object.create(null);
   await Promise.all(missing.map(async item=>{
@@ -178,7 +189,10 @@ export function collect(mode:Exclude<Source,"off">, allowDownload:()=>boolean, s
     const storage=await cache();
     const files=await read(storage,signal);
     const missing=manifest.filter(item=>!files[item.name]);
-    if(!missing.length) return {files,cached:true};
+    if(!missing.length){
+      await prune(storage);
+      return {files,cached:true};
+    }
     if(!allowDownload()) throw Error("Install Office on this browser to start the full editor.");
     const fresh=await fetchMissing(mode,missing,signal,status);
     status("Verifying Office files…");
@@ -191,6 +205,8 @@ export function collect(mode:Exclude<Source,"off">, allowDownload:()=>boolean, s
     }
     let saved=false;
     if(storage) {
+      // The old engine may hold the space that the new one needs.
+      await prune(storage);
       try {
         for(const item of missing){
           signal.throwIfAborted();
