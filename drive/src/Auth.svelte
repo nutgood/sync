@@ -247,6 +247,11 @@
 <AuthFrame>
   {#if loading}
     <p class="inline"><Spinner/>Connecting to Drive…</p>
+  {:else if appCallback && !appCallback.href}
+    <div class="symbol"><MonitorSmartphone/></div>
+    <h1>Sign-in wasn’t completed</h1>
+    <p>It was cancelled or declined by your provider. Close this window and try again in Drive for {appCallback.platform}.</p>
+    <button type="button" class="text-button" onclick={()=>{appCallback=undefined;}}>Sign in here instead</button>
   {:else if appCallback}
     <div class="symbol"><MonitorSmartphone/></div>
     <h1>{appCallback.platform==="Mac" ? "Continue on your Mac" : "Return to Drive"}</h1>

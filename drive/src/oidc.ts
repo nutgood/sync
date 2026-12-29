@@ -31,15 +31,18 @@ export function configuration() { return request<ServerConfig>("config"); }
 // The native process retains the per-request browser binding. Only a known
 // marker can offer a fixed callback. Never pass the binding or a Drive
 // grant to an application URL handler.
-export function nativeReturn(params:URLSearchParams, issuer:string) {
-  if (sessionStorage.getItem(storageKey)!==null || params.has("error") ||
-      params.getAll("state").length!==1 || params.getAll("code").length!==1 ||
+// Without a code there is nothing to hand over. Send the user back instead.
+export function nativeReturn(params:URLSearchParams, issuer:string):{platform:string;href?:string}|undefined {
+  const declined=params.has("error");
+  if (sessionStorage.getItem(storageKey)!==null || params.getAll("state").length!==1 ||
+      params.getAll("code").length!==(declined?0:1) || params.getAll("error").length>1 ||
       params.getAll("iss").length>1 || (params.has("iss") && params.get("iss")!==issuer)) return;
-  const state=params.get("state");
-  const code=params.get("code");
-  if (!state || !code || code.length>8192) return;
+  const state=params.get("state")!;
   const app=apps.find(a=>state.startsWith(a.marker));
   if (!app || state.length===app.marker.length || state.length>1024+app.marker.length) return;
+  if (declined) return {platform:app.platform};
+  const code=params.get("code");
+  if (!code || code.length>8192) return;
   const url=new URL(app.scheme+"://login/callback");
   url.searchParams.set("state",state);
   url.searchParams.set("code",code);

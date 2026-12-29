@@ -331,6 +331,20 @@ for (const [platform,id] of [["Mac","mac"], ["iOS","ios"]]) test("only an explic
       await expect(page.getByRole("alert")).toContainText("expired");
       await expect(link).toHaveCount(0);
     }
+    for (const query of ["state=web&error=access_denied","state="+prefix+"&error=access_denied",
+                         "state="+prefix+"test&error=access_denied&code=a","state="+prefix+"test&error=access_denied&iss=wrong"]) {
+      await page.goto(base+query);
+      await expect(page.getByRole("alert")).toBeVisible();
+      await expect(heading(page,"Sign-in wasn’t completed")).toHaveCount(0);
+    }
+    await page.goto(base+"error=access_denied&error_description=untrusted&state="+prefix+"test&iss="+encodeURIComponent(provider.issuer));
+    await expect(heading(page,"Sign-in wasn’t completed")).toBeVisible();
+    await expect(page.getByText("try again in Drive for "+platform)).toBeVisible();
+    await expect(page.getByText(/untrusted|same tab/)).toHaveCount(0);
+    await expect(link).toHaveCount(0);
+    expect(new URL(page.url()).search).toBe("");
+    await button(page,"Sign in here instead").click();
+    await expect(authButton(page)).toBeVisible();
     await page.goto(base+"state="+prefix+"test&code=first%2Bsecond&target=untrusted");
     await expect(link).toHaveAttribute("href","org.fsync.drive."+id+"://login/callback?state="+prefix+"test&code=first%2Bsecond");
     expect(new URL(page.url()).search).toBe("");
