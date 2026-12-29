@@ -28,6 +28,8 @@ struct Copy {
     to: File,
     key: String,
     history: bool,
+    // The bytes are retained elsewhere, so the operation can do without.
+    optional: bool,
 }
 
 struct Original {
@@ -84,6 +86,7 @@ impl Copies {
             to: to.try_clone()?,
             key: key.clone(),
             history,
+            optional: false,
         });
         Ok(key)
     }
@@ -192,6 +195,9 @@ impl Copies {
                         if full {
                             let object = copies.add(db, &source, &stamp, true)?;
                             copies.ready.incoming = Some((stamp, object));
+                            if let Some(job) = copies.jobs.last_mut() {
+                                job.optional = true;
+                            }
                         }
                     }
                 }
@@ -201,13 +207,24 @@ impl Copies {
         if copies.jobs.is_empty() {
             return Ok(None);
         }
-        copies.reserve(db)?;
+        match copies.reserve(db) {
+            // The scanner saves the restored version once there is room.
+            Err(Fault::Full) if copies.jobs.iter().any(|j| j.optional) => {
+                copies.jobs.retain(|j| !j.optional);
+                copies.ready.incoming = None;
+                copies.reserve(db)?;
+            }
+            result => result?,
+        }
         Ok(Some(copies))
     }
 
     pub(super) fn run(&mut self) -> Result<()> {
         for job in &self.jobs {
-            paths::snapshot(&job.to, &job.key, &job.from, &job.stamp)?;
+            match paths::snapshot(&job.to, &job.key, &job.from, &job.stamp) {
+                Err(e) if job.optional && e.full() => self.ready.incoming = None,
+                result => result?,
+            }
         }
         Ok(())
     }

@@ -381,7 +381,7 @@ impl Catalog {
                             {
                                 intent.revised = true;
                                 if self.info.history == History::Full {
-                                    intent.object = Some(self.backup(&source, &intent.stamp)?);
+                                    intent.object = self.spare_backup(&source, &intent.stamp, 0)?;
                                 }
                             }
                         }
@@ -530,7 +530,23 @@ impl Catalog {
         Ok(())
     }
 
-    fn protect_trash(&self, item: &Item, key: &str, new_size: u64) -> Result<ProtectedTrash> {
+    /// Restored bytes are already retained. Save the new version now if it
+    /// is small and there is room, or else leave it to the scanner. `held`
+    /// counts an uncommitted copy which the index does not charge for yet.
+    fn spare_backup(&self, source: &File, stamp: &Stamp, held: u64) -> Result<Option<String>> {
+        if stamp.size > super::capture::INTERACTIVE_LIMIT {
+            return Ok(None);
+        }
+        match self
+            .reserve_copy(held.saturating_add(stamp.size))
+            .and_then(|()| self.backup(source, stamp))
+        {
+            Err(e) if e.full() => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn protect_trash(&self, item: &Item, key: &str) -> Result<ProtectedTrash> {
         let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
         if !item.stamp.matches_identity(&stamp) || stamp.kind != Kind::File {
             return Err(Fault::Conflict);
@@ -551,11 +567,6 @@ impl Catalog {
             Err(Fault::Missing) => stamp != item.stamp,
             Err(e) => return Err(e),
         };
-        // Both copies are still uncommitted. Reserve their combined size
-        // before either one is published or adopted by the index.
-        if self.info.history == History::Full {
-            self.reserve_copy(new_size.saturating_add(stamp.size))?;
-        }
         let snapshot = Some(self.backup(&file, &stamp)?);
         Ok(ProtectedTrash {
             stamp,
@@ -606,6 +617,7 @@ impl Catalog {
         }
         let stamp = paths::inspect(&self.dirs.work, &key)?.ok_or(Fault::Conflict)?;
         self.dirs.work.sync_all()?;
+        let mut held = 0;
         let mut intent = Intent::new(
             Place::Work(key.clone()),
             Place::Live(parent, name),
@@ -617,7 +629,11 @@ impl Catalog {
         } else if let Some(t) = target {
             let item = self.matching(t)?;
             if let Some(trash) = item.trash.as_ref() {
-                intent.protected = Some(self.protect_trash(&item, trash, intent.stamp.size)?);
+                let saved = self.protect_trash(&item, trash)?;
+                if saved.snapshot.is_some() {
+                    held = saved.stamp.size;
+                }
+                intent.protected = Some(saved);
             }
         }
         if upload {
@@ -627,7 +643,11 @@ impl Catalog {
             intent.object = Some(object);
         } else if intent.stamp.kind == Kind::File && self.info.history == History::Full {
             let source = paths::staged(&self.dirs.work, &key, false)?;
-            intent.object = Some(self.backup(&source, &intent.stamp)?);
+            intent.object = if upload {
+                Some(self.backup(&source, &intent.stamp)?)
+            } else {
+                self.spare_backup(&source, &intent.stamp, held)?
+            };
         }
         intent.commit(self)
     }

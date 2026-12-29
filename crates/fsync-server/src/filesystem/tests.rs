@@ -1893,26 +1893,24 @@ fn native_nfs_round_trip() {
 #[test]
 fn older_version_restore_preserves_the_latest_physical_trash_contents() {
     use std::io::Write;
-    for (mode, edited, limited) in [
-        ("full", false, false),
-        ("managed", false, false),
-        ("full", true, false),
-        ("managed", true, false),
-        ("managed", false, true),
-        ("full", true, true),
+    for (mode, edited, limit, fits) in [
+        ("full", false, None, true),
+        ("managed", false, None, true),
+        ("full", true, None, true),
+        ("managed", true, None, true),
+        // Managed history holds only 'first'.
+        ("managed", false, Some(5), false),
+        // 'first' and 'latest' fit, but 'latest!' does not.
+        ("full", true, Some(17), false),
+        // The restored copy of 'first' can wait for its snapshot.
+        ("full", true, Some(18), true),
     ] {
         let (t, cfg) = setup();
         let d = t.path();
         let clock = ManualClock::new(10);
         let mut cfg = cfg.replace("full", mode);
-        if limited {
-            // 'first' + 'latest' + 'latest!' fit, but the subsequent
-            // full-mode snapshot does not. Managed has only 'first'.
-            cfg.push_str(if mode == "full" {
-                "max_history_bytes=18"
-            } else {
-                "max_history_bytes=5"
-            });
+        if let Some(limit) = limit {
+            cfg.push_str(&format!("max_history_bytes={limit}"));
         }
         let db = open(d, &cfg, clock.clone()).unwrap();
         fs::write(d.join("photos/a"), "first").unwrap();
@@ -1932,7 +1930,7 @@ fn older_version_restore_preserves_the_latest_physical_trash_contents() {
         }
         let expected = if edited { "latest!" } else { "latest" };
         let result = db.restore(gone.target(), Some(first.version), None, None);
-        if limited {
+        if !fits {
             assert!(matches!(result, Err(Fault::Full)), "{mode}: {result:?}");
             db.clean(256).unwrap();
             assert!(!d.join("photos/a").exists());
@@ -1945,6 +1943,21 @@ fn older_version_restore_preserves_the_latest_physical_trash_contents() {
         }
         let live = result.unwrap();
         assert_eq!(content(&db, &live), "first");
+        assert!(db.usage().unwrap().history_bytes <= limit.unwrap_or(u64::MAX));
+        if limit.is_some() {
+            assert!(!live.recoverable);
+            let Reply::Versions { versions } = db.versions(live.target()).unwrap() else {
+                panic!()
+            };
+            let mut saved = String::new();
+            db.retained(live.node, versions[0].version)
+                .unwrap()
+                .0
+                .read_to_string(&mut saved)
+                .unwrap();
+            assert_eq!(saved, expected);
+            continue;
+        }
         if edited {
             file.write_all(b" later").unwrap();
             file.sync_all().unwrap();
@@ -2783,6 +2796,78 @@ fn uncaptured_items_move_to_trash_without_room_for_a_copy() {
     db.restore(gone.target(), None, None, None).unwrap();
     db.scan(0).unwrap();
     assert!(db.named(0, "small").unwrap().unwrap().entry.recoverable);
+}
+
+#[test]
+fn retained_files_can_be_restored_without_room_for_another_copy() {
+    use fsync_proto::filesystem::Action;
+    let user = &[1; 48];
+    for size in [8, super::capture::INTERACTIVE_LIMIT as usize + 41] {
+        for deleted in [false, true] {
+            let (t, cfg) = setup();
+            let d = t.path();
+            let path = d.join("photos/file");
+            // Room for the original and a short replacement only.
+            let cfg = format!("{cfg}max_history_bytes={}\n", size + 2);
+            let db = open(d, &cfg, ManualClock::new(10)).unwrap();
+            let capture = || {
+                let node = db.named(0, "file").unwrap().unwrap().entry.node;
+                if let Some(job) = db.prepare_capture(node).unwrap() {
+                    let copied = job.copy();
+                    job.finish(&db, copied).unwrap();
+                }
+            };
+            let original = vec![b'a'; size];
+            fs::write(&path, &original).unwrap();
+            db.scan(0).unwrap();
+            capture();
+            let first = db.named(0, "file").unwrap().unwrap().entry;
+            if deleted {
+                fs::remove_file(&path).unwrap();
+            } else {
+                fs::write(&path, "b").unwrap();
+            }
+            db.scan(0).unwrap();
+            let before = db.item(first.node).unwrap().entry;
+            assert_eq!(before.deleted.is_some(), deleted);
+            let request = Action::Restore {
+                target: before.target(),
+                version: (!deleted).then_some(first.version),
+                parent: None,
+                name: None,
+            };
+            let ready = match super::transfer::Copies::plan(&db, user, &request).unwrap() {
+                Some(mut copies) => {
+                    assert!(size > 8);
+                    copies.run().unwrap();
+                    copies.release(&db).unwrap()
+                }
+                None => Default::default(),
+            };
+            let Reply::Entry { entry } = db.keyed_ready(user, request, None, ready).unwrap() else {
+                panic!()
+            };
+            assert_eq!(entry.node, first.node);
+            assert!(!entry.recoverable);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert!(db.retained(first.node, first.version).is_ok());
+            if !deleted {
+                assert!(db.retained(first.node, before.version).is_ok());
+            }
+            assert!(db.usage().unwrap().history_bytes <= size as u64 + 2);
+            assert_eq!((db.copying().unwrap(), db.working().unwrap()), (0, 0));
+            // The current contents still need their own snapshot before
+            // Sync replaces them.
+            fs::write(&path, vec![b'c'; 9]).unwrap();
+            db.scan(0).unwrap();
+            let edited = db.item(first.node).unwrap().entry;
+            assert!(matches!(
+                db.restore(edited.target(), Some(first.version), None, None),
+                Err(Fault::Full)
+            ));
+            assert_eq!(fs::read(&path).unwrap(), vec![b'c'; 9]);
+        }
+    }
 }
 
 #[tokio::test]
