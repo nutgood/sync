@@ -81,7 +81,13 @@ impl Drive {
             })
             .collect::<Result<Frontier, Error>>()?;
         let edited = doc.edit_at(&frontier, &edits).await?;
-        let mut state = self.doc_state(space, node, None).await?;
+        // The edit is in the durable outbox from here on. Reporting a failed
+        // read as a failed edit would make the editor insert it again, so
+        // return the frontier alone and let it fetch the content later.
+        let mut state = self
+            .doc_state(space, node, None)
+            .await
+            .unwrap_or_else(|_| json!({}));
         state["editedFrontier"] = json!(edited);
         Ok(state)
     }

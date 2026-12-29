@@ -1,5 +1,5 @@
-import { message, type Bridge } from "./bridge";
-import { splice, textOf } from "./document";
+import { message, RejectedError, type Bridge } from "./bridge";
+import { condense, maxText, splice, textBytes, textOf } from "./document";
 import { target } from "./model";
 import type { DocumentState, Edit, Frontier, Item } from "./types";
 
@@ -13,10 +13,17 @@ export class DocumentSession {
   saving = $state(false);
   composing = $state(false);
   failure = $state("");
+  // A field or list change the engine refused. It has been rolled back.
+  notice = $state("");
+  // The last edit is stored, but the merged document hasn't been read yet.
+  stale = $state(false);
   private stopped = false;
   private serial = 0;
   private queue: Edit[] = [];
   private base?: Frontier;
+  // The text at that base, before anything still in the queue.
+  private saved = "";
+  private rejected = false;
   private acknowledged?: DocumentState;
   private timer?: ReturnType<typeof setTimeout>;
   private writing?: Promise<void>;
@@ -28,9 +35,9 @@ export class DocumentSession {
 
   private accept(next: DocumentState) {
     this.serial++;
-    this.draft = textOf(next);
+    this.draft = this.saved = textOf(next);
     this.state = next;
-    this.dirty = false;
+    this.dirty = this.stale = this.rejected = false;
     this.failure = "";
     this.base = undefined;
     this.acknowledged = undefined;
@@ -68,6 +75,7 @@ export class DocumentSession {
   enqueue(op: Edit, immediate = false) {
     if (this.stopped || !this.state) return;
     this.serial++;
+    this.notice = "";
     this.base ??= this.state.frontier;
     this.queue.push(op);
     this.dirty = true;
@@ -90,21 +98,63 @@ export class DocumentSession {
     return !this.dirty;
   }
 
+  // Everything unsaved was undone or rolled back.
+  private settle() {
+    if (this.acknowledged) { this.accept(this.acknowledged); return; }
+    this.dirty = this.rejected = false;
+    this.failure = "";
+    if (!this.stale) this.base = undefined;
+  }
+
   private async drain() {
     while (this.queue.length && !this.stopped && !this.composing) {
+      if (this.rejected) {
+        this.queue = condense(this.queue,this.saved,this.draft);
+        if (!this.queue.length) { this.settle(); break; }
+      }
+      const text = this.draft;
+      if (textBytes(text) > maxText) {
+        this.rejected = true;
+        this.failure = "A document can hold up to 512 KB of text. Shorten it to keep saving.";
+        return;
+      }
       const edits = this.queue;
       this.queue = [];
       try {
         const next = await this.bridge.call("editDocument",{...this.address,frontier:this.base!,edits});
         if (this.stopped) return;
-        if (this.queue.length || this.composing) {
-          // More input arrived while persistence was pending. This exact local
-          // branch excludes concurrent edits not yet displayed in the DOM.
-          this.base = next.editedFrontier;
-          this.acknowledged = next;
-        } else this.accept(next);
+        this.saved = text;
+        this.rejected = false;
+        const { runs, fields, items, frontier, tags, presence, editedFrontier } = next;
+        if (!runs || !fields || !items || !frontier || !tags || !presence) {
+          this.base = editedFrontier;
+          this.acknowledged = undefined;
+          this.stale = true;
+          this.dirty = !!this.queue.length;
+        } else {
+          const state = { runs, fields, items, frontier, tags, presence };
+          if (this.queue.length || this.composing) {
+            // More input arrived while persistence was pending. This exact local
+            // branch excludes concurrent edits not yet displayed in the DOM.
+            this.base = editedFrontier;
+            this.acknowledged = state;
+          } else this.accept(state);
+        }
         this.changed();
       } catch (e) {
+        if (e instanceof RejectedError) {
+          // Nothing in the text depends on a field or list, so only the
+          // refused change goes. Its form keeps what the user entered.
+          const text = edits.some(edit => edit.op === "splice") ?
+            edits.filter(edit => edit.op === "splice" || edit.op === "format") : [];
+          if (text.length < edits.length) {
+            this.notice = message(e);
+            this.queue = [...text,...this.queue];
+            if (!this.queue.length) { this.settle(); break; }
+            continue;
+          }
+          this.rejected = true;
+        }
         this.queue = [...edits,...this.queue];
         clearTimeout(this.timer);
         this.timer = undefined;
@@ -112,6 +162,7 @@ export class DocumentSession {
         return;
       }
     }
+    if (this.stale && !this.dirty) void this.refresh();
   }
 
   async version(op: "tagDocument" | "restoreDocument", name: string) {

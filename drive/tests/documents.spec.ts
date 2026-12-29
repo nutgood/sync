@@ -122,6 +122,44 @@ test("a rich document keeps formatting, named revisions, fields and list data ac
   await expect(text(page).locator(".bold")).toHaveText(heading);
 });
 
+test("an edit over the size limit can be undone without blocking the document",async({page,drive})=>{
+  await register(page,drive.setup,"harbour");
+  await newFolder(page,"Log");
+  await open(page,"Log").click();
+  await create(page,"Tides");
+  await insert(page,"High water");
+  await saved(page);
+  const large="x".repeat(600_000), alert=dialog(page).getByRole("alert");
+  await button(page,"Fields and list").click();
+  await field(page,"Field name").fill("Notes");
+  await field(page,"Field value").fill(large);
+  await expect(button(page,"Add field")).toBeDisabled();
+  // Each value fits, but both don't.
+  await field(page,"Field value").fill(large.slice(0,400_000));
+  await button(page,"Add field").click();
+  await expect(field(page,"Field value")).toHaveValue("");
+  await field(page,"Field name").fill("More notes");
+  await field(page,"Field value").fill(large.slice(0,300_000));
+  await button(page,"Add field").click();
+  await expect(alert).toHaveText("This edit exceeds the document limits. The change wasn’t saved.");
+  // The form keeps the value, so it can be shortened instead of retyped.
+  await expect(field(page,"Field value")).toHaveValue(large.slice(0,300_000));
+  await field(page,"Field value").fill("Slack at noon");
+  await button(page,"Add field").click();
+  await expect(alert).toHaveCount(0);
+  await expect(dialog(page).getByText("Slack at noon",{exact:true})).toBeVisible();
+  await button(page,"Close panel").click();
+  await text(page).fill("High water"+large);
+  await expect(alert).toContainText("512 KB");
+  await text(page).fill("High water");
+  await expect(alert).toHaveCount(0);
+  await insert(page," at six");
+  await saved(page);
+  await button(page,"Done").click();
+  await open(page,"Tides").click();
+  await expect(text(page)).toHaveText("High water at six");
+});
+
 test("two editors show presence, preserve concurrent offline edits and converge after reconnect",async ({page,browser,drive}) => {
   diagnose(page);
   await register(page,drive.setup,"sam");

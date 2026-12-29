@@ -577,7 +577,8 @@ connections.listen(ready,(client,data) => {
       const message = err instanceof Error ? err.message : String(err);
       if (batch && client.closed) event({type:"alert",message});
       client.send({ id: data.id, error: message || "Drive operation failed.",
-        offline: err instanceof Error && err.name === "DriveOffline" });
+        offline: err instanceof Error && err.name === "DriveOffline",
+        rejected: err instanceof Error && err.name === "DriveRejected" });
     } finally {
       if (batch) {
         queued--;

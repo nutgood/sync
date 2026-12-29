@@ -261,7 +261,7 @@ export type CallMap = {
   mkdir: [InSpace & { parent: Id; name: string }, Id];
   createDocument: [InSpace & { parent: Id; name: string }, Id];
   document: [Target & { tag?: string }, DocumentState];
-  editDocument: [Target & { frontier: Frontier; edits: Edit[] }, DocumentState & { editedFrontier: Frontier }];
+  editDocument: [Target & { frontier: Frontier; edits: Edit[] }, Partial<DocumentState> & { editedFrontier: Frontier }];
   tagDocument: [Target & { name: string }, DocumentState];
   restoreDocument: [Target & { name: string }, DocumentState];
   docPresence: [Target & { update: CursorUpdate }, Participant[]];
@@ -310,4 +310,4 @@ export type Packet = {
   libraryEdit?: boolean;
 };
 export type WorkerMessage = Packet | { cancelPreview: number } | { detach: true } | { lease:string };
-export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id:number; transferred:number } | { id: number; value?: unknown; error?: string; offline?: boolean } | { event: DriveEvent };
+export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id:number; transferred:number } | { id: number; value?: unknown; error?: string; offline?: boolean; rejected?: boolean } | { event: DriveEvent };

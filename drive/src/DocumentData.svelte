@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ArrowUp, Pencil, Plus, X } from "@lucide/svelte";
+  import { maxText, textBytes } from "./document";
   import type { DocumentState, Edit } from "./types";
   import Button from "./ui/Button.svelte";
   import IconButton from "./ui/IconButton.svelte";
@@ -13,9 +14,11 @@
   const fields = $derived(Object.entries(value.fields));
   const chosen = $derived(Object.hasOwn(value.fields,key.trim()));
   const long = $derived(new TextEncoder().encode(key.trim()).length > 255);
+  const large = $derived(textBytes(field) > maxText);
+  const largeItem = $derived(textBytes(item) > maxText);
 
   async function save() {
-    if (!edit || busy || !key.trim() || long) return;
+    if (!edit || busy || !key.trim() || long || large) return;
     const name = key, content = field;
     if (!await edit({op:"field",key:name.trim(),value:content})) return;
     // A slow local write can finish after the next draft has already started.
@@ -23,7 +26,7 @@
   }
 
   async function add() {
-    if (!edit || busy || !item.trim()) return;
+    if (!edit || busy || !item.trim() || largeItem) return;
     const text = item;
     if (await edit({op:"insertItem",at:value.items.length,value:text.trim()}) && item === text) item = "";
   }
@@ -46,7 +49,8 @@
         <input aria-label="Field name" placeholder="Field name" autocomplete="off" required maxlength="255" bind:value={key}/>
         <input aria-label="Field value" placeholder="Value" autocomplete="off" bind:value={field}/>
         {#if long}<p>Field names can be up to 255 bytes.</p>{/if}
-        <Button type="submit" class="small" disabled={busy || !key.trim() || long}>{chosen ? "Update field" : "Add field"}</Button>
+        {#if large}<p>A document can hold up to 512 KB. Shorten this value.</p>{/if}
+        <Button type="submit" class="small" disabled={busy || !key.trim() || long || large}>{chosen ? "Update field" : "Add field"}</Button>
       </form>
     {/if}
   {/if}
@@ -67,8 +71,9 @@
     {#if edit}
       <form class="row" onsubmit={e => {e.preventDefault(); void add();}}>
         <input aria-label="List item" placeholder="New list item" autocomplete="off" required bind:value={item}/>
-        <IconButton label="Add item" type="submit" disabled={busy || !item.trim()}><Plus size={18}/></IconButton>
+        <IconButton label="Add item" type="submit" disabled={busy || !item.trim() || largeItem}><Plus size={18}/></IconButton>
       </form>
+      {#if largeItem}<p>A document can hold up to 512 KB. Shorten this item.</p>{/if}
     {/if}
   {/if}
   {#if !edit && !fields.length && !value.items.length}<p>No fields or list items.</p>{/if}

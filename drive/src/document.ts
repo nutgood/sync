@@ -59,13 +59,38 @@ export function splice(before: string, after: string, caret?: number): Splice | 
 
 // This mapping affects only the visible selection. Edits are always submitted
 // against the exact frontier rendered to the user, never against this estimate.
+const moved = (p:number, change:Splice) => {
+  const inserted = scalarLength(change.insert);
+  return p <= change.at ? p : p >= change.at + change.delete ?
+    p + inserted - change.delete : change.at + Math.min(p - change.at,inserted);
+};
 export function mapSelection(selection: Span, before: string, after: string): Span {
   const change = splice(before,after);
   if (!change) return selection;
-  const inserted = scalarLength(change.insert);
-  const move = (p:number) => p <= change.at ? p : p >= change.at + change.delete ?
-    p + inserted - change.delete : change.at + Math.min(p - change.at,inserted);
-  return {start:move(selection.start),end:move(selection.end)};
+  return {start:moved(selection.start,change),end:moved(selection.end,change)};
+}
+
+// Mirrors fsync_document::MAX_VISIBLE. The engine never accepts more.
+export const maxText = 512 * 1024;
+export const textBytes = (text:string) => text.length * 3 <= maxText ? 0 : new TextEncoder().encode(text).length;
+
+// Replace a run of unsaved edits by their net effect. The engine rejects a
+// whole batch, so an oversized paste that was undone must not be replayed.
+export function condense(edits: Edit[], before: string, after: string): Edit[] {
+  const net = splice(before,after);
+  const formats = edits.flatMap((edit,i) => {
+    if (edit.op !== "format") return [];
+    let {start,end} = edit;
+    for (const next of edits.slice(i+1)) {
+      if (next.op !== "splice") continue;
+      // Text put in front of a formatted span isn't part of it.
+      start = !next.delete && start === next.at ? start + scalarLength(next.insert) : moved(start,next);
+      end = moved(end,next);
+    }
+    return start < end ? [{...edit,start,end}] : [];
+  });
+  const rest = edits.filter(edit => edit.op !== "splice" && edit.op !== "format");
+  return [...(net ? [net] : []),...formats,...rest];
 }
 
 export function selectedStyle(runs: DocumentState["runs"], span: Span, style: Style): boolean {

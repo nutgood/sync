@@ -116,9 +116,10 @@
     sheet?.focus();
   }
   async function structure(...changes: Edit[]) {
-    if (!editable || doc.dirty) return false;
+    // List positions refer to the document as it is displayed.
+    if (!editable || doc.dirty || doc.stale) return false;
     for (const change of changes) doc.enqueue(change);
-    return doc.save();
+    return await doc.save() && !doc.notice;
   }
   function saveTag() {
     const label = name.trim();
@@ -146,7 +147,9 @@
   }
   function copyDocument() {
     void task.run(async () => {
-      if (!writerCopy || !await doc.save() || !active || !doc.state) return;
+      if (!writerCopy || !await doc.save()) return;
+      if (doc.stale) await doc.refresh();
+      if (!active || !doc.state || doc.stale) return;
       await writerCopy(doc.state);
     });
   }
@@ -162,9 +165,9 @@
 <svelte:window onbeforeunload={e => {if (doc.dirty) {e.preventDefault(); e.returnValue = true;}}}/>
 <svelte:document onvisibilitychange={() => {foreground = !document.hidden; refresh();}}/>
 <Modal title={file.name} class="document-editor" busy={task.busy} onClose={() => dismiss()}>
-  {#if task.error || doc.failure}
+  {#if task.error || doc.failure || doc.notice}
     <div role="alert" class="notice error">
-      {task.error || doc.failure}
+      {task.error || doc.failure || doc.notice+" The change wasn’t saved."}
       {#if doc.failure}
         <Button class="small" disabled={task.busy} onclick={() => doc.dirty ? doc.save() : doc.refresh()}>Retry</Button>
       {/if}
@@ -228,7 +231,7 @@
               </button>
             {/each}
           {:else}
-            <DocumentData value={visible} edit={canEdit && !preview ? structure : undefined} busy={task.busy || doc.dirty}/>
+            <DocumentData value={visible} edit={canEdit && !preview ? structure : undefined} busy={task.busy || doc.dirty || doc.stale}/>
           {/if}
         </aside>
       {/if}
