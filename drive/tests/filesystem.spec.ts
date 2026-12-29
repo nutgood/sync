@@ -804,6 +804,36 @@ test("library migration reports ignored files before the owner disconnects",asyn
   } finally { await rm(base,{force:true,recursive:true}); }
 });
 
+test("a busy library keeps its listing and recovers without input",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    let busy=0,refused=0;
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(route.request().postDataJSON()?.op!=="list" || !busy)return route.continue();
+      busy--;
+      refused++;
+      return route.fulfill({status:503,headers:{"retry-after":"1"}});
+    });
+    busy=1;
+    await writeFile(join(root,"Tides.txt"),"Afternoon");
+    await expect(page.getByRole("alert")).toContainText("Can’t reach this library",{timeout:18_000});
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+    await expect(open(page,"Tides.txt")).toHaveCount(0);
+    await expect(open(page,"Tides.txt")).toBeVisible({timeout:10_000});
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(refused).toBe(1);
+    // A folder which never loaded has no listing to poll from.
+    busy=2;
+    await open(page,"Itineraries").click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(heading(page,"This folder is empty")).toBeVisible({timeout:25_000});
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    expect(refused).toBe(3);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("a large folder opens while other folders change",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{

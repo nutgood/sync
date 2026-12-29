@@ -17,6 +17,7 @@ export type MigrationReview={
   versions:number; trash:number; uploads:number; pending:number; ignored:number;
   unsupported:number; changed:boolean;
 };
+export type Change={node:number;revision:number;from:number|null;to:number|null;purged:boolean};
 export type Usage={
   files:number;bytes:number;trashItems:number;trashBytes:number;trashDays:number|null;
   historyBytes:number;maxHistoryBytes:number|null;pendingFiles:number;stagedBytes:number;
@@ -48,7 +49,7 @@ export type Response =
   | {kind:"migration";review:MigrationReview;blocked:boolean}
   | {kind:"uploads";uploads:PendingUpload[]}
   | {kind:"checksums";checksums:string[]}
-  | {kind:"changes";reset:boolean;revision:number;more:boolean;changes:{node:number;revision:number;from:number|null;to:number|null;purged:boolean}[]}
+  | {kind:"changes";reset:boolean;revision:number;more:boolean;changes:Change[]}
   | {kind:"versions";versions:Version[]}
   | {kind:"entry";entry:NativeEntry}
   | {kind:"upload";upload:string;offset:number}

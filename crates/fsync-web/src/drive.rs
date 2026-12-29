@@ -60,7 +60,18 @@ pub struct Drive {
 
 fn public_error(err: Error) -> JsValue {
     let text = match err {
-        Error::Server { code, .. } => format!("Sync server returned {}", code.as_str()),
+        Error::Server { code, problem } => {
+            let mut text = format!("Sync server returned {}", code.as_str());
+            // Some refusals name a more specific, equally stable reason.
+            if let Some(kind) = problem.kind() {
+                text = format!("{text}/{kind}");
+            }
+            let error = js_sys::Error::new(&text);
+            if let Some(seconds) = problem.retry_after {
+                let _ = js_sys::Reflect::set(&error, &"retryAfter".into(), &(seconds as f64).into());
+            }
+            return error.into();
+        }
         Error::Tamper(_) | Error::SpaceFaulted(_) =>
             "Verification failed. Sync stopped for this drive. Keep this browser's data and contact your host.".into(),
         Error::UnsupportedEngine =>

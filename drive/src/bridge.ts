@@ -91,7 +91,10 @@ export class Bridge {
       }
       const waiter = this.pending.get(data.id);
       if ("transferred" in data) { waiter?.progress?.(data.transferred); return; }
-      if (data.error) waiter?.reject(data.offline ? new OfflineError(data.error) : data.rejected ? new RejectedError(data.error) : new Error(data.error));
+      if (data.error) {
+        const {retryAfter} = data;
+        waiter?.reject(Object.assign(data.offline ? new OfflineError(data.error) : data.rejected ? new RejectedError(data.error) : new Error(data.error),{retryAfter}));
+      }
       else waiter?.resolve(data.value);
     };
     this.host!.onerror = this.worker.onmessageerror = () => {

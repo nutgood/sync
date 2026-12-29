@@ -1,12 +1,14 @@
 import { untrack } from "svelte";
-import type { Bridge } from "../bridge";
+import { message, type Bridge } from "../bridge";
 import type { UploadFile } from "../model";
-import { conflict, copyName, LibraryClient, reason, validate } from "./client";
-import type { Library, Location, NativeEntry, Page, PendingUpload, Version } from "./types";
+import { conflict, copyName, gone, LibraryClient, reason, validate } from "./client";
+import type { Change, Library, Location, NativeEntry, Page, PendingUpload, Version } from "./types";
 
 export type Progress = {
   name:string; done:number; total:number; action:"Downloading"|"Uploading"|"Checking"; speed:number; index:number; files:number;
 };
+
+const interval=4000;
 
 export class Browser {
   api=$derived.by(()=>new LibraryClient(this.bridge,this.library()));
@@ -23,6 +25,8 @@ export class Browser {
   private controller?:AbortController;
   private closed=false;
   private polling=false;
+  private failures=0;
+  private retryAt=0;
 
   constructor(private bridge:Bridge,private library:()=>Library,private current:()=>Location,
     private paused:()=>boolean,private success:(message:string)=>void) {
@@ -32,9 +36,10 @@ export class Browser {
       if(this.paused())return;
       this.snapshot=undefined;
       this.checked=undefined;
+      this.succeeded();
       untrack(()=>void this.refresh());
       const resume=()=>{if(document.visibilityState==="visible")void this.refresh();};
-      const poll=setInterval(()=>void this.poll(),4000);
+      const poll=setInterval(()=>void this.poll(),interval);
       document.addEventListener("visibilitychange",resume);
       window.addEventListener("online",resume);
       return ()=>{
@@ -61,33 +66,55 @@ export class Browser {
       if(request.signal.aborted)return;
       this.snapshot=page;
       this.checked=Date.now();
-      this.problem="";
+      this.succeeded();
     }catch(e){
-      if(!request.signal.aborted){
-        this.problem=reason(e);
-        // Do not show stale file names after a grant is removed.
-        this.snapshot=undefined;
-      }
+      if(!request.signal.aborted)this.failed(e);
     }finally{
       if(!request.signal.aborted)this.loading=false;
     }
   }
 
+  private succeeded(){
+    this.problem="";
+    this.failures=this.retryAt=0;
+  }
+
+  private failed(e:unknown){
+    this.problem=reason(e);
+    // Do not show stale file names after a grant is removed. A busy or
+    // unreachable server says nothing about the files already listed.
+    if(gone(e))this.snapshot=undefined;
+    // Aim just short of a tick, so that the first retry is the next one.
+    const wait=Math.min(60_000,interval*2**this.failures++)-interval/8;
+    const hint=1000*((e as {retryAfter?:number}).retryAfter??0);
+    // Retry a denial only when asked to.
+    this.retryAt=/not_member|unauthorized/.test(message(e))?Infinity:performance.now()+Math.max(wait,hint);
+  }
+
+  private affects({node,from,to}:Change,page:Page){
+    if(this.location.trash)return to===null || page.entries.some(e=>e.node===node);
+    return from===this.parent || to===this.parent || this.location.path.some(e=>e.node===node);
+  }
+
   private async poll(){
-    if(this.polling || this.loading || this.closed || this.paused() || this.transfer || document.hidden)return;
+    if(this.polling || this.loading || this.closed || this.paused() || this.transfer || document.hidden ||
+      performance.now()<this.retryAt)return;
     const previous=this.snapshot;
-    if(!previous)return;
+    if(!previous)return void this.refresh();
     this.polling=true;
     try{
-      const reply=await this.api.request({op:"changes",after:previous.revision},"changes");
-      if(this.snapshot!==previous || this.closed)return;
-      if(reply.reset || reply.revision!==previous.revision)await this.refresh();
-      else{this.checked=Date.now();this.problem="";}
-    }catch(e){
-      if(this.snapshot===previous){
-        this.problem=reason(e);
-        if(/not_found|not_member|unauthorized/.test(String(e)))this.snapshot=undefined;
+      // An import elsewhere must not reload this folder every few seconds.
+      for(let i=0;;i++){
+        const reply=await this.api.request({op:"changes",after:previous.revision},"changes");
+        if(this.snapshot!==previous || this.closed)return;
+        if(reply.reset || (reply.more && i>=7) || reply.changes.some(c=>this.affects(c,previous)))return await this.refresh();
+        previous.revision=reply.revision;
+        if(!reply.more)break;
       }
+      this.checked=Date.now();
+      this.succeeded();
+    }catch(e){
+      if(this.snapshot===previous)this.failed(e);
     }finally{this.polling=false;}
   }
 
