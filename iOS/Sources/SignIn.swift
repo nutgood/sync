@@ -77,7 +77,7 @@ struct SignIn: View {
                                 drive.send("back")
                             }.disabled(submitting)
                         }
-                    } else if status.hasProfile && !["folder", "pairing", "opening"].contains(phase) {
+                    } else if status.hasProfile {
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("Disconnect") { forget = true }.disabled(submitting)
                         }

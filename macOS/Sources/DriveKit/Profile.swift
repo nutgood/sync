@@ -122,6 +122,33 @@ package struct Profile {
     }
 }
 
+/// Setup can stop after the worker marks a new offline folder but before it
+/// saves that choice. The worker then refuses the folder on every retry.
+package enum UnfinishedFolder {
+    /// Remove only the worker's own empty bookkeeping. Any other entry keeps
+    /// the folder intact. Call only while no folder is configured.
+    @discardableResult
+    package static func remove(_ folder: URL) throws -> Bool {
+        let fm = FileManager.default
+        func isDirectory(_ url: URL) -> Bool {
+            let info = try? fm.attributesOfItem(atPath: url.path)
+            return info?[.type] as? FileAttributeType == .typeDirectory
+        }
+        func holds(_ url: URL, only expected: Set<String>) throws -> Bool {
+            try Set(fm.contentsOfDirectory(atPath: url.path)).isSubset(of: expected)
+        }
+        guard isDirectory(folder), try holds(folder, only: [".drive-local"]) else { return false }
+        let marker = folder.appendingPathComponent(".drive-local", isDirectory: true)
+        if isDirectory(marker) {
+            guard try holds(marker, only: ["identity", "Recovered"]) else { return false }
+            let recovered = marker.appendingPathComponent("Recovered", isDirectory: true)
+            if isDirectory(recovered), try !holds(recovered, only: []) { return false }
+        }
+        try fm.removeItem(at: folder)
+        return true
+    }
+}
+
 extension Data {
     package var hexadecimal: String { map { String(format: "%02x", $0) }.joined() }
 }

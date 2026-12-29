@@ -131,6 +131,8 @@ final class DriveStore {
     }
 
     func prepareOfflineDirectory() async {
+        // The worker has no folder yet. Clear what an interrupted setup left.
+        if status?.folder == nil { try? UnfinishedFolder.remove(profile.offline) }
         guard status?.phase == "folder", let profile else { return }
         let selection = Selection(all: false)
         _ = await run("configure", ["path": profile.offline.path, "selection": selection])
