@@ -64,7 +64,7 @@ export async function openDevices(page: Page, peer: Page, storage?: StorageTarge
       expect(await open(tab)).toBe("ready");
       expect(await tab.evaluate(() => window.example.select()) === space).toBe(true);
     };
-    return {...host, reopen};
+    return {...host, open, reopen};
   } catch (error) {
     await host.cleanup();
     throw error;

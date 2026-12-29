@@ -1,6 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { executeSql } from "../../crates/fsync-web/browser/sqlite-worker";
+import { join } from "../../crates/fsync-web/browser/tabs";
 import type { SqlParameter } from "../../crates/fsync-web/browser/sqlite";
+import type { ToWorker } from "../../crates/fsync-web/browser/wire";
 
 // Capture what crosses from the replica worker into the engine.
 async function bind(params: unknown[]) {
@@ -19,4 +21,41 @@ test("SQL numbers keep their exact value and only ambiguous integers are refused
     .toEqual([1, -7, Number.MAX_SAFE_INTEGER, {integer: "1"}, "x", null, true]);
   for (const value of [2 ** 53, 2 ** 60, -(2 ** 63)]) await expect(bind([value])).rejects.toThrow("bigint");
   for (const value of [NaN, Infinity, {real: Infinity}, {real: "1"}, {}]) await expect(bind([value])).rejects.toThrow(TypeError);
+});
+
+test("connecting waits for a closing worker and recovers from a lost connection", async () => {
+  const locks = navigator.locks;
+  const original = Object.getOwnPropertyDescriptor(globalThis, "SharedWorker");
+  const replies = [false, false, undefined, true];
+  const leases: string[] = [];
+  const open = new Set<MessagePort>();
+  class FakeWorker {
+    port: MessagePort;
+    constructor() {
+      const {port1, port2} = new MessageChannel();
+      this.port = port1;
+      open.add(port1).add(port2);
+      const joined = replies.shift();
+      port2.onmessage = ({data}: MessageEvent<ToWorker>) => {
+        if (!("init" in data)) return;
+        leases.push(data.lease!);
+        if (joined !== undefined) port2.postMessage({joined});
+      };
+    }
+  }
+  Object.defineProperty(globalThis, "SharedWorker", {value: FakeWorker, configurable: true});
+  try {
+    const config = {origin: "https://sync.example.com", namespace: "n", clientId: "c", account: "a", label: "l"};
+    const link = await join(config, "sync.wasm", () => {});
+    expect(leases).toHaveLength(4);
+    expect(new Set(leases).size).toBe(4);
+    // Every abandoned attempt released its lease. Only the last tab is live.
+    await expect.poll(async () => (await locks.query()).held!.map(lock => lock.name)
+      .filter(name => leases.includes(name!))).toEqual([leases[3]]);
+    link.dispose();
+  } finally {
+    for (const port of open) port.close();
+    if (original) Object.defineProperty(globalThis, "SharedWorker", original);
+    else Reflect.deleteProperty(globalThis, "SharedWorker");
+  }
 });

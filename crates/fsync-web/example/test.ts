@@ -2,7 +2,7 @@
 import { fromLogin } from "@fsync/browser";
 import { connect, upload, download, downloadSelection } from "./files.js";
 import { library } from "./library.js";
-import type { Database, Change, Space, Sync, Transfers } from "@fsync/browser";
+import type { Database, Change, Options, Space, Sync, Transfers } from "@fsync/browser";
 
 class Example {
   sync!: Sync;
@@ -19,13 +19,15 @@ class Example {
   sent?: Promise<void>;
   prepared = 0;
 
-  async open(account: string, grant: {token: string; lifetime: number} | null, label: string, startedAt = Date.now()) {
+  async open(account: string, grant: {token: string; lifetime: number} | null, label: string, startedAt = Date.now(),
+    overrides: Partial<Options> = {}) {
     const origin = document.querySelector<HTMLMetaElement>('meta[name="sync-api"]')!.content;
     this.sync = await connect({
       origin, account, label, getToken: fromLogin(grant, startedAt),
       onEvent: event => this.events.push(event),
       onActivity: activity => { this.activity = activity; },
       onError: error => { this.error = error; },
+      ...overrides,
     });
     return this.sync.begin();
   }
