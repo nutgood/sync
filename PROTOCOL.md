@@ -471,6 +471,7 @@ People join a space only by invitation: a link sent to an email address. Nobody 
 5. The same change, marked inherited, is applied to every space mounted beneath this one in the same transaction. The server MUST reject a membership change that omits a mounted descendant.
 
 - An invite is bound to one email address, can be accepted once, and expires. An admin MAY cancel it with a further `invite` entry.
+- If the accepting device is removed, or stops holding the key it named, before step 4, the acceptance MUST NOT be completed. The server returns the invite to pending so the invitee can accept it again from another device. An admin device treats a validly signed acceptance from a removed device as outdated, not as tampering.
 - For a plaintext space, the invitee’s device SHOULD name the account’s dedicated plaintext key when it holds it, so every device signed in that way gets access. The admin device MUST check the named key against the confidentiality in the signed genesis.
 - Step 4 MAY run automatically or wait for the inviter’s confirmation; the application chooses. Until it runs, the invitee sees the invitation as pending.
 - **Trust.** In step 3 the server vouches that the accepting account belongs to the invited address, so a malicious server could substitute an account of its own. When the inviter delivers the link themselves, the client MUST add a random secret as the URL fragment and commit to it in the `invite` entry; the acceptance then carries a MAC under that secret, which the admin device checks in step 4, and substitution fails. When the instance sends the email there is no such secret, and clients SHOULD show the inviter the invitee’s safety number.
@@ -2053,7 +2054,8 @@ People join a space only through an emailed invitation (specification 7.4). The 
 
 ```ts
 type InviteStatus = "pending" | "accepted" | "completed" | "cancelled" | "expired"
-// pending: sent, not yet accepted. accepted: waiting for an admin device.
+// pending: sent, not yet accepted, or the device that accepted has since been removed.
+// accepted: waiting for an admin device.
 // completed: the member entry is in the keyring.
 
 interface InvitePublic {
@@ -2122,7 +2124,7 @@ Acceptance = {
 }
 ```
 
-**Response:** `202`, no body. The invitation stays `accepted` until an admin device completes it.
+**Response:** `202`, no body. The invitation stays `accepted` until an admin device completes it, or returns to `pending` if the accepting device is removed first.
 
 **Errors:** `invite_email_mismatch`, `invite_used`, `invite_expired`, `key_not_held`.
 

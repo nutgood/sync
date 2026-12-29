@@ -2173,7 +2173,9 @@ refresh for spaces where this client is admin, or by `complete_invite`.
 2. Fetch and pin the invitee's chain (C-6.2). `device_id` MUST be a current device holding
    the current generation of `account_key_id` (stable `key_id`, E-4); verify `sig` with
    `acceptance.verify(&device.dsig_public)`, i.e. `pk.verify(Acceptance::SIG_CTX,
-   &[&acceptance.signed_body()], &sig)`. A plaintext key for a space whose genesis is E2EE is `Tamper`.
+   &[&acceptance.signed_body()], &sig)`. A valid `sig` by a device that held the key but was
+   removed since is outdated, not `Tamper`: do not complete, the invitee accepts again
+   (S-9.9). A plaintext key for a space whose genesis is E2EE is `Tamper`.
 3. If the invite entry has a non-null `secret` (crypto.md C-20 completion rule): find the
    `MemberWrap` whose `member` is this account and whose `(key_id, key_gen)` this device
    holds, and `K_inv = kem_unwrap(akey, wrapped, InviteMacKeyToAdmin{space_id, invite_id,

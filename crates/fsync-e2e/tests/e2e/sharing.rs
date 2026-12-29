@@ -192,6 +192,65 @@ fn invite_self_delivered_and_instance() {
     });
 }
 
+/// The invitee removes the phone that accepted while the admin is away. The admin sees no
+/// tampering, and accepting again from another device completes with the original link.
+#[test]
+fn accepting_device_removed_before_completion() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let mut alice = env
+            .account(
+                &env.person("alice@example.org"),
+                "A1",
+                DeviceOpts::default(),
+            )
+            .await;
+        let bob = env
+            .account(&env.person("bob@example.org"), "B1", DeviceOpts::default())
+            .await;
+        let phone = env
+            .second_device(&bob, "B2", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        env.advance(31 * DAY);
+        let s = alice.sync.space("team").await.unwrap();
+        put(&s, "/doc.txt", b"shared").await;
+        alice.flush().await;
+        let inv = s
+            .share(
+                "/",
+                opts(
+                    "bob@example.org",
+                    Role::Writer,
+                    true,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap();
+        alice.net.set_offline(true);
+        phone.sync.accept_invite(&inv.link, None).await.unwrap();
+        let fsync_client::AccountStatus::Ready { device_id, .. } = phone.sync.account_status()
+        else {
+            panic!("enrolled")
+        };
+        bob.sync.devices().revoke(device_id).await.unwrap();
+        alice.drain_events();
+        alice.net.set_offline(false);
+        alice.flush().await;
+        assert_eq!(s.invites().await.unwrap()[0].status, "pending");
+        assert_eq!(s.members().await.unwrap().len(), 1);
+
+        bob.sync.accept_invite(&inv.link, None).await.unwrap();
+        assert_eq!(wait_read(&bob, s.id(), "/doc.txt").await, b"shared");
+        assert!(
+            !alice
+                .drain_events()
+                .iter()
+                .any(|e| matches!(e, Event::Tamper { .. }))
+        );
+    });
+}
+
 /// C-20.3 E-13 `invite_without_history_new_account`: spec 7.4 (new-account warning with a
 /// safety number), C-14.1 (history break: new epoch, rewraps, post-break checkpoint),
 /// spec 4.4 (no access to earlier epochs), API `GET /v1/spaces/{id}/usage`.

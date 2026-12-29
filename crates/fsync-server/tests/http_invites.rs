@@ -166,6 +166,76 @@ async fn invitation_flow() {
     h.sget(&bs, &format!("/v1/spaces/{}", sp.hex())).await.ok();
 }
 
+/// Removing the device that accepted returns the invite to pending for everyone who can see
+/// it, and another device of the invitee can then accept.
+#[tokio::test]
+async fn removing_the_accepting_device_reopens_the_invite() {
+    use fsync_proto::chain::Signer;
+    use fsync_proto::ids::DeviceId;
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let mut sp = create(&h, &a, &s).await;
+    let (mut b, bs) = person(&h, "bob@example.org").await;
+    let phone = common::Dev::new();
+    let laptop = Signer::Device(DeviceId(b.dev.id));
+    let e = b.entry(common::enroll_body(&phone), laptop, &b.dev.sig);
+    h.append(&bs, &mut b, e).await.ok();
+    let body = common::add_key_body(&phone.id);
+    let fsync_proto::chain::ChainBody::AddKey(k) = &body else {
+        unreachable!()
+    };
+    let key = k.key_id;
+    let e = b.entry(body, laptop, &b.dev.sig);
+    h.append(&bs, &mut b, e).await.ok();
+
+    let inv = [0x41; 16];
+    let invh = hex::encode(inv);
+    let e = sp.invite(inv, "bob@example.org", Role::Writer, exp_in(&h, 3600), &a);
+    keyring(&h, &s, vec![e]).await.ok();
+    let mut acc: fsync_proto::invite::Acceptance =
+        fsync_proto::from_slice(&acceptance(&b, sp.id, inv)).unwrap();
+    acc.device_id = DeviceId(phone.id);
+    acc.account_key_id = key;
+    acc.sign(&phone.sig).unwrap();
+    let accept = format!("/v1/invites/{invh}/accept");
+    let r = h
+        .scbor(&bs, &accept, fsync_proto::codec::Encode::to_cbor(&acc))
+        .await;
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    h.scbor(&bs, &accept, acceptance(&b, sp.id, inv))
+        .await
+        .expect(409, "invite_used");
+
+    let e = b.entry(common::remove_device_body(phone.id), laptop, &b.dev.sig);
+    h.append(&bs, &mut b, e).await.ok();
+    let admin = format!("/v1/spaces/{}/invites", sp.hex());
+    let list = h.sget(&s, &admin).await.ok();
+    assert_eq!(list["items"][0]["status"], "pending");
+    assert_eq!(list["items"][0]["acceptance"], Value::Null);
+    let public = h.get(&format!("/v1/invites/{invh}")).await.ok();
+    assert_eq!(public["status"], "pending");
+    // The profile is for the invitee only.
+    assert!(public.get("confidentiality").is_none());
+    let mine = h.sget(&bs, "/v1/me/invites").await.ok();
+    assert_eq!(mine["items"][0]["status"], "pending");
+    assert_eq!(mine["items"][0]["confidentiality"], "e2ee");
+    // The outdated acceptance cannot be sent again, and only the invited address accepts.
+    h.scbor(&bs, &accept, fsync_proto::codec::Encode::to_cbor(&acc))
+        .await
+        .expect(403, "key_not_held");
+    let (c, cs) = person(&h, "carol@example.org").await;
+    h.scbor(&cs, &accept, acceptance(&c, sp.id, inv))
+        .await
+        .expect(403, "invite_email_mismatch");
+
+    let r = h.scbor(&bs, &accept, acceptance(&b, sp.id, inv)).await;
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    let list = h.sget(&s, &admin).await.ok();
+    assert_eq!(list["items"][0]["status"], "accepted");
+    let add = sp.add_member(record(&b, Role::Writer, false), &a, Some(inv));
+    keyring(&h, &s, vec![add]).await.ok();
+}
+
 /// server.md S-9.9 / S-10.7: expiry is computed at read time (`invite_expired` on send
 /// and accept), cancelled invites are `invite_used`, and `S-9.3.1 invite` rejects bad
 /// emails, roles, expiries and duplicate ids.

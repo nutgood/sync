@@ -41,6 +41,34 @@ pub fn status_at(row: &InviteRow, now: Ms) -> InviteStatus {
     }
 }
 
+/// Returns an accepted invite to `pending` when its acceptance can no longer be completed
+/// because the device that signed it was removed or lost the key it named. Admin devices
+/// refuse such an acceptance, so the invitee has to be able to accept again. The stored row
+/// keeps the old acceptance until then.
+fn reopen_stale(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    mut row: InviteRow,
+) -> ApiResult<InviteRow> {
+    if row.status != "accepted" {
+        return Ok(row);
+    }
+    let Some(a) = &row.acceptance else {
+        return Ok(row);
+    };
+    let acc: Acceptance = fsync_proto::from_slice(&a.raw)
+        .map_err(|e| ApiError::internal(format!("stored acceptance: {e}")))?;
+    let usable = state
+        .chains
+        .load(tx, &a.account_id)?
+        .is_none_or(|c| c.holds_key(&acc.device_id, &acc.account_key_id));
+    if !usable {
+        row.status = "pending".into();
+        row.acceptance = None;
+    }
+    Ok(row)
+}
+
 /// S-10.7.1 / S-10.7.3 step 1: the stored status decides first (`cancelled`, `accepted`,
 /// `completed` → `invite_used`), the expiry second (`invite_expired`). Unlike
 /// [`status_at`] (listing), an accepted invite past its expiry is still `invite_used`.
@@ -78,6 +106,7 @@ fn namespace_name(
 
 /// The invite and its active space (`not_found` otherwise; S-10.7.2).
 fn load_invite(
+    state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
     invite: &[u8; 16],
 ) -> ApiResult<(InviteRow, tables::SpaceRow)> {
@@ -88,7 +117,7 @@ fn load_invite(
         .get(tx, &tables::space::key(&row.space_id))?
         .filter(|s| s.status == "active")
         .ok_or_else(ApiError::not_found)?;
-    Ok((row, space))
+    Ok((reopen_stale(state, tx, row)?, space))
 }
 
 fn inviter_email(tx: &mut (impl ReadTx + ?Sized), row: &InviteRow) -> Result<String, StoreError> {
@@ -122,7 +151,7 @@ pub async fn get(state: &AppState, invite: [u8; 16]) -> ApiResult<InvitePublic> 
     let st = state.clone();
     run_read(state.meta.clone(), move |tx| {
         let now = st.now_ms();
-        let (row, space) = load_invite(tx, &invite)?;
+        let (row, space) = load_invite(&st, tx, &invite)?;
         public_view(&st, tx, &invite, &row, &space, now)
     })
     .await
@@ -196,6 +225,7 @@ fn check_send(
         .get(tx, &tables::invite::key(&invite))?
         .filter(|r| r.space_id == space)
         .ok_or_else(ApiError::not_found)?;
+    let row = reopen_stale(state, tx, row)?;
     check_usable(&row, now)?;
     Ok((row, a.space))
 }
@@ -214,7 +244,7 @@ pub async fn accept(
         .write_effects(move |tx| {
             let now = st.now_ms();
             // 1.
-            let (mut row, space) = load_invite(tx, &invite)?;
+            let (mut row, space) = load_invite(&st, tx, &invite)?;
             check_usable(&row, now)?;
             // 2. The verified email of the session equals the invited address.
             let matches = s
@@ -365,6 +395,7 @@ pub async fn list_space(
             let Some(row) = tables::invite::T.get(tx, &tables::invite::key(&id))? else {
                 continue;
             };
+            let row = reopen_stale(&st, tx, row)?;
             let acceptance = match &row.acceptance {
                 Some(a) => {
                     let acct = tables::account::T.get(tx, &tables::account::key(&a.account_id))?;
@@ -426,7 +457,7 @@ pub async fn list_mine(
             let ids = invite_ids(tx, tables::invite_by_email::T, &prefix, cursor, limit)?;
             let n = ids.len();
             for id in &ids {
-                let Ok((row, space)) = load_invite(tx, id) else {
+                let Ok((row, space)) = load_invite(&st, tx, id) else {
                     continue;
                 };
                 let v = public_view(&st, tx, id, &row, &space, now)?;

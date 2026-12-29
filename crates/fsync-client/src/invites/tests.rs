@@ -507,6 +507,65 @@ fn invite_link_survives_a_lost_connection() {
     }
 }
 
+/// C-13.4 step 2: the invitee removes the device that accepted before an admin completes.
+/// The acceptance is outdated, not forged: no tamper event, never completed, and another
+/// device can accept again. A server that still lists it as accepted changes nothing.
+#[test]
+fn removed_device_needs_a_new_acceptance() {
+    use std::{cell::RefCell, rc::Rc};
+    let (srv, a, s) = setup("alice@example.org");
+    let inv = block_on(s.share("/", opts("bob@example.org", true, Delivery::Instance))).unwrap();
+    let b = invitee(&srv, "bob@example.org", false);
+    let phone = crate::testing::flows::second_device(&srv, &b, "bob@example.org");
+    block_on(phone.accept_invite(&inv.link, None)).unwrap();
+    let mut ev = a.events();
+    let reported = |ev: &mut crate::EventStream| {
+        let evs = events(ev);
+        assert!(!evs.iter().any(|e| matches!(e, Event::Tamper { .. })));
+        evs.iter()
+            .filter(|e| matches!(e, Event::InviteAwaitingConfirmation { .. }))
+            .count()
+    };
+    // Keep the listing as it was while the phone was enrolled.
+    let old = Rc::new(RefCell::new(Vec::new()));
+    let seen = old.clone();
+    let listing = |url: &str| url.contains("/spaces/") && url.contains("/invites");
+    srv.set_tamper(move |req, resp| {
+        if listing(&req.url) {
+            *seen.borrow_mut() = resp.body.clone();
+        }
+    });
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    assert_eq!(reported(&mut ev), 1);
+    let crate::AccountStatus::Ready { device_id, .. } = phone.account_status() else {
+        panic!("enrolled")
+    };
+    block_on(b.devices().revoke(device_id)).unwrap();
+    let stale = old.borrow().clone();
+    srv.set_tamper(move |req, resp| {
+        if listing(&req.url) {
+            resp.body = stale.clone();
+        }
+    });
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    assert!(matches!(
+        block_on(s.complete_invite(inv.invite_id, true)),
+        Err(Error::InvalidArgument(_))
+    ));
+    srv.clear_tamper();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    assert_eq!(reported(&mut ev), 0);
+    assert_eq!(block_on(s.invites()).unwrap()[0].status, "pending");
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    assert_eq!(reported(&mut ev), 1, "the new acceptance is reported again");
+    block_on(s.complete_invite(inv.invite_id, true)).unwrap();
+    assert_eq!(block_on(s.members()).unwrap().len(), 2);
+    assert_eq!(block_on(s.invites()).unwrap()[0].status, "completed");
+}
+
 /// C-13.3 step 5: the account's plaintext key is chosen for a plaintext space only, never
 /// for an encrypted one or when an older server does not say. An acceptance that names it
 /// for an encrypted space is refused under the signed genesis.

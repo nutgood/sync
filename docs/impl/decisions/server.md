@@ -1662,6 +1662,10 @@ S-9.4.7 decides authorization; bytes per S-10.6.5.
   from an ID token with `email_verified = true` (spec 14.2: "verified email claim is used
   for invitations").
 - **Accept** (S-10.7.3). **Completion:** S-9.3.1 member add.
+- **Removed device:** an `accepted` invite whose acceptance names a device that no longer
+  holds `account_key_id` (removed, or left out of a rotation) reads as `pending` without an
+  acceptance in every call of S-10.7, so it can be sent and accepted again. Computed at read
+  time from the account chain; the row changes with the next send or acceptance.
 - **Delivery link:** `{public_url}/invite/{invite_id hex}`.
 
 ### S-9.10 Accounts

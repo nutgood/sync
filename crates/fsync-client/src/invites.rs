@@ -465,10 +465,11 @@ async fn check(
     // rollback/fork checks), so a device enrolled or key rotated since an earlier pin is
     // seen; then a current device holding the key, and the signature.
     let chain = crate::account::chain::fetch_chain(inner, &acc.account_id, Auth::Session).await?;
-    let ok_device = chain.device_current(&acc.device_id)
-        && chain.holds_key(&acc.device_id, &acc.account_key_id);
-    let dev = chain.device(&acc.device_id);
-    if !ok_device || dev.is_none_or(|d| acc.verify(&d.dsig_public).is_err()) {
+    let signed = chain
+        .device(&acc.device_id)
+        .is_some_and(|d| acc.verify(&d.dsig_public).is_ok())
+        && chain.device_held_key(&acc.device_id, &acc.account_key_id, 0);
+    if !signed {
         return Ok(Err(substitution(
             inner,
             s,
@@ -485,6 +486,14 @@ async fn check(
             s,
             "acceptance names a plaintext key for an encrypted space",
         )));
+    }
+    // A genuine acceptance outlived by its device: the invitee removed the device before
+    // this one could complete it. Never completed, since a removed device may be in other
+    // hands, but no sign of tampering either.
+    if !chain.holds_key(&acc.device_id, &acc.account_key_id) {
+        return Ok(Err(NotHere::Failed(Error::InvalidArgument(
+            "the device that accepted was removed; the invitee needs to accept again".into(),
+        ))));
     }
     // Step 3.
     let has_secret = info.invite.secret.is_some();
@@ -647,10 +656,13 @@ pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
             return Err(Error::Store(e));
         }
         for it in list {
+            let key = (cell.id, it.invite_id);
             if it.status != InviteStatus::Accepted {
+                // An invitation open again after its device was removed is reported anew
+                // once it has another acceptance.
+                inner.awaiting.borrow_mut().remove(&key);
                 continue;
             }
-            let key = (cell.id, it.invite_id);
             match check(inner, &cell.id, &it).await {
                 Ok(Ok(c)) => {
                     if auto(inner, &c) {

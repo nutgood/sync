@@ -1577,6 +1577,18 @@ impl FakeServer {
             .unwrap_or_default()
     }
 
+    /// The acceptance of `i`, unless its device was removed since (server.md S-9.9).
+    fn live_acceptance(&self, i: &InviteId) -> Option<FakeAcceptance> {
+        let st = self.state.borrow();
+        let a = st.acceptances.get(i)?;
+        let acc: fsync_proto::invite::Acceptance = from_slice(&a.raw).ok()?;
+        st.accounts
+            .get(&a.account)?
+            .0
+            .holds_key(&acc.device_id, &a.key)
+            .then(|| a.clone())
+    }
+
     fn invite_status(
         &self,
         sp: &FakeSpace,
@@ -1589,12 +1601,7 @@ impl FakeServer {
             InviteStatus::Cancelled
         } else if info.invite.expires < self.now() / 1000 {
             InviteStatus::Expired
-        } else if self
-            .state
-            .borrow()
-            .acceptances
-            .contains_key(&info.invite.invite_id)
-        {
+        } else if self.live_acceptance(&info.invite.invite_id).is_some() {
             let _ = sp;
             InviteStatus::Accepted
         } else {
@@ -1738,12 +1745,7 @@ impl FakeServer {
         let mut out = Vec::new();
         for info in sp.keyring.invites_at(sp.keyring.len()) {
             let status = self.invite_status(&sp, &info);
-            let acc = self
-                .state
-                .borrow()
-                .acceptances
-                .get(&info.invite.invite_id)
-                .cloned();
+            let acc = self.live_acceptance(&info.invite.invite_id);
             let created =
                 |x: &AccountId| self.state.borrow().created_at.get(x).copied().unwrap_or(0);
             out.push(fsync_proto::api::InviteAdmin {
