@@ -798,6 +798,85 @@ fn plaintext_home_sign_in_cannot_unlock_a_vault() {
     });
 }
 
+/// A shared plaintext folder accepted in one browser opens in every browser signed in to
+/// the account, whichever of them accepted, and offline after a restart.
+#[test]
+fn plaintext_invitation_reaches_every_signed_in_device() {
+    use crate::sharing::{opts, wait_read};
+    use fsync_client::{Delivery, Role};
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let owner = env
+            .device(
+                &env.person("owner@example.org"),
+                "owner",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        owner.sync.sign_in_plaintext().await.unwrap();
+        let person = env.person("reader@example.org");
+        let mut browsers = Vec::new();
+        for label in ["first", "second"] {
+            let d = env.device(&person, label, DeviceOpts::http_only()).await;
+            d.sync.sign_in_plaintext().await.unwrap();
+            browsers.push(d);
+        }
+        for accepting in 0..browsers.len() {
+            let space = owner
+                .sync
+                .create_space_with_confidentiality(
+                    &format!("Shared {accepting}"),
+                    Confidentiality::Plaintext,
+                )
+                .await
+                .unwrap();
+            put(&space, FILE, b"for every browser").await;
+            owner.flush().await;
+            let inv = space
+                .share(
+                    "/",
+                    opts(&person.email, Role::Writer, true, Delivery::SelfDelivered),
+                )
+                .await
+                .unwrap();
+            let id = browsers[accepting]
+                .sync
+                .accept_invite(&inv.link, None)
+                .await
+                .unwrap();
+            space
+                .complete_invite_for(inv.invite_id, browsers[accepting].account())
+                .await
+                .unwrap();
+            for d in &browsers {
+                assert_eq!(wait_read(d, id, FILE).await, b"for every browser");
+            }
+            // Both can write through the shared key.
+            let other = &browsers[1 - accepting];
+            let s = other.sync.space_by_id(id).await.unwrap();
+            put(&s, "/reply", b"from the other browser").await;
+            other.flush().await;
+            assert_eq!(
+                wait_read(&browsers[accepting], id, "/reply").await,
+                b"from the other browser"
+            );
+            drop(s);
+            let d = browsers.remove(1 - accepting);
+            d.net.set_offline(true);
+            let d = d.restart(&env).await;
+            let s = d.sync.space_by_id(id).await.unwrap();
+            assert_eq!(s.verified_info().unwrap().role, Role::Writer);
+            assert_eq!(
+                crate::util::read(&s, FILE).await.unwrap(),
+                b"for every browser"
+            );
+            drop(s);
+            d.net.set_offline(false);
+            browsers.insert(1 - accepting, d);
+        }
+    });
+}
+
 #[test]
 fn legacy_operator_never_enrolls_a_plaintext_signer() {
     run_local(async {

@@ -471,6 +471,7 @@ People join a space only by invitation: a link sent to an email address. Nobody 
 5. The same change, marked inherited, is applied to every space mounted beneath this one in the same transaction. The server MUST reject a membership change that omits a mounted descendant.
 
 - An invite is bound to one email address, can be accepted once, and expires. An admin MAY cancel it with a further `invite` entry.
+- For a plaintext space, the invitee’s device SHOULD name the account’s dedicated plaintext key when it holds it, so every device signed in that way gets access. The admin device MUST check the named key against the confidentiality in the signed genesis.
 - Step 4 MAY run automatically or wait for the inviter’s confirmation; the application chooses. Until it runs, the invitee sees the invitation as pending.
 - **Trust.** In step 3 the server vouches that the accepting account belongs to the invited address, so a malicious server could substitute an account of its own. When the inviter delivers the link themselves, the client MUST add a random secret as the URL fragment and commit to it in the `invite` entry; the acceptance then carries a MAC under that secret, which the admin device checks in step 4, and substitution fails. When the instance sends the email there is no such secret, and clients SHOULD show the inviter the invitee’s safety number.
 - A member's new devices obtain keys through the account's AKem; the space does not change.
@@ -2163,7 +2164,10 @@ Lists invitations addressed to the signed-in person’s verified email, so an ap
 **Response:** `Page<MyInvite>`.
 
 ```ts
-interface MyInvite extends InvitePublic { space_id: Hex }
+interface MyInvite extends InvitePublic {
+  space_id: Hex
+  confidentiality?: "e2ee" | "plaintext"   // absent on older servers; a hint for choosing the account key
+}
 ```
 
 # Storage

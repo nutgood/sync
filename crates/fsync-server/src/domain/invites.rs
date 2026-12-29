@@ -441,6 +441,7 @@ pub async fn list_mine(
                         expires_at: v.expires_at,
                         status: v.status,
                         space_id: SpaceId(row.space_id),
+                        confidentiality: Some(space.confidentiality),
                     },
                 ));
                 if out.len() > limit {

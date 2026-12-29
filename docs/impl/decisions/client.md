@@ -2149,8 +2149,10 @@ wrap and cannot complete it (C-13.4 step 3).
 3. Ensure an account and a session (C-18.1–18.4). The server enforces that the session's
    verified email equals the invited address (`invite_email_mismatch`).
 4. `GET /v1/me/invites` → find `space_id` for `invite_id` (`InvitePublic` lacks it).
-5. Account key: the caller's choice, else the primary key if this device holds it, else this
-   device's own key.
+5. Account key: the caller's choice. Otherwise, if `GET /v1/me/invites` gives the space as
+   plaintext and this device holds the account's plaintext key, that key. Otherwise the
+   primary key if this device holds it, else this device's own key. An absent
+   `confidentiality` (older server) counts as encrypted.
 6. `Acceptance {invite_id, space_id, account_id, account_key_id, mac?, device_id, suite: 1,
    sig}`; `mac` present iff `I` is known, computed first (C-13.2, over `mac_input()`);
    then `sig` with proto's `Acceptance::sign(&dsig)`, i.e.
@@ -2171,7 +2173,7 @@ refresh for spaces where this client is admin, or by `complete_invite`.
 2. Fetch and pin the invitee's chain (C-6.2). `device_id` MUST be a current device holding
    the current generation of `account_key_id` (stable `key_id`, E-4); verify `sig` with
    `acceptance.verify(&device.dsig_public)`, i.e. `pk.verify(Acceptance::SIG_CTX,
-   &[&acceptance.signed_body()], &sig)`.
+   &[&acceptance.signed_body()], &sig)`. A plaintext key for a space whose genesis is E2EE is `Tamper`.
 3. If the invite entry has a non-null `secret` (crypto.md C-20 completion rule): find the
    `MemberWrap` whose `member` is this account and whose `(key_id, key_gen)` this device
    holds, and `K_inv = kem_unwrap(akey, wrapped, InviteMacKeyToAdmin{space_id, invite_id,

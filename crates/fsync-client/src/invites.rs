@@ -4,6 +4,7 @@
 
 use fsync_crypto::secret::{InviteSecret, MacKey};
 use fsync_crypto::wrap::{kem_unwrap, kem_wrap};
+use fsync_proto::Confidentiality;
 use fsync_proto::api::{InviteAdmin, InviteStatus};
 use fsync_proto::codec::{Bytes, Encode, from_slice};
 use fsync_proto::ids::{AccountId, InviteId, KeyId, MemberId, SpaceId};
@@ -282,15 +283,16 @@ pub(crate) async fn accept(
     // Step 3.
     let id = inner.ready_identity()?;
     // Step 4.
-    let s = inner
+    let mine = inner
         .api
         .my_invites()
         .await?
         .into_iter()
         .find(|m| m.invite_id == invite)
-        .map(|m| m.space_id)
         .ok_or(Error::NotFound)?;
-    // Step 5: the chosen key, else the primary if held, else this device's own key.
+    let s = mine.space_id;
+    // Step 5: the chosen key, else for a plaintext space the key every plaintext sign-in of
+    // the account holds, else the primary if held, else this device's own key.
     let chain = crate::account::onboard::own_chain(inner).await?;
     let held = |k: &KeyId| {
         chain.holds_key(&id.device_id(), k)
@@ -307,12 +309,21 @@ pub(crate) async fn accept(
         }
         None => {
             let p = chain.primary_key_id();
-            if held(&p) {
+            // The server states the profile. If it lies, the admin device refuses the key
+            // under the signed genesis before wrapping anything to it.
+            let clear = mine.confidentiality == Some(Confidentiality::Plaintext);
+            let shared = chain
+                .keys()
+                .find(|k| clear && k.plaintext_only() && held(&k.key_id))
+                .map(|k| k.key_id);
+            if let Some(k) = shared {
+                k
+            } else if held(&p) {
                 p
             } else {
                 chain
                     .keys()
-                    // An as-yet unverified invitation may be to an encrypted vault.
+                    // Never the plaintext key where the space is, or may be, encrypted.
                     .filter(|k| !k.plaintext_only())
                     .map(|k| k.key_id)
                     .find(|k| held(k))
@@ -462,6 +473,17 @@ async fn check(
             inner,
             s,
             "acceptance signature or device not valid",
+        )));
+    }
+    if view.state.confidentiality() == Confidentiality::E2ee
+        && chain
+            .key(&acc.account_key_id)
+            .is_some_and(|k| k.plaintext_only())
+    {
+        return Ok(Err(substitution(
+            inner,
+            s,
+            "acceptance names a plaintext key for an encrypted space",
         )));
     }
     // Step 3.

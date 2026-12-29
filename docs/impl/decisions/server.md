@@ -2176,7 +2176,7 @@ by invite_id; `acceptance.account_created_at` = accepting account's `created_ms`
 
 **S-10.7.5 `GET /v1/me/invites`** — Auth: Session. Invites in `invite_by_email[session.email
 lowercased]` (empty if no verified email), spaces active, `Page<MyInvite>` by invite_id,
-all statuses.
+all statuses. `confidentiality` is the space's signed profile; the public view omits it.
 
 **S-10.7.6 `GET /invite/{invite_id}`** — Public, `text/html`: a static page showing the
 `InvitePublic` fields and "Open this invitation in the application". Not part of the

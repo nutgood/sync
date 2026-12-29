@@ -1366,6 +1366,10 @@ pub struct MyInvite {
     pub status: InviteStatus,
     /// Space.
     pub space_id: SpaceId,
+    /// The space's profile, so the invitee can choose an account key. Absent from older
+    /// servers. A hint only: the admin device checks the key against the signed genesis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidentiality: Option<crate::Confidentiality>,
 }
 
 /// `POST …/reservations` request.

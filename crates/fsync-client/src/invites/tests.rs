@@ -506,3 +506,105 @@ fn invite_link_survives_a_lost_connection() {
         assert_eq!(block_on(s.members()).unwrap().len(), 2);
     }
 }
+
+/// C-13.3 step 5: the account's plaintext key is chosen for a plaintext space only, never
+/// for an encrypted one or when an older server does not say. An acceptance that names it
+/// for an encrypted space is refused under the signed genesis.
+#[test]
+fn plaintext_key_is_for_plaintext_spaces_only() {
+    use crate::account::build::{EntrySigner, append_entry};
+    use fsync_proto::Confidentiality::{E2ee, Plaintext};
+    use fsync_proto::api::{MyInvite, Page};
+    use fsync_proto::chain::{ChainBody, HolderGrant, PLAINTEXT_ISSUER};
+    use fsync_proto::codec::{Bytes, Encode};
+
+    let (srv, a, s) = setup("alice@example.org");
+    let clear = block_on(a.create_space_with_confidentiality("clear", Plaintext)).unwrap();
+    block_on(a.flush()).unwrap();
+    assert_eq!(s.confidentiality().unwrap(), E2ee);
+    let b = invitee(&srv, "bob@example.org", false);
+    let id = b.inner.ready_identity().unwrap();
+    let (account, device) = (id.account_id(), id.device_id());
+    let kp = fsync_crypto::kem::KemKeyPair::generate().unwrap();
+    let key = fsync_proto::ids::key_id(kp.public_key().as_bytes());
+    let chain = block_on(append_entry(
+        &b.inner,
+        &account,
+        crate::api::Auth::Session,
+        &EntrySigner::Device(device, &id.creds.keys.sig),
+        |_| {
+            Ok(ChainBody::AddKey(fsync_proto::chain::AddKeyBody {
+                label: PLAINTEXT_ISSUER.into(),
+                grants: vec![HolderGrant {
+                    device_id: device,
+                    wrapped_private: Bytes(fsync_crypto::wrap::kem_wrap(
+                        id.creds.keys.kem.public_key(),
+                        kp.seed().expose_secret(),
+                        &fsync_crypto::wrap::KemWrapAd::AccountKeyToDevice {
+                            account_id: account.0,
+                            key_id: key.0,
+                            generation: 0,
+                            device_id: device.0,
+                        },
+                    )?),
+                }],
+                key_id: key,
+                public: Bytes(kp.public_key().as_bytes().to_vec()),
+                recoverable: false,
+                wrapped_to_primary: None,
+            }))
+        },
+    ))
+    .unwrap();
+    assert!(chain.key(&key).unwrap().plaintext_only());
+    let primary = chain.primary_key_id();
+    let named = |i: &crate::Invitation| srv.state.borrow().acceptances[&i.invite_id].key;
+    let invite = |s: &Space| {
+        block_on(s.share("/", opts("bob@example.org", true, Delivery::SelfDelivered))).unwrap()
+    };
+
+    let private = invite(&s);
+    block_on(b.accept_invite(&private.link, None)).unwrap();
+    assert_eq!(named(&private), primary);
+    let shared = invite(&clear);
+    block_on(b.accept_invite(&shared.link, None)).unwrap();
+    assert_eq!(named(&shared), key);
+    // An older server does not state the profile.
+    let unknown = invite(&clear);
+    srv.set_tamper(|req, resp| {
+        if req.url.contains("/me/invites") {
+            let mut page: Page<MyInvite> = serde_json::from_slice(&resp.body).unwrap();
+            for i in &mut page.items {
+                i.confidentiality = None;
+            }
+            resp.body = serde_json::to_vec(&page).unwrap();
+        }
+    });
+    block_on(b.accept_invite(&unknown.link, None)).unwrap();
+    assert_eq!(named(&unknown), primary);
+    srv.clear_tamper();
+
+    // A lying server obtains a genuine acceptance with the plaintext key for `s`.
+    let (_, secret) = crate::invites::parse(&private.link).unwrap();
+    let acc = crate::invites::build_acceptance(
+        &id,
+        private.invite_id,
+        s.id(),
+        key,
+        secret.map(|i| i.mac_key()),
+    )
+    .unwrap();
+    {
+        let mut st = srv.state.borrow_mut();
+        let stored = st.acceptances.get_mut(&private.invite_id).unwrap();
+        stored.raw = acc.to_cbor();
+        stored.key = key;
+    }
+    assert!(matches!(
+        block_on(s.complete_invite(private.invite_id, true)),
+        Err(Error::Tamper(_))
+    ));
+    assert_eq!(block_on(s.members()).unwrap().len(), 1);
+    block_on(clear.complete_invite(shared.invite_id, true)).unwrap();
+    assert_eq!(block_on(clear.members()).unwrap().len(), 2);
+}

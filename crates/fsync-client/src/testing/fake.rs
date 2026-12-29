@@ -1657,6 +1657,7 @@ impl FakeServer {
                     expires_at: Time(info.invite.expires),
                     status,
                     space_id: s,
+                    confidentiality: Some(sp.keyring.confidentiality()),
                 });
             }
         }
@@ -1687,8 +1688,14 @@ impl FakeServer {
             .ok_or_else(|| problem(ErrorCode::NotFound, "account"))?;
         let dev = chain
             .device(&acc.device_id)
-            .filter(|_| chain.device_current(&acc.device_id))
-            .ok_or_else(|| problem(ErrorCode::InvalidRequest, "device"))?;
+            .filter(|_| chain.holds_key(&acc.device_id, &acc.account_key_id))
+            .filter(|_| {
+                sp.keyring.confidentiality() == fsync_proto::Confidentiality::Plaintext
+                    || chain
+                        .key(&acc.account_key_id)
+                        .is_some_and(|k| !k.plaintext_only())
+            })
+            .ok_or_else(|| problem(ErrorCode::KeyNotHeld, "device or key"))?;
         acc.verify(&dev.dsig_public)
             .map_err(|_| problem(ErrorCode::InvalidRequest, "signature"))?;
         drop(st);
