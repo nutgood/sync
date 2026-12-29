@@ -67,9 +67,15 @@ docker compose -f compose.yaml -f deploy/compose/split.yaml up -d --no-build --w
 
 Verify downloads on a connected machine before transferring them to an offline network. Imported Docker tags are local to that engine. Import the images on every node or push them to a trusted registry and use the mirror's digests. PostgreSQL and the Kubernetes operator use their own published images.
 
-## Reproduce the build
+## Release a version
 
-Publication waits for native image tests on both architectures, Compose and Helm checks, client and storage tests, [PostgreSQL recovery drills](../../docs/scale.md#check-file-safety-when-replication-stalls) and FoundationDB conformance, failure and restore tests. On amd64 it also verifies browser recovery against the combined image.
+Set the same version in the workspace `Cargo.toml`, both npm packages and the Apple apps, then tag that commit `v<version>`. [The version check](../../scripts/check-versions.py) names any file that differs. It stops a release whose tag does not match, so the programs report the version you published.
+
+## Update the base images
+
+[Dockerfile.drive](../../Dockerfile.drive) pins its base images by digest, so both architectures and every rebuild start from the same files. Refresh the multi-platform digests when updating the base images to pick up Debian fixes. Check that each index includes Linux builds for both amd64 and arm64. To move to a new Rust release, change the image and `rust-toolchain.toml` together.
+
+## Reproduce the build
 
 Run from the repository root with Bash, Docker Buildx, curl and gzip. No registry credentials are required to build locally.
 

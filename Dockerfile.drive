@@ -23,6 +23,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.npm \
     ./drive.sh build-web
 
+# Browser tests compare the served files with this build.
+FROM scratch AS web-assets
+COPY --from=assets /src/drive/dist /
+
 # Portable exports keep the default Cargo features. Only server images
 # include the native FoundationDB driver.
 FROM assets AS build

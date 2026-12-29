@@ -18,42 +18,53 @@ jobs:
   storage:
     name: Storage recovery and deployment checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 120
     env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Render self-hosted profiles
+      - name: Compare version numbers and the release tag
+        run: |
+          args=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then args=(--tag "$GITHUB_REF_NAME"); fi
+          python3 scripts/check-versions.py "${args[@]}"
+      - name: Render self-hosted profiles and rehearse publishing
         run: |
           deploy/compose/check.sh
           deploy/helm/check.sh
           deploy/images/test-pins.sh
           python3 deploy/images/test-publish.py
-      - name: Test storage and transaction boundaries
+      # Every command below selects the whole workspace, so Cargo resolves the
+      # same features and reuses this build.
+      - name: Test the Rust workspace
         run: |
           python3 scripts/test-plan-capacity.py
           python3 scripts/test-transfer-results.py
           python3 scripts/test-space-transfer-results.py
           python3 scripts/test-reference-results.py
-          cargo test --locked -p fsync-client -p fsync-sqlite --lib
-          cargo test --locked -p fsync-e2e --test e2e -- storage::server_sharing:: storage::compact_protected_receipt
+          cargo test --locked --workspace --no-fail-fast
+      - name: Test shared objects and small writes with readable spaces
+        run: |
+          FSYNC_TEST_PROFILE=plaintext cargo test --locked --workspace --test e2e -- \
+            references:: compact:: --test-threads=4
           for profile in e2ee plaintext; do
-            echo "Testing shared objects and small writes with $profile"
-            FSYNC_TEST_PROFILE="$profile" cargo test --locked -p fsync-e2e --test e2e -- \
-              references:: compact:: --test-threads=4
-            FSYNC_TEST_PROFILE="$profile" cargo test --locked -p fsync-e2e --example albums
+            FSYNC_TEST_PROFILE="$profile" cargo test --locked --workspace --example albums
           done
-          cargo test --locked -p fsync-server --lib --test store_sqlite --test http_filesystem \
-            --test http_core --test http_vectors --test vectors \
-            --test http_references --test storage_http --test storage_hardening --test garbage_collection \
-            --test storage_workers --test storage_e2e --test storage_shared
+      - name: Install the storage drill packages
+        run: |
+          python3 -m venv "$RUNNER_TEMP/drill"
+          "$RUNNER_TEMP/drill/bin/python" -m pip install --require-hashes -r scripts/requirements.txt
+      - name: Run the live tests on PostgreSQL 19
+        run: |
+          "$RUNNER_TEMP/drill/bin/python" scripts/test-postgres.py
       - name: Verify file recovery with PostgreSQL 19
         shell: bash
         run: |
-          binary=$(cargo test --locked -p fsync-server --test failover --no-run \
+          binary=$(cargo test --locked --workspace --test failover --no-run \
             --message-format=json-render-diagnostics |
             jq -ers '.[] | select(.target.name == "failover" and .executable != null) | .executable')
           for mode in files-restart files-switch files; do
@@ -63,13 +74,28 @@ jobs:
       - name: Resume album queries after PostgreSQL promotion
         shell: bash
         run: |
-          python3 -m venv "$RUNNER_TEMP/album-drill"
-          "$RUNNER_TEMP/album-drill/bin/python" -m pip install boto3==1.45.7
-          binary=$(cargo test --locked -p fsync-server --test http_references --no-run \
+          binary=$(cargo test --locked --workspace --test http_references --no-run \
             --message-format=json-render-diagnostics |
             jq -ers '.[] | select(.target.name == "http_references" and .executable != null) | .executable')
-          "$RUNNER_TEMP/album-drill/bin/python" scripts/test-postgres-failover.py \
+          "$RUNNER_TEMP/drill/bin/python" scripts/test-postgres-failover.py \
             --references --partitions 4 --test-bin "$binary"
+
+  minimum-rust:
+    name: Check the minimum Rust version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile Drive with the oldest supported release
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" check --locked -p drive
 
   foundationdb:
     name: FoundationDB conformance and recovery
@@ -100,7 +126,7 @@ jobs:
             echo "$var=$PWD/fdb/usr/lib" >> "$GITHUB_ENV"
           done
           python3 -m venv drill
-          drill/bin/python -m pip install boto3==1.45.7
+          drill/bin/python -m pip install --require-hashes -r "$GITHUB_WORKSPACE/scripts/requirements.txt"
       - name: Check shared budgets and FoundationDB transaction boundaries
         run: |
           cargo test --locked -p fsync-server --features foundationdb --lib --test scale -- \
@@ -150,9 +176,16 @@ jobs:
           fi
           ./drive.sh test-compose tests/compose-postgres.smoke.ts tests/compose-cluster.smoke.ts
           deploy/images/test-upgrade.sh
-      - name: Check notices for Drive's installed browser dependencies
+      - name: Copy the programs and web builds for the browser suite
         if: matrix.arch == 'amd64'
-        run: python3 scripts/test-package-notices.py
+        run: deploy/images/extract.sh "$RUNNER_TEMP/browser-inputs.tar"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.arch == 'amd64'
+        with:
+          name: browser-inputs
+          path: ${{ runner.temp }}/browser-inputs.tar
+          if-no-files-found: error
+          retention-days: 1
       - name: Save tested images
         if: github.event_name != 'pull_request'
         run: deploy/images/export.sh ${{ matrix.arch }} dist
@@ -165,9 +198,51 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  browser:
+    name: Browser clients, packages and complete browser suite
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser-inputs
+          path: ${{ runner.temp }}
+      - name: Install browsers and the WebAssembly toolchain for SQLite
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm ffmpeg
+          cd drive
+          npm ci --include=dev --no-audit --no-fund
+          node_modules/.bin/playwright install --with-deps chromium
+      - name: Test the Rust clients in WebAssembly
+        run: ./drive.sh test-wasm
+      - name: Build the SDK package and check every release archive
+        run: |
+          python3 scripts/package-sdk.py
+          python3 scripts/test-packages.py --sdk dist/sdk
+          python3 scripts/test-package-notices.py
+      - name: Run the browser suite with the programs from the images
+        run: |
+          tar -xf "$RUNNER_TEMP/browser-inputs.tar" -C drive
+          archives=("$PWD"/dist/sdk/*.tgz)
+          export SYNC_SDK_ARCHIVE="${archives[0]}"
+          cd drive
+          npm run build:example
+          export DRIVE_BIN="$PWD/bin/drive" DRIVE_WEB_BIN="$PWD/bin/drive-web"
+          export LD_LIBRARY_PATH="$PWD/bin" DRIVE_TEST_BUNDLE=1 DRIVE_SDK_TEST=1
+          npm test -- --workers=2 --retries=1
+
   publish:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [build, storage, foundationdb]
+    needs: [build, storage, foundationdb, browser]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -247,7 +322,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: images-*
           merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest
           path: dist
       - name: Publish portable Docker archives for version tags
         working-directory: dist
