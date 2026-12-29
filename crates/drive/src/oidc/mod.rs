@@ -159,7 +159,13 @@ impl Settings {
         use fsync_server::{auth::IdTokenError, store::run_read};
         let invalid = || IdTokenError::Invalid("Sign in with an authorized Sync app".into());
         let p = self.provider.as_ref().ok_or_else(invalid)?;
-        let id = p.native(token, now).await.map_err(|_| invalid())?;
+        let id = p.native(token, now).await.map_err(|error| {
+            if error == UNAVAILABLE {
+                IdTokenError::Fetch("Identity provider unavailable".into())
+            } else {
+                invalid()
+            }
+        })?;
         let open = p.open;
         let user = LoginToken {
             client_id: None,

@@ -3,16 +3,17 @@
 //! Discovery, JWKS and the token exchange use bounded, redirect-free HTTP.
 #![forbid(unsafe_code)]
 use std::{
-    io,
-    sync::Arc,
+    fmt,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::{
-    AccessTokenHash, AuthType, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
-    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    AccessTokenHash, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret,
+    CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl,
+    Nonce, NonceVerifier, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    RequestTokenError, Scope, SignatureVerificationError, TokenResponse,
     core::{
         CoreAuthenticationFlow, CoreClient, CoreClientAuthMethod, CoreIdToken, CoreIdTokenClaims,
         CoreJwsSigningAlgorithm as Alg, CoreProviderMetadata,
@@ -31,6 +32,17 @@ pub enum Error {
     Invalid,
 }
 use Error::{Invalid as INVALID, Unavailable as UNAVAILABLE};
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "The identity provider is unavailable",
+            Self::Invalid => "The identity provider response is invalid",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// Claims checked against the selected client ID, issuer, clock and key set.
 pub struct Identity {
@@ -78,6 +90,8 @@ type Client = CoreClient<
 >;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 const CACHE: Duration = Duration::from_secs(300);
+/// Tokens signed by an unknown key can refresh the key set this often.
+const ROTATION: Duration = Duration::from_secs(60);
 
 /// One relying party. Additional audiences are only for a Sync host
 /// accepting native applications that perform their own login.
@@ -99,16 +113,24 @@ pub struct Provider {
     allow_http: bool,
     http: reqwest::Client,
     native_ids: Vec<String>,
-    cache: Mutex<Option<(Instant, Arc<Clients>)>>,
+    cache: std::sync::Mutex<Option<(Instant, Arc<Clients>)>>,
+    // Held during provider I/O. Sign-ins with cached keys never wait for it.
+    fetch: Mutex<Fetch>,
+}
+
+#[derive(Default)]
+struct Fetch {
+    failed: Option<Instant>,
+    rotated: Option<Instant>,
 }
 
 struct Clients {
-    browser: Arc<Client>,
+    browser: Client,
     native: BTreeMap<String, Client>,
 }
 
 pub struct Challenge {
-    client: Arc<Client>,
+    clients: Arc<Clients>,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
 }
@@ -208,7 +230,8 @@ impl Provider {
             http: http
                 .build()
                 .map_err(|_| "Cannot create OIDC HTTPS client")?,
-            cache: Mutex::new(None),
+            cache: std::sync::Mutex::new(None),
+            fetch: Mutex::default(),
         })
     }
 
@@ -216,8 +239,8 @@ impl Provider {
         http: reqwest::Client,
         allow_http: bool,
         request: HttpRequest,
-    ) -> Result<HttpResponse, io::Error> {
-        let reject = || io::Error::other("Invalid identity provider response");
+    ) -> Result<HttpResponse, Error> {
+        let reject = || UNAVAILABLE;
         let (parts, body) = request.into_parts();
         let url = Url::parse(&parts.uri.to_string()).map_err(|_| reject())?;
         if !allowed_endpoint(&url, allow_http) {
@@ -230,7 +253,13 @@ impl Provider {
             .send()
             .await
             .map_err(|_| reject())?;
-        if !response.status().is_success()
+        // The provider answered and refused this request. Trying it again
+        // cannot help, unlike an outage or a rate limit.
+        let status = response.status();
+        if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
+            return Err(INVALID);
+        }
+        if !status.is_success()
             || response
                 .content_length()
                 .is_some_and(|n| n > MAX_RESPONSE as u64)
@@ -249,13 +278,68 @@ impl Provider {
         result.body(body).map_err(|_| reject())
     }
 
+    fn cached(&self) -> Option<Arc<Clients>> {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(when, _)| when.elapsed() < CACHE)
+            .map(|(_, clients)| clients.clone())
+    }
+
     async fn clients(&self) -> Result<Arc<Clients>, Error> {
-        let mut cache = self.cache.lock().await;
-        if let Some((when, client)) = cache.as_ref()
-            && when.elapsed() < CACHE
-        {
-            return Ok(client.clone());
+        if let Some(clients) = self.cached() {
+            return Ok(clients);
         }
+        let asked = Instant::now();
+        let mut fetch = self.fetch.lock().await;
+        if let Some(clients) = self.cached() {
+            return Ok(clients);
+        }
+        self.refresh(&mut fetch, asked).await
+    }
+
+    /// Replace a key set that lacks the signing key of a token. Callers with
+    /// the same old set share one request. Made-up key IDs cannot repeat it.
+    async fn rotated(&self, stale: &Arc<Clients>) -> Result<Arc<Clients>, Error> {
+        let asked = Instant::now();
+        let mut fetch = self.fetch.lock().await;
+        // An expired set is due for a regular refresh in any case.
+        if let Some(clients) = self.cached() {
+            if !Arc::ptr_eq(&clients, stale) {
+                return Ok(clients);
+            }
+            if fetch.failed.is_none_or(|at| at < asked) {
+                if fetch.rotated.is_some_and(|at| at.elapsed() < ROTATION) {
+                    return Err(INVALID);
+                }
+                fetch.rotated = Some(asked);
+            }
+        }
+        self.refresh(&mut fetch, asked).await
+    }
+
+    async fn refresh(&self, fetch: &mut Fetch, asked: Instant) -> Result<Arc<Clients>, Error> {
+        // Everyone who waited during a failed request shares its result.
+        // Otherwise a slow outage delays each queued sign-in in turn.
+        if fetch.failed.is_some_and(|at| at >= asked) {
+            return Err(UNAVAILABLE);
+        }
+        match self.discover().await {
+            Ok(clients) => {
+                let clients = Arc::new(clients);
+                *self.cache.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((Instant::now(), clients.clone()));
+                Ok(clients)
+            }
+            Err(error) => {
+                fetch.failed = Some(Instant::now());
+                Err(error)
+            }
+        }
+    }
+
+    async fn discover(&self) -> Result<Clients, Error> {
         let metadata = CoreProviderMetadata::discover_async(self.issuer.clone(), &|r| {
             Self::send(self.http.clone(), self.allow_http, r)
         })
@@ -321,12 +405,37 @@ impl Provider {
                     AuthType::BasicAuth
                 })
                 .set_redirect_uri(self.callback.clone());
-        let clients = Arc::new(Clients {
-            browser: Arc::new(client),
+        Ok(Clients {
+            browser: client,
             native,
-        });
-        *cache = Some((Instant::now(), clients.clone()));
-        Ok(clients)
+        })
+    }
+
+    /// Check a token with the browser client or the named native client.
+    /// Providers can rotate keys at any time. Look for a new one before
+    /// rejecting a token, since its authorization code is already spent.
+    async fn verify<'a>(
+        &self,
+        id: &'a CoreIdToken,
+        clients: &mut Arc<Clients>,
+        native: Option<&str>,
+        nonce: impl NonceVerifier + Copy,
+    ) -> Result<&'a CoreIdTokenClaims, Error> {
+        loop {
+            let client = match native {
+                Some(app) => clients.native.get(app).ok_or(INVALID)?,
+                None => &clients.browser,
+            };
+            match id.claims(&client.id_token_verifier(), nonce) {
+                Ok(claims) => return Ok(claims),
+                Err(ClaimsVerificationError::SignatureVerification(
+                    SignatureVerificationError::NoMatchingKey,
+                )) => {}
+                Err(_) => return Err(INVALID),
+            }
+            // This returns a newer set, or fails once the limit is reached.
+            *clients = self.rotated(clients).await?;
+        }
     }
 
     /// Verify an ID token from one of the explicitly configured native clients.
@@ -339,15 +448,19 @@ impl Provider {
         if !self.native_ids.iter().any(|id| id == audience) {
             return Err(INVALID);
         }
-        let clients = self.clients().await?;
-        let client = clients.native.get(audience).ok_or(INVALID)?;
         let id = raw.parse::<CoreIdToken>().map_err(|_| INVALID)?;
+        let mut clients = self.clients().await?;
         // As the resource server we didn't originate this native OAuth flow.
         // The native client verifies its own authorization response and nonce.
-        let claims = id
-            .claims(&client.id_token_verifier(), |_: Option<&Nonce>| Ok(()))
-            .map_err(|_| INVALID)?;
-        Self::identity(claims, &extra, client.client_id(), now)
+        let claims = self
+            .verify(
+                &id,
+                &mut clients,
+                Some(audience),
+                |_: Option<&Nonce>| Ok(()),
+            )
+            .await?;
+        Self::identity(claims, &extra, &ClientId::new(audience.to_owned()), now)
     }
 
     /// Use a fresh authorization when the Sync server requires it.
@@ -361,9 +474,10 @@ impl Provider {
         fresh: bool,
         scope: Option<&str>,
     ) -> Result<(Url, String, Challenge), Error> {
-        let client = self.clients().await?.browser.clone();
+        let clients = self.clients().await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let request = client
+        let request = clients
+            .browser
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
@@ -386,7 +500,7 @@ impl Provider {
             url,
             state.secret().to_owned(),
             Challenge {
-                client,
+                clients,
                 nonce,
                 verifier,
             },
@@ -400,7 +514,7 @@ impl Provider {
         let (nonce, verifier): (String, String) =
             serde_json::from_slice(pending).map_err(|_| INVALID)?;
         Ok(Challenge {
-            client: self.clients().await?.browser.clone(),
+            clients: self.clients().await?,
             nonce: Nonce::new(nonce),
             verifier: PkceCodeVerifier::new(verifier),
         })
@@ -413,23 +527,27 @@ impl Provider {
         created: i64,
         now: i64,
     ) -> Result<Grant, Error> {
-        let tokens = challenge
-            .client
+        let mut clients = challenge.clients;
+        let tokens = clients
+            .browser
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|_| UNAVAILABLE)?
             .set_pkce_verifier(challenge.verifier)
             .request_async(&|r| Self::send(self.http.clone(), self.allow_http, r))
             .await
-            .map_err(|_| INVALID)?;
+            .map_err(|error| match error {
+                RequestTokenError::Request(error) => error,
+                _ => INVALID,
+            })?;
         let id = tokens.id_token().ok_or(INVALID)?;
-        let verifier = challenge.client.id_token_verifier();
-        let claims = id
-            .claims(&verifier, &challenge.nonce)
-            .map_err(|_| INVALID)?;
+        let claims = self
+            .verify(id, &mut clients, None, &challenge.nonce)
+            .await?;
         if claims.issue_time().timestamp_millis() < created - 60_000 {
             return Err(INVALID);
         }
         if let Some(expected) = claims.access_token_hash() {
+            let verifier = clients.browser.id_token_verifier();
             let actual = AccessTokenHash::from_token(
                 tokens.access_token(),
                 id.signing_alg().map_err(|_| INVALID)?,
@@ -494,6 +612,9 @@ impl Provider {
         })
     }
 }
+
+#[cfg(test)]
+mod provider_tests;
 
 #[cfg(test)]
 mod tests {
