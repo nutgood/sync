@@ -38,6 +38,10 @@ where
     }
 }
 
+fn panicked() -> StoreError {
+    StoreError::Backend("SQLite write callback panicked".into())
+}
+
 #[derive(Default)]
 pub(super) struct Queue(Mutex<VecDeque<Box<dyn Request>>>);
 
@@ -78,7 +82,12 @@ impl SqliteStore {
         };
         if batch.len() == 1 {
             let mut only = batch.pop().unwrap();
-            let result = self.write_locked(&conn, &mut |tx| only.invoke(tx));
+            // With a long queue this can be another thread's request. Its panic must
+            // not take away the result of our own, possibly committed, write.
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                self.write_locked(&conn, &mut |tx| only.invoke(tx))
+            }))
+            .unwrap_or_else(|_| Err(panicked()));
             drop(conn);
             only.complete(result);
             return;
@@ -93,9 +102,7 @@ impl SqliteStore {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     Self::invoke(&conn, &mut |tx| request.invoke(tx))
                 }))
-                .unwrap_or_else(|_| {
-                    Err(StoreError::Backend("SQLite write callback panicked".into()))
-                });
+                .unwrap_or_else(|_| Err(panicked()));
                 if result.is_err() {
                     conn.execute_batch("ROLLBACK TO request").map_err(map_err)?;
                 }
@@ -244,6 +251,29 @@ mod tests {
         assert_eq!(read(&db), 0);
         db.write(&mut |tx| tx.add(Table::NsUsed, b"x", 5)).unwrap();
         assert_eq!(read(&db), 5);
+    }
+
+    #[test]
+    fn a_lone_panicking_request_cannot_take_down_the_thread_that_runs_it() {
+        let (_dir, db) = db();
+        let conn = db.lock_writer();
+        // Two threads drain this queue in either order. The second one finds only the
+        // last request, which is not necessarily its own.
+        let mut jobs = (0..LIMIT)
+            .map(|_| enqueue(&db, |tx| tx.add(Table::NsUsed, b"x", 1)))
+            .collect::<Vec<_>>();
+        let last = enqueue(&db, |tx| {
+            tx.add(Table::NsUsed, b"x", 1000)?;
+            panic!("aborted callback")
+        });
+        drop(conn);
+        assert!(matches!(last.join().unwrap(), Err(StoreError::Backend(_))));
+        for job in jobs.drain(..) {
+            job.join().unwrap().unwrap();
+        }
+        assert_eq!(read(&db), LIMIT as i64);
+        db.write(&mut |tx| tx.add(Table::NsUsed, b"x", 1)).unwrap();
+        assert_eq!(read(&db), LIMIT as i64 + 1);
     }
 
     #[test]
