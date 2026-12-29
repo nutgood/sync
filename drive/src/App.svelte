@@ -4,7 +4,7 @@
   import { arriving, discard, leave, reloadWindow, type Arrival, type Handoff } from "./reload";
   import { ShieldAlert } from "@lucide/svelte";
   import Auth from "./Auth.svelte";
-  import { connectInWindow } from "./oidc";
+  import { AccountRefused, connectInWindow } from "./oidc";
   import AuthFrame from "./ui/AuthFrame.svelte";
   import Button from "./ui/Button.svelte";
   import CopyButton from "./ui/CopyButton.svelte";
@@ -49,6 +49,7 @@
   let password = $state("");
   let renewing = $state(false);
   let popup:AbortController | undefined;
+  let otherAccount = false;
   let failure = $state("");
   let rescued = $state.raw<Draft | null>(null);
   let discarding = $state(false);
@@ -248,12 +249,19 @@
     const current=session;
     const controller=new AbortController();
     popup=controller;
+    let received=false;
     try {
-      const oidc=current.provider ? await connectInWindow(controller.signal) : undefined;
+      const oidc=current.provider ? await connectInWindow(controller.signal,otherAccount) : undefined;
       if (popup!==controller) return;
+      received=!!oidc;
       await current.bridge.call("renew",{password,oidc});
+      otherAccount=false;
       // The worker notifies all tabs, including this one, on success.
-    } catch (err) { if(popup===controller) failure = message(err); }
+    } catch (err) {
+      // Ask the provider for another account after it returned the wrong one.
+      otherAccount||=received || err instanceof AccountRefused;
+      if(popup===controller) failure = message(err);
+    }
     finally { if(popup===controller){popup=undefined;renewing = false; password = "";} }
   }
   function defer() {

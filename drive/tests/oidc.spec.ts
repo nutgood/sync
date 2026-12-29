@@ -486,6 +486,40 @@ test("a grant from a cancelled sign-in window is revoked",async({page,context,re
   } finally {await close();}
 });
 
+test("another attempt after a refused account asks the provider for a new sign-in",async({page})=>{
+  const {drive,provider,close}=await start();
+  const prompt=()=>provider.lastAuthorization!.get("prompt");
+  try {
+    await page.goto(drive.origin);
+    for (const expected of [null,"login"]) {
+      await authButton(page).click();
+      await expect(page.getByRole("alert")).toContainText("setup link");
+      expect(prompt()).toBe(expected);
+    }
+    // The same account can continue once it has a link.
+    await button(page,"Use a setup link").click();
+    await field(page,"Setup link").fill(drive.setup);
+    await button(page,"Continue").click();
+    await authButton(page).click();
+    await finishSetup(page);
+    expect(prompt()).toBe(null);
+    await sync(page);
+    await signOut(page);
+    // A cancelled sign-in doesn't need another account.
+    provider.deny=true;
+    await authButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    provider.deny=false;
+    provider.subject="someone-else";
+    await page.goto(drive.origin+"/join/test#key");
+    for (const expected of [null,"login"]) {
+      await authButton(page).click();
+      await expect(page.getByRole("alert")).toContainText("setup link");
+      expect(prompt()).toBe(expected);
+    }
+  } finally {await close();}
+});
+
 test("a reload waits briefly for the previous writer without starting a second one",async({page,context})=>{
   const {drive,provider,close}=await start({only:true,open:true});
   try {
@@ -563,9 +597,11 @@ test("a signed-in device can renew with its provider without losing an open edit
     provider.subject="different";
     await authButton(page).click();
     await expect(modal.getByRole("alert")).toContainText("same account");
+    expect(provider.lastAuthorization!.has("prompt")).toBe(false);
     provider.subject=original;
     await authButton(page).click();
     await expect(modal).toHaveCount(0);
+    expect(provider.lastAuthorization!.get("prompt")).toBe("login");
     await expect(field(page,"Contents")).toHaveValue(draft);
     await button(page,"Save version").click();
     await expect(dialog(page)).toHaveCount(0);

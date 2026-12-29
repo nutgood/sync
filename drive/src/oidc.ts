@@ -7,7 +7,9 @@ export interface LoginOptions {
 }
 export interface ServerConfig extends LoginOptions {salt:string}
 type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean};
-type Result = {grant:OidcGrant} | {error:string};
+type Result = {grant:OidcGrant} | {error:string; refused?:boolean};
+// The provider vouched for an account that Drive does not accept.
+export class AccountRefused extends Error {}
 const storageKey="drive.oidc.pending";
 const apps=[
   {platform:"Mac", marker:"drive-mac-v1.", scheme:"org.fsync.drive.mac"},
@@ -20,7 +22,8 @@ async function request<T>(path:string,data?:unknown) {
     headers:data?{"Content-Type":"application/json"}:{},body:data?JSON.stringify(data):undefined,
   }).catch(()=>{ throw new Error("Couldn’t contact Drive. Check your connection and try again."); });
   if (!res.ok) {
-    if (res.headers.get("Content-Type")?.startsWith("text/plain")) throw new Error((await res.text()).slice(0,200));
+    const Failure=path==="oidc/finish" && res.status===403 ? AccountRefused : Error;
+    if (res.headers.get("Content-Type")?.startsWith("text/plain")) throw new Failure((await res.text()).slice(0,200));
     throw new Error("Sign-in is unavailable. Try again later.");
   }
   return await res.json() as T;
@@ -50,8 +53,10 @@ export function nativeReturn(params:URLSearchParams, issuer:string):{platform:st
   return {href:url.href,platform:app.platform};
 }
 
-export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false) {
-  const {url,state,browser}=await request<Pending & {url:string}>("oidc/start",{invite:invite||undefined});
+// A fresh sign-in lets the user pick another account. Otherwise a provider
+// with an open session can silently return the one Drive just refused.
+export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false,fresh=false) {
+  const {url,state,browser}=await request<Pending & {url:string}>("oidc/start",{invite:invite||undefined,fresh:fresh||undefined});
   const target=new URL(url);
   if (!["http:","https:"].includes(target.protocol) || !state || target.searchParams.get("state")!==state) {
     throw new Error("Invalid sign-in provider configuration.");
@@ -69,10 +74,11 @@ function deliver(channel:string,result:Result) {
   window.close();
 }
 
-export async function connectWindow(channel:string) {
-  if (!/^[a-f0-9]{64}$/.test(channel)) throw new Error("Start sign-in from Drive.");
+export async function connectWindow(target:string) {
+  const [,channel,fresh]=/^([a-f0-9]{64})(:fresh)?$/.exec(target) ?? [];
+  if (!channel) throw new Error("Start sign-in from Drive.");
   window.opener=null;
-  try { await redirectToProvider(undefined,channel); }
+  try { await redirectToProvider(undefined,channel,false,!!fresh); }
   catch (e) { deliver(channel,{error:e instanceof Error?e.message:"Couldn’t reach the provider."}); throw e; }
 }
 
@@ -110,7 +116,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
     return null;
   } catch(e) {
     if (!channel) throw e;
-    deliver(channel,{error:e instanceof Error?e.message:"Couldn’t complete sign-in."});
+    deliver(channel,{error:e instanceof Error?e.message:"Couldn’t complete sign-in.",refused:e instanceof AccountRefused});
     return null;
   }
 }
@@ -118,7 +124,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
 // Keep the original page and worker alive when renewing a grant or opening
 // an encrypted invitation. Only the receiving tab knows this random name.
 // COOP on the callback deliberately severs cross-origin window references.
-export function connectInWindow(signal:AbortSignal):Promise<OidcGrant> {
+export function connectInWindow(signal:AbortSignal,fresh=false):Promise<OidcGrant> {
   return new Promise((resolve,reject)=>{
     const channel=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
     const receiver=new BroadcastChannel("drive.oidc."+channel);
@@ -142,10 +148,10 @@ export function connectInWindow(signal:AbortSignal):Promise<OidcGrant> {
     signal.addEventListener("abort",cancel,{once:true});
     receiver.onmessage=(event:MessageEvent<Result>)=>{
       close();
-      if ("error" in event.data) reject(new Error(event.data.error));
+      if ("error" in event.data) reject(new (event.data.refused?AccountRefused:Error)(event.data.error));
       else resolve(event.data.grant);
     };
-    if (!window.open("/drive/oidc/connect#"+channel,"_blank","popup,width=620,height=760")) {
+    if (!window.open("/drive/oidc/connect#"+channel+(fresh?":fresh":""),"_blank","popup,width=620,height=760")) {
       close();
       reject(new Error("Allow pop-ups for this site to finish signing in."));
     }

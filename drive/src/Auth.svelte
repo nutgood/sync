@@ -1,7 +1,7 @@
 <script lang="ts">
   import { restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
-  import { abandonSignIn, configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, inSignInWindow, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { AccountRefused, abandonSignIn, configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, inSignInWindow, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
   import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Server, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
@@ -79,6 +79,7 @@
   // The provider's response, until this page starts to redeem it. Its code
   // works once, so a failure before that point must not lose it.
   let callback=$state.raw<URL|null>(null);
+  let refused=false;
   async function load() {
     error="";
     loading=true;
@@ -97,7 +98,7 @@
         if (grant) await prepare(grant);
         else returned=true;
       }
-    } catch(e){ error=message(e); }
+    } catch(e){ error=message(e); refused=e instanceof AccountRefused; }
     finally { loading=false; }
   }
   onMount(()=>{
@@ -135,14 +136,17 @@
   async function startProvider() {
     error=password="";
     busy=true;
+    // A new setup link can admit the account that was refused without one.
+    const fresh=refused && !invite;
     try {
       if (join) {
         popup=new AbortController();
-        await prepare({...await connectInWindow(popup.signal),requestPassword:extra});
+        await prepare({...await connectInWindow(popup.signal,fresh),requestPassword:extra});
+        refused=false;
       } else {
-        await redirectToProvider(invite,undefined,extra);
+        await redirectToProvider(invite,undefined,extra,fresh);
       }
-    } catch(e) {error=message(e);}
+    } catch(e) {error=message(e);refused||=e instanceof AccountRefused;}
     finally {popup=undefined;busy=false;}
   }
 

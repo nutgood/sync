@@ -311,6 +311,9 @@ pub fn router() -> Router<Arc<Identity>> {
 #[serde(deny_unknown_fields)]
 struct Start {
     invite: Option<String>,
+    /// Have the provider ask who is signing in, even with an open session.
+    #[serde(default)]
+    fresh: bool,
 }
 
 async fn start(
@@ -339,7 +342,7 @@ async fn start(
         Some(_) if !p.open => return Err(INVITE),
         _ => None,
     };
-    p.begin(&server, invitation, false, None).await
+    p.begin(&server, invitation, input.fresh, None).await
 }
 
 #[derive(Deserialize)]
