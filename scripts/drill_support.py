@@ -141,6 +141,8 @@ def containers(tmp, cleanup):
 
     def container(alias, port, envfile, *args):
         name = f"{network}-{alias}"
+        # A failed start can leave the named container behind, or never create it.
+        cleanup.callback(docker, "rm", "--force", "--volumes", name, check=False)
         node = docker(
             "run",
             "--detach",
@@ -156,7 +158,6 @@ def containers(tmp, cleanup):
             tmp / envfile,
             *args,
         )
-        cleanup.callback(docker, "rm", "--force", "--volumes", node)
         bound = docker("port", node, f"{port}/tcp")
         assert bound.startswith("127.0.0.1:")
         return node, int(bound.split(":")[1])

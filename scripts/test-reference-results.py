@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check benchmark exports and the shared test runners without starting servers."""
 import csv
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -175,6 +176,26 @@ class ReferenceResults(unittest.TestCase):
                   redirect_stdout(StringIO())):
                 child.return_value = subprocess.CompletedProcess([], code, output)
                 self.assertEqual(drill_support.run_exact("e2e", "storage::case", env={}), expected)
+
+    def test_failed_container_start_is_cleaned_up(self):
+        for failing in ("run", "port"):
+            calls = []
+
+            def docker(*args, check=True, quiet=False):
+                calls.append((args, check))
+                if args[0] == failing:
+                    raise subprocess.CalledProcessError(125, "docker")
+                return "node"
+
+            with (self.subTest(failing=failing), patch.object(drill_support, "docker", docker),
+                  self.assertRaises(subprocess.CalledProcessError), ExitStack() as cleanup):
+                network, container = drill_support.containers(Path("tmp"), cleanup)
+                container("db", 5432, "db.env", "image")
+            # The container goes first, or Docker refuses to remove its network.
+            self.assertEqual(calls[-2:], [
+                (("rm", "--force", "--volumes", network + "-db"), False),
+                (("network", "rm", network), True),
+            ])
 
     def test_recorded_index(self):
         data = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks/reference-index.csv"
