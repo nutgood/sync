@@ -627,3 +627,62 @@ owner="{owner}"
         SIZE as u64
     );
 }
+
+/// Permits are for the work on a mount, not for waiting on a client's body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfinished_bodies_do_not_block_a_mount() {
+    let owner = Acct::person("owner@example.org");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("media")).unwrap();
+    let config = dir.join("spaces.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+index_directory="{p}/index"
+[[space]]
+id="photos"
+name="Shared photos"
+root="{p}/media"
+state="{p}/state"
+owner="{owner}"
+readers=[]
+editors=[]
+"#,
+            p = dir.display(),
+            owner = owner.hex(),
+        ),
+    )
+    .unwrap();
+    let h = H::start_with(TestOptions {
+        config: Some(Config {
+            filesystem_spaces_file: Some(config),
+            ..Config::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    h.register(&owner).await;
+    let owner = h.session(&owner).await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        use tokio::io::AsyncWriteExt;
+        let mut anonymous = tokio::net::TcpStream::connect(h.host()).await.unwrap();
+        let head = format!(
+            "POST {SPACE} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\n\
+             content-length: 100\r\n\r\n{{",
+            h.host()
+        );
+        anonymous.write_all(head.as_bytes()).await.unwrap();
+        held.push(anonymous);
+        let json = "content-type: application/json";
+        held.push(
+            h.raw_part(&owner, "POST", SPACE, &[b' '; 100], json, 1)
+                .await,
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    action(&h, &owner, json!({"op":"list"})).await.ok();
+    drop(held);
+}

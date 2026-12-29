@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Extension, Router};
 use fsync_proto::filesystem::{Action, Read};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::uploads::Principal;
 use crate::auth::{Authed, SessionCtx};
@@ -17,17 +17,31 @@ use crate::http::json;
 use crate::state::AppState;
 
 struct Limits {
-    all: Semaphore,
-    by_mount: BTreeMap<String, Semaphore>,
+    all: Arc<Semaphore>,
+    by_mount: BTreeMap<String, Arc<Semaphore>>,
 }
+
+impl Limits {
+    /// Only for an authorized caller whose body has arrived: a mount's permits must not
+    /// wait for a client.
+    fn enter(&self, id: &str) -> ApiResult<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let busy = |_| ApiError::unavailable().retry_after(1);
+        let mount = self.by_mount.get(id).ok_or_else(ApiError::not_found)?;
+        Ok((
+            mount.clone().try_acquire_owned().map_err(busy)?,
+            self.all.clone().try_acquire_owned().map_err(busy)?,
+        ))
+    }
+}
+
 pub(crate) fn routes(state: &AppState) -> Router<AppState> {
     let limits = Arc::new(Limits {
-        all: Semaphore::new(32),
+        all: Arc::new(Semaphore::new(32)),
         by_mount: state
             .filesystem
             .spaces
             .keys()
-            .map(|id| (id.clone(), Semaphore::new(8)))
+            .map(|id| (id.clone(), Arc::new(Semaphore::new(8))))
             .collect(),
     });
     Router::new()
@@ -35,26 +49,11 @@ pub(crate) fn routes(state: &AppState) -> Router<AppState> {
         .route("/v1/filesystem", get(discover))
         .route("/v1/filesystem/{id}", post(action))
         .route("/v1/filesystem/{id}/read", post(read))
-        .route_layer(middleware::from_fn_with_state(limits, bounded))
+        .route_layer(middleware::from_fn(private))
+        .layer(Extension(limits))
 }
 
-async fn bounded(
-    State(limit): State<Arc<Limits>>,
-    req: Request,
-    next: Next,
-) -> ApiResult<Response> {
-    let busy = |_| ApiError::unavailable().retry_after(1);
-    let _permits = if req.method() != axum::http::Method::PUT
-        && let Some(id) = req.uri().path().split('/').nth(3)
-    {
-        let mount = limit.by_mount.get(id).ok_or_else(ApiError::not_found)?;
-        Some((
-            mount.try_acquire().map_err(busy)?,
-            limit.all.try_acquire().map_err(busy)?,
-        ))
-    } else {
-        None
-    };
+async fn private(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     res.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -64,7 +63,7 @@ async fn bounded(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    Ok(res)
+    res
 }
 
 pub(super) fn principal(session: &SessionCtx) -> Principal {
@@ -81,11 +80,13 @@ async fn discover(State(state): State<AppState>, auth: Authed) -> ApiResult<Resp
 async fn action(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Extension(limits): Extension<Arc<Limits>>,
     headers: HeaderMap,
     auth: Authed,
 ) -> ApiResult<Response> {
     let session = auth.session()?;
     let (mount, role) = state.filesystem.get(&id, session)?;
+    let permits = limits.enter(&id)?;
     let request: Action = auth.json()?;
     super::authorize(role, &request)?;
     let user = principal(session);
@@ -103,7 +104,7 @@ async fn action(
             })
             .await?;
         let reply = tokio::task::spawn_blocking(move || {
-            let _gate = gate;
+            let _held = (gate, permits);
             prefix.checksums()
         })
         .await
@@ -134,18 +135,22 @@ async fn action(
 async fn read(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Extension(limits): Extension<Arc<Limits>>,
     auth: Authed,
 ) -> ApiResult<Response> {
     let session = auth.session()?;
     let (mount, _) = state.filesystem.get(&id, session)?;
+    let permits = limits.enter(&id)?;
     let request: Read = auth.json()?;
     let range = mount
         .run(&state, session, move |db| db.open_range(request))
         .await?;
     let capture = range.capture;
-    let data = tokio::task::spawn_blocking(move || range.read())
+    // The read continues after a disconnect, and so does its use of the permits.
+    let (data, _permits) = tokio::task::spawn_blocking(move || (range.read(), permits))
         .await
-        .map_err(ApiError::internal)??;
+        .map_err(ApiError::internal)?;
+    let data = data?;
     if let Some(target) = capture
         && let Ok(permit) = mount.copies.clone().try_acquire_owned()
     {
