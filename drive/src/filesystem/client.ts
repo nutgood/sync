@@ -21,6 +21,10 @@ const refusals:Record<string,string>={
   file_permissions:"The server can’t keep this file’s permissions. Ask the library’s operator to check them.",
   host_permissions:"The server doesn’t have permission to change this item. Ask the library’s operator to check its folder.",
   ignored_name:"This library’s settings exclude that name. Choose another one.",
+  folder_in_itself:"A folder can’t be moved into itself. Choose another destination.",
+  incomplete_snapshot:"The library has no complete copy of this folder, so it can’t be restored.",
+  too_deep:"Folders are nested too deeply here. Use a location closer to the top of the library.",
+  too_many_entries:"This folder has too many items. Ask the library’s operator to split it into smaller folders.",
   unsupported_entries:"This folder contains links, excluded files or other items the library can’t manage. Remove them on the server first.",
 };
 export function reason(e:unknown) {

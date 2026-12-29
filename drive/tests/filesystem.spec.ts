@@ -1131,13 +1131,24 @@ test("a refused library change says what to fix",async({page,drive,context})=>{
     await button(page,"Create folder").click();
     await expect(alert).toContainText("settings exclude that name");
     await button(page,"Cancel").click();
-    // Another owner needs a second system account. Use the server's reply.
+    // Another owner needs a second system account, and other limits need
+    // very large folders. Use the server's replies.
+    const kinds:Record<string,string>={begin:"file_owner",move:"folder_in_itself"};
     await context.route("**/v1/filesystem/field",async route=>{
-      if(route.request().postDataJSON()?.op!=="begin")return route.continue();
+      const kind=kinds[route.request().postDataJSON()?.op];
+      if(!kind)return route.continue();
       return route.fulfill({status:400,contentType:"application/problem+json",json:{
-        type:"urn:fsync:error:invalid_request:file_owner",code:"invalid_request",status:400,title:"Invalid request",
+        type:"urn:fsync:error:invalid_request:"+kind,code:"invalid_request",status:400,title:"Invalid request",
       }});
     });
+    for(const [kind,text] of [["folder_in_itself","into itself"],["too_deep","nested too deeply"]]){
+      kinds.move=kind;
+      await action(page,"Itineraries","Rename");
+      await field(page,"Name").fill("Routes");
+      await button(page,"Rename").click();
+      await expect(alert).toContainText(text);
+      await button(page,"Cancel").click();
+    }
     await open(page,"Sailing notes.md").click();
     await button(page,"Edit").click();
     await field(page,"File contents").fill("Changed");
