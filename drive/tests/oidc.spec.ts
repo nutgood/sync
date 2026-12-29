@@ -49,8 +49,8 @@ async function enroll(page:Page,url:string) {
   return finishSetup(page);
 }
 
-async function authorize(request:APIRequestContext,drive:Instance) {
-  const begin=await request.post(drive.origin+"/drive/oidc/start",{data:{}});
+async function authorize(request:APIRequestContext,drive:Instance,data:object={}) {
+  const begin=await request.post(drive.origin+"/drive/oidc/start",{data});
   expect(begin.status()).toBe(200);
   const {url,state,browser}=await begin.json();
   const response=await request.get(url,{maxRedirects:0});
@@ -90,6 +90,25 @@ test("OIDC binds sign-in to one browser, one authorization code and a trusted id
     expect((await finish(await authorize(request,drive))).status()).toBe(401);
     expect([provider.secret,data.browser,data.code].every(value=>!drive.diagnostics.includes(value))).toBe(true);
   }finally{await close();}
+});
+
+test("a used or damaged setup link only blocks sign-in when registration needs one",async({request})=>{
+  for (const open of [true,false]) {
+    const {drive,provider,close}=await start({open});
+    try {
+      const invite=new URL(drive.setup).hash.slice("#setup=".length);
+      const finish=async(subject:string)=>{
+        provider.subject=subject;
+        return (await request.post(drive.origin+"/drive/oidc/finish",{data:await authorize(request,drive,{invite})})).status();
+      };
+      expect(await finish("first")).toBe(200);
+      expect(await finish("second")).toBe(open?200:403);
+      // An existing account never needs its link again.
+      expect(await finish("first")).toBe(200);
+      const damaged=await request.post(drive.origin+"/drive/oidc/start",{data:{invite:"damaged"}});
+      expect(damaged.status()).toBe(open?200:403);
+    } finally {await close();}
+  }
 });
 
 test("OIDC enrollment, browser unlock, email change and new-device recovery survive restart",async({page,browser,context})=>{

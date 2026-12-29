@@ -11,7 +11,7 @@ use axum::{
     routing::post,
 };
 use fsync_server::{
-    AppState, Config, Ms, Table,
+    AppState, Config, Ms, StoreError, Table, WriteTx,
     auth::client_ip,
     ratelimit::Rate,
     store::{run_write, tables},
@@ -178,7 +178,7 @@ impl Settings {
         };
         let allowed = run_read(db.clone(), move |tx| {
             if !host::allowed(tx, &user)? {
-                return Ok::<_, fsync_server::StoreError>(false);
+                return Ok::<_, StoreError>(false);
             }
             let key = tables::identity::key(&user.issuer, &user.subject);
             if open || tables::identity::T.get(tx, &key)?.is_some() {
@@ -334,13 +334,10 @@ async fn start(
                 UNAVAILABLE
             }
         })?;
-    let invitation = if let Some(code) = input.invite {
-        if !valid_token(&code) {
-            return Err(INVITE);
-        }
-        Some(digest(&code))
-    } else {
-        None
+    let invitation = match input.invite {
+        Some(code) if valid_token(&code) => Some(digest(&code)),
+        Some(_) if !p.open => return Err(INVITE),
+        _ => None,
     };
     p.begin(&server, invitation, false, None).await
 }
@@ -352,6 +349,25 @@ pub(crate) struct Finish {
     state: String,
     browser: String,
     iss: Option<String>,
+}
+
+/// Consume a usable invitation. Open registration doesn't depend on one, so
+/// an old setup link must not turn away somebody who could join without it.
+fn admit(
+    tx: &mut dyn WriteTx,
+    invitation: Option<[u8; 32]>,
+    open: bool,
+    now: Ms,
+) -> Result<bool, StoreError> {
+    if let Some(hash) = invitation
+        && host::INVITES
+            .get(tx, &host::invite_key(&hash))?
+            .is_some_and(|invite| invite.expires > now)
+    {
+        host::remove_invite(tx, &hash)?;
+        return Ok(true);
+    }
+    Ok(open)
 }
 
 async fn finish(
@@ -391,25 +407,14 @@ async fn finish(
     let enrollment = format!("oidc/{fingerprint}");
     let outcome = run_write(id.db.clone(), move |tx| {
         if !host::allowed(tx, &row)? {
-            return Ok::<_, fsync_server::StoreError>(Err((
-                StatusCode::FORBIDDEN,
-                "This account is suspended.",
-            )));
+            return Ok::<_, StoreError>(Err((StatusCode::FORBIDDEN, "This account is suspended.")));
         }
         // Preserve admission across a lost response or an interrupted recovery
         // ceremony. Consume an invitation only for a genuinely new identity.
         let known = tables::identity::T.get(tx, &key)?.is_some()
             || tx.get(Table::Host, enrollment.as_bytes())?.is_some();
         if !known {
-            if let Some(hash) = invitation {
-                if host::INVITES
-                    .get(tx, &host::invite_key(&hash))?
-                    .is_none_or(|i| i.expires <= issued)
-                {
-                    return Ok(Err(INVITE));
-                }
-                host::remove_invite(tx, &hash)?;
-            } else if !open {
+            if !admit(tx, invitation, open, issued)? {
                 return Ok(Err(INVITE));
             }
             tx.put(Table::Host, enrollment.as_bytes(), &[])?;
@@ -424,4 +429,41 @@ async fn finish(
     Ok(Json(
         json!({"token":access,"lifetime":TOKEN_MS,"replica":replica,"username":name,"provider":p.name,"emailUnverified":unverified}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fsync_server::SqliteStore;
+
+    #[tokio::test]
+    async fn open_registration_ignores_unusable_invitations_and_consumes_valid_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(SqliteStore::open(dir.path().join("test.db")).unwrap());
+        run_write::<_, StoreError, _>(db, |tx| {
+            const NOW: Ms = 1000;
+            for open in [true, false] {
+                let [valid, expired, unknown] = [1, 2, 3].map(|n| [n; 32]);
+                for (hash, expires) in [(valid, NOW + 1), (expired, NOW)] {
+                    let row = host::Registration {
+                        issued: 0,
+                        expires,
+                        bootstrap: false,
+                        label: String::new(),
+                    };
+                    host::save_invite(tx, &hash, &row)?;
+                }
+                for invitation in [None, Some(expired), Some(unknown)] {
+                    assert_eq!(admit(tx, invitation, open, NOW)?, open);
+                }
+                assert!(admit(tx, Some(valid), open, NOW)?);
+                assert!(!host::INVITES.exists(tx, &host::invite_key(&valid))?);
+                // The link works once. After that only the policy counts.
+                assert_eq!(admit(tx, Some(valid), open, NOW)?, open);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
 }
