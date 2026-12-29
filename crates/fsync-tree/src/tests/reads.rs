@@ -118,6 +118,83 @@ fn cold_probes_only_fetch_their_paths() {
     }
 }
 
+/// One sealed entry of `parts` rows of about 15 KB, each on its own leaf page.
+fn entry(t: &mut T, stream: &crate::journal::Stream, tag: u8, parts: u32) {
+    use fsync_proto::ids::{AccountId, DeviceId};
+    let head = crate::journal::Header {
+        stream: stream.clone(),
+        account: AccountId([0; 32]),
+        device: DeviceId([0; 16]),
+        id: [tag; 16],
+        parts,
+        through: 0,
+        object: false,
+        guard: None,
+    };
+    let rows = (0..parts)
+        .map(|i| Input::Meta(head.op(i, &vec![tag ^ i as u8; crate::journal::PART_BYTES])))
+        .collect();
+    assert!(t.batch(rows).iter().all(|o| *o == Outcome::Applied));
+}
+
+/// An entry of many large rows is read in sibling batches, not one page per request.
+#[test]
+fn cold_multipart_streams_read_ahead() {
+    let stream = crate::journal::Stream::sealed(&[7; 32]);
+    let mut t = T::new();
+    for tag in 0..8 {
+        entry(&mut t, &stream, tag, 64);
+    }
+    for tag in 8..12 {
+        entry(&mut t, &stream, tag, 1);
+    }
+    let want = block(t.s.stream_page(&stream, 0, usize::MAX)).unwrap();
+    assert_eq!(want.len(), 12);
+    let cp = t.checkpoint(1);
+    let s = from_root(&t, &cp.root, PARAMS_V1);
+    // Leave only the stream rows to be measured.
+    block(s.check_base()).unwrap();
+    for (after, limit, calls, pages) in [
+        (0, 1, 10, 72),
+        (0, 8, 64, 540),
+        (0, 128, 40, 545),
+        (8, 1, 4, 4),
+    ] {
+        s.reader().clear_cache();
+        t.store.reset();
+        let got = block(s.stream_page(&stream, after, limit)).unwrap();
+        let at = after as usize;
+        assert_eq!(got, want[at..want.len().min(at.saturating_add(limit))]);
+        let stats = t.store.stats();
+        assert!(stats.calls <= calls && stats.pages <= pages, "{stats:?}");
+    }
+}
+
+/// Rows deleted since the checkpoint use up the caller's limit. Read-ahead has to
+/// recover with the length of the scan instead of requesting one page at a time.
+#[test]
+fn cold_scans_skip_deleted_rows_in_batches() {
+    let (_t, mut s, store) = big(2, 20_000, PARAMS_V1);
+    for i in 0..20_000 {
+        s.commit(BTreeMap::from([(
+            keys::listing_key(nid(0), &format!("file{i:04}"), nid(10_000 + i)),
+            None,
+        )]));
+    }
+    block(s.check_base()).unwrap();
+    for limit in [1, 100, 1000, usize::MAX] {
+        s.reader().clear_cache();
+        store.reset();
+        assert!(block(s.children(nid(0), None, limit)).unwrap().is_empty());
+        let stats = store.stats();
+        assert!(stats.calls <= 24, "{limit}: {stats:?}");
+        // The next folder is untouched, and a small page of it stays cheap.
+        store.reset();
+        assert_eq!(block(s.children(nid(1), None, 1)).unwrap().len(), 1);
+        assert!(store.stats().pages <= 4, "{:?}", store.stats());
+    }
+}
+
 /// PT-7.9: children pagination with `after`, merged over base and overlay.
 #[test]
 fn children_pagination_and_overlay_merge() {

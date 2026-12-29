@@ -387,7 +387,11 @@ impl<S: PageStore> TreeState<S> {
         let mut pending: Option<Record> = None;
         let mut expected = 0;
         while res.len() < limit {
-            let n = (limit - res.len()).min(128);
+            // Each part is a row, and large ones fill a page each. Read the rest of an
+            // open record together. Its rows complete only one record, so this never
+            // returns more than `limit`.
+            let rest = pending.as_ref().map_or(0, |(_, h, _)| h.parts - expected);
+            let n = (limit - res.len()).max(rest as usize).min(128);
             let rows = self.scan(from.clone(), end.clone(), n).await?;
             if rows.is_empty() {
                 break;
