@@ -260,6 +260,13 @@ export class View {
       document.querySelectorAll("dialog[open]").length!==1) return;
     await this.useFullEditor();
   }
+  // Where the full editor should open. PDF pages of a spreadsheet don't
+  // correspond to sheets, so Calc then keeps the sheet the file was saved on.
+  private position(basic:Basic){
+    if(this.kind==="document") return this.page;
+    if(!this.basicVisible && (this.kind==="spreadsheet" || this.pdf?.count!==basic.pages.length)) return 0;
+    return (basic.pages[this.page-1]?.index??-1)+1;
+  }
   async edit(full:boolean,recover=false){
     if(this.working || this.editor || !this.options.edit || !this.ext) return;
     this.working="Opening editor…";
@@ -283,10 +290,12 @@ export class View {
       if(basic.readonly) throw Error("This file is read-only.");
       this.signal.throwIfAborted();
       if(full) await this.runtime.prepare(this.runtime.automatic?"auto":"cache");
+      const page=this.position(basic);
+      const sheet=!full && this.kind==="spreadsheet" && !this.basicVisible ? 1 : this.page;
       this.full=full;
-      this.page=Math.min(this.page,full?this.count:basic.pages.length||1);
+      this.page=Math.min(sheet,full?this.count:basic.pages.length||1);
       await tick();
-      const api=await office.open!(this.file,bytes,basic,{runtime:this.runtime,page:this.page,full});
+      const api=await office.open!(this.file,bytes,basic,{runtime:this.runtime,page,full});
       if(this.signal.aborted){await api.close();return;}
       const editor=new Editing(this.session,this.file,api,release,{
         version:(file,blob)=>{
@@ -333,11 +342,12 @@ export class View {
       await this.runtime.prepare(this.runtime.automatic?"auto":"cache");
       if(this.signal.aborted || this.full || this.working || this.editor!==editor) return;
       started=true;
+      const page=this.position(basic);
       this.working="Opening "+this.app+"…";
       this.full=true;
       await tick();
       const opened=await editor.useFullEditor(bytes=>office.open!(this.file,bytes,basic,
-        {runtime:this.runtime,page:this.page,full:true}));
+        {runtime:this.runtime,page,full:true}));
       if(this.signal.aborted) return;
       if(!opened){this.full=false;return;}
       this.listen(editor);

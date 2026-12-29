@@ -71,7 +71,9 @@ Module.zetajs.then(z=>{
     if(hidden) return;
     const ctrl=doc.getCurrentController();
     ctrl.getFrame().getContainerWindow().FullScreen=true;
-    if(page>1) {
+    // Zero keeps the position saved in the file. Writer already starts on
+    // its first page, and moving its cursor there would be redundant.
+    if(page>(kind==="writer"?1:0)) {
       try {
         if(kind==="writer") ctrl.getViewCursor().jumpToPage(page);
         if(kind==="impress") ctrl.setCurrentPage(doc.getDrawPages().getByIndex(page-1));
