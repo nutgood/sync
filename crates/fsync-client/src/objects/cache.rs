@@ -291,7 +291,7 @@ async fn commit(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
 pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
     // Explicit offline copies are independent of the ordinary cache and
     // remain available even when the latter has a zero-byte budget.
-    if inner.pins.contains(id)
+    if inner.pins.has_blob(id)
         && let Some(bytes) = inner.db.blob_get(BlobKind::Pinned, id).await?
     {
         return Ok(Some(bytes));

@@ -7,21 +7,23 @@ mod applications;
 mod work;
 pub use applications::StreamPin;
 use applications::{AppKey, AppSaved};
-use work::{Slot, Ticket, Work, discard, enter};
+use work::{Owner, Retry, Slot, Stamp, Ticket, Work, discard, enter, give_up};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::task::Poll;
 
+use fsync_chunk::container::container_len;
 use fsync_prolly::{PageCache, PageStore, StoreError as PageError};
-use fsync_proto::ids::ManifestId;
+use fsync_proto::ids::{Hash32, ManifestId};
 use fsync_tree::{HeadKind, ROOT, TreeState, kind};
 use futures::future::poll_fn;
 use futures::lock::Mutex;
 use futures::task::AtomicWaker;
 
 use crate::inner::{Inner, SpaceCell};
+use crate::objects::{Material, read};
 use crate::store::{JobChunk, PinDocument, PinFile, PinRecord, put_rec, table};
 use crate::tree::{ClientPages, ProvTree, page_error, terr};
 use crate::{
@@ -130,6 +132,7 @@ struct Saved {
     /// The in-process provisional generation. None after a partial local loss.
     generation: Option<u64>,
     issue: Option<PinState>,
+    retry: Retry,
 }
 
 impl Saved {
@@ -183,8 +186,12 @@ impl PinRecord {
 pub(crate) struct Pins {
     gate: Mutex<()>,
     work: Work,
-    // Moves with every change that can free or use budget.
+    // Moves with every change to the committed selections.
     revision: Cell<u64>,
+    // Moves when they start to use less of the budget.
+    freed: Cell<u64>,
+    // Moves when the server becomes reachable.
+    link: Cell<u64>,
     saved: RefCell<BTreeMap<Key, Saved>>,
     apps: RefCell<BTreeMap<AppKey, AppSaved>>,
     covered: RefCell<HashMap<Key, NodeId>>,
@@ -212,13 +219,40 @@ impl Pins {
         }
     }
 
-    /// Whether a committed index or a running download needs this blob.
+    /// Whether the pinned area should have this blob, including parts of a
+    /// selection that is not complete yet.
+    pub(crate) fn has_blob(&self, id: &[u8; 32]) -> bool {
+        self.contains(id) || self.work.stored(&ChunkId(*id))
+    }
+
+    /// The server is reachable again. Shorten the wait of failed downloads.
+    pub(crate) fn reconnected(&self) {
+        self.link.set(self.link.get().wrapping_add(1));
+        self.wake();
+    }
+
+    fn stamp(&self, cell: &SpaceCell, keyring: u64) -> Stamp {
+        Stamp {
+            tree: (cell.prov_gen.get(), keyring),
+            freed: self.freed.get(),
+            link: self.link.get(),
+        }
+    }
+
+    /// Whether a committed index or a download needs this blob.
     fn tracked(&self, id: &ChunkId) -> bool {
         self.contains(&id.0) || self.work.claimed(id)
     }
 
     fn changed(&self) {
         self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    fn used(&self) -> u64 {
+        self.held
+            .borrow()
+            .values()
+            .fold(self.document_bytes.get(), |n, &size| n.saturating_add(size))
     }
 
     pub(crate) fn wake(&self) {
@@ -233,6 +267,7 @@ impl Pins {
     }
 
     fn rebuild(&self) {
+        let before = self.used();
         let saved = self.saved.borrow();
         let mut covered = self.covered.borrow_mut();
         let mut held = self.held.borrow_mut();
@@ -261,6 +296,10 @@ impl Pins {
         self.missing
             .borrow_mut()
             .retain(|id| held.remove(id).is_some());
+        drop(held);
+        if self.used() < before {
+            self.freed.set(self.freed.get().wrapping_add(1));
+        }
     }
 }
 
@@ -343,20 +382,14 @@ impl Sync {
     /// Excludes the normal cache, storage encryption overhead and local index.
     pub fn pin_usage(&self) -> (u64, u64) {
         let pins = &self.inner.pins;
-        (
-            pins.held
-                .borrow()
-                .values()
-                .fold(pins.document_bytes.get(), |n, &size| n.saturating_add(size)),
-            self.inner.config.policy.pin_limit_bytes,
-        )
+        (pins.used(), self.inner.config.policy.pin_limit_bytes)
     }
 
     /// Update changed selections from the local tree. An error in one
     /// selection does not prevent the others from being refreshed.
     pub async fn refresh_pins(&self) -> Result<(), Error> {
         self.inner.ready_identity()?;
-        refresh(&self.inner).await
+        refresh(&self.inner, true).await
     }
 }
 
@@ -479,6 +512,7 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
                 record: Rc::new(pin),
                 route,
                 issue: missing.then_some(PinState::Unavailable),
+                retry: Retry::default(),
             },
         );
     }
@@ -517,6 +551,8 @@ async fn remove(inner: &Inner, key: Key) -> Result<(), Error> {
     pins.saved.borrow_mut().remove(&key);
     pins.rebuild();
     pins.changed();
+    // Overlapping selections can also run out of index entries.
+    pins.freed.set(pins.freed.get().wrapping_add(1));
     let chunks = record.chunks().map(|c| c.0).collect();
     discard(inner, Slot::Node(key), chunks).await?;
     pins.interrupted.set(false);
@@ -546,11 +582,13 @@ pub(crate) async fn run(inner: &Inner) {
             }
         })
         .await;
-        let _ = refresh(inner).await;
+        let _ = refresh(inner, false).await;
     }
 }
 
-pub(crate) async fn refresh(inner: &Inner) -> Result<(), Error> {
+/// Unless `force` is set, leave out selections whose last failure cannot
+/// have changed yet.
+pub(crate) async fn refresh(inner: &Inner, force: bool) -> Result<(), Error> {
     let pins = &inner.pins;
     if pins.saved.borrow().is_empty()
         && pins.apps.borrow().is_empty()
@@ -570,22 +608,24 @@ pub(crate) async fn refresh(inner: &Inner) -> Result<(), Error> {
         let Ok(_turn) = ticket.run(async { Ok(lane.lock().await) }).await else {
             continue;
         };
-        {
+        let stamp = {
             let _guard = enter(inner).await?;
             let Some(cell) = followed(inner, key.0) else {
                 remove(inner, key).await?;
                 continue;
             };
+            let stamp = pins.stamp(&cell, 0);
             if cell.is_faulted()
-                || pins
-                    .saved
-                    .borrow()
-                    .get(&key)
-                    .is_none_or(|p| p.state(inner, &cell) == PinState::Ready)
+                || pins.saved.borrow().get(&key).is_none_or(|p| {
+                    p.state(inner, &cell) == PinState::Ready
+                        || !(force || p.retry.due(p.issue, stamp, inner.now_ms()))
+                })
             {
                 continue;
             }
-        }
+            stamp
+        };
+        let kept = pins.work.size(pins, ticket.slot);
         if let Err(e) = update(inner, key, false, &ticket).await {
             if !ticket.live() {
                 continue;
@@ -595,15 +635,18 @@ pub(crate) async fn refresh(inner: &Inner) -> Result<(), Error> {
                 Error::InvalidArgument(_) => PinState::TooLarge,
                 _ => PinState::Unavailable,
             };
-            if let Some(p) = pins.saved.borrow_mut().get_mut(&key)
-                && p.issue.replace(state) != Some(state)
-            {
+            let progress = pins.work.size(pins, ticket.slot) > kept;
+            let changed = pins.saved.borrow_mut().get_mut(&key).is_some_and(|p| {
+                p.retry.failed(&e, stamp, inner.now_ms(), progress);
+                p.issue.replace(state) != Some(state)
+            });
+            if changed {
                 inner.emit(Event::PinsChanged { space: key.0 });
             }
             failed.get_or_insert(e);
         }
     }
-    if let Err(e) = applications::refresh(inner).await {
+    if let Err(e) = applications::refresh(inner, force).await {
         failed.get_or_insert(e);
     }
     failed.map_or(Ok(()), Err)
@@ -618,14 +661,15 @@ struct Budget {
     entries: Cell<usize>,
     refs: Cell<usize>,
     space: SpaceId,
-    slot: Slot,
+    owner: Owner,
     revision: u64,
 }
 
 impl Budget {
     /// Everything other selections use. A promotion replaces both the
-    /// source in `slot` and any selection already at its `target`.
-    fn new(pins: &Pins, space: SpaceId, slot: Slot, target: Option<Key>) -> Self {
+    /// source that owns it and any selection already at its `target`.
+    fn new(pins: &Pins, space: SpaceId, owner: Owner, target: Option<Key>) -> Self {
+        let slot = owner.slot;
         let mut known = HashSet::new();
         let mut documents = HashMap::new();
         let (mut bytes, mut entries, mut refs) = (0u64, 0, 0);
@@ -668,7 +712,7 @@ impl Budget {
             entries: Cell::new(entries),
             refs: Cell::new(refs),
             space,
-            slot,
+            owner,
             revision: pins.revision.get(),
         }
     }
@@ -711,7 +755,7 @@ impl Budget {
         }
         for &chunk in chunks {
             self.charge(inner, chunk)?;
-            inner.pins.work.claim(self.slot, chunk.0, true);
+            inner.pins.work.claim(self.owner, chunk, true);
         }
         Ok(true)
     }
@@ -727,13 +771,16 @@ impl Budget {
         documents: &[PinDocument],
     ) -> Result<(), Error> {
         let pins = &inner.pins;
-        if !pins.work.complete(self.slot, chunks.clone().map(|c| c.0)) {
+        if !pins
+            .work
+            .complete(self.owner.slot, chunks.clone().map(|c| c.0))
+        {
             return Err(StoreError::Corrupt("an offline copy was lost".into()).into());
         }
         if pins.revision.get() == self.revision {
             return Ok(());
         }
-        let now = Self::new(pins, self.space, self.slot, target);
+        let now = Self::new(pins, self.space, self.owner, target);
         if now.entries.get().saturating_add(entries) > MAX_ENTRIES {
             return Err(too_many());
         }
@@ -744,6 +791,46 @@ impl Budget {
             now.charge_document(inner, doc)?;
         }
         Ok(())
+    }
+
+    /// Download objects in order. Open every manifest first, and stop before
+    /// the first content read if the whole selection cannot fit.
+    async fn download(
+        &self,
+        inner: &Inner,
+        cell: &SpaceCell,
+        objects: &[Material],
+    ) -> Result<Vec<Vec<JobChunk>>, Error> {
+        let mut planned = HashSet::new();
+        let (mut bytes, mut refs) = (0u64, 0);
+        let mut opened = Vec::with_capacity(objects.len());
+        for object in objects {
+            let sink = self.sink();
+            let file =
+                read::open_with(inner, &cell.id, cell.base(), object, Some(&sink), false).await?;
+            let mut own = HashSet::new();
+            for chunk in file.refs.iter().filter(|c| own.insert(c.id)) {
+                refs += 1;
+                if !self.known.borrow().contains(&chunk.id) && planned.insert(chunk.id) {
+                    bytes = bytes.saturating_add(container_len(u64::from(chunk.len)));
+                }
+            }
+            if self.refs.get() + refs > MAX_REFS
+                || self.bytes.get().saturating_add(bytes) > inner.config.policy.pin_limit_bytes
+            {
+                return Err(too_many());
+            }
+            // Inline files are already complete. Do not collect their bytes.
+            opened.push(((!file.refs.is_empty()).then_some(file), sink));
+        }
+        let mut out = Vec::with_capacity(objects.len());
+        for ((file, sink), object) in opened.into_iter().zip(objects) {
+            if let Some(file) = file {
+                read::pin_content(inner, cell.id, cell.base(), file, object.size, &sink).await?;
+            }
+            out.push(sink.finish());
+        }
+        Ok(out)
     }
 
     fn sink(&self) -> Sink<'_> {
@@ -771,14 +858,15 @@ impl Sink<'_> {
             return Err(Error::KeyUnavailable);
         }
         let n = bytes.len() as u64;
-        self.budget.charge(inner, JobChunk(id, n))?;
+        let chunk = JobChunk(id, n);
+        self.budget.charge(inner, chunk)?;
         let pins = &inner.pins;
-        let slot = self.budget.slot;
-        if !pins.work.claim(slot, id, pins.contains(&id.0)) {
+        let owner = self.budget.owner;
+        if !pins.work.claim(owner, chunk, pins.contains(&id.0)) {
             // A cleanup may be deleting an earlier copy right now.
             let _guard = pins.gate.lock().await;
             inner.db.blob_put(BlobKind::Pinned, &id.0, bytes).await?;
-            pins.work.claim(slot, id, true);
+            pins.work.claim(owner, chunk, true);
         }
         self.chunks.borrow_mut().insert(id, n);
         Ok(())
@@ -953,6 +1041,9 @@ async fn capture(
         .flat_map(|p| &p.documents)
         .map(|doc| (doc.node, *doc))
         .collect();
+    // Walk the whole selection before downloading any file or document.
+    let mut files = Vec::new();
+    let mut pending_docs = Vec::new();
     let mut queue = vec![(root, None)];
     let mut seen = BTreeSet::new();
     let mut logical = 0u64;
@@ -1020,39 +1111,33 @@ async fn capture(
                 if logical > inner.config.policy.pin_limit_bytes {
                     return Err(too_many());
                 }
-                if let Some(&old) = reusable.get(&node)
-                    && old.version == version
-                    && old.size == size
-                    && budget.reuse(inner, &old.chunks)?
-                {
-                    row.files.push(old.clone());
-                    continue;
-                }
-                let material =
-                    crate::versions::material(inner, &cell.id, &state, node, version).await?;
-                let sink = budget.sink();
-                crate::objects::read::pin_object(inner, cell.id, cell.base(), &material, &sink)
-                    .await?;
-                row.files.push(PinFile {
+                files.push(PinFile {
                     node,
                     size,
                     version,
-                    chunks: sink.finish(),
+                    chunks: Vec::new(),
                 });
             }
             kind::DOCUMENT => {
-                // A verified row is durable independently of the LRU. Cold
-                // checkpoint documents are opened before we advertise a pin.
-                let doc = match documents.get(&node) {
-                    Some(old) if rec.doc.as_ref().is_some_and(|d| d.state == old.state.0) => *old,
-                    _ => crate::document::snapshot::retain(inner, cell, node).await?,
-                };
-                logical = logical.saturating_add(doc.size);
+                match documents.get(&node) {
+                    Some(old) if rec.doc.as_ref().is_some_and(|d| d.state == old.state.0) => {
+                        logical = logical.saturating_add(old.size);
+                        budget.charge_document(inner, *old)?;
+                        row.documents.push(*old);
+                    }
+                    _ => {
+                        pending_docs.push((row.documents.len(), node));
+                        // Replaced below, in the order of the walk.
+                        row.documents.push(PinDocument {
+                            node,
+                            state: Hash32([0; 32]),
+                            size: 0,
+                        });
+                    }
+                }
                 if logical > inner.config.policy.pin_limit_bytes {
                     return Err(too_many());
                 }
-                budget.charge_document(inner, doc)?;
-                row.documents.push(doc);
             }
             _ if node == root && previous.is_some() => return Ok((Capture::Hidden, generation)),
             _ if node == root => {
@@ -1063,6 +1148,40 @@ async fn capture(
             _ => row.skipped += 1,
         }
     }
+    for (index, node) in pending_docs {
+        // A verified row is durable independently of the LRU. Cold
+        // checkpoint documents are opened before we advertise a pin.
+        let doc = crate::document::snapshot::retain(inner, cell, node).await?;
+        logical = logical.saturating_add(doc.size);
+        if logical > inner.config.policy.pin_limit_bytes {
+            return Err(too_many());
+        }
+        budget.charge_document(inner, doc)?;
+        row.documents[index] = doc;
+    }
+    let mut changed = Vec::new();
+    let mut objects = Vec::new();
+    for (index, file) in files.iter_mut().enumerate() {
+        if let Some(&old) = reusable.get(&file.node)
+            && old.version == file.version
+            && old.size == file.size
+            && budget.reuse(inner, &old.chunks)?
+        {
+            file.chunks.clone_from(&old.chunks);
+            continue;
+        }
+        changed.push(index);
+        objects.push(
+            crate::versions::material(inner, &cell.id, &state, file.node, file.version).await?,
+        );
+    }
+    for (index, chunks) in changed
+        .into_iter()
+        .zip(budget.download(inner, cell, &objects).await?)
+    {
+        files[index].chunks = chunks;
+    }
+    row.files = files;
     drop(state);
     keep_route(inner, &pages, route).await?;
     row.pages = pages.finish();
@@ -1117,7 +1236,7 @@ async fn update_at(
     }
     let pins = &inner.pins;
     let old = pins.saved.borrow().get(&key).map(|p| p.record.clone());
-    let budget = Budget::new(pins, key.0, ticket.slot, Some(key));
+    let budget = Budget::new(pins, key.0, ticket.owner(), Some(key));
     let captured = ticket
         .run(capture(inner, &cell, root, &budget, old.as_deref(), route))
         .await;
@@ -1143,8 +1262,13 @@ async fn update_at(
     let (record, generation) = match check {
         Ok((Capture::Ready(row), generation)) => (row, generation),
         outcome => {
-            discard(inner, ticket.slot, Vec::new()).await?;
-            let (result, generation) = outcome?;
+            let (result, generation) = match outcome {
+                Ok(value) => value,
+                Err(e) => {
+                    give_up(inner, ticket.slot, &e).await?;
+                    return Err(e);
+                }
+            };
             if !explicit && cell.prov_gen.get() == generation {
                 if let Capture::Promoted(next, mount) = result {
                     if let Some(mount) = mount {
@@ -1168,6 +1292,7 @@ async fn update_at(
                 remove(inner, source).await?;
                 return Ok(None);
             }
+            give_up(inner, ticket.slot, &Error::NotFound).await?;
             return Err(Error::NotFound);
         }
     };
@@ -1205,8 +1330,9 @@ async fn update_at(
             // A failed atomic replacement leaves the previous root intact.
             // Reconcile against the store in case the host lost a reply.
             load(inner).await?;
-            discard(inner, ticket.slot, Vec::new()).await?;
-            return Err(e.into());
+            let e = e.into();
+            give_up(inner, ticket.slot, &e).await?;
+            return Err(e);
         }
         pins.changed();
     }
@@ -1222,6 +1348,7 @@ async fn update_at(
             route: selection.route,
             generation: Some(generation),
             issue: None,
+            retry: Retry::default(),
         },
     );
     pins.missing

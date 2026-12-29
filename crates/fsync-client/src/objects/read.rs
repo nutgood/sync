@@ -330,17 +330,18 @@ pub(crate) async fn open_with(
     })
 }
 
-/// Keep an authenticated copy of the complete object. The same checks apply
-/// on local and remote hits, and only one read group is in flight at a time.
-pub(crate) async fn pin_object(
+/// Keep an authenticated copy of an object's content after [`open_with`] kept
+/// its manifests. The same checks apply on local and remote hits, and only one
+/// read group is in flight at a time.
+pub(crate) async fn pin_content(
     inner: &Inner,
     space: SpaceId,
     base: Option<String>,
-    material: &Material,
+    opened: Opened,
+    size: u64,
     sink: &crate::pins::Sink<'_>,
 ) -> Result<(), Error> {
-    let opened = open_with(inner, &space, base.clone(), material, Some(sink), false).await?;
-    let mut reader = Reader::new(space, base, opened, (0, material.size));
+    let mut reader = Reader::new(space, base, opened, (0, size));
     while !reader.done() {
         reader.next_group_with(inner, Some(sink)).await?;
     }

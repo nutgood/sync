@@ -18,10 +18,86 @@ pub(super) enum Slot {
     Stream(AppKey),
 }
 
+/// The attempt that claims containers.
+#[derive(Clone, Copy)]
+pub(super) struct Owner {
+    pub(super) slot: Slot,
+    attempt: u64,
+}
+
 /// A container claimed by one selection's download.
 struct Part {
+    size: u64,
+    /// The last attempt that used it.
+    attempt: u64,
     /// False until the bytes are known to be in the pinned area.
     stored: bool,
+}
+
+// Background retries run on the sync loop's ticks and wakeups. An attempt
+// that kept new bytes starts over at the shortest delay.
+const RETRY_MIN_MS: u64 = 30_000;
+const RETRY_MAX_MS: u64 = 30 * 60_000;
+
+/// What a failed refresh depended on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stamp {
+    /// Provisional generation of the space, and its keyring for streams.
+    pub(super) tree: (u64, u64),
+    /// Times that another selection released some of the budget.
+    pub(super) freed: u64,
+    /// Transitions from offline to online.
+    pub(super) link: u64,
+}
+
+/// When the background loop may try a failed selection again. An explicit
+/// refresh always tries. Kept in memory, so a restart (the only way to
+/// change the limit) also does.
+#[derive(Default)]
+pub(super) struct Retry {
+    failures: u32,
+    at: u64,
+    delay: u64,
+    stamp: Option<Stamp>,
+}
+
+impl Retry {
+    pub(super) fn due(&self, issue: Option<PinState>, now: Stamp, ms: u64) -> bool {
+        let (Some(issue), Some(then)) = (issue, self.stamp) else {
+            return true;
+        };
+        let freed = then.freed != now.freed;
+        if issue == PinState::TooLarge {
+            return freed || then.tree != now.tree;
+        }
+        if issue == PinState::StorageFull && freed {
+            return true;
+        }
+        // The clock may jump. Never wait for a time in the distant future.
+        let Some(waited) = ms.checked_sub(self.at) else {
+            return true;
+        };
+        waited >= self.delay
+            || (waited >= RETRY_MIN_MS && (then.tree, then.link) != (now.tree, now.link))
+    }
+
+    pub(super) fn failed(&mut self, err: &Error, stamp: Stamp, ms: u64, progress: bool) {
+        self.failures = if progress {
+            1
+        } else {
+            self.failures.saturating_add(1)
+        };
+        self.at = ms;
+        self.stamp = Some(stamp);
+        self.delay = match err {
+            // Waits for local state, such as a promoted folder's first
+            // checkpoint. Checking again costs no transfer.
+            Error::KeyUnavailable | Error::NotFound => 0,
+            _ => RETRY_MIN_MS
+                .saturating_mul(1 << (self.failures - 1).min(16))
+                .min(RETRY_MAX_MS),
+        };
+    }
 }
 
 #[derive(Default)]
@@ -77,16 +153,80 @@ impl Work {
         self.parts.borrow().values().any(|p| p.contains_key(id))
     }
 
-    /// Protect `id` from cleanup. Returns true if it is already durable.
-    pub(super) fn claim(&self, slot: Slot, id: ChunkId, durable: bool) -> bool {
+    /// Protect a container from cleanup. True if it is already durable.
+    pub(super) fn claim(&self, owner: Owner, chunk: JobChunk, durable: bool) -> bool {
         let mut parts = self.parts.borrow_mut();
         let part = parts
-            .entry(slot)
+            .entry(owner.slot)
             .or_default()
-            .entry(id)
-            .or_insert(Part { stored: false });
+            .entry(chunk.0)
+            .or_insert(Part {
+                size: chunk.1,
+                attempt: owner.attempt,
+                stored: false,
+            });
+        part.attempt = owner.attempt;
         part.stored |= durable;
         part.stored
+    }
+
+    /// Whether a download, or a failed attempt before it, stored this blob.
+    pub(super) fn stored(&self, id: &ChunkId) -> bool {
+        self.parts
+            .borrow()
+            .values()
+            .any(|p| p.get(id).is_some_and(|p| p.stored))
+    }
+
+    /// Bytes this selection holds outside every committed index.
+    pub(super) fn size(&self, pins: &Pins, slot: Slot) -> u64 {
+        self.parts.borrow().get(&slot).map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|(id, _)| !pins.contains(&id.0))
+                .map(|(_, p)| p.size)
+                .sum()
+        })
+    }
+
+    /// Keep the verified containers of a failed attempt for the next one, up
+    /// to `limit` bytes across all selections. Returns the claims given up,
+    /// starting with those left from the oldest attempts.
+    fn retain(&self, pins: &Pins, slot: Slot, limit: u64) -> Vec<ChunkId> {
+        let mut parts = self.parts.borrow_mut();
+        let mut dropped = Vec::new();
+        if let Some(mine) = parts.get_mut(&slot) {
+            mine.retain(|id, part| {
+                let keep = part.stored && !pins.contains(&id.0);
+                if !keep {
+                    dropped.push(*id);
+                }
+                keep
+            });
+        }
+        let mut total: u64 = parts
+            .values()
+            .flatten()
+            .filter(|(id, _)| !pins.contains(&id.0))
+            .map(|(_, p)| p.size)
+            .sum();
+        if let Some(mine) = parts.get_mut(&slot) {
+            if total > limit {
+                let mut order: Vec<_> = mine.iter().map(|(id, p)| (p.attempt, *id)).collect();
+                order.sort_unstable_by_key(|(attempt, _)| *attempt);
+                for (_, id) in order {
+                    if total <= limit {
+                        break;
+                    }
+                    total -= mine.remove(&id).map_or(0, |p| p.size);
+                    dropped.push(id);
+                }
+            }
+            if mine.is_empty() {
+                parts.remove(&slot);
+            }
+        }
+        dropped
     }
 
     pub(super) fn complete(&self, slot: Slot, mut ids: impl Iterator<Item = ChunkId>) -> bool {
@@ -124,6 +264,13 @@ pub(super) struct Ticket<'a> {
 }
 
 impl Ticket<'_> {
+    pub(super) fn owner(&self) -> Owner {
+        Owner {
+            slot: self.slot,
+            attempt: self.id,
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
         self.pins.work.active.borrow().contains_key(&self.id)
     }
@@ -186,4 +333,110 @@ pub(super) async fn discard(inner: &Inner, slot: Slot, more: Vec<ChunkId>) -> Re
     collect(inner, ids.into_iter().chain(more)).await?;
     pins.interrupted.set(before);
     Ok(())
+}
+
+/// End a failed attempt under the gate. A selection that is still listed is
+/// retried, so it keeps what was verified. Drop everything when that cannot
+/// help, or when the device needs the space.
+pub(super) async fn give_up(inner: &Inner, slot: Slot, err: &Error) -> Result<(), Error> {
+    let pins = &inner.pins;
+    if !pins.selected(slot)
+        || matches!(
+            err,
+            Error::InvalidArgument(_)
+                | Error::KeyUnavailable
+                | Error::SpaceFaulted(_)
+                | Error::Store(StoreError::QuotaExceeded)
+        )
+    {
+        return discard(inner, slot, Vec::new()).await;
+    }
+    let limit = inner.config.policy.pin_limit_bytes;
+    let dropped = pins.work.retain(pins, slot, limit);
+    let before = pins.interrupted.replace(true);
+    collect(inner, dropped.into_iter()).await?;
+    pins.interrupted.set(before);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: Stamp = Stamp {
+        tree: (1, 0),
+        freed: 1,
+        link: 0,
+    };
+
+    #[test]
+    fn failed_refreshes_back_off_until_something_changes() {
+        let issue = Some(PinState::Unavailable);
+        let mut retry = Retry::default();
+        assert!(retry.due(issue, NOW, 0));
+        retry.failed(&Error::Offline, NOW, 1_000, false);
+        assert!(!retry.due(issue, NOW, 30_999));
+        assert!(retry.due(issue, NOW, 31_000));
+        assert!(retry.due(issue, NOW, 999), "the clock went back");
+        for _ in 0..40 {
+            retry.failed(&Error::Offline, NOW, 0, false);
+        }
+        assert!(!retry.due(issue, NOW, RETRY_MAX_MS - 1));
+        assert!(retry.due(issue, NOW, RETRY_MAX_MS));
+        for changed in [
+            Stamp {
+                tree: (2, 0),
+                ..NOW
+            },
+            Stamp { link: 1, ..NOW },
+        ] {
+            assert!(!retry.due(issue, changed, RETRY_MIN_MS - 1));
+            assert!(retry.due(issue, changed, RETRY_MIN_MS));
+        }
+        retry.failed(&Error::Offline, NOW, 0, true);
+        assert!(retry.due(issue, NOW, RETRY_MIN_MS));
+        retry.failed(&Error::KeyUnavailable, NOW, 0, false);
+        assert!(retry.due(issue, NOW, 0));
+    }
+
+    #[test]
+    fn an_oversized_selection_waits_for_the_tree_or_the_budget() {
+        let issue = Some(PinState::TooLarge);
+        let mut retry = Retry::default();
+        retry.failed(&too_many(), NOW, 0, false);
+        assert!(!retry.due(issue, NOW, u64::MAX));
+        assert!(!retry.due(issue, Stamp { link: 9, ..NOW }, u64::MAX));
+        assert!(retry.due(issue, Stamp { freed: 2, ..NOW }, 0));
+        assert!(retry.due(
+            issue,
+            Stamp {
+                tree: (2, 0),
+                ..NOW
+            },
+            0
+        ));
+    }
+
+    #[test]
+    fn retained_parts_are_bounded_and_drop_the_oldest_attempt_first() {
+        let pins = Pins::default();
+        let slot = Slot::Node((SpaceId([1; 16]), NodeId([1; 16])));
+        let add = |attempt, id: u8, stored| {
+            let owner = Owner { slot, attempt };
+            let chunk = JobChunk(ChunkId([id; 32]), 10);
+            pins.work.claim(owner, chunk, stored);
+        };
+        for (attempt, id) in [(1, 1), (1, 2), (2, 3), (2, 4)] {
+            add(attempt, id, true);
+        }
+        add(2, 5, false);
+        // Reused by the second attempt, so no longer the oldest.
+        add(2, 1, false);
+        let mut dropped = pins.work.retain(&pins, slot, 30);
+        dropped.sort_unstable();
+        assert_eq!(dropped, [ChunkId([2; 32]), ChunkId([5; 32])]);
+        assert_eq!(pins.work.size(&pins, slot), 30);
+        assert_eq!(pins.work.retain(&pins, slot, 0).len(), 3);
+        assert!(pins.work.is_empty());
+    }
 }

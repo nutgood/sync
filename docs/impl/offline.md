@@ -114,6 +114,26 @@ A failed initial capture leaves no partial selection. On replacement failure
 the previous index stays intact. A read of a new head can still require a
 connection.
 
+A refresh walks the whole selection and opens every new file manifest before
+it reads any content, so an oversized selection stops without downloading
+its files. After a failed refresh the client keeps the containers it already
+verified, within the pin limit across all selections, and the next attempt
+continues from there. They are released on success, removal, a full store or
+`TooLarge`, and swept at startup. The first download of a new selection
+keeps nothing if it fails.
+
+Background refreshes wait 30 seconds after a failure and double that up to
+30 minutes while attempts add nothing. A changed space or a new connection
+shortens the wait to 30 seconds. `TooLarge` waits for a change in the space,
+or for another selection to release some of the budget. `refresh_pins` always
+tries at once.
+
+Downloads run outside the lock that guards the local index. Removing a
+selection cancels its download without waiting for the network, and a call
+that was still adding it returns `HostError::Cancelled`. Selections that
+download at the same time are checked against the shared limit again before
+each one is committed.
+
 `Sync::run` updates copies alongside ordinary sync. `Sync::flush` makes a
 best-effort pass after settling writes. `Sync::refresh_pins` retries changed
 selections and reports the first refresh failure. `Event::PinsChanged`

@@ -456,6 +456,8 @@ impl Inner {
     pub(crate) fn set_online(&self, online: bool) {
         if !online {
             self.recent_read.reset();
+        } else if !self.status.borrow().online {
+            self.pins.reconnected();
         }
         self.update_status(|s| s.online = online);
     }

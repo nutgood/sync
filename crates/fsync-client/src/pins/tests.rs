@@ -544,3 +544,221 @@ fn concurrent_downloads_cannot_exceed_the_shared_budget() {
         assert!(a.pin_status().is_none());
     });
 }
+
+type Delivered = Rc<RefCell<Vec<ChunkId>>>;
+
+/// Fail chunk reads while `fail` says so. Returns the number of reads and
+/// every container that was delivered, in order.
+fn watch_reads(
+    srv: &FakeServer,
+    fail: impl Fn(usize) -> bool + 'static,
+) -> (Rc<Cell<usize>>, Delivered) {
+    let reads = Rc::new(Cell::new(0));
+    let delivered = Rc::new(RefCell::new(Vec::new()));
+    let (n, ids) = (reads.clone(), delivered.clone());
+    srv.set_break_after(move |req| {
+        if !req.url.ends_with("/chunks/read") {
+            return false;
+        }
+        n.set(n.get() + 1);
+        if fail(n.get()) {
+            return true;
+        }
+        let req: fsync_proto::api::ReadRequest = serde_json::from_slice(&req.body).unwrap();
+        ids.borrow_mut()
+            .extend(req.chunks.iter().map(|c| c.chunk_id));
+        false
+    });
+    (reads, delivered)
+}
+
+fn stored(ids: &RefCell<Vec<ChunkId>>) -> BTreeSet<[u8; 32]> {
+    ids.borrow().iter().map(|id| id.0).collect()
+}
+
+#[test]
+fn an_oversized_folder_reads_no_content_and_waits_for_a_change() {
+    let (srv, store, sync, space) = device(200 << 10);
+    block_on(async {
+        put(&space, "/trip/a", &data(91, 20_000)).await;
+        sync.flush().await.unwrap();
+        space.pin("/trip", true).await.unwrap();
+        let committed = held(&store).await;
+        let (reads, _) = watch_reads(&srv, |_| false);
+        for (path, seed) in [("/trip/b", 92), ("/trip/c", 93), ("/trip/d", 94)] {
+            put(&space, path, &data(seed, 80_000)).await;
+        }
+        sync.flush().await.unwrap();
+        assert_eq!(sync.pins().unwrap()[0].state, PinState::TooLarge);
+        for _ in 0..2 {
+            assert!(matches!(
+                sync.refresh_pins().await,
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(reads.get(), 0);
+        assert_eq!(held(&store).await, committed);
+        // A change that makes it fit is picked up without a forced refresh.
+        space
+            .node("/trip/d")
+            .await
+            .unwrap()
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        sync.flush().await.unwrap();
+        assert_eq!(sync.pins().unwrap()[0].state, PinState::Ready);
+        assert_eq!(sync.pins().unwrap()[0].files, 3);
+    });
+}
+
+#[test]
+fn preflight_counts_other_selections_and_removing_one_allows_a_retry() {
+    let (srv, _store, sync, space) = device(200 << 10);
+    block_on(async {
+        let other = put(&space, "/other", &data(101, 90_000)).await;
+        put(&space, "/trip/a", &data(102, 9_000)).await;
+        sync.flush().await.unwrap();
+        other.pin(true).await.unwrap();
+        space.pin("/trip", true).await.unwrap();
+        let (reads, delivered) = watch_reads(&srv, |_| false);
+        put(&space, "/trip/b", &data(103, 60_000)).await;
+        put(&space, "/trip/c", &data(104, 60_000)).await;
+        sync.flush().await.unwrap();
+        let trip = space.node("/trip").await.unwrap().unwrap();
+        assert_eq!(trip.pin_status().unwrap().state, PinState::TooLarge);
+        // Only the two manifests, and nothing at all until something changes.
+        assert!(reads.get() <= 2);
+        assert!(delivered.borrow().len() <= 2);
+        // The other selection may still have released an old page.
+        let _ = refresh(&sync.inner, false).await;
+        let before = reads.get();
+        srv.clock.advance(24 * 3_600_000);
+        refresh(&sync.inner, false).await.unwrap();
+        assert_eq!(reads.get(), before);
+        other.pin(false).await.unwrap();
+        refresh(&sync.inner, false).await.unwrap();
+        assert_eq!(trip.pin_status().unwrap().state, PinState::Ready);
+    });
+}
+
+#[test]
+fn a_failed_refresh_resumes_from_its_verified_containers_and_backs_off() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        put(&space, "/trip/a", &data(111, 9_000)).await;
+        sync.flush().await.unwrap();
+        space.pin("/trip", true).await.unwrap();
+        let committed = held(&store).await;
+        let mut all = Vec::new();
+        for (path, seed) in [("/trip/b", 112), ("/trip/c", 113), ("/trip/d", 114)] {
+            let bytes = data(seed, 90_000);
+            put(&space, path, &bytes).await;
+            all.push((path, bytes));
+        }
+        // Three manifests and one file arrive before the connection fails.
+        let limit = Rc::new(Cell::new(4));
+        let allowed = limit.clone();
+        let (reads, delivered) = watch_reads(&srv, move |n| n > allowed.get());
+        sync.flush().await.unwrap();
+        let state = || sync.pins().unwrap()[0].state;
+        assert_eq!(state(), PinState::Unavailable);
+        assert_eq!(sync.pins().unwrap()[0].files, 1);
+        assert_eq!(delivered.borrow().len(), 4);
+        assert!(held(&store).await.is_superset(&stored(&delivered)));
+        assert!(held(&store).await.is_superset(&committed));
+
+        // A wakeup without any change waits. A later tick tries again.
+        let before = reads.get();
+        refresh(&sync.inner, false).await.unwrap();
+        assert_eq!(reads.get(), before);
+        srv.clock.advance(60_000);
+        limit.set(before + 1);
+        assert!(refresh(&sync.inner, false).await.is_err());
+        assert_eq!(delivered.borrow().len(), 5);
+        limit.set(usize::MAX);
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(state(), PinState::Ready);
+        // Every container crossed the network once.
+        assert_eq!(delivered.borrow().len(), stored(&delivered).len());
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        for (path, bytes) in &all {
+            let node = space.node(path).await.unwrap().unwrap();
+            assert_eq!(&node.read_all().await.unwrap(), bytes);
+        }
+        space.pin("/trip", false).await.unwrap();
+        assert!(held(&store).await.is_empty());
+    });
+}
+
+#[test]
+fn an_incomplete_refresh_is_released_on_unpin_and_swept_on_restart() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        for path in ["/one", "/two"] {
+            put(
+                &space,
+                &format!("{path}/a"),
+                &data(path.as_bytes()[1], 9_000),
+            )
+            .await;
+        }
+        sync.flush().await.unwrap();
+        space.pin("/one", true).await.unwrap();
+        space.pin("/two", true).await.unwrap();
+        let committed = held(&store).await;
+        let allowed = Rc::new(Cell::new(true));
+        let odd = allowed.clone();
+        // Each selection gets its manifest and loses the content.
+        let (_, _) = watch_reads(&srv, move |n| odd.get() && n % 2 == 0);
+        put(&space, "/one/b", &data(121, 1_500_000)).await;
+        sync.flush().await.unwrap();
+        let one = held(&store).await;
+        assert!(one.len() > committed.len());
+        space.pin("/one", false).await.unwrap();
+        assert!(held(&store).await.is_subset(&committed));
+        put(&space, "/two/b", &data(122, 1_500_000)).await;
+        sync.flush().await.unwrap();
+        let left = held(&store).await;
+        assert!(!left.is_subset(&committed));
+        allowed.set(false);
+        drop((space, sync));
+        let sync = open(&srv, &store, LIMIT);
+        assert!(held(&store).await.is_subset(&committed));
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(sync.pins().unwrap()[0].files, 2);
+    });
+}
+
+#[test]
+fn a_failed_stream_refresh_keeps_complete_large_events() {
+    let (srv, _store, sync, space) = device(LIMIT);
+    block_on(async {
+        let log = space.stream("notes", 1).unwrap();
+        log.append(b"first").await.unwrap();
+        sync.flush().await.unwrap();
+        log.pin(true).await.unwrap();
+        for seed in [131, 132] {
+            log.append(&data(seed, 1_100_000)).await.unwrap();
+        }
+        let broken = Rc::new(Cell::new(true));
+        let fail = broken.clone();
+        let (_, delivered) = watch_reads(&srv, move |n| fail.get() && n > 1);
+        sync.flush().await.unwrap();
+        assert_eq!(log.pin_status().unwrap().state, PinState::Unavailable);
+        assert!(!delivered.borrow().is_empty());
+        broken.set(false);
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(log.pin_status().unwrap().events, 3);
+        assert_eq!(delivered.borrow().len(), stored(&delivered).len());
+        // Removing a stream also interrupts a refresh of it.
+        log.append(&data(133, 1_100_000)).await.unwrap();
+        let (_, reached) = stall_reads(&srv, 0);
+        let mut flush = Box::pin(sync.flush());
+        until(&mut flush, || reached.get()).await;
+        assert!(promptly(log.pin(false)).await.unwrap().is_none());
+        promptly(flush).await.unwrap();
+        assert_eq!(sync.pin_usage().0, 0);
+    });
+}

@@ -147,6 +147,7 @@ impl FakeSpace {
 
 type Tamper = Box<dyn Fn(&HttpRequest, &mut HttpResponse)>;
 type Intercept = Box<dyn Fn(&HttpRequest) -> Option<HttpResponse>>;
+type Stall = Rc<dyn Fn(&HttpRequest) -> bool>;
 type BreakAfter = Box<dyn Fn(&HttpRequest) -> bool>;
 
 /// Server state.
@@ -180,7 +181,7 @@ pub(crate) struct State {
     tamper: Option<Tamper>,
     intercept: Option<Intercept>,
     break_after: Option<BreakAfter>,
-    stall: Option<Rc<dyn Fn(&HttpRequest) -> bool>>,
+    stall: Option<Stall>,
     /// Requests seen (method, path).
     pub log: Vec<(Method, String)>,
     /// Session lifetime.

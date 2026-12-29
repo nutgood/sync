@@ -108,6 +108,7 @@ pub(super) struct AppSaved {
     pub(super) record: Rc<Record>,
     generation: Option<u64>,
     issue: Option<PinState>,
+    retry: Retry,
 }
 
 impl AppSaved {
@@ -169,6 +170,7 @@ pub(super) fn load(
             generation,
             record: Rc::new(record),
             issue: missing.then_some(PinState::Unavailable),
+            retry: Retry::default(),
         },
     ))
 }
@@ -276,6 +278,7 @@ async fn remove_app(inner: &Inner, key: AppKey) -> Result<(), Error> {
     let old = pins.apps.borrow_mut().remove(&key);
     pins.rebuild();
     pins.changed();
+    pins.freed.set(pins.freed.get().wrapping_add(1));
     let chunks = old.iter().flat_map(|p| p.record.chunks()).map(|c| c.0);
     discard(inner, Slot::Stream(key), chunks.collect()).await?;
     pins.interrupted.set(false);
@@ -283,7 +286,7 @@ async fn remove_app(inner: &Inner, key: AppKey) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) async fn refresh(inner: &Inner) -> Result<(), Error> {
+pub(super) async fn refresh(inner: &Inner, force: bool) -> Result<(), Error> {
     let pins = &inner.pins;
     let keys = pins.apps.borrow().keys().copied().collect::<Vec<_>>();
     let mut failed = None;
@@ -293,7 +296,7 @@ pub(super) async fn refresh(inner: &Inner) -> Result<(), Error> {
         let Ok(_turn) = ticket.run(async { Ok(lane.lock().await) }).await else {
             continue;
         };
-        let names = {
+        let (names, stamp) = {
             let _guard = enter(inner).await?;
             let Some(cell) = followed(inner, key.0) else {
                 remove_app(inner, key).await?;
@@ -306,11 +309,16 @@ pub(super) async fn refresh(inner: &Inner) -> Result<(), Error> {
             let Some(item) = apps.get(&key) else {
                 continue;
             };
-            if item.state(&cell) == PinState::Ready {
+            let keyring = cell.view().map_or(0, |v| v.state.len() as u64);
+            let stamp = pins.stamp(&cell, keyring);
+            if item.state(&cell) == PinState::Ready
+                || !(force || item.retry.due(item.issue, stamp, inner.now_ms()))
+            {
                 continue;
             }
-            item.record.streams.clone()
+            (item.record.streams.clone(), stamp)
         };
+        let kept = pins.work.size(pins, ticket.slot);
         if let Err(err) = update_app(inner, key, names, &ticket).await {
             if !ticket.live() {
                 continue;
@@ -320,9 +328,12 @@ pub(super) async fn refresh(inner: &Inner) -> Result<(), Error> {
                 Error::InvalidArgument(_) => PinState::TooLarge,
                 _ => PinState::Unavailable,
             };
-            if let Some(item) = pins.apps.borrow_mut().get_mut(&key)
-                && item.issue.replace(reason) != Some(reason)
-            {
+            let progress = pins.work.size(pins, ticket.slot) > kept;
+            let changed = pins.apps.borrow_mut().get_mut(&key).is_some_and(|item| {
+                item.retry.failed(&err, stamp, inner.now_ms(), progress);
+                item.issue.replace(reason) != Some(reason)
+            });
+            if changed {
                 inner.emit(Event::PinsChanged { space: key.0 });
             }
             failed.get_or_insert(err);
@@ -373,6 +384,9 @@ async fn capture_app(
         .flat_map(|r| &r.objects)
         .map(|o| (o.id, o))
         .collect::<HashMap<_, _>>();
+    // Walk every index page before downloading any large event.
+    let mut changed = Vec::new();
+    let mut objects = Vec::new();
     let mut included = HashSet::new();
     for reader in readers {
         let mut cursor = 0;
@@ -400,16 +414,25 @@ async fn capture_app(
                 {
                     record.objects.push((*previous).clone());
                 } else {
-                    let sink = budget.sink();
-                    crate::objects::read::pin_object(inner, cell.id, cell.base(), &material, &sink)
-                        .await?;
+                    // Each object has at least a manifest in the index.
+                    if objects.len() >= MAX_REFS {
+                        return Err(too_many());
+                    }
+                    changed.push(record.objects.len());
+                    objects.push(material);
                     record.objects.push(Large {
                         id: object.id(),
-                        chunks: sink.finish(),
+                        chunks: Vec::new(),
                     });
                 }
             }
         }
+    }
+    for (index, chunks) in changed
+        .into_iter()
+        .zip(budget.download(inner, cell, &objects).await?)
+    {
+        record.objects[index].chunks = chunks;
     }
     drop(state);
     record.pages = pages.finish();
@@ -426,7 +449,7 @@ async fn update_app(
     let cell = followed(inner, key.0).ok_or(Error::KeyUnavailable)?;
     cell.check_not_faulted()?;
     let old = pins.apps.borrow().get(&key).map(|p| p.record.clone());
-    let budget = Budget::new(pins, key.0, ticket.slot, None);
+    let budget = Budget::new(pins, key.0, ticket.owner(), None);
     if budget.entries.get() >= MAX_ENTRIES {
         return Err(too_many());
     }
@@ -444,7 +467,7 @@ async fn update_app(
     let (record, generation) = match captured {
         Ok(value) => value,
         Err(err) => {
-            discard(inner, ticket.slot, Vec::new()).await?;
+            give_up(inner, ticket.slot, &err).await?;
             return Err(err);
         }
     };
@@ -455,8 +478,9 @@ async fn update_app(
         put_rec(&mut batch, table::OFFLINE_PIN, key_bytes(key), &record);
         if let Err(err) = inner.db.commit(batch).await {
             super::load(inner).await?;
-            discard(inner, ticket.slot, Vec::new()).await?;
-            return Err(err.into());
+            let err = err.into();
+            give_up(inner, ticket.slot, &err).await?;
+            return Err(err);
         }
         pins.changed();
     }
@@ -466,6 +490,7 @@ async fn update_app(
             record: Rc::new(record),
             generation: Some(generation),
             issue: None,
+            retry: Retry::default(),
         },
     );
     pins.missing

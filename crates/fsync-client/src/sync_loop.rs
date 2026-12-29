@@ -749,7 +749,7 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
             }
             // A failed download is reflected by PinState. It cannot undo a
             // successful write or turn a settled outbox into a sync failure.
-            let _ = crate::pins::refresh(inner).await;
+            let _ = crate::pins::refresh(inner, false).await;
             return pass.stopped.map_or(Ok(()), Err);
         }
         if let Some(ms) = pass.retry {
