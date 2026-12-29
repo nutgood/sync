@@ -103,8 +103,11 @@ pub(super) fn epoch(value: &[u8]) -> Option<u32> {
     decode(value).map(|t| t.epoch)
 }
 
-pub(super) fn valid(replica: &Replica, value: &[u8]) -> bool {
-    decode(value).is_some_and(|tag| replica.version_hash(&tag.frontier) == Ok(tag.state))
+pub(super) fn valid(replica: &Replica, value: &[u8]) -> Result<bool, Error> {
+    let Some(tag) = decode(value) else {
+        return Ok(false);
+    };
+    Ok(super::verdict(replica.version_hash(&tag.frontier))? == Some(tag.state))
 }
 
 pub(super) async fn version(
@@ -142,7 +145,7 @@ pub(super) async fn version(
     let tag =
         decode(value).ok_or_else(|| Error::FaultyWriter("Invalid document version.".into()))?;
     // A locally available version avoids an object read, including offline.
-    if let Ok(hash) = replica.version_hash(&tag.frontier) {
+    if let Some(hash) = super::verdict(replica.version_hash(&tag.frontier))? {
         if hash != tag.state {
             return Err(Error::FaultyWriter(
                 "Document version digest mismatch.".into(),

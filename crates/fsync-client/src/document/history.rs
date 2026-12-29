@@ -390,5 +390,5 @@ pub(super) async fn archived_replica(
         .get_rec::<snapshot::Stored>(table::DOCUMENT_ARCHIVE, &image_key(space, node, epoch))
         .await?
         .ok_or_else(corrupt)?;
-    Replica::restore(&prior.snapshot, prior.state.0).map_err(|_| corrupt())
+    super::verdict(Replica::restore(&prior.snapshot, prior.state.0))?.ok_or_else(corrupt)
 }

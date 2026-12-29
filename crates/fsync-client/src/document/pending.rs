@@ -6,7 +6,7 @@ use fsync_proto::codec::{Bytes, from_slice};
 use fsync_proto::op::{OpPlain, PayloadBody, SnapshotBody};
 use fsync_tree::{Input, TreeState, kind};
 
-use super::{Content, Edit, Frontier, snapshot, tags};
+use super::{Content, Edit, Frontier, snapshot, tags, verdict};
 use crate::inner::{Inner, SpaceCell, SpaceState};
 use crate::store::{Intent, PlainOp, cbor_record, outbox_key, put_rec, table};
 use crate::tree::{ClientPages, terr};
@@ -183,7 +183,7 @@ pub(crate) async fn reapply(
         .map_err(|_| StoreError::Corrupt("Invalid document edit source".into()))?;
     let state = &st.tree.as_ref().ok_or(Error::KeyUnavailable)?.state;
     let replica = signing_replica(inner, cell, state, node).await?;
-    if replica.version_hash(&source.base) != Ok(source.hash) {
+    if verdict(replica.version_hash(&source.base))? != Some(source.hash) {
         return Ok(false);
     }
     let device = inner.ready_identity()?.device_id();
@@ -200,14 +200,13 @@ pub(crate) async fn reapply(
         id: source.peer,
         next: source.base.get(&source.peer).copied().unwrap_or(0),
     });
-    let change = match replica.edit(device, peer, Some(&source.base), &source.edits) {
-        Ok(Some(change)) => change,
-        Err(fsync_document::Error::Rng) => return Err(Error::Rng),
-        _ => return Ok(false),
+    let edited = replica.edit(device, peer, Some(&source.base), &source.edits);
+    let Some(change) = verdict(edited)?.flatten() else {
+        return Ok(false);
     };
     if referenced {
         // Later local edits name these exact operation IDs. Do not orphan them.
-        let Ok(expected) = replica.apply(device, &update(&intent.ops[0])?) else {
+        let Some(expected) = verdict(replica.apply(device, &update(&intent.ops[0])?))? else {
             return Ok(false);
         };
         if change.replica.state_hash() != expected.state_hash() {
@@ -297,9 +296,7 @@ pub(super) async fn replay(
                     continue;
                 }
                 let author = inner.ready_identity()?.device_id();
-                *doc = doc
-                    .apply(author, &update(&op)?)
-                    .map_err(|_| unavailable())?;
+                *doc = verdict(doc.apply(author, &update(&op)?))?.ok_or_else(unavailable)?;
             }
         }
     }
@@ -392,18 +389,23 @@ pub(crate) async fn can_sign(
     }
     let replica = signing_replica(inner, cell, state, node).await?;
     match input {
-        Input::Doc(_) => Ok(replica
-            .apply(inner.ready_identity()?.device_id(), &update(op)?)
-            .is_ok()),
+        Input::Doc(_) => {
+            let author = inner.ready_identity()?.device_id();
+            Ok(verdict(replica.apply(author, &update(op)?))?.is_some())
+        }
         Input::Meta(m) => {
             let min_epoch = snapshot::last_break_epoch(cell).unwrap_or(0);
-            Ok(m.set.iter().all(|(k, v)| {
-                !k.starts_with(tags::PREFIX)
-                    || v.as_deref().is_some_and(|bytes| {
-                        tags::epoch(bytes).is_some_and(|e| e >= min_epoch)
-                            && tags::valid(&replica, bytes)
-                    })
-            }))
+            for (_, value) in m.set.iter().filter(|(k, _)| k.starts_with(tags::PREFIX)) {
+                let Some(bytes) = value.as_deref() else {
+                    return Ok(false);
+                };
+                if tags::epoch(bytes).is_none_or(|e| e < min_epoch)
+                    || !tags::valid(&replica, bytes)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         _ => Ok(true),
     }

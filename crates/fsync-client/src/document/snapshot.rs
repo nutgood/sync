@@ -147,7 +147,7 @@ pub(super) async fn open(
     let Ok(bytes) = result else {
         return Ok(None);
     };
-    let replica = Replica::restore(&Zeroizing::new(bytes), input.state).ok();
+    let replica = super::verdict(Replica::restore(&Zeroizing::new(bytes), input.state))?;
     if replica.is_some() && fetched {
         crate::objects::cache::put_optional(inner, &input.manifest_id, &object).await?;
     }
@@ -166,8 +166,8 @@ pub(super) async fn verified(
         .await?
         && saved.state.0 == doc.state
     {
-        let replica = Replica::restore(&saved.snapshot, doc.state)
-            .map_err(|_| StoreError::Corrupt("invalid verified document".into()))?;
+        let replica = super::verdict(Replica::restore(&saved.snapshot, doc.state))?
+            .ok_or_else(|| StoreError::Corrupt("invalid verified document".into()))?;
         return Ok((replica, false));
     }
     let snapshot = doc

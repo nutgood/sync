@@ -13,8 +13,8 @@ use fsync_crypto::{ctx, hash, rng};
 use fsync_proto::codec::{Decoder, Encode, Encoder};
 use fsync_proto::ids::DeviceId;
 use loro::{
-    ContainerID, ContainerType, EncodedBlobMode, ExportMode, ID, LoroDoc, LoroValue, MemoryBudget,
-    TextDelta, VersionVector,
+    ContainerID, ContainerType, EncodedBlobMode, ExportMode, ID, LoroDoc, LoroError, LoroValue,
+    MemoryBudget, MemoryLimitKind, TextDelta, VersionVector,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +28,12 @@ const MAX_PEERS: usize = 4096;
 const MAX_OPS: i64 = 8_000_000;
 const MAX_CELLS: usize = 16384;
 const MAX_CHANGES: u32 = 100_000;
+/// A local safety stop, never a validity rule. The engine estimates memory
+/// from the size of its own types, so the same history costs more on a 64-bit
+/// host than in WebAssembly. The limits above are identical on every device
+/// and bound the encoded history. The costliest history found within them
+/// needs about 64 bytes per encoded byte, well below this budget.
+const MEMORY_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Failure of one atomic engine operation. Data from the document never appears here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -50,6 +56,19 @@ pub enum Error {
     /// Platform randomness failed.
     #[error("document peer randomness unavailable")]
     Rng,
+    /// This device ran out of its memory budget. This says nothing about the
+    /// validity of the input: another device can accept the same bytes. Callers
+    /// must stop and keep their state, never record the operation as invalid.
+    #[error("not enough memory for this document on this device")]
+    Memory,
+}
+
+impl Error {
+    /// Whether the failure depends on this device rather than on the input.
+    /// Such a result must never decide the outcome of a signed operation.
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Rng | Self::Memory)
+    }
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -290,17 +309,41 @@ fn isolated<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::Invalid))
 }
 
+/// Separate this device's memory from the verdict on the input. The other two
+/// memory kinds count encoded bytes and pending dependencies, which are the
+/// same everywhere.
+fn failure(error: &LoroError, otherwise: Error) -> Error {
+    match error.memory_limit_info().map(|limit| limit.kind) {
+        Some(MemoryLimitKind::DocBudget | MemoryLimitKind::GlobalBudget) => Error::Memory,
+        _ => otherwise,
+    }
+}
+
+#[cfg(not(test))]
+fn memory_budget() -> usize {
+    MEMORY_BUDGET
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MEMORY_BUDGET) };
+}
+#[cfg(test)]
+fn memory_budget() -> usize {
+    TEST_BUDGET.get()
+}
+
 fn fresh() -> Result<LoroDoc> {
     let d = LoroDoc::new();
     d.try_set_memory_budget(
         MemoryBudget::new()
-            .with_max_doc_bytes(96 * 1024 * 1024)
+            .with_max_doc_bytes(memory_budget())
             .with_max_import_blob_bytes(MAX_SNAPSHOT)
             .with_max_pending_bytes(0)
             .with_max_kv_block_cache_bytes(2 * 1024 * 1024)
             .with_max_decoded_value_cache_bytes(2 * 1024 * 1024),
     )
-    .map_err(|_| Error::Limit)?;
+    .map_err(|e| failure(&e, Error::Limit))?;
     d.set_record_timestamp(false);
     d.set_change_merge_interval(0);
     Ok(d)
@@ -323,7 +366,7 @@ fn check_vector(v: &Frontier) -> Result<()> {
 fn check_roots(d: &LoroDoc, peer: u64, start: i32, end: i32) -> Result<()> {
     let roots = d
         .try_get_changed_containers_in(ID::new(peer, start), (end - start) as usize)
-        .map_err(|_| Error::Invalid)?;
+        .map_err(|e| failure(&e, Error::Invalid))?;
     for root in roots {
         let ContainerID::Root {
             name,
@@ -418,7 +461,7 @@ fn load_history(updates: &[u8]) -> Result<LoroDoc> {
         }
         let expected: Frontier = meta.partial_end_vv.iter().map(|(&p, &c)| (p, c)).collect();
         check_vector(&expected)?;
-        let imported = d.import(updates).map_err(|_| Error::Invalid)?;
+        let imported = d.import(updates).map_err(|e| failure(&e, Error::Invalid))?;
         if imported.pending.is_some() || vector(&d) != expected {
             return Err(Error::History);
         }
@@ -596,10 +639,12 @@ impl Replica {
             expected.extend(&other.content.frontier);
             check_vector(&expected)?;
             let d = load_history(&self.updates)?;
-            let imported = d.import(&other.updates).map_err(|_| Error::Invalid)?;
+            let imported = d
+                .import(&other.updates)
+                .map_err(|e| failure(&e, Error::Invalid))?;
             if imported.pending.is_some()
                 || vector(&d) != expected
-                || d.try_state_vv().map_err(|_| Error::Invalid)? != d.oplog_vv()
+                || d.try_state_vv().map_err(|e| failure(&e, Error::Invalid))? != d.oplog_vv()
             {
                 return Err(Error::History);
             }
@@ -653,10 +698,10 @@ impl Replica {
             expected.insert(p, end);
             check_vector(&expected)?;
             let d = load_history(&self.updates)?;
-            let result = d.import(update).map_err(|_| Error::Invalid)?;
+            let result = d.import(update).map_err(|e| failure(&e, Error::Invalid))?;
             if result.pending.is_some()
                 || vector(&d) != expected
-                || d.try_state_vv().map_err(|_| Error::Invalid)? != d.oplog_vv()
+                || d.try_state_vv().map_err(|e| failure(&e, Error::Invalid))? != d.oplog_vv()
             {
                 return Err(Error::History);
             }
@@ -701,12 +746,12 @@ impl Replica {
                 },
             };
             let d = self.at(base)?;
-            d.set_peer_id(peer).map_err(|_| Error::Peer)?;
+            d.set_peer_id(peer).map_err(|e| failure(&e, Error::Peer))?;
             let before = d.oplog_vv();
             for op in edits {
                 apply_edit(&d, op)?;
             }
-            d.try_commit().map_err(|_| Error::Edit)?;
+            d.try_commit().map_err(|e| failure(&e, Error::Edit))?;
             let after = d.oplog_vv();
             if after == before {
                 return Ok(None);
@@ -758,10 +803,12 @@ impl Replica {
             .iter()
             .map(|(&p, &n)| (p, n))
             .collect::<VersionVector>();
-        let f = d.try_vv_to_frontiers(&vv).map_err(|_| Error::History)?;
-        let fork = d.fork_at(&f).map_err(|_| Error::History)?;
+        let f = d
+            .try_vv_to_frontiers(&vv)
+            .map_err(|e| failure(&e, Error::History))?;
+        let fork = d.fork_at(&f).map_err(|e| failure(&e, Error::History))?;
         fork.try_set_memory_budget(d.memory_budget())
-            .map_err(|_| Error::Limit)?;
+            .map_err(|e| failure(&e, Error::Limit))?;
         if vector(&fork) != *base {
             return Err(Error::History);
         }
@@ -770,7 +817,7 @@ impl Replica {
 }
 
 fn apply_edit(d: &LoroDoc, edit: &Edit) -> Result<()> {
-    let bad = |_| Error::Edit;
+    let bad = |e: LoroError| failure(&e, Error::Edit);
     match edit {
         Edit::Splice { at, delete, insert } => {
             let t = d.get_text("text");

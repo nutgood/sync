@@ -251,8 +251,25 @@ The current profile is for notes and other bounded documents. It retains
 the current Loro history in full. Updates and canonical visible state each
 have a 512 KiB cap. Snapshots fit in 4,000,000 bytes. Additional limits
 include 4,096 peers, 100,000 changes, 8 million operations and 16,384 runs,
-fields or list items per collection. The Loro memory budget is 96 MiB
-per engine and runs inside the process. Tag names including the prefix fit
+fields or list items per collection. These counts are the same on every
+device and are the only limits that decide whether a signed update is valid.
+
+The Loro memory budget is a separate local safety stop of 512 MiB per engine,
+inside the process. Loro estimates memory from the size of its own types, so
+one history costs more on a 64-bit host than in WebAssembly. Reaching the
+budget therefore never marks an operation as invalid. Verification stops with
+an error, keeps the last verified state and can be retried. The costliest
+history found within the limits above needs about 64 bytes per encoded byte,
+or a little over half of the budget.
+
+Earlier builds used a 96 MiB budget and treated reaching it as an invalid
+update. All histories they accepted remain valid. The engine version stays at
+1, because a new version could not settle past updates on which native and
+browser clients already disagreed. A device with an earlier build can still
+reject an update that needs more than 96 MiB of estimated memory, so update
+every device before writing such a document. Ordinary notes stay far below it.
+
+Tag names including the prefix fit
 in 255 bytes. Individual encoded metadata values fit in 16 KiB and the full
 node record in 64 KiB, so large vectors can reduce the number of tags.
 The server's batch size limits also apply.

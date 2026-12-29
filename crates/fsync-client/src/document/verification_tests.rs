@@ -296,3 +296,17 @@ fn a_mismatched_snapshot_never_makes_a_document_safe_to_truncate() {
         assert_eq!(load(&space).await.unwrap().content().text(), "retained");
     });
 }
+
+#[test]
+fn only_failures_shared_by_every_device_decide_the_outcome_of_an_update() {
+    use fsync_document::Error as E;
+    assert_eq!(super::verdict(Ok(7)).unwrap(), Some(7));
+    for shared in [E::Invalid, E::Peer, E::History, E::Limit, E::Edit] {
+        assert_eq!(super::verdict::<()>(Err(shared)).unwrap(), None);
+    }
+    assert!(matches!(
+        super::verdict::<()>(Err(E::Memory)),
+        Err(Error::Host(_))
+    ));
+    assert!(matches!(super::verdict::<()>(Err(E::Rng)), Err(Error::Rng)));
+}

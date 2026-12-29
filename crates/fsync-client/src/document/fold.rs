@@ -117,7 +117,7 @@ impl Fold {
                         &fetched
                     }
                 };
-                let Ok(next) = current.apply(device, &data) else {
+                let Some(next) = super::verdict(current.apply(device, &data))? else {
                     return invalid(
                         state,
                         cell.id,

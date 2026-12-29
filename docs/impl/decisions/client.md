@@ -4374,8 +4374,10 @@ and writers even when they use only part of the SDK.
 The [document engine](../../../crates/fsync-document/src/lib.rs) accepts
 one advancing Loro peer per update. The previous owner must match the signer
 and the first counter must equal that peer's exclusive frontier. Check these
-claims before import. Use a fresh engine with a 96 MiB document budget and
+claims before import. Use a fresh engine with a 512 MiB document budget and
 verify the resulting vector, dependencies, containers and visible values.
+Only limits that are the same on every device decide validity. Reaching the
+memory budget is a local error that stops the fold, never an invalid op.
 The engine runs in process. Updates and canonical state each fit in 512 KiB.
 A complete serialized snapshot fits in 4,000,000 bytes.
 

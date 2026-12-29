@@ -172,7 +172,19 @@ fn engine(err: fsync_document::Error) -> Error {
             "This document revision is unavailable. Reopen the document.".into(),
         ),
         E::Limit => Error::InvalidArgument("This edit exceeds the document limits.".into()),
+        E::Memory => Error::Host(crate::host::HostError::Other(err.to_string())),
         _ => Error::InvalidArgument(err.to_string()),
+    }
+}
+
+/// `None` is a verdict every device reaches for this input. A failure of this
+/// device alone is an error instead, so that verification stops and retries
+/// rather than committing a different tree from its peers.
+fn verdict<T>(result: Result<T, fsync_document::Error>) -> Result<Option<T>, Error> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.is_local() => Err(engine(e)),
+        Err(_) => Ok(None),
     }
 }
 

@@ -289,3 +289,129 @@ fn join_independent_preserves_both_peer_histories() {
     ));
     assert!(Replica::restore(&updated.snapshot(), updated.state_hash()).is_ok());
 }
+
+/// A history whose cost in memory is far higher than its encoded size. Each
+/// step stays below the update limit and leaves the visible list empty.
+struct Heavy {
+    doc: LoroDoc,
+}
+impl Heavy {
+    fn new() -> Self {
+        let doc = LoroDoc::new();
+        doc.set_record_timestamp(false);
+        doc.set_peer_id(9).unwrap();
+        Self { doc }
+    }
+    fn next(&self, bytes: usize) -> Vec<u8> {
+        let before = self.doc.oplog_vv();
+        let empty = LoroValue::List(vec![].into());
+        let list = self.doc.get_list("items");
+        list.insert(0, LoroValue::List(vec![empty; bytes / 2].into()))
+            .unwrap();
+        list.delete(0, 1).unwrap();
+        self.doc.commit();
+        self.doc.export(ExportMode::updates(&before)).unwrap()
+    }
+}
+
+// The expected values are literals so that native and WebAssembly runs of this
+// test prove agreement with each other, not only with themselves.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn every_platform_accepts_the_same_history_up_to_the_encoded_limit() {
+    let heavy = Heavy::new();
+    let mut replica = Replica::default();
+    let mut sizes = vec![];
+    for _ in 0..7 {
+        replica = replica.apply(A, &heavy.next(510_000)).unwrap();
+        sizes.push(replica.snapshot().len());
+    }
+    assert_eq!(
+        sizes,
+        [
+            510_132, 1_020_142, 1_530_152, 2_040_160, 2_550_170, 3_060_178, 3_570_186
+        ]
+    );
+    assert_eq!(
+        hex(&replica.state_hash()),
+        "fb06d52f7e9243f148f6256de0fa4898a81d606beb9b94a31fd2dfda556993ca"
+    );
+    // The state remains usable for reads, edits and a cold start.
+    let restored = Replica::restore(&replica.snapshot(), replica.state_hash()).unwrap();
+    assert_eq!(restored.content(), replica.content());
+    let edited = restored
+        .edit(B, peer(12), None, &[insert(0, "still here")])
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited.replica.content().text(), "still here");
+    // Only the encoded size ends the history, at the same step everywhere.
+    assert!(matches!(
+        replica.apply(A, &heavy.next(510_000)),
+        Err(Error::Limit)
+    ));
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+struct Budget;
+impl Budget {
+    fn limit(bytes: usize) -> Self {
+        TEST_BUDGET.set(bytes);
+        Self
+    }
+}
+impl Drop for Budget {
+    fn drop(&mut self) {
+        TEST_BUDGET.set(MEMORY_BUDGET);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn exhausted_memory_is_a_local_failure_and_never_a_verdict() {
+    let start = make();
+    let saved = start.replica.snapshot();
+    let next = start
+        .replica
+        .edit(A, Some(start.peer), None, &[insert(0, "B")])
+        .unwrap()
+        .unwrap();
+    {
+        let _small = Budget::limit(64);
+        for error in [
+            start.replica.apply(A, &next.update).err(),
+            Replica::default().apply(A, &start.update).err(),
+            Replica::restore(&saved, start.replica.state_hash()).err(),
+            start
+                .replica
+                .edit(A, Some(start.peer), None, &[insert(0, "B")])
+                .err(),
+            next.replica
+                .version(&start.replica.content().frontier)
+                .err(),
+            next.replica
+                .version_hash(&start.replica.content().frontier)
+                .err(),
+        ] {
+            assert_eq!(error, Some(Error::Memory));
+        }
+        // Checks that do not depend on the device keep their own reason.
+        assert_eq!(
+            start.replica.apply(B, &next.update).err(),
+            Some(Error::Peer)
+        );
+        assert_eq!(
+            start.replica.apply(A, &start.update).err(),
+            Some(Error::History)
+        );
+    }
+    assert!(Error::Memory.is_local() && Error::Rng.is_local());
+    assert!(!Error::Limit.is_local() && !Error::Invalid.is_local());
+    // The same bytes are valid as soon as there is room.
+    assert_eq!(
+        start.replica.apply(A, &next.update).unwrap().state_hash(),
+        next.replica.state_hash()
+    );
+}
