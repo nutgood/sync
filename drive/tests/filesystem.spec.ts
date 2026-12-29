@@ -650,6 +650,32 @@ test("a briefly busy server does not stop a folder upload",async({page,drive,con
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("reconnecting keeps the listing while the library is busy",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    await configure(page,drive,base);
+    await action(page,"Sailing notes.md","Move");
+    await button(page,"Itineraries").click();
+    await expect(dialog(page).getByText("No subfolders")).toBeVisible();
+    let busy=true;
+    await context.route("**/v1/filesystem/field",route=>busy && route.request().postDataJSON()?.op==="list"
+      ?route.fulfill({status:503}):route.continue());
+    const discovered=page.waitForResponse(r=>r.url().endsWith("/v1/filesystem"));
+    await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+    await (await discovered).finished();
+    await expect(page.locator(".notice.banner.error")).toContainText("Can’t reach this library");
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+    // The destination chosen before the interruption is still selected.
+    await expect(dialog(page).getByText("No subfolders")).toBeVisible();
+    await button(page,"Cancel").click();
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+    busy=false;
+    await expect(page.getByRole("alert")).toHaveCount(0,{timeout:20_000});
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("restoring again after a lost reply waits for the first restore",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{

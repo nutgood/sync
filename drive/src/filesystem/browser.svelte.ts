@@ -11,7 +11,13 @@ export type Progress = {
 const interval=4000;
 
 export class Browser {
-  api=$derived.by(()=>new LibraryClient(this.bridge,this.library()));
+  // Reconnecting reloads the list of libraries. The same library must keep
+  // its listing, open dialogs and unconfirmed requests.
+  private id=$derived.by(()=>this.library().id);
+  api=$derived.by(()=>{
+    void this.id;
+    return new LibraryClient(this.bridge,untrack(this.library));
+  });
   location=$derived.by(()=>this.current());
   parent=$derived.by(()=>this.location.path.at(-1)?.node??0);
   writable=$derived.by(()=>this.library().access!=="reader" && !this.location.trash && !this.paused());
@@ -32,7 +38,7 @@ export class Browser {
     private paused:()=>boolean,private success:(message:string)=>void) {
     $effect(()=>{
       void this.location;
-      void this.library().id;
+      void this.id;
       if(this.paused())return;
       this.snapshot=undefined;
       this.checked=undefined;
