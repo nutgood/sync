@@ -41,8 +41,11 @@ before the request. Import `fromLogin` and set
 This stops sending an expired grant during a long transfer. If your
 app provides its own callback, return `null` when no valid grant is
 available. A request with `fresh` requires a new interactive sign-in.
-If the callback rejects, `onTokenError` receives the error and an enrolled
-device can still open its local data or renew its session by itself.
+The callback has 30 seconds. If it needs longer, return `null`, ask the
+user to sign in and open Sync again after the `SignInRequiredError`.
+If the callback rejects or takes too long, `onTokenError` receives the
+error and an enrolled device can still open its local data or renew its
+session by itself.
 
 On first use, handle recovery setup or approve this device from another
 client before opening a space. Never log recovery or sign-in material.
@@ -51,9 +54,16 @@ If a worker closes or crashes before it confirms a write, the caller gets
 `UnknownOutcomeError`. Reopen the device and check its data and pending
 writes before you repeat a change. The worker may have saved it already.
 
-If `begin` returns `removed`, save any `sync.pending()` writes with
-`sync.exportPending(write)`. Then call `sync.forgetRemoved()` and open Sync
-again to enroll a new device. Errors have a stable `name`, such as
+If `begin` returns `removed`, call `sync.exportPending(write)` for each
+`sync.pending()` write with a nonzero `files` count. The others have no
+content to export, such as a new folder, a move or a deletion. A SQLite
+change is exported as raw `unsynced-change.bin` data. The SDK cannot
+import it again. Then call `sync.forgetRemoved()` and open Sync again to
+enroll a new device.
+
+Only a current sign-in can confirm that a device was removed. If `begin`
+rejects with `SignInRequiredError`, sign in and open Sync again. The
+local data stays in place. Errors have a stable `name`, such as
 `DeviceBusyError` when another tab still holds a device that cannot be shared.
 
 `put` completes at the durable local save. `flush` additionally waits for

@@ -85,7 +85,8 @@ export type Pending = WriteId & {
   blocked: string | null;
   /** Kept only for recovery. Later writes can sync past it. */
   recoveryOnly: boolean;
-  /** Staged files that sync.exportPending can return. */
+  /** Staged files that sync.exportPending can return. Zero for a change
+   * without content, such as a new folder, a move or a deletion. */
   files: number;
 };
 export type Entry = {
@@ -404,7 +405,10 @@ export async function openSync(options: Options) {
     /** All unsettled writes on this device, including those in spaces you can
      * no longer open. Also works after this device was removed. */
     pending: () => call<Pending[]>("pendingWrites"),
-    /** Copy the staged content of a write that cannot sync. Leaves the write in place. */
+    /** Copy the staged content of a write that cannot sync. Leaves the write in place.
+     * Skip writes whose files count is zero. A blob comes back as unsynced-blob.bin.
+     * A SQLite change comes back as unsynced-change.bin, an internal format that
+     * the SDK cannot import. */
     exportPending: ({space, intent}: WriteId) =>
       call<{name: string; data: Blob}[]>("exportPending", {space, intent}),
     /** After begin() returns "removed", delete this device's local replica and
