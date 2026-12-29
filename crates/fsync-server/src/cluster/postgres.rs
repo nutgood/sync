@@ -11,7 +11,7 @@ mod events;
 use super::{
     Startup,
     live::{Channel, SCOPE},
-    maintenance,
+    maintenance, next_beat,
 };
 use crate::{
     AppState, PostgresStore, Replica, StoreError,
@@ -164,9 +164,12 @@ pub(super) async fn participate(
         .map_err(disconnected)?;
     let pid: i32 = row.get(0);
     if !row.get::<_, bool>(1) {
-        return Err(io::Error::other(
-            "another server holds this database in an incompatible mode, stop it before changing FSYNC_CLUSTER",
-        ));
+        return Err(io::Error::other(if state.cfg.cluster {
+            "a server outside cluster mode still holds this database, stop it before setting FSYNC_CLUSTER"
+        } else {
+            "another server still holds this database. Stop it first. After losing its node, fence that node and \
+             start again once PostgreSQL has dropped the session, usually within 20 seconds"
+        }));
     }
 
     if !row.get::<_, bool>(2) {
@@ -236,13 +239,15 @@ async fn heartbeat(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut workers = None;
     loop {
-        tick.tick().await;
-        if state.coordination.stopping.load(Ordering::Acquire) {
+        next_beat(state, &mut tick, &mut workers).await;
+        if state.coordination.stopped() {
             return Ok(());
         }
         // Never acquire a second copy of a session-level lock. A worker
         // candidate tries again only if another replica held the lease.
-        let candidate = state.cfg.workers.enabled && workers.is_none();
+        // A draining server keeps a lease it has but never takes a new one.
+        let candidate =
+            state.cfg.workers.enabled && workers.is_none() && !state.coordination.stopping();
         let row = timeout(
             TIMEOUT,
             client.query_one(

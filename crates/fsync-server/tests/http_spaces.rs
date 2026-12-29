@@ -477,6 +477,24 @@ async fn log_read_and_long_poll() {
 }
 
 #[tokio::test]
+async fn shutdown_answers_a_long_poll_like_an_expired_wait() {
+    let h = H::start().await;
+    let (a, s) = person(&h, "restart@example.org").await;
+    let sp = create(&h, &a, &s, &[]).await;
+    let url = format!("/v1/spaces/{}/log?after=0&wait=30", sp.hex());
+    let rb = h.signed_at(&s, Method::GET, &url, Vec::new(), None, h.ts());
+    let poll = tokio::spawn(async move { rb.send().await.unwrap() });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!poll.is_finished());
+    let start = std::time::Instant::now();
+    h.srv.shutdown().await;
+    let reply = poll.await.unwrap();
+    assert_eq!(reply.status(), 200);
+    assert!(reply.bytes().await.unwrap().is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[tokio::test]
 async fn long_poll_rechecks_a_revoked_session_before_delivering_new_data() {
     use fsync_server::store::{run_read, tables::position};
     let h = H::start().await;

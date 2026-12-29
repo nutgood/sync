@@ -186,7 +186,15 @@ async fn run(st: AppState, share: Arc<Share>, sink: Outgoing, mut inbox: Inbox) 
         return;
     }
     let (out, writer) = Outbox::start(sink, share.clone(), OUT_QUEUE, SEND_TIMEOUT);
-    if let Some(lookup) = handshake(&st, &mut inbox, &out).await {
+    let lookup = tokio::select! {
+        biased;
+        () = st.coordination.draining() => {
+            out.close(close::GOING_AWAY, "server restarting").await;
+            None
+        }
+        lookup = handshake(&st, &mut inbox, &out) => lookup,
+    };
+    if let Some(lookup) = lookup {
         inbox.authenticated(share.clone());
         let mut c = Conn::new(st, share, lookup, out.clone());
         // Register before re-reading so a concurrent logout either invalidates
@@ -567,6 +575,10 @@ impl Conn {
         let mut tick = crate::runtime::time::interval(Duration::from_secs(1));
         #[cfg(not(target_arch = "wasm32"))]
         tick.set_missed_tick_behavior(crate::runtime::time::MissedTickBehavior::Delay);
+        // A shutdown waits for the message being processed. Losing the admission
+        // session instead cancels this loop.
+        let st = self.st.clone();
+        let mut draining = std::pin::pin!(st.coordination.draining());
         while !self.closed {
             let flow = tokio::select! {
                 biased;
@@ -578,6 +590,7 @@ impl Conn {
                     self.closed = true;
                     Flow::Continue
                 }
+                () = &mut draining => Flow::Close(close::GOING_AWAY, "server restarting"),
                 m = inbox.next() => {
                     self.last_rx = crate::runtime::time::Instant::now();
                     match m {

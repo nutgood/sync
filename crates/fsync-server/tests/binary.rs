@@ -99,7 +99,7 @@ async fn serve_with_config() {
     std::fs::write(
         &cfg,
         format!(
-            "listen = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}/\"\ndata_dir = {:?}\n[workers]\nenabled = true\n",
+            "listen = \"127.0.0.1:{port}\"\npublic_url = \"http://127.0.0.1:{port}/\"\ndata_dir = {:?}\nshutdown_timeout_secs = 1\n[workers]\nenabled = true\n",
             data.display().to_string()
         ),
     )
@@ -135,5 +135,30 @@ async fn serve_with_config() {
     );
     assert!(data.join("meta.sqlite3").is_file());
     assert!(data.join("oidc-es256.der").is_file());
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt;
+        // A service manager sends SIGTERM. A client that never completes its request
+        // must not hold up the exit.
+        let mut stuck = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stuck.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pid = child.id().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("shutdown is bounded")
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+    #[cfg(not(unix))]
     child.kill().await.unwrap();
 }

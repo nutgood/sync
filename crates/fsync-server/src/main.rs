@@ -205,9 +205,7 @@ async fn serve(config: Option<PathBuf>) -> Result<(), String> {
     tracing::info!(listen = %cfg.listen, public_url = %cfg.public_url, "fsync-server starting");
     let server = Server::new(cfg, deps).await.map_err(|e| e.to_string())?;
     server
-        .serve(listener, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .serve(listener, fsync_server::shutdown_signal())
         .await
         .map_err(|e| e.to_string())
 }
@@ -216,7 +214,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Serve { config } => match tokio::runtime::Runtime::new() {
-            Ok(rt) => rt.block_on(serve(config)),
+            Ok(rt) => {
+                let result = rt.block_on(serve(config));
+                rt.shutdown_timeout(fsync_server::EXIT_GRACE);
+                result
+            }
             Err(e) => Err(e.to_string()),
         },
         Cmd::MeteringKey {

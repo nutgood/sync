@@ -1151,6 +1151,22 @@ async fn live_cluster_realtime_across_replicas() {
 }
 
 #[tokio::test]
+async fn shutdown_closes_sockets_promptly_even_before_sign_in() {
+    let h = H::start().await;
+    let (_a, s) = person(&h, "restart@example.org").await;
+    let mut ready = Ws::login(&h, &s).await;
+    let mut anonymous = Ws::open(&h).await;
+    let start = std::time::Instant::now();
+    let (_, first, second) = tokio::join!(
+        h.srv.shutdown(),
+        ready.closed_with(),
+        anonymous.closed_with()
+    );
+    assert_eq!((first, second), (Some(1001), Some(1001)));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
 async fn failed_backlog_read_after_ack_forces_reconnect() {
     use fsync_server::store::{Table, tables};
 

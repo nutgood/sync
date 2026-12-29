@@ -3,7 +3,7 @@
 //! its peer identity. Nothing is served from a partially rebuilt view.
 mod transport;
 
-use super::{Startup, events, live, maintenance};
+use super::{Startup, events, live, maintenance, next_beat};
 use crate::{
     AppState, Replica, StoreError,
     ratelimit::{Budget, Charge, Rate},
@@ -229,7 +229,7 @@ async fn heartbeat(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
     loop {
-        if state.coordination.stopping.load(Ordering::Acquire) {
+        if state.coordination.stopped() {
             return Ok(());
         }
         if !pulse.leader && workers.is_some() {
@@ -239,7 +239,8 @@ async fn heartbeat(
             peers.send_replace(Arc::new(pulse.peers));
         }
         let observed = ready || pulse.min_peer_version >= barrier;
-        if observed && pulse.leader && workers.is_none() {
+        // A draining server keeps a lease it has but never takes a new one.
+        if observed && pulse.leader && workers.is_none() && !state.coordination.stopping() {
             workers = Some(maintenance(state));
         }
         if !ready && observed {
@@ -250,8 +251,9 @@ async fn heartbeat(
             }
             ready = true;
         }
-        tick.tick().await;
-        pulse = beat(db, a, false, state.cfg.workers.enabled).await?;
+        next_beat(state, &mut tick, &mut workers).await;
+        let candidate = state.cfg.workers.enabled && !state.coordination.stopping();
+        pulse = beat(db, a, false, candidate).await?;
     }
 }
 

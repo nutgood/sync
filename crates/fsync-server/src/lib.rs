@@ -264,7 +264,8 @@ impl Server {
     }
 
     /// Serves on `listener` until `shutdown` resolves (S-1.3). Starts the periodic
-    /// workers iff `workers.enabled`. Realtime connections are closed at shutdown.
+    /// workers iff `workers.enabled`. At shutdown realtime connections and long polls
+    /// end at once and other requests get `shutdown_timeout_secs` to finish.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn serve(
         self,
@@ -286,14 +287,10 @@ impl Server {
     ) -> std::io::Result<()> {
         let metrics = metrics::Listener::bind(&self.state.cfg.metrics).await?;
         let tasks = cluster::start(&self.state).await?;
-        let app = if self.state.coordination.required {
-            app.layer(axum::middleware::from_fn_with_state(
-                self.state.clone(),
-                cluster::available,
-            ))
-        } else {
-            app
-        };
+        let app = app.layer(axum::middleware::from_fn_with_state(
+            self.state.clone(),
+            cluster::available,
+        ));
         let state = self.state.clone();
         // A streamed response may flush its headers before the first small
         // body frame is ready. Send that frame without waiting for a TCP ACK.
@@ -319,18 +316,23 @@ impl Server {
         )
         .with_graceful_shutdown(async move {
             shutdown.await;
-            state.coordination.stop();
+            state.coordination.drain();
         });
+        let limit = std::time::Duration::from_secs(self.state.cfg.shutdown_timeout_secs);
+        let http = cluster::serve(&self.state, limit, http.into_future());
         let result = if let Some(m) = metrics {
             // Dropping the private listener also stops its active scrapes.
             tokio::select! {
-                result = http.into_future() => result,
+                result = http => result,
                 () = m.run(self.state.clone()) => unreachable!(),
             }
         } else {
             http.await
         };
-        self.state.coordination.stop();
+        // Fence detached database work before another server can take the admission.
+        if let Some(db) = self.state.meta.cluster_store() {
+            db.disconnect();
+        }
         drop(tasks);
         if let Some(db) = self.state.meta.cluster_store() {
             db.shutdown().await;
@@ -338,6 +340,25 @@ impl Server {
         result
     }
 }
+
+/// Resolves on the first request to stop the process: Ctrl-C, or SIGTERM from a
+/// service manager or container runtime.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = sig.recv() => {},
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// How long abandoned blocking work may delay the exit of a stopped process. A file
+/// operation on an unreachable mount might never return.
+pub const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Failure to prepare the data directory (server.md S-15.3).
 #[derive(Debug, thiserror::Error)]

@@ -22,6 +22,7 @@ pub const ENV_DATA_DIR: &str = "FSYNC_DATA_DIR";
 pub const ENV_CLUSTER: &str = "FSYNC_CLUSTER";
 pub const ENV_FILESYSTEM_SPACES: &str = "FSYNC_FILESYSTEM_SPACES_FILE";
 pub const ENV_LOG: &str = "FSYNC_LOG";
+pub const ENV_SHUTDOWN_TIMEOUT: &str = "FSYNC_SHUTDOWN_TIMEOUT_SECS";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -94,6 +95,9 @@ pub struct Config {
     pub cluster: bool,
     /// Optional process label for authenticated operator diagnostics.
     pub replica_name: Option<String>,
+    /// How long running requests may take to finish after a shutdown signal. Keep it
+    /// below the time the service manager waits before it kills the process.
+    pub shutdown_timeout_secs: u64,
     pub session: SessionConfig,
     pub oidc: OidcConfig,
     pub metering: MeteringConfig,
@@ -132,6 +136,7 @@ impl Default for Config {
             s3: None,
             cluster: false,
             replica_name: None,
+            shutdown_timeout_secs: 40,
             session: SessionConfig::default(),
             oidc: OidcConfig::default(),
             metering: MeteringConfig::default(),
@@ -789,6 +794,7 @@ impl Config {
         self.uploads.apply_env(&env)?;
         self.realtime.apply_env(&env)?;
         self.metrics.apply_env(&env)?;
+        self.apply_shutdown(&env)?;
         self.apply_space_policy(&env)?;
         if let Some(v) = env(ENV_FILESYSTEM_SPACES) {
             self.filesystem_spaces_file = Some(v.into());
@@ -857,6 +863,20 @@ impl Config {
                     "Choose PostgreSQL or FoundationDB, or set FSYNC_S3_SQLITE=true for a new single-server installation".into(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Apply the shutdown deadline in both the API and Drive binaries.
+    pub fn apply_shutdown(
+        &mut self,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), ConfigError> {
+        if let Some(v) = env(ENV_SHUTDOWN_TIMEOUT) {
+            self.shutdown_timeout_secs = v.parse().map_err(|_| ConfigError::Env {
+                var: ENV_SHUTDOWN_TIMEOUT,
+                msg: "expected a number of seconds".into(),
+            })?;
         }
         Ok(())
     }
@@ -1069,6 +1089,9 @@ impl Config {
         self.uploads.validate()?;
         self.realtime.validate()?;
         self.metrics.validate()?;
+        if self.shutdown_timeout_secs > 3600 {
+            return Err(invalid("shutdown_timeout_secs must be at most 3600"));
+        }
 
         // Rate limits.
         let r = &self.rate_limit;
@@ -1258,9 +1281,27 @@ allow_plaintext = true",
         assert!(c.workers.enabled);
         assert!(c.truncation.enabled);
         assert_eq!(c.log_filter, "info");
+        assert_eq!(c.shutdown_timeout_secs, 40);
         assert_eq!(c.meta_path(), PathBuf::from("./data/meta.sqlite3"));
         assert_eq!(c.blobs_dir(), PathBuf::from("./data/blobs"));
         assert!(c.public_url_is_loopback());
+    }
+
+    #[test]
+    fn shutdown_deadline() {
+        let mut c = Config::from_toml_str("shutdown_timeout_secs = 5").unwrap();
+        c.apply_env(|k| (k == ENV_SHUTDOWN_TIMEOUT).then(|| "300".into()))
+            .unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.shutdown_timeout_secs, 300);
+        for bad in ["-1", "10m", ""] {
+            assert!(
+                c.apply_env(|k| (k == ENV_SHUTDOWN_TIMEOUT).then(|| bad.into()))
+                    .is_err()
+            );
+        }
+        c.shutdown_timeout_secs = 3601;
+        assert!(c.validate().is_err());
     }
 
     #[test]

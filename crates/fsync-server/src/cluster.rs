@@ -1,5 +1,7 @@
 //! Shared server admission, fail-closed reconnect and worker lifetime.
 mod backend;
+#[cfg(test)]
+mod drain_tests;
 #[cfg(feature = "foundationdb")]
 mod foundation;
 pub use backend::ClusterStore;
@@ -28,10 +30,19 @@ use tokio::time::sleep;
 
 use crate::{ApiError, AppState, Workers};
 
+/// Shutdown first refuses new work while admission stays valid for the requests
+/// already running. Only then does it interrupt what is left.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Running,
+    Draining,
+    Stopped,
+}
+
 pub(crate) struct Coordination {
     pub(crate) required: bool,
     ready: AtomicBool,
-    stopping: AtomicBool,
+    phase: watch::Sender<Phase>,
     probe: Arc<tokio::sync::Semaphore>,
     pub(crate) wake: tokio::sync::Notify,
     pub(crate) live_dropped: std::sync::atomic::AtomicU64,
@@ -40,6 +51,9 @@ pub(crate) struct Coordination {
     relay_records: std::sync::atomic::AtomicU64,
     relay_gap_ms: std::sync::atomic::AtomicU64,
     leader: AtomicBool,
+    /// Losses of an established admission. Failed attempts to rejoin and an
+    /// orderly shutdown do not count.
+    disconnects: std::sync::atomic::AtomicU64,
     restart: watch::Sender<u64>,
     pid: std::sync::atomic::AtomicI32,
     live: live::Channel,
@@ -50,7 +64,7 @@ impl Coordination {
         Self {
             required,
             ready: AtomicBool::new(!required),
-            stopping: AtomicBool::new(false),
+            phase: watch::channel(Phase::Running).0,
             probe: Arc::new(tokio::sync::Semaphore::new(1)),
             wake: tokio::sync::Notify::new(),
             live_dropped: std::sync::atomic::AtomicU64::new(0),
@@ -59,6 +73,7 @@ impl Coordination {
             relay_records: Default::default(),
             relay_gap_ms: Default::default(),
             leader: AtomicBool::new(false),
+            disconnects: Default::default(),
             restart: watch::channel(0).0,
             pid: std::sync::atomic::AtomicI32::new(0),
             live: live::Channel::default(),
@@ -73,13 +88,44 @@ impl Coordination {
         self.restart.subscribe()
     }
 
+    /// Refuse new requests and end sockets and long polls. Keep the admission
+    /// session, since running requests still depend on it.
+    pub(crate) fn drain(&self) {
+        self.phase.send_if_modified(|phase| {
+            let first = *phase == Phase::Running;
+            if first {
+                *phase = Phase::Draining;
+            }
+            first
+        });
+        self.leader.store(false, Ordering::Release);
+    }
+
+    /// Resolves once the server no longer takes new work.
+    pub(crate) async fn draining(&self) {
+        let mut phase = self.phase.subscribe();
+        // The sender lives as long as this borrow.
+        let _ = phase.wait_for(|phase| *phase != Phase::Running).await;
+    }
+
+    fn stopping(&self) -> bool {
+        *self.phase.borrow() != Phase::Running
+    }
+
+    fn stopped(&self) -> bool {
+        *self.phase.borrow() == Phase::Stopped
+    }
+
+    /// Interrupt everything that is still running.
     pub(crate) fn stop(&self) {
-        self.stopping.store(true, Ordering::Release);
+        self.phase.send_replace(Phase::Stopped);
         self.disconnect();
     }
 
     fn disconnect(&self) {
-        self.ready.store(false, Ordering::Release);
+        if self.ready.swap(false, Ordering::AcqRel) && !self.stopping() {
+            self.disconnects.fetch_add(1, Ordering::Relaxed);
+        }
         self.leader.store(false, Ordering::Release);
         // A subscriber may have missed a session revocation or space update.
         // Reconnect and prove from scratch without reporting a false logout.
@@ -89,7 +135,7 @@ impl Coordination {
 
 impl AppState {
     pub fn serving(&self) -> bool {
-        !self.coordination.stopping.load(Ordering::Acquire)
+        !self.coordination.stopping()
             && self.coordination.ready.load(Ordering::Acquire)
             && self.meta.cluster_store().is_none_or(|db| db.active())
     }
@@ -99,8 +145,9 @@ impl AppState {
     }
 }
 
-/// Stop taking traffic during loss of the session. A live process must
-/// still answer its liveness probe while it waits for a new primary.
+/// Stop taking traffic during loss of the session or once shutdown begins. A live
+/// process must still answer its liveness probe while it waits for a new primary.
+/// Requests admitted before a shutdown run on until the drain deadline.
 pub(crate) async fn available(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if req.uri().path() == "/healthz" {
         return next.run(req).await;
@@ -135,6 +182,72 @@ fn maintenance(state: &AppState) -> Tasks {
     }
     state.coordination.leader.store(true, Ordering::Release);
     Tasks(Workers::new(state.clone()).spawn_periodic())
+}
+
+/// Wait for the next heartbeat. Maintenance ends as soon as the server drains, while
+/// the lease itself survives until the remaining requests are done.
+async fn next_beat(
+    state: &AppState,
+    tick: &mut tokio::time::Interval,
+    workers: &mut Option<Tasks>,
+) {
+    tokio::select! {
+        biased;
+        () = state.coordination.draining(), if workers.is_some() => {
+            *workers = None;
+            tick.tick().await;
+        }
+        _ = tick.tick() => {}
+    }
+}
+
+/// How long sockets get to finish their current message and send a close frame.
+/// A client that does not read must not hold up a restart.
+const SOCKETS: Duration = Duration::from_secs(5);
+/// How long interrupted requests get to report the interruption.
+const FLUSH: Duration = Duration::from_secs(2);
+
+/// Drive the HTTP server through a bounded shutdown. `http` ends after the shutdown
+/// signal, once no connection is left. The caller releases admission afterwards.
+pub(crate) async fn serve(
+    state: &AppState,
+    limit: Duration,
+    http: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let coordination = &state.coordination;
+    let mut http = std::pin::pin!(http);
+    let mut result = None;
+    let drained = async {
+        result = Some(http.as_mut().await);
+        // An upgraded socket is no longer a connection of the HTTP server.
+        let _ = tokio::time::timeout(SOCKETS, async {
+            while state.realtime.activity().connections > 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+    };
+    let expired = async {
+        coordination.draining().await;
+        sleep(limit).await;
+    };
+    tokio::select! {
+        biased;
+        () = drained => {}
+        () = expired => {}
+    }
+    coordination.stop();
+    match result {
+        Some(result) => result,
+        None => {
+            tracing::warn!(
+                "interrupting requests that did not finish within {} seconds of the shutdown signal",
+                limit.as_secs()
+            );
+            // A stalled client can keep its connection open regardless.
+            tokio::time::timeout(FLUSH, http).await.unwrap_or(Ok(()))
+        }
+    }
 }
 
 pub(crate) async fn start(state: &AppState) -> io::Result<Tasks> {
@@ -172,7 +285,7 @@ async fn supervise(state: AppState, started: Startup) {
         }
         state.coordination.disconnect();
         backend.disconnect();
-        if state.coordination.stopping.load(Ordering::Acquire) {
+        if state.coordination.stopping() {
             return;
         }
         if let Some(started) = started.take() {

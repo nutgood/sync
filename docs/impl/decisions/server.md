@@ -2455,6 +2455,7 @@ cancelled, master blob fetched. SMTP is out of scope for M1.
 listen = "127.0.0.1:8080"
 public_url = "http://127.0.0.1:8080"    # discovery `api`; signed into sessions; no trailing slash
 data_dir = "./data"
+shutdown_timeout_secs = 40               # drain deadline after SIGTERM or Ctrl-C
 
 [session]
 ttl_secs = 3600                          # SI-1
@@ -2506,7 +2507,8 @@ enabled = true
 `Config` is `serde::Deserialize` with `#[serde(deny_unknown_fields)]` and defaults equal
 to the values shown. Environment overrides (applied after the file): `FSYNC_LISTEN`,
 `FSYNC_PUBLIC_URL`, `FSYNC_DATA_DIR`, `FSYNC_LOG` (tracing env-filter,
-default `info`). Config path: `--config <path>` or `FSYNC_CONFIG`; absent → all
+default `info`), `FSYNC_SHUTDOWN_TIMEOUT_SECS` ([shutdown](../../replicas.md#stop-a-server),
+at most 3600). Config path: `--config <path>` or `FSYNC_CONFIG`; absent → all
 defaults. The [metrics listener](../../monitoring.md) also accepts `FSYNC_METRICS_LISTEN`
 and `FSYNC_METRICS_TOKEN_FILE`. Validation at start: `public_url` parses as http(s) URL without query/fragment
 and is stored without trailing `/`; plan quotas parse (S-9.12.2 grammar); metering keys

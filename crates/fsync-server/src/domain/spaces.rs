@@ -478,8 +478,15 @@ pub async fn log_get(
         return Ok(encode_records(&recs));
     }
     let deadline = crate::runtime::time::Instant::now() + q.wait;
+    // At shutdown answer like an expired wait. The client polls again elsewhere.
+    let mut draining = std::pin::pin!(state.coordination.draining());
     loop {
-        match crate::runtime::time::timeout_at(deadline, bus.recv()).await {
+        let event = tokio::select! {
+            biased;
+            () = &mut draining => break,
+            event = crate::runtime::time::timeout_at(deadline, bus.recv()) => event,
+        };
+        match event {
             Err(_) => break,
             Ok(Ok(ev)) => match &*ev {
                 SpaceEvent::Batches { .. }

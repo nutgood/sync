@@ -39,7 +39,7 @@ impl AppState {
             name: self.cfg.replica_name.clone(),
             uptime_secs: c.started.elapsed().as_secs(),
             connections: self.hub.connection_count(),
-            reconnects: *c.restart.borrow(),
+            reconnects: c.disconnects.load(Relaxed),
             relay_polls: c.relay_polls.load(Relaxed),
             relay_records: c.relay_records.load(Relaxed),
             relay_gap_ms: c.relay_gap_ms.load(Relaxed),

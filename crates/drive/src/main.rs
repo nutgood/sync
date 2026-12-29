@@ -146,18 +146,6 @@ fn config(cli: &Cli, listen: SocketAddr) -> Result<Config, Failure> {
     Ok(cfg)
 }
 
-async fn shutdown() {
-    #[cfg(unix)]
-    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = sig.recv() => {},
-        }
-        return;
-    }
-    let _ = tokio::signal::ctrl_c().await;
-}
-
 // Drive issues short-lived, opaque sign-in grants after either local or
 // OpenID Connect authentication. Keep protocol notices in the private data
 // directory, out of logs.
@@ -235,6 +223,7 @@ fn configure_storage(cli: &Cli, cfg: &mut Config) -> Result<(), Failure> {
     cfg.apply_space_policy(|k| std::env::var(k).ok())?;
     cfg.realtime.apply_env(|k| std::env::var(k).ok())?;
     cfg.metrics.apply_env(|k| std::env::var(k).ok())?;
+    cfg.apply_shutdown(|k| std::env::var(k).ok())?;
     cfg.validate()?;
     Ok(())
 }
@@ -350,7 +339,9 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    let lock = fs::File::create(cli.data.join("drive.lock"))?;
+    // Held until the process exits. After a shutdown, blocking file work can briefly
+    // outlive this function and must not overlap with the next process.
+    let lock = std::mem::ManuallyDrop::new(fs::File::create(cli.data.join("drive.lock"))?);
     lock.try_lock()
         .map_err(|_| "Another Drive process holds this data directory")?;
     let key = cli
@@ -423,18 +414,20 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     }
     let state = server.state().clone();
     tokio::select! {
-        result = server.serve_router(app, listener, shutdown()) => result?,
+        result = server.serve_router(app, listener, fsync_server::shutdown_signal()) => result?,
         _ = host::housekeeping(state) => unreachable!(),
     }
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Failure> {
+fn main() -> Result<(), Failure> {
     tracing_subscriber::fmt()
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
         .init();
-    run(Cli::parse()).await
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run(Cli::parse()));
+    runtime.shutdown_timeout(fsync_server::EXIT_GRACE);
+    result
 }
 
 #[cfg(test)]

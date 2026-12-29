@@ -418,3 +418,91 @@ async fn live_cluster_one_budget_during_a_denial_burst() {
     sleep(Duration::from_millis(260)).await;
     r.request(&key, rate).await.unwrap();
 }
+
+/// The admission session must outlive the shutdown signal for as long as a request
+/// runs, and keep every other server out until then.
+#[tokio::test]
+#[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+async fn live_postgres_drain_keeps_admission_for_a_running_write() {
+    use crate::{StoreError, Table, run_write};
+    let _db = DATABASE.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = Config {
+        data_dir: root.path().to_owned(),
+        database: DatabaseConfig {
+            url_file: Some(
+                std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.oidc.dev_issuer = false;
+    let open = async || {
+        let deps = ServerDeps::from_config(&cfg).await.unwrap();
+        Server::new(cfg.clone(), deps).await.unwrap()
+    };
+    let server = open().await;
+    let next = open().await.state().clone();
+    let state = server.state().clone();
+    let gates = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let (shared, meta) = (gates.clone(), state.meta.clone());
+    let app = axum::Router::new().route(
+        "/write",
+        axum::routing::get(async move || {
+            shared.0.notify_one();
+            shared.1.notified().await;
+            run_write(meta, |tx| tx.put(Table::Host, b"drain-test", b"stored"))
+                .await
+                .map(|()| "stored")
+                .map_err(|e: StoreError| e.to_string())
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/write", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.serve_router(app, listener, async {
+        let _ = stopped.await;
+    }));
+    wait_for(|| state.serving() && state.worker_leader()).await;
+    let request = tokio::spawn(async move { reqwest::get(url).await.unwrap() });
+    gates.0.notified().await;
+    stop.send(()).unwrap();
+    wait_for(|| !state.serving() && !state.worker_leader()).await;
+    // More than one heartbeat later the session still holds the exclusive lock.
+    sleep(HEARTBEAT * 2).await;
+    let refused = start(&next).await.err().expect("admission is still held");
+    assert!(refused.to_string().contains("another server"), "{refused}");
+    gates.1.notify_one();
+    let reply = request.await.unwrap();
+    assert_eq!(reply.text().await.unwrap(), "stored");
+    timeout(TIMEOUT, task).await.unwrap().unwrap().unwrap();
+    // No detached work can use the old pool once another server may start.
+    let stale = run_write(state.meta.clone(), |tx| {
+        tx.put(Table::Host, b"drain-test", b"stale")
+    })
+    .await;
+    assert!(matches!(stale, Err(StoreError::PoolBusy)), "{stale:?}");
+    let _next = timeout(TIMEOUT, async {
+        loop {
+            if let Ok(tasks) = start(&next).await {
+                return tasks;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    run_write::<_, StoreError, _>(next.meta.clone(), |tx| {
+        assert_eq!(
+            tx.get(Table::Host, b"drain-test")?.as_deref(),
+            Some(&b"stored"[..])
+        );
+        tx.delete(Table::Host, b"drain-test")
+    })
+    .await
+    .unwrap();
+}
