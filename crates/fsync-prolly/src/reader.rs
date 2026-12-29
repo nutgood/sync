@@ -337,7 +337,8 @@ impl<S: PageStore> Reader<S> {
             hi: hi.map(<[u8]>::to_vec),
             stack: Vec::new(),
             state: CursorState::Start,
-            remaining_hint: u64::MAX,
+            hint: u64::MAX,
+            read: 0,
         }
     }
 
@@ -482,14 +483,18 @@ pub struct Cursor<'a, S: PageStore> {
     hi: Bound<Vec<u8>>,
     stack: Vec<Frame>,
     state: CursorState,
-    remaining_hint: u64,
+    /// Entries the caller expects to consume.
+    hint: u64,
+    /// Entries returned so far.
+    read: u64,
 }
 
 impl<S: PageStore> Cursor<'_, S> {
     /// Tune prefetch for a caller expecting to consume about this many entries.
     /// This never limits iteration. A merge can skip deleted rows and keep scanning.
+    /// Past the hint, each fetch looks ahead by as many entries as were already read.
     pub fn with_read_hint(mut self, entries: usize) -> Self {
-        self.remaining_hint = entries as u64;
+        self.hint = entries as u64;
         self
     }
 
@@ -502,11 +507,16 @@ impl<S: PageStore> Cursor<'_, S> {
     }
 
     /// Children `start..end` to fetch: up to 32, stopping after the first child whose
-    /// subtree reaches past `hi`.
+    /// subtree reaches past `hi`, or once they hold enough entries for the caller.
     fn window(&self, node: &Node, start: usize) -> Result<usize, ProllyError> {
         let es = node.branch()?;
         let mut end = start;
-        let mut needed = self.remaining_hint;
+        // An exhausted hint was too low. Doubling keeps a long scan at a few requests
+        // without fetching much more than it has already used.
+        let mut needed = match self.hint.saturating_sub(self.read) {
+            0 => self.read,
+            left => left,
+        };
         while end < es.len() && end < start + FETCH_BATCH {
             // Seeking can skip all but one entry of the first child. Later
             // children start at their first key, so their whole count applies.
@@ -612,7 +622,7 @@ impl<S: PageStore> Cursor<'_, S> {
                     self.finish();
                     return Ok(None);
                 }
-                self.remaining_hint = self.remaining_hint.saturating_sub(1);
+                self.read += 1;
                 return Ok(Some((k, v)));
             }
             // Leaf exhausted or a branch frame: advance.

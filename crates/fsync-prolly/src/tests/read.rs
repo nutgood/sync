@@ -291,6 +291,88 @@ fn retry_failed_cursor_and_diff_without_losing_position() {
     assert_eq!(block(d.next()).unwrap(), None);
 }
 
+/// Fails the calls selected by `fail`, counted from creation.
+struct Flaky<'a> {
+    inner: &'a MemPageStore,
+    call: core::cell::Cell<u64>,
+    fail: fn(u64) -> bool,
+}
+
+impl PageStore for Flaky<'_> {
+    async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, StoreError> {
+        let n = self.call.get();
+        self.call.set(n + 1);
+        if (self.fail)(n) {
+            return Err(StoreError::Transport("flaky".into()));
+        }
+        self.inner.get_pages(via, ids).await
+    }
+}
+
+/// A read hint only tunes prefetch. A scan returns the same rows for any hint and keeps
+/// its position when any of its fetches fails. A long scan with a small hint recovers its
+/// read-ahead, while a single read still fetches one path.
+#[test]
+fn read_hint_is_only_a_hint() {
+    let (store, k, root, m) = setup(3000, 23);
+    let all: Entries = m.into_iter().collect();
+    let via = root.page.as_ref().unwrap().id;
+    let mut plain = 0;
+    for hint in [usize::MAX, 0, 1, 100] {
+        let flaky = Flaky {
+            inner: &store,
+            call: Default::default(),
+            fail: |n| n % 2 == 0,
+        };
+        let r = Reader::new(
+            &flaky,
+            k.clone(),
+            TINY,
+            root.clone(),
+            via,
+            PageCache::new(1 << 24),
+        );
+        let lo = &all[40].0;
+        let mut c = r
+            .range(Bound::Excluded(lo.as_slice()), Bound::Unbounded)
+            .with_read_hint(hint);
+        let (mut got, mut failed) = (Vec::new(), 0);
+        loop {
+            match block(c.next()) {
+                Ok(Some(e)) => got.push(e),
+                Ok(None) => break,
+                Err(ProllyError::Store(StoreError::Transport(_))) if failed < 3000 => failed += 1,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(got, all[41..]);
+        assert!(failed > 10);
+
+        let cs = CountingStore::new(&store);
+        let r = Reader::new(
+            &cs,
+            k.clone(),
+            TINY,
+            root.clone(),
+            via,
+            PageCache::new(1 << 24),
+        );
+        let mut c = r
+            .range(Bound::Unbounded, Bound::Unbounded)
+            .with_read_hint(hint);
+        block(c.next()).unwrap();
+        if hint <= 1 {
+            assert_eq!(cs.stats().pages, u64::from(root.level) + 1);
+        }
+        while block(c.next()).unwrap().is_some() {}
+        assert_eq!(cs.stats().pages as usize, store.len());
+        if hint == usize::MAX {
+            plain = cs.stats().calls;
+        }
+        assert!(cs.stats().calls <= plain + 16, "{hint}: {:?}", cs.stats());
+    }
+}
+
 /// PT-4.1: a missing page is a store error, never "key absent".
 #[test]
 fn missing_page_is_error() {
