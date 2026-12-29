@@ -9,6 +9,16 @@ source "$dir/registry.sh"
 
 aliases=$(release_aliases)
 mapfile -t aliases <<< "$aliases"
+if [[ $GITHUB_REF == refs/tags/* ]]; then
+    # Retrying an unfinished release is fine. Once published, its archive and
+    # pinned digests must still match the version tag after a workflow rerun.
+    releases=$(registry gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+        --paginate --jq '.[].tag_name')
+    if grep -Fxq -- "$GITHUB_REF_NAME" <<< "$releases"; then
+        echo "Release $GITHUB_REF_NAME is already published. Use a new version." >&2
+        exit 1
+    fi
+fi
 mapfile -t pins < images.txt
 [[ ${#pins[@]} == 3 ]]
 errors=$(mktemp)

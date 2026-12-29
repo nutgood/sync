@@ -69,7 +69,15 @@ Verify downloads on a connected machine before transferring them to an offline n
 
 ## Release a version
 
-Set the same version in the workspace `Cargo.toml`, both npm packages and the Apple apps, then tag that commit `v<version>`. [The version check](../../scripts/check-versions.py) names any file that differs. It stops a release whose tag does not match, so the programs report the version you published.
+Set the same version in the workspace `Cargo.toml`, both npm packages,
+the npm lockfile and `appVersion` in [the Helm chart](../../charts/sync/Chart.yaml).
+Use only the three numbers for the Apple apps. For instance, `1.2.3-rc.1`
+uses `1.2.3` on iOS and macOS.
+
+From a full checkout, run [the version check](../../scripts/check-versions.py)
+with `--tag v<version>` and run [the old SDK check](../../scripts/test-storage-compat.sh).
+Then tag that commit `v<version>`. Once the release exists, use a new version
+for changes so the image tags keep matching the published archives.
 
 ## Update the base images
 

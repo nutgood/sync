@@ -152,6 +152,15 @@ class Publish(unittest.TestCase):
         self.release(OLD, 2, ref="refs/tags/v1.2.3-rc.1")
         self.assert_tags(**{"main": 1, "latest": 1, "v1.2.3-rc.1": 2})
 
+    def test_a_published_release_keeps_its_tags(self):
+        ref = "refs/tags/v1.2.3"
+        self.release(OLD, 1, ref=ref)
+        self.change(releases=["v1.0.0", "v1.2.3", "v1.2.4"])
+        self.publish(OLD, 2, ref=ref)
+        output = self.script("promote.sh", OLD, 2, ref=ref, works=False)
+        self.assertIn("already published", output)
+        self.assert_tags(**{"v1.2.3": 1, f"sha-{OLD}": 1})
+
     def test_other_refs_never_reach_the_registry(self):
         for run, ref in enumerate(("refs/heads/topic", "refs/tags/v1", "refs/pull/1/merge"), 1):
             with self.subTest(ref):

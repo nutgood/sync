@@ -33,7 +33,9 @@ def fake_tool(argv):
     state["calls"].append([tool, *args])
     if tool == "gh":
         endpoint = args[1]
-        if endpoint.endswith("/git/ref/heads/main"):
+        if "/releases?" in endpoint:
+            out = "\n".join(state.get("releases", []))
+        elif endpoint.endswith("/git/ref/heads/main"):
             out = state["history"][-1]
         else:
             if state.pop("fail_comparison_once", False):
