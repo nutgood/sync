@@ -2135,6 +2135,111 @@ fn a_connected_reader_renews_its_cursor_only_up_to_its_own_expiry() {
 }
 
 #[test]
+fn a_filtered_subscription_is_not_limited_by_another_albums_expiry() {
+    use fsync_client::machine::MachineGrant;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let (machine, account) = crate::machines::service(&env, &owner).await;
+        let mut lib = create(&owner).await;
+        let mut selected = None;
+        for (name, hours) in [("Selected", 48), ("Unrelated", 14)] {
+            let s = owner.sync.space(name).await.unwrap();
+            put(&s, "/probe", b"ok").await;
+            owner.flush().await;
+            s.delegate_machine(
+                account,
+                MachineGrant {
+                    with_history: true,
+                    ..MachineGrant::reader(env.clock(0).now_ms() + hours * 3_600_000)
+                },
+            )
+            .await
+            .unwrap();
+            let album = lib.collection(s.id(), name.as_bytes()).await.unwrap();
+            selected.get_or_insert((s.id(), album.id));
+        }
+        machine.flush().await.unwrap();
+        let (space, album) = selected.unwrap();
+        let m = machine.reference_library(lib.scope()).unwrap();
+        let mut sub = m.subscribe(Some(album), [space]).await.unwrap();
+        follow(&m, &mut sub, 65536).await;
+        assert_eq!(sub.catalog().unwrap().collections.len(), 1);
+        env.advance(Duration::from_secs(13 * 3600));
+        follow(&m, &mut sub, 65536).await;
+        env.advance(Duration::from_secs(2 * 3600));
+        assert!(m.follow(&mut sub, 65536).await.unwrap().idle);
+        assert_eq!(sub.catalog().unwrap().collections.len(), 1);
+    });
+}
+
+#[test]
+fn a_large_library_finishes_renewal_before_reporting_idle() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = env
+            .account(
+                &env.person("creator@example.org"),
+                "creator",
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let s = owner.sync.space("Shared").await.unwrap();
+        put(&s, "/probe", b"ok").await;
+        owner.flush().await;
+        let (guest, account) = crate::machines::service(&env, &owner).await;
+        s.delegate_machine(
+            account,
+            fsync_client::machine::MachineGrant {
+                with_history: true,
+                ..fsync_client::machine::MachineGrant::reader(
+                    env.clock(0).now_ms() + 48 * 3_600_000,
+                )
+            },
+        )
+        .await
+        .unwrap();
+        guest.flush().await.unwrap();
+        let visible = s.id();
+        let mut lib = create(&owner).await;
+        lib.collection(visible, b"Shared").await.unwrap();
+        let photo = lib.create(b"Photo").await.unwrap();
+        lib.grant(&photo, visible).await.unwrap();
+        // The source also counts as an audience. Go one beyond a full page.
+        for n in 1..128 {
+            let s = owner
+                .sync
+                .create_space(&format!("Private {n}"))
+                .await
+                .unwrap();
+            lib.collection(s.id(), b"Private").await.unwrap();
+        }
+        let reader = guest.reference_library(lib.scope()).unwrap();
+        let mut sub = reader.subscribe(None, [visible]).await.unwrap();
+        let budget = 65536;
+        follow(&reader, &mut sub, budget).await;
+        assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+        env.advance(Duration::from_secs(11 * 3600));
+        assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
+        env.advance(Duration::from_secs(11 * 3600));
+        let first = reader.follow(&mut sub, budget).await.unwrap();
+        assert!(
+            !first.complete && !first.idle,
+            "an authorization page is still due"
+        );
+        assert!(sub.retained().is_some());
+        lib.update(&photo, b"Later").await.unwrap();
+        follow(&reader, &mut sub, budget).await;
+        env.advance(Duration::from_secs(11 * 3600));
+        assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
+        assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+    });
+}
+
+#[test]
 fn lost_maintenance_replies_leave_no_outbox_rows() {
     use fsync_e2e::{Action, Matcher};
     run_local(async {

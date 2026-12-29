@@ -268,10 +268,13 @@ results. Even a count verifies the answer against the local catalog.
   album subscription cannot establish whole-library coverage.
 - A new snapshot replaces the old projection as a unit. During an
   uninterrupted update the last complete view can remain available.
-  Invalidation suspends the old view. A reader that polls at least every
-  12 hours keeps its cursor while its memberships last. If the cursor
-  expires, resume from a new snapshot. Never issue source deletes in response to an incomplete
-  page, an omitted row or loss of membership.
+  Invalidation suspends the old view. A reader that completes a poll at
+  least every 12 hours keeps its cursor while its memberships last. Keep
+  polling through empty continuation pages. Each can renew access for
+  another group of audiences. A single-album subscription renews only
+  that album's audience. If the cursor expires, resume from a new snapshot.
+  Never issue source deletes in response to an incomplete page, an omitted
+  row or loss of membership.
 - Remove one association with `unlink`. A second association or independent
   grant can still authorize a read. A membership change advances the
   policy head. A stale writer or query must refresh and reconsider access.
