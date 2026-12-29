@@ -106,7 +106,8 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS pins(id BLOB PRIMARY KEY) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS doc_bases(
                 seq INTEGER PRIMARY KEY, id BLOB NOT NULL, version BLOB NOT NULL,
-                frontier BLOB NOT NULL, UNIQUE(id,version));")?;
+                frontier BLOB NOT NULL, UNIQUE(id,version));
+            CREATE TABLE IF NOT EXISTS outdated(id BLOB PRIMARY KEY, version BLOB NOT NULL) WITHOUT ROWID;")?;
         let epoch = db.query_row("SELECT token FROM generation", [], |r| r.get(0))?;
         Ok(Self {
             db,
@@ -212,6 +213,8 @@ impl Catalog {
                 .execute([id.as_bytes()])?;
             tx.prepare_cached("DELETE FROM doc_bases WHERE id=?")?
                 .execute([id.as_bytes()])?;
+            tx.prepare_cached("DELETE FROM outdated WHERE id=?")?
+                .execute([id.as_bytes()])?;
             tx.prepare_cached("DELETE FROM pins WHERE id=?")?
                 .execute([id.as_bytes()])?;
         }
@@ -292,7 +295,33 @@ impl Catalog {
             (SELECT seq FROM doc_bases WHERE id=?1 ORDER BY seq DESC LIMIT 16)",
             [id.as_bytes()],
         )?;
+        // Its text is known, so a save from this version can be merged.
+        tx.execute(
+            "DELETE FROM outdated WHERE id=? AND version=?",
+            params![id.as_bytes(), version.as_bytes()],
+        )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Finder was told about this version, but still shows older contents
+    /// until it downloads them. A save from it would drop what it never saw.
+    pub fn outdate(&self, id: NodeId, version: VersionId) -> Result<()> {
+        self.db
+            .prepare_cached("INSERT OR REPLACE INTO outdated VALUES(?,?)")?
+            .execute(params![id.as_bytes(), version.as_bytes()])?;
+        Ok(())
+    }
+    pub fn outdated(&self, id: NodeId, version: VersionId) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM outdated WHERE id=? AND version=?")?
+            .exists(params![id.as_bytes(), version.as_bytes()])?)
+    }
+    pub fn downloaded(&self, id: NodeId, version: VersionId) -> Result<()> {
+        self.db
+            .prepare_cached("DELETE FROM outdated WHERE id=? AND version=?")?
+            .execute(params![id.as_bytes(), version.as_bytes()])?;
         Ok(())
     }
 

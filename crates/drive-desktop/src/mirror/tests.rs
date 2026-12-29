@@ -691,6 +691,11 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
         fs::write(&new, b"my edit").unwrap();
         let saved = call(old_write.clone(), Some(new.clone())).await;
         assert_ne!(saved["item"]["version"], *version);
+        s.mac.flush().await;
+        s.web.flush().await;
+        assert_eq!(s.read("/online.txt").await, b"my edit");
+        s.put("/online.txt", b"their edit").await;
+        s.mac.flush().await;
         let other = s._tmp.path().join("other");
         fs::write(&other, b"another edit").unwrap();
         assert_eq!(call(old_write, Some(other.clone())).await["fault"], "stale");
@@ -698,9 +703,8 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
             call(fetch, Some(s._tmp.path().join("stale"))).await["fault"],
             "stale"
         );
-        s.mac.flush().await;
-        s.web.flush().await;
-        assert_eq!(s.read("/online.txt").await, b"my edit");
+        assert_eq!(s.read("/online.txt").await, b"their edit");
+        let saved = call(json!({"op":"item","node":id}), None).await;
         let folder = call(
             json!({"op":"create","parent":ROOT,"name":"Stories","folder":true}),
             None,
@@ -719,7 +723,8 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
         let create = json!({"op":"create","parent":dest,"name":"Plan.md","folder":false});
         let newfile = call(create.clone(), Some(new.clone())).await;
         assert_eq!(newfile["item"]["size"], 7);
-        assert_eq!(call(create, Some(other)).await["fault"], "collision");
+        let taken = json!({"op":"create","parent":dest,"name":"DRAFT.txt","folder":false});
+        assert_eq!(call(taken, Some(other)).await["fault"], "collision");
         let delete = json!({"op":"delete","node":dest,"metadata":folder["item"]["metadata"]});
         assert_eq!(call(delete, None).await["fault"], "stale");
         call(json!({"op":"pin","nodes":[dest],"on":true}), None).await;
