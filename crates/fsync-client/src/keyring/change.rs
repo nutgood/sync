@@ -354,7 +354,15 @@ impl crate::Space {
                 batches: vec![],
             })
         })
-        .await
+        .await?;
+        // Callers go on to write under the new engine, which needs the verified entry.
+        if cell
+            .view()
+            .is_none_or(|v| v.state.min_engine_at(v.state.len(), TREE_ENGINE) < 2)
+        {
+            return Err(Error::Offline);
+        }
+        Ok(())
     }
 }
 
@@ -380,7 +388,8 @@ async fn send(inner: &Inner, b: &Built, lease: Option<String>) -> Result<(), Err
 /// sending; `head_conflict` / `stale_keyring` catch up and rebuild; after
 /// `HEAD_CONFLICT_RETRIES` an admin takes a lease on the first space; an unknown outcome
 /// is settled by re-reading the keyring. On success every space is caught up (the client
-/// verifies its own entries like anyone's).
+/// verifies its own entries like anyone's). Losing the connection after the commit is not a
+/// failure of the change: the local view then stays behind until the next refresh.
 pub(crate) async fn run(
     inner: &Inner,
     root: SpaceId,
@@ -482,7 +491,14 @@ pub(crate) async fn run(
     // (C-8.2).
     for s in &spaces {
         if let Some(c) = inner.space_cell(s) {
-            crate::sync_loop::catch_up(inner, &c).await?;
+            match crate::sync_loop::catch_up(inner, &c).await {
+                Ok(()) => {}
+                Err(e) if crate::membership::transient(&e) => {
+                    inner.wake(crate::inner::Wake::Refresh);
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())

@@ -2096,8 +2096,9 @@ On `NOTIFY checkpoint_objection`, or when `GET .../checkpoints` lists objections
 2. `invite` entry body `InviteCreate`: `invite_id`, `email`, `role`, `with_history`,
    `expires = now + expires_in` (default 7 days), and `secret` (C-13.2): the admin wraps
    for self-delivered links, `null` for instance delivery.
-3. `POST /v1/keyring` with the entry (C-8.5). Store `I` in `invite_secret` (only to show
-   the link again).
+3. Store `I` in `invite_secret` (only to show the link again), then `POST /v1/keyring`
+   with the entry (C-8.5). The entry can commit without its reply arriving, so `I` is
+   stored first. A refused invitation leaves an unused row.
 4. `Delivery::Instance`: `POST /v1/spaces/{id}/invites/{invite_id}/send {}` →
    `202`. `Delivery::SelfDelivered`: the host delivers `link`.
 5. Link: `<instance origin>/invite/<hex(invite_id)>` and, when self-delivered,

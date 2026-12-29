@@ -139,7 +139,19 @@ pub(crate) async fn create(
     // A minute of margin at the maximum for the error of the offset estimate.
     let lifetime = lifetime.min(MAX_INVITE_LIFETIME_MS - 60_000);
     let expires_ms = (server_now + lifetime).max(server_now / 1000 * 1000 + 1000);
-    // Steps 2–3.
+    // Step 3 comes first: once the entry is sent it may be committed even if no answer
+    // arrives, and nothing else can recover the link. A refused invitation leaves an unused
+    // row, like a saved share link.
+    if let Some(i) = &secret {
+        let mut b = WriteBatch::default();
+        b.put(
+            table::INVITE_SECRET,
+            invite_secret_key(&s, &invite_id),
+            i.expose_secret().to_vec(),
+        );
+        inner.db.commit(b).await?;
+    }
+    // Step 2.
     let k_inv = secret.as_ref().map(|i| i.mac_key());
     crate::keyring::change::run(inner, s, false, async |inner, _| {
         let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
@@ -173,15 +185,6 @@ pub(crate) async fn create(
         })
     })
     .await?;
-    if let Some(i) = &secret {
-        let mut b = WriteBatch::default();
-        b.put(
-            table::INVITE_SECRET,
-            invite_secret_key(&s, &invite_id),
-            i.expose_secret().to_vec(),
-        );
-        inner.db.commit(b).await?;
-    }
     // Step 4.
     if opts.delivery == crate::Delivery::Instance {
         inner.api.invite_send(&s, &invite_id).await?;

@@ -469,3 +469,40 @@ fn invite_input_checked_locally() {
     o.expires_in_ms = Some(90 * 86_400_000);
     block_on(bs.share("/", o)).unwrap();
 }
+
+/// The connection drops as soon as the invite entry is sent. Whether or not its reply
+/// arrives, the only copy of the secret is on this device and the link still works.
+#[test]
+fn invite_link_survives_a_lost_connection() {
+    use std::{cell::Cell, rc::Rc};
+    for reply_lost in [false, true] {
+        let (srv, a, s) = setup("alice@example.org");
+        let sent = Rc::new(Cell::new(false));
+        let down = sent.clone();
+        srv.set_break_after(move |req| {
+            if down.get() {
+                return true;
+            }
+            down.set(req.url.ends_with("/v1/keyring"));
+            down.get() && reply_lost
+        });
+        let r = block_on(s.share("/", opts("bob@example.org", true, Delivery::SelfDelivered)));
+        assert!(sent.get());
+        srv.set_break_after(|_| false);
+        // A confirmed commit is a success even when the catch-up after it fails.
+        assert_eq!(r.is_err(), reply_lost, "{r:?}");
+        let listed = block_on(s.invites()).unwrap();
+        assert_eq!(listed.len(), 1);
+        let link = block_on(s.invite_link(listed[0].invite_id))
+            .unwrap()
+            .expect("the link of a committed invitation");
+        if let Ok(inv) = r {
+            assert_eq!(inv.link, link);
+        }
+        let b = invitee(&srv, "bob@example.org", false);
+        block_on(b.accept_invite(&link, None)).unwrap();
+        block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+        block_on(a.flush()).unwrap();
+        assert_eq!(block_on(s.members()).unwrap().len(), 2);
+    }
+}
