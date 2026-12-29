@@ -119,14 +119,14 @@ pub(super) async fn change(
         ));
     }
     let sharing = matches!(request.change, Change::Sharing { .. });
-    let _sequencer = if sharing {
+    let sequencer = if sharing {
         Some(st.hub.lock_spaces(&[id]).await)
     } else {
         None
     };
     admin
         .state
-        .write_effects(move |tx| -> Result<_> {
+        .write_effects_locked(sequencer, move |tx| -> Result<_> {
             let now = st.now_ms();
             let detail = st.pools.change(
                 tx,
@@ -150,9 +150,9 @@ pub(super) async fn change(
                     fsync_server::hub::SpaceEvent::ServerAccessChanged,
                 ));
             }
+            effects.push(fsync_server::Effect::Kick(Worker::StorageMoves));
             Ok(((), effects))
         })
         .await?;
-    admin.state.kicks.kick(Worker::StorageMoves);
     Ok(Json(json!({"ok":true})))
 }
