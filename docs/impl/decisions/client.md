@@ -4245,8 +4245,11 @@ a rename, have succeeded. It is cleared when a put fails after its rename. Open 
 - **C-14.4 is resumable and covers every space of the account (ROB-1, SEC-3).**
   Only a primary key holder may request removal of another device. The client
   checks this before storing a request. Older builds could queue a refused
-  removal. An app or server-readable device discards it, including when that
-  device gains its first primary grant. An app can still rotate its own key.
+  removal. A device without that key discards the request, including when
+  it gains its first primary grant by pairing. The first browser on a
+  server-readable account already holds the primary key. It can remove
+  devices before the recovery ceremony, but it cannot yet approve a
+  pairing request. An app can still rotate its own key.
   Before the first `remove-device`, a `meta."revoke-duty"` row `{devices, put_blob, primary_gen}` is
   written (merged with one still pending). Steps 1–4 are then derived from verified state, so
   re-running them finishes an interrupted revocation: step 1 skips devices already removed;

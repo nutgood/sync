@@ -1011,6 +1011,80 @@ fn enabling_plaintext_cannot_replace_an_older_encrypted_home() {
 }
 
 #[test]
+fn the_first_readable_browser_can_resume_removing_another_device() {
+    use fsync_e2e::{Action, Matcher, calls};
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("readable@example.org");
+        let a = env
+            .device(
+                &p,
+                "first",
+                DeviceOpts {
+                    run: false,
+                    ..DeviceOpts::http_only()
+                },
+            )
+            .await;
+        a.sync.sign_in_plaintext().await.unwrap();
+        let b = env
+            .device(
+                &p,
+                "second",
+                DeviceOpts {
+                    run: false,
+                    ..DeviceOpts::http_only()
+                },
+            )
+            .await;
+        b.sync.sign_in_plaintext().await.unwrap();
+        assert!(a.sync.plaintext_only() && b.sync.plaintext_only());
+        let devices = a.sync.devices();
+        let fsync_client::AccountStatus::Ready {
+            device_id: target, ..
+        } = b.sync.account_status()
+        else {
+            panic!("expected the second browser to be enrolled")
+        };
+        assert!(
+            devices
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.device_id == target && !d.this_device)
+        );
+        assert!(devices.can_remove());
+        assert!(!devices.can_approve());
+        assert!(!b.sync.devices().can_remove());
+        // With just a lost reply the chain reread can finish the removal.
+        // Disconnect before that reread to leave work for the next flush.
+        let net = a.net.clone();
+        let lost = a
+            .net
+            .on_http(Matcher::call(calls::CHAIN_APPEND), move |_, _| {
+                net.set_offline(true);
+                Action::Drop
+            });
+        assert!(devices.revoke(target).await.is_err());
+        a.net.remove(lost);
+        a.net.set_offline(false);
+        assert!(devices.revocation_pending().await.unwrap());
+        a.flush().await;
+        assert!(!devices.revocation_pending().await.unwrap());
+        assert!(
+            devices
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .all(|d| d.device_id != target)
+        );
+        assert!(b.sync.devices().removed().await.unwrap());
+    })
+}
+
+#[test]
 fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
     use fsync_client::EnrollmentOutcome;
     run_local(async {
@@ -1039,7 +1113,7 @@ fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
             .find(|d| !d.this_device)
             .unwrap()
             .device_id;
-        assert!(!devices.can_manage());
+        assert!(!devices.can_remove());
         assert!(matches!(
             devices.revoke(first).await,
             Err(fsync_client::Error::InvalidArgument(_))
@@ -1096,7 +1170,7 @@ fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
         );
         assert_eq!(device, b.sync.account_status());
         assert!(!b.sync.plaintext_only());
-        assert!(b.sync.devices().can_manage());
+        assert!(b.sync.devices().can_remove());
         b.flush().await;
         assert!(
             b.sync

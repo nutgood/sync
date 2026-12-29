@@ -584,8 +584,9 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
         .ok_or(Error::NoAccount)?;
     let mut b = WriteBatch::default();
     if rec.state == IdentityState::Plaintext && state == IdentityState::Ready {
-        // A server-readable session had no right to remove another
-        // device. Never carry a refused removal into a new grant.
+        // This browser just acquired its first primary grant by pairing.
+        // Never carry a refused removal into the new grant. A browser
+        // which created the account finishes its own ceremony separately.
         b.delete(table::META, meta_key::REVOKE_DUTY);
     }
     rec.state = state;

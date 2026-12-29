@@ -1094,8 +1094,8 @@ fn a_refused_removal_is_never_queued_by_an_app_device() {
     let pair = block_on(app.request_enrollment(KeyChoice::Own)).unwrap();
     block_on(owner.devices().approve(&pair.enrollment_id, KeyChoice::Own)).unwrap();
     block_on(app.await_enrollment()).unwrap();
-    assert!(!app.devices().can_manage());
-    assert!(owner.devices().can_manage());
+    assert!(!app.devices().can_remove());
+    assert!(owner.devices().can_remove());
     let result = block_on(app.devices().revoke(device_of(&owner)));
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
     assert_eq!(revoke_duty(&app), None);

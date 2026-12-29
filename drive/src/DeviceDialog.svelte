@@ -77,8 +77,10 @@
       <IconButton label="Refresh devices" disabled={task.busy} onclick={() => task.run(load)}><RefreshCw size={16}/></IconButton>
     </div>
     {#if !devices && task.busy}<Spinner/>{/if}
-    {#if devices?.canManage === false}
+    {#if devices?.canRemove === false}
       <p>To approve or remove devices, open Drive on a device with the primary account key.</p>
+    {:else if devices?.canApprove === false}
+      <p>Devices can sign in to server-readable spaces without pairing.</p>
     {:else if devices?.pending.length === 0}
       <p>Sign in on another device, then choose “Pair with another device”.</p>
     {/if}
@@ -98,7 +100,7 @@
         </div>
         {#if d.current}
           <span class="muted">This device</span>
-        {:else if devices?.canManage !== false}
+        {:else if devices?.canRemove !== false}
           <Button class="small red" disabled={task.busy} onclick={() => revoke = d}>Remove</Button>
         {/if}
       </div>

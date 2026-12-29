@@ -911,14 +911,15 @@ impl Drive {
                     .map(|d| json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device,
                     "recoveryUnavailable":d.recovery_unavailable}))
                     .collect();
-                let can_manage = devices.can_manage();
-                let pending = if can_manage {
+                let can_approve = devices.can_approve();
+                let pending = if can_approve {
                     devices.pending().await?
                 } else {
                     Vec::new()
                 };
                 return Ok(
-                    json!({"known":known,"pending":pending, "canManage":can_manage,
+                    json!({"known":known,"pending":pending, "canApprove":can_approve,
+                    "canRemove":devices.can_remove(),
                     "revoking":devices.revocation_pending().await?}),
                 );
             }

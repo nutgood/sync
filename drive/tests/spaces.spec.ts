@@ -75,6 +75,13 @@ test("OIDC readable home and a second space work on a fresh browser without vaul
     const downloaded = await bytes(fresh, () => action(fresh, "Archive.txt", "Download"));
     expect(downloaded.data.toString()).toBe("Across devices");
     await expect(button(fresh, "Unlock encrypted spaces")).toHaveCount(0);
+    await button(page, "Devices").click();
+    await expect(dialog(page)).toContainText("without pairing");
+    await expect(button(page, "Remove")).toBeVisible();
+    await button(page, "Close").click();
+    await button(fresh, "Devices").click();
+    await expect(dialog(fresh)).toContainText("primary account key");
+    await expect(button(fresh, "Remove")).toHaveCount(0);
   } finally { await other.close(); await close(); }
 });
 

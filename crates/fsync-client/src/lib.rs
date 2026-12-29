@@ -1359,16 +1359,21 @@ impl Devices {
         entry.removed_n.is_none().then(|| entry.label.clone())
     }
 
-    /// Whether this device can approve or remove other devices according
-    /// to the last verified chain. Call [`Self::list`] first to refresh it.
-    /// This is a display hint. Changes check the chain again.
-    pub fn can_manage(&self) -> bool {
-        !self.inner.plaintext_only()
-            && self.inner.ready_identity().is_ok_and(|id| {
-                self.inner
-                    .chain(&id.account_id())
-                    .is_some_and(|chain| chain.is_primary_holder(&id.device_id()))
-            })
+    /// Whether this device holds the primary key and may remove other
+    /// devices. Call [`Self::list`] first to refresh this display hint.
+    /// Changes check the chain again.
+    pub fn can_remove(&self) -> bool {
+        self.inner.ready_identity().is_ok_and(|id| {
+            self.inner
+                .chain(&id.account_id())
+                .is_some_and(|chain| chain.is_primary_holder(&id.device_id()))
+        })
+    }
+
+    /// Pairing also requires setup of the encrypted account. The browser
+    /// that created a server-readable account can remove devices before then.
+    pub fn can_approve(&self) -> bool {
+        !self.inner.plaintext_only() && self.can_remove()
     }
 
     /// From the own verified chain.

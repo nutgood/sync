@@ -81,7 +81,8 @@ export interface PairRequest {
   namespace: string; clientId: string; requestedKey: PairKey; preselect: PairKey;
 }
 export interface Devices {
-  canManage?: boolean;
+  canRemove?: boolean;
+  canApprove?: boolean;
   revoking: boolean;
   known: { id: Id; label: string; clientId: string; current: boolean; recoveryUnavailable?: boolean }[];
   pending: PairRequest[];

@@ -920,7 +920,7 @@ async fn revoke_devices(inner: &Inner, devices: &[DeviceId]) -> Result<RevokeOut
         ));
     }
     let chain = crate::account::onboard::own_chain(inner).await?;
-    if inner.plaintext_only() || !chain.is_primary_holder(&id.device_id()) {
+    if !chain.is_primary_holder(&id.device_id()) {
         return Err(Error::InvalidArgument(
             "Use a device with the primary account key to remove another device.".into(),
         ));
@@ -969,7 +969,7 @@ pub(crate) async fn resume_revocation(inner: &Inner) -> Result<(), Error> {
         let Some(chain) = chain else {
             return Ok(());
         };
-        if inner.plaintext_only() || !chain.is_primary_holder(&id.device_id()) {
+        if !chain.is_primary_holder(&id.device_id()) {
             save_revoke_duty(inner, None).await?;
             pending = None;
         }
