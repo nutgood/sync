@@ -412,6 +412,20 @@ pub(crate) fn install_identity(
     *inner.identity_rec.borrow_mut() = Some(rec);
 }
 
+/// Deletes the account keys and session of a device whose enrollment never finished.
+/// Nothing was encrypted to them yet.
+pub(crate) async fn drop_unfinished_keys(inner: &Inner, b: &mut WriteBatch) -> Result<(), Error> {
+    for (k, _) in inner
+        .db
+        .scan_prefix(table::SECRETS, secret_key::AKEY_PREFIX)
+        .await?
+    {
+        b.delete(table::SECRETS, k);
+    }
+    b.delete(table::SECRETS, secret_key::SESSION);
+    Ok(())
+}
+
 /// Clears the identity (removed device, reset): wipes secrets and identity rows.
 pub(crate) async fn wipe_identity(inner: &Inner) -> Result<(), Error> {
     let mut b = WriteBatch::default();
@@ -548,8 +562,9 @@ pub(crate) fn put_identity(b: &mut WriteBatch, rec: &IdentityRecord) {
     b.delete(table::META, meta_key::REMOVED);
 }
 
-/// Writes the device seeds.
+/// Writes the device seeds. A stored session belongs to the keys it was opened with.
 pub(crate) fn put_device(b: &mut WriteBatch, d: &DeviceKeys) {
+    b.delete(table::SECRETS, secret_key::SESSION);
     put_secret(b, secret_key::DEVICE, "device", seeds_of(d).to_cbor());
 }
 

@@ -4484,3 +4484,51 @@ The granting replica can maintain a namespace policy on followed roots.
 The policy is local, while the resulting membership records are signed.
 Administrators remove expired memberships and rotate keys. Historical log
 verification never depends on the reader's current time.
+
+## Implementation note client-26 (resuming account operations)
+
+An account operation spans several requests. Each one below saves its state
+before the first request and commits its result once, after the last. A
+restart derives the missing steps from the signed chain. This amends C-18.2
+and C-18.3 for the client. The protocol and the server are unchanged.
+
+**Self-enrollment (C-18.3) and plaintext sign-in.** The device stays
+`pending-enrollment` without a `meta."enrollment"` row until it is in the
+chain, holds a key and has opened a session. `AccountStatus` is `NoAccount`
+until then. Calling `self_enroll` or `sign_in_plaintext` again reuses the
+stored device and adds only what the chain lacks. A device that was removed
+meanwhile gets new keys. The server accepts the ID token for `add-key` only
+directly after the self-enrollment, so a resumed `add-key` behind another
+entry uses the session of the enrolled device. `cancel_enrollment` gives up
+an interrupted enrollment. Pairing instead generates new device keys, because
+the server refuses a request for an enrolled device. Both can leave the first
+device in the account's list, without any data and without its private keys.
+
+**Approval (C-18.2 steps 4 and 8 to 10).** The server's answer ends a request,
+never the local clock. Before reporting `Declined` or `Expired` the device
+reads the account chain with its ID token. If it is enrolled, it finishes as
+approved. If the chain cannot be read, `await_enrollment` returns the error and
+keeps the keys. The same rule applies to a plaintext device that waits for the
+primary key. The enrollment row and `pending-enrollment` stay until the granted
+key is unwrapped, or the device's own key is in the chain. An own key whose
+`add-key` reply was lost comes back from its grant in the chain.
+
+**Known gaps.**
+
+- An approver that listed the request before it expired can append its entry
+  after the new device read the chain and deleted its keys. The account then
+  lists a device without keys, which the person removes. A plaintext device
+  in the same position keeps its access to readable spaces. It cannot ask for the
+  primary key again until it is removed and signs in anew. Closing the gap needs
+  the server to reject an approval of an expired request.
+- `pending-enrollment` does not say whether a self-enrollment or a recovery was
+  interrupted. After a recovery, `recover` enrolls another device. A plaintext
+  sign-in or `self_enroll` finishes the first one as `Ready` if the chain grants
+  it the primary key.
+- Devices that an older client left `Ready` without a key are not repaired.
+  Remove and pair them again.
+- If the reply to `approve` is lost and the chain cannot be read, the approver
+  gets an error. Another attempt says that the device is already enrolled or that
+  the request changed. The device list shows the actual result.
+- If the account was reset, its chain is `unauthorized` for the identity.
+  `await_enrollment` returns that error until `cancel_enrollment` is called.

@@ -2487,3 +2487,85 @@ fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
 
 #[cfg(target_os = "linux")]
 mod server_sharing;
+
+/// Regression: a plaintext sign-in cut at either chain append, or right after one of them,
+/// continues with the same device after a restart and opens the shared home.
+#[test]
+fn interrupted_plaintext_sign_in_resumes() {
+    use fsync_client::AccountStatus;
+    run_local(async {
+        for (passed, reply_lost) in [(0, false), (0, true), (1, false), (1, true)] {
+            let env = TestEnv::start(plaintext_login_options()).await;
+            let p = env.person("cut@example.org");
+            let a = env.device(&p, "first", DeviceOpts::http_only()).await;
+            let account = a.sync.sign_in_plaintext().await.unwrap();
+            let home = a.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
+            a.flush().await;
+            let b = env.device(&p, "second", DeviceOpts::http_only()).await;
+            if reply_lost {
+                let (seen, link) = (std::cell::Cell::new(0), b.net.clone());
+                b.net.on_http(
+                    fsync_e2e::Matcher::call(fsync_e2e::calls::CHAIN_APPEND),
+                    move |_, _| {
+                        seen.set(seen.get() + 1);
+                        if seen.get() <= passed {
+                            return fsync_e2e::Action::Keep;
+                        }
+                        link.set_offline(true);
+                        fsync_e2e::Action::Drop
+                    },
+                );
+            } else {
+                crate::accounts::cut_append(&b.net, passed);
+            }
+            assert!(b.sync.sign_in_plaintext().await.is_err());
+            assert_eq!(b.sync.account_status(), AccountStatus::NoAccount);
+            let b = b.restart(&env).await;
+            b.net.clear_rules();
+            b.net.set_offline(false);
+            assert_eq!(b.sync.sign_in_plaintext().await.unwrap(), account);
+            assert!(b.sync.plaintext_only());
+            let same = b.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
+            assert_eq!(same.id(), home.id());
+            let devices = a.sync.devices().list().await.unwrap();
+            let added = devices.iter().filter(|d| d.label == "second").count();
+            assert_eq!(added, 1, "cut after {passed}, reply lost: {reply_lost}");
+        }
+    });
+}
+
+/// Regression: the approval of an in-place upgrade is found after its request expired.
+/// The server refuses another request for a device that already holds the primary key.
+#[test]
+fn late_plaintext_upgrade_is_completed() {
+    use fsync_client::EnrollmentOutcome;
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("late@example.org");
+        let a = env.account(&p, "primary", DeviceOpts::http_only()).await;
+        let b = env.device(&p, "tablet", DeviceOpts::http_only()).await;
+        b.sync.sign_in_plaintext().await.unwrap();
+        let first = b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        env.advance(std::time::Duration::from_secs(16 * 60));
+        assert!(b.sync.pending_upgrade().is_none());
+        let request = b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        assert_ne!(request.enrollment_id, first.enrollment_id, "not approved");
+        a.sync
+            .devices()
+            .approve(&request.enrollment_id, KeyChoice::Primary)
+            .await
+            .unwrap();
+        env.advance(std::time::Duration::from_secs(16 * 60));
+        let b = b.restart(&env).await;
+        assert!(b.sync.plaintext_only());
+        let again = b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        assert_eq!(again.enrollment_id, request.enrollment_id);
+        assert_eq!(
+            b.sync.await_enrollment().await.unwrap(),
+            EnrollmentOutcome::Approved {
+                key: KeyChoice::Primary
+            }
+        );
+        assert!(!b.sync.plaintext_only());
+    });
+}

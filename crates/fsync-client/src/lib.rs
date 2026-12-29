@@ -570,18 +570,22 @@ impl Sync {
         })
     }
 
-    /// Polls until the enrollment is approved, declined or expired (C-18.2).
+    /// Polls until the enrollment is approved, declined or expired (C-18.2). After an
+    /// error or a restart, call it again: an approval is found even when the request has
+    /// expired since.
     pub async fn await_enrollment(&self) -> Result<EnrollmentOutcome, Error> {
         account::onboard::await_enrollment(&self.inner).await
     }
 
     /// Abandon this device's pending enrollment to use account recovery. Its
-    /// remote request remains visible until declined or expired.
+    /// remote request remains visible until declined or expired. Also abandons a
+    /// self-enrollment or recovery that was interrupted.
     pub async fn cancel_enrollment(&self) -> Result<(), Error> {
         account::onboard::cancel_enrollment(&self.inner).await
     }
 
-    /// Enrolls with a key of its own and no approval (C-18.3).
+    /// Enrolls with a key of its own and no approval (C-18.3). After an error or a
+    /// restart, call it again to continue with the same device.
     pub async fn self_enroll(&self, account_id: AccountId) -> Result<(), Error> {
         account::onboard::self_enroll(&self.inner, account_id, store::IdentityState::Ready).await
     }
@@ -1316,7 +1320,8 @@ impl Devices {
     /// separately and use a fresh store for another enrollment.
     pub async fn removed(&self) -> Result<bool, Error> {
         let inner = &self.inner;
-        if inner.identity().is_ok() {
+        // A device whose enrollment did not finish was never added, not removed.
+        if inner.identity().is_ok() && !account::onboard::unfinished(inner) {
             match inner.api.me().await {
                 Ok(_) => return Ok(false),
                 Err(e) if e.code() == Some(&ProtoErrorCode::Unauthorized) => {

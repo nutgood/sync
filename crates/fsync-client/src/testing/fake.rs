@@ -563,6 +563,9 @@ impl FakeServer {
                 if t.as_deref() != Some(email.as_str()) {
                     return Err(problem(ErrorCode::Unauthorized, "tok"));
                 }
+                if e.expires_at.0 * 1000 <= self.now() {
+                    return Err(problem(ErrorCode::NotFound, "expired"));
+                }
                 let mut e = e.clone();
                 // Approved once the device is in the chain.
                 if let Some(a) = account

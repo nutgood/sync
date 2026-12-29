@@ -627,3 +627,81 @@ fn reset_cancel_and_effect() {
         }
     });
 }
+
+/// Regression: a self-enrollment cut before its `add-key` continues with the same device
+/// after a restart. Another entry has followed by then, so the server no longer accepts
+/// the ID token for it.
+#[test]
+fn interrupted_self_enrollment_resumes() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let e = env.account(&alice, "E", DeviceOpts::http_only()).await;
+        let n = env.device(&alice, "N", DeviceOpts::http_only()).await;
+        cut_append(&n.net, 1);
+        assert!(n.sync.self_enroll(e.account()).await.is_err());
+        assert_eq!(n.sync.account_status(), AccountStatus::NoAccount);
+        e.sync.recovery().replace_master_key().await.unwrap();
+        fsync_e2e::env::confirm_ceremony(&e.sync).await;
+
+        let n = n.restart(&env).await;
+        n.net.set_offline(false);
+        assert_eq!(n.sync.account_status(), AccountStatus::NoAccount);
+        n.sync.self_enroll(e.account()).await.expect("resume");
+        let devices = e.sync.devices().list().await.unwrap();
+        assert_eq!(devices.len(), 2);
+        assert!(devices.iter().all(|d| d.keys.len() == 1));
+        let s = n.sync.space("mine").await.expect("space");
+        crate::util::put(&s, "/n.txt", b"self").await;
+        n.flush().await;
+    });
+}
+
+/// Lets `passed` chain appends through, loses the next one and stays offline.
+pub(crate) fn cut_append(net: &fsync_e2e::TamperHandle, passed: usize) {
+    let (seen, link) = (std::cell::Cell::new(0), net.clone());
+    net.on_request(Matcher::call(calls::CHAIN_APPEND), move |_| {
+        seen.set(seen.get() + 1);
+        (seen.get() > passed).then(|| {
+            link.set_offline(true);
+            fsync_e2e::Pre::Fail(fsync_client::TransportError::Unavailable("cut".into()))
+        })
+    });
+}
+
+/// Regression: a device approved with its own key, interrupted before it added the key,
+/// finishes after a restart, even once its request has expired.
+#[test]
+fn late_approval_with_own_key_resumes() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let e = env.account(&alice, "E", DeviceOpts::http_only()).await;
+        let n = env.device(&alice, "N", DeviceOpts::http_only()).await;
+        let request = n.sync.request_enrollment(KeyChoice::Own).await.unwrap();
+        e.sync
+            .devices()
+            .approve(&request.enrollment_id, KeyChoice::Own)
+            .await
+            .unwrap();
+        cut_append(&n.net, 0);
+        assert!(n.sync.await_enrollment().await.is_err());
+        env.advance(std::time::Duration::from_secs(16 * 60));
+        let n = n.restart(&env).await;
+        n.net.set_offline(false);
+        assert!(matches!(
+            n.sync.account_status(),
+            AccountStatus::PendingEnrollment { .. }
+        ));
+        assert_eq!(
+            n.sync.await_enrollment().await.unwrap(),
+            EnrollmentOutcome::Approved {
+                key: KeyChoice::Own
+            }
+        );
+        let s = n.sync.space("mine").await.expect("space");
+        crate::util::put(&s, "/n.txt", b"own").await;
+        n.flush().await;
+        assert_eq!(e.sync.devices().list().await.unwrap().len(), 2);
+    });
+}

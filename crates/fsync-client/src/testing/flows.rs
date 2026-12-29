@@ -1538,3 +1538,269 @@ fn cancel_pairing_then_recover() {
     assert!(block_on(b.cancel_enrollment()).is_err());
     assert!(matches!(b.account_status(), AccountStatus::Ready { .. }));
 }
+
+/// Requests pass until the `last`-th, whose reply is lost. Everything after it fails.
+fn cut_after(srv: &FakeServer, last: usize) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (seen, reply) = (count.clone(), count.clone());
+    srv.set_intercept(move |_| {
+        seen.set(seen.get() + 1);
+        (seen.get() > last).then(unavailable)
+    });
+    srv.set_break_after(move |_| reply.get() == last);
+    count
+}
+
+fn unavailable() -> crate::host::HttpResponse {
+    let p = fsync_proto::error::Problem::new(fsync_proto::ErrorCode::Unavailable, "down");
+    crate::host::HttpResponse {
+        status: 503,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&p).unwrap(),
+    }
+}
+
+fn reconnect(srv: &FakeServer) {
+    srv.set_intercept(|_| None);
+    srv.set_break_after(|_| false);
+}
+
+fn usable_with_one_own_key(owner: &Sync, b: &Sync) {
+    assert!(matches!(b.account_status(), AccountStatus::Ready { .. }));
+    let devices = block_on(owner.devices().list()).unwrap();
+    assert_eq!(devices.len(), 2, "no leftover device");
+    let chain = block_on(crate::account::onboard::own_chain(&owner.inner)).unwrap();
+    assert_eq!(chain.keys().filter(|k| !k.primary).count(), 1);
+    let s = block_on(b.create_space("notes")).unwrap();
+    block_on(b.flush()).unwrap();
+    assert_eq!(block_on(s.info()).unwrap().seq, 1);
+}
+
+/// C-18.3: a self-enrollment cut at any request continues with the same device, after a
+/// restart and in the same process. An unfinished one is never reported as ready.
+#[test]
+fn self_enrollment_resumes_after_any_interruption() {
+    let mut cuts = 0;
+    for restart in [true, false] {
+        for last in 0.. {
+            let srv = server();
+            let a = open(&srv, &MemoryStore::new(), "cut@example.org", "laptop");
+            signed_up(&a);
+            let account = a.inner.identity().unwrap().account_id();
+            let store = MemoryStore::new();
+            let mut b = open(&srv, &store, "cut@example.org", "kiosk");
+            let count = cut_after(&srv, last);
+            let result = block_on(b.self_enroll(account));
+            reconnect(&srv);
+            if result.is_ok() {
+                assert!(
+                    count.get() < last || last == 0,
+                    "every request was cut once"
+                );
+                break;
+            }
+            cuts += 1;
+            assert_eq!(b.account_status(), AccountStatus::NoAccount);
+            if restart {
+                b = open(&srv, &store, "cut@example.org", "kiosk");
+                assert_eq!(b.account_status(), AccountStatus::NoAccount);
+                assert!(!block_on(b.devices().removed()).unwrap());
+            }
+            block_on(b.self_enroll(account)).unwrap();
+            usable_with_one_own_key(&a, &b);
+        }
+    }
+    assert!(cuts > 10, "{cuts}");
+}
+
+/// The ID token covers `add-key` only directly after the self-enrollment. Another entry in
+/// between must not prevent the device from finishing.
+#[test]
+fn self_enrollment_resumes_behind_another_entry() {
+    let srv = server();
+    let email = "between@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    let account = a.inner.identity().unwrap().account_id();
+    let store = MemoryStore::new();
+    let b = open(&srv, &store, email, "kiosk");
+    fail_add_key(&srv);
+    assert!(block_on(b.self_enroll(account)).is_err());
+    reconnect(&srv);
+    drop(b);
+    block_on(a.recovery().replace_master_key()).unwrap();
+    let b = open(&srv, &store, email, "kiosk");
+    let at = srv.state.borrow().log.len();
+    block_on(b.self_enroll(account)).unwrap();
+    // The real server refuses the ID token here.
+    assert!(
+        srv.state.borrow().log[at..]
+            .iter()
+            .any(|(_, p)| p == "/v1/sessions"),
+    );
+    assert!(matches!(b.account_status(), AccountStatus::Ready { .. }));
+}
+
+/// Fails every `add-key` before the server sees it.
+fn fail_add_key(srv: &FakeServer) {
+    srv.set_intercept(|req| {
+        let entry = fsync_proto::from_slice::<fsync_proto::chain::ChainEntry>(&req.body).ok();
+        entry
+            .is_some_and(|e| matches!(e.body, fsync_proto::chain::ChainBody::AddKey(_)))
+            .then(unavailable)
+    });
+}
+
+/// An interrupted self-enrollment can also be given up, for pairing or for good.
+#[test]
+fn interrupted_self_enrollment_can_be_abandoned() {
+    let srv = server();
+    let email = "abandon@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    let account = a.inner.identity().unwrap().account_id();
+    let interrupted = |store: &MemoryStore| {
+        let b = open(&srv, store, email, "tablet");
+        fail_add_key(&srv);
+        assert!(block_on(b.self_enroll(account)).is_err());
+        reconnect(&srv);
+        drop(b);
+        open(&srv, store, email, "tablet")
+    };
+    let b = interrupted(&MemoryStore::new());
+    block_on(b.cancel_enrollment()).unwrap();
+    assert!(b.inner.identity().is_err());
+    assert!(block_on(b.cancel_enrollment()).is_err());
+
+    // Its device is in the chain already, so pairing needs a new one.
+    let b = interrupted(&MemoryStore::new());
+    let old = b.inner.identity().unwrap().device_id();
+    let pe = block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    assert_ne!(b.inner.identity().unwrap().device_id(), old);
+    block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Primary)).unwrap();
+    assert_eq!(
+        block_on(b.await_enrollment()).unwrap(),
+        EnrollmentOutcome::Approved {
+            key: KeyChoice::Primary
+        }
+    );
+
+    // A half-enrolled device that was removed is not brought back.
+    let store = MemoryStore::new();
+    let b = interrupted(&store);
+    let old = b.inner.identity().unwrap().device_id();
+    block_on(a.devices().revoke(old)).unwrap();
+    block_on(b.self_enroll(account)).unwrap();
+    assert_ne!(b.inner.identity().unwrap().device_id(), old);
+    assert!(matches!(b.account_status(), AccountStatus::Ready { .. }));
+}
+
+/// C-18.2 steps 8 to 10: once approved, a device cut at any request stays pending until it
+/// has its key, then finishes with one key.
+#[test]
+fn approval_with_own_key_resumes_after_any_interruption() {
+    for last in 0.. {
+        let srv = server();
+        let email = "own-cut@example.org";
+        let a = open(&srv, &MemoryStore::new(), email, "laptop");
+        signed_up(&a);
+        let store = MemoryStore::new();
+        let b = open(&srv, &store, email, "tablet");
+        let pe = block_on(b.request_enrollment(KeyChoice::Own)).unwrap();
+        block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Own)).unwrap();
+        cut_after(&srv, last);
+        let result = block_on(b.await_enrollment());
+        reconnect(&srv);
+        if result.is_ok() {
+            assert!(last > 6, "{last}");
+            break;
+        }
+        drop(b);
+        // Resume within the lifetime of the request, or long after it.
+        if last % 2 == 0 {
+            srv.clock.advance(16 * 60_000);
+        }
+        let b = open(&srv, &store, email, "tablet");
+        assert!(matches!(
+            b.account_status(),
+            AccountStatus::PendingEnrollment { .. }
+        ));
+        assert_eq!(
+            block_on(b.await_enrollment()).unwrap(),
+            EnrollmentOutcome::Approved {
+                key: KeyChoice::Own
+            }
+        );
+        usable_with_one_own_key(&a, &b);
+    }
+}
+
+/// An approval counts even if the device returns after the request expired. Only the
+/// signed chain can say that it was not approved.
+#[test]
+fn late_return_finds_the_approval() {
+    let srv = server();
+    let email = "late@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    let store = MemoryStore::new();
+    let b = open(&srv, &store, email, "phone");
+    let pe = block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Primary)).unwrap();
+    drop(b);
+    srv.clock.advance(16 * 60_000);
+    let b = open(&srv, &store, email, "phone");
+    // The chain cannot be read: the outcome is unknown and nothing is discarded.
+    srv.set_intercept(|req| req.url.contains("/chain").then(unavailable));
+    assert!(block_on(b.await_enrollment()).is_err());
+    reconnect(&srv);
+    drop(b);
+    let b = open(&srv, &store, email, "phone");
+    assert_eq!(
+        block_on(b.await_enrollment()).unwrap(),
+        EnrollmentOutcome::Approved {
+            key: KeyChoice::Primary
+        }
+    );
+    assert!(matches!(b.account_status(), AccountStatus::Ready { .. }));
+    assert_eq!(block_on(a.devices().list()).unwrap().len(), 2);
+
+    // Without an approval it expires as before.
+    let c = open(&srv, &MemoryStore::new(), email, "other");
+    block_on(c.request_enrollment(KeyChoice::Primary)).unwrap();
+    srv.clock.advance(16 * 60_000);
+    assert_eq!(
+        block_on(c.await_enrollment()).unwrap(),
+        EnrollmentOutcome::Expired
+    );
+    assert_eq!(c.account_status(), AccountStatus::NoAccount);
+}
+
+/// The server decides when a request expires. A local clock running ahead does not.
+#[test]
+fn fast_clock_does_not_expire_a_request() {
+    let srv = server();
+    let email = "fast@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    let clock = TestClock::new(srv.clock.now.get() + 3_600_000);
+    let b = open_with(&srv, &MemoryStore::new(), email, "phone", clock);
+    let pe = block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    let approve = async {
+        // Let the new device ask at least once while it is still pending.
+        for _ in 0..8 {
+            yield_now().await;
+        }
+        a.devices()
+            .approve(&pe.enrollment_id, KeyChoice::Primary)
+            .await
+            .unwrap();
+    };
+    let (outcome, ()) = block_on(futures::future::join(b.await_enrollment(), approve));
+    assert_eq!(
+        outcome.unwrap(),
+        EnrollmentOutcome::Approved {
+            key: KeyChoice::Primary
+        }
+    );
+}
