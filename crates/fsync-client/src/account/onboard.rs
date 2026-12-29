@@ -582,8 +582,13 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
         .borrow()
         .clone()
         .ok_or(Error::NoAccount)?;
-    rec.state = state;
     let mut b = WriteBatch::default();
+    if rec.state == IdentityState::Plaintext && state == IdentityState::Ready {
+        // A server-readable session had no right to remove another
+        // device. Never carry a refused removal into a new grant.
+        b.delete(table::META, meta_key::REVOKE_DUTY);
+    }
+    rec.state = state;
     put_identity(&mut b, &rec);
     b.delete(table::META, meta_key::ENROLLMENT);
     inner.db.commit(b).await?;

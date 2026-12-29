@@ -1030,6 +1030,22 @@ fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
         let device = b.sync.account_status();
         let readable = b.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
         assert_eq!(readable.id(), home.id());
+        let devices = b.sync.devices();
+        let first = devices
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| !d.this_device)
+            .unwrap()
+            .device_id;
+        assert!(!devices.can_manage());
+        assert!(matches!(
+            devices.revoke(first).await,
+            Err(fsync_client::Error::InvalidArgument(_))
+        ));
+        assert!(!devices.revocation_pending().await.unwrap());
+        drop(devices);
         let request = b.sync.request_enrollment(KeyChoice::Primary).await.unwrap();
         put(&readable, FILE, b"while waiting").await;
         a.sync
@@ -1080,7 +1096,17 @@ fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
         );
         assert_eq!(device, b.sync.account_status());
         assert!(!b.sync.plaintext_only());
+        assert!(b.sync.devices().can_manage());
         b.flush().await;
+        assert!(
+            b.sync
+                .devices()
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|d| d.device_id == first)
+        );
         let opened = b.sync.space_by_id(vault.id()).await.unwrap();
         eventually(&[&b], "newly approved vault", || async {
             (opened.node(FILE).await.ok()??.read_all().await.ok()? == b"private").then_some(())

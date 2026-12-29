@@ -913,6 +913,11 @@ async fn revoke_devices(inner: &Inner, devices: &[DeviceId]) -> Result<RevokeOut
         ));
     }
     let chain = crate::account::onboard::own_chain(inner).await?;
+    if inner.plaintext_only() || !chain.is_primary_holder(&id.device_id()) {
+        return Err(Error::InvalidArgument(
+            "Use a device with the primary account key to remove another device.".into(),
+        ));
+    }
     for d in devices {
         if chain.device(d).is_none() {
             return Err(Error::NotFound);
@@ -948,7 +953,21 @@ pub(crate) async fn resume_revocation(inner: &Inner) -> Result<(), Error> {
         // The foreground owner of the account is already doing its work.
         return Ok(());
     };
-    let duty = match load_revoke_duty(inner).await? {
+    let mut pending = load_revoke_duty(inner).await?;
+    if pending.as_ref().is_some_and(|d| !d.devices.is_empty()) {
+        // Old clients could save a removal they were never allowed to
+        // sign. Discard it before looking for the app's real rotation
+        // work. An app rotation by itself has no removal targets.
+        let chain = crate::account::chain::load_chain(inner, &id.account_id()).await?;
+        let Some(chain) = chain else {
+            return Ok(());
+        };
+        if inner.plaintext_only() || !chain.is_primary_holder(&id.device_id()) {
+            save_revoke_duty(inner, None).await?;
+            pending = None;
+        }
+    }
+    let duty = match pending {
         Some(duty) => duty,
         None => match app_rotation_duty(inner, &id).await {
             Ok(Some(duty)) => duty,

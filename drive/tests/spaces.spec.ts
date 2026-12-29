@@ -98,6 +98,10 @@ test("a readable OIDC session stays separate from an encrypted vault until expli
     await expect(open(fresh, "Shared.txt")).toBeVisible();
     await expect(button(fresh, "Confidential")).toHaveCount(0);
     await expect(open(fresh, "Private.txt")).toHaveCount(0);
+    await button(fresh, "Devices").click();
+    await expect(dialog(fresh)).toContainText("primary account key");
+    await expect(button(fresh, "Remove")).toHaveCount(0);
+    await button(fresh, "Close").click();
     await button(fresh, "Unlock encrypted spaces").click();
     await button(fresh, "Cancel request").click();
     await expect(open(fresh, "Shared.txt")).toBeVisible();
@@ -116,6 +120,9 @@ test("a readable OIDC session stays separate from an encrypted vault until expli
     await button(page, "Close").click();
     await button(fresh, "Confidential").click();
     await expect(open(fresh, "Private.txt")).toBeVisible();
+    await button(fresh, "Devices").click();
+    await expect(button(fresh, "Remove")).toBeVisible();
+    await button(fresh, "Close").click();
     const downloaded = await bytes(fresh, () => action(fresh, "Private.txt", "Download"));
     expect(downloaded.data.toString()).toBe("Private vault body");
     await fresh.reload();

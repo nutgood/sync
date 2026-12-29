@@ -4230,8 +4230,12 @@ a rename, have succeeded. It is cleared when a put fails after its rename. Open 
 
 ## Implementation note client-21: final review fixes (C-5, C-8.1, C-10, C-13.1, C-14.4, C-15, C-16.5, C-21)
 
-- **C-14.4 is resumable and covers every space of the account (ROB-1, SEC-3).** Before the
-  first `remove-device`, a `meta."revoke-duty"` row `{devices, put_blob, primary_gen}` is
+- **C-14.4 is resumable and covers every space of the account (ROB-1, SEC-3).**
+  Only a primary key holder may request removal of another device. The client
+  checks this before storing a request. Older builds could queue a refused
+  removal. An app or server-readable device discards it, including when that
+  device gains its first primary grant. An app can still rotate its own key.
+  Before the first `remove-device`, a `meta."revoke-duty"` row `{devices, put_blob, primary_gen}` is
   written (merged with one still pending). Steps 1–4 are then derived from verified state, so
   re-running them finishes an interrupted revocation: step 1 skips devices already removed;
   step 2 rotates every key a duty device still holds at its current generation; step 3 is

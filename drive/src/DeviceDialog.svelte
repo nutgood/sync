@@ -77,7 +77,11 @@
       <IconButton label="Refresh devices" disabled={task.busy} onclick={() => task.run(load)}><RefreshCw size={16}/></IconButton>
     </div>
     {#if !devices && task.busy}<Spinner/>{/if}
-    {#if devices?.pending.length === 0}<p>Sign in on another device, then choose “Pair with another device”.</p>{/if}
+    {#if devices?.canManage === false}
+      <p>To approve or remove devices, open Drive on a device with the primary account key.</p>
+    {:else if devices?.pending.length === 0}
+      <p>Sign in on another device, then choose “Pair with another device”.</p>
+    {/if}
     {#each devices?.pending ?? [] as d (JSON.stringify(d))}
       <Pairing req={d} disabled={task.busy} act={approve}/>
     {/each}
@@ -94,7 +98,7 @@
         </div>
         {#if d.current}
           <span class="muted">This device</span>
-        {:else}
+        {:else if devices?.canManage !== false}
           <Button class="small red" disabled={task.busy} onclick={() => revoke = d}>Remove</Button>
         {/if}
       </div>

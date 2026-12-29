@@ -911,9 +911,16 @@ impl Drive {
                     .map(|d| json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device,
                     "recoveryUnavailable":d.recovery_unavailable}))
                     .collect();
-                let pending = devices.pending().await?;
-                return Ok(json!({"known":known,"pending":pending,
-                    "revoking":devices.revocation_pending().await?}));
+                let can_manage = devices.can_manage();
+                let pending = if can_manage {
+                    devices.pending().await?
+                } else {
+                    Vec::new()
+                };
+                return Ok(
+                    json!({"known":known,"pending":pending, "canManage":can_manage,
+                    "revoking":devices.revocation_pending().await?}),
+                );
             }
             Approve { request, key } => {
                 if request.requested_key == KeyChoice::Own && key != KeyChoice::Own {

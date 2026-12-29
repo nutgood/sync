@@ -1356,6 +1356,18 @@ impl Devices {
         entry.removed_n.is_none().then(|| entry.label.clone())
     }
 
+    /// Whether this device can approve or remove other devices according
+    /// to the last verified chain. Call [`Self::list`] first to refresh it.
+    /// This is a display hint. Changes check the chain again.
+    pub fn can_manage(&self) -> bool {
+        !self.inner.plaintext_only()
+            && self.inner.ready_identity().is_ok_and(|id| {
+                self.inner
+                    .chain(&id.account_id())
+                    .is_some_and(|chain| chain.is_primary_holder(&id.device_id()))
+            })
+    }
+
     /// From the own verified chain.
     pub async fn list(&self) -> Result<Vec<DeviceInfo>, Error> {
         let id = self.inner.identity()?;

@@ -1086,6 +1086,21 @@ fn app_holder_checks_for_removals_against_an_older_server() {
     check_holder_rotation(false);
 }
 
+#[test]
+fn a_refused_removal_is_never_queued_by_an_app_device() {
+    let email = "app-remove@example.org";
+    let (srv, owner, _) = setup(email);
+    let app = open(&srv, &MemoryStore::new(), email, "app");
+    let pair = block_on(app.request_enrollment(KeyChoice::Own)).unwrap();
+    block_on(owner.devices().approve(&pair.enrollment_id, KeyChoice::Own)).unwrap();
+    block_on(app.await_enrollment()).unwrap();
+    assert!(!app.devices().can_manage());
+    assert!(owner.devices().can_manage());
+    let result = block_on(app.devices().revoke(device_of(&owner)));
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    assert_eq!(revoke_duty(&app), None);
+}
+
 fn check_holder_rotation(hint: bool) {
     let email = "holder-rotation@example.org";
     let (srv, owner, _) = setup(email);
@@ -1102,6 +1117,19 @@ fn check_holder_rotation(hint: bool) {
         let view = cell.view().unwrap();
         view.state.key_at(view.state.len(), &me).unwrap().0
     };
+    if hint {
+        // Earlier builds could leave a denied removal in the outbox.
+        // It must neither remove the primary nor stall this app's rotation.
+        block_on(super::save_revoke_duty(
+            &app.inner,
+            Some(&crate::store::RevokeDuty {
+                devices: vec![device_of(&owner)],
+                put_blob: true,
+                primary_gen: 0,
+            }),
+        ))
+        .unwrap();
+    }
     let result = block_on(owner.devices().revoke(device_of(&phone))).unwrap();
     assert_eq!(result.unrotated, [key]);
     assert!(result.without_holder.is_empty());
@@ -1117,6 +1145,7 @@ fn check_holder_rotation(hint: bool) {
     }
     // No explicit device listing or separate user action on the app.
     block_on(app.flush()).unwrap();
+    assert_eq!(revoke_duty(&app), None);
     let view = cell.view().unwrap();
     assert_eq!(view.state.key_at(view.state.len(), &me), Some((key, 1)));
     assert_eq!(view.state.current_epoch(), Some(epoch + 1));
