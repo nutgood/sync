@@ -123,7 +123,7 @@ async fn open(
                 scratch,
             )
             .map_err(failure)?;
-            Ok(Tree::Disk(files))
+            Ok(Tree::Disk(Box::new(files)))
         }
         #[cfg(not(target_os = "linux"))]
         config::Driver::Filesystem { .. } => Err(invalid("filesystem pools require Linux").into()),

@@ -176,7 +176,7 @@ pub(crate) fn child(parent: &str, name: &str) -> Checked<String> {
 pub(super) enum Tree {
     S3(Box<crate::blob::s3::native::Keys>),
     #[cfg(target_os = "linux")]
-    Disk(crate::filesystem::native::Files),
+    Disk(Box<crate::filesystem::native::Files>),
 }
 
 impl Tree {
@@ -229,7 +229,7 @@ impl Tree {
                     source.map(|s| (s.root.as_str(), s.mount)),
                     scratch,
                 )?;
-                Ok(Self::Disk(files))
+                Ok(Self::Disk(Box::new(files)))
             }
             Backend::S3(s3) => {
                 let keys = crate::blob::s3::native::Keys::open(

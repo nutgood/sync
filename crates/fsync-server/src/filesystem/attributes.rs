@@ -239,7 +239,7 @@ fn owning_group(acl: &[u8]) -> Result<u32> {
     let entries = acl.strip_prefix(&2_u32.to_le_bytes());
     entries
         .into_iter()
-        .flat_map(|e| e.chunks_exact(8))
+        .flat_map(|e| e.as_chunks::<8>().0)
         .find(|e| e[..2] == [4, 0])
         .map(|e| u32::from(e[2] & 7))
         .ok_or(Fault::Bad("This folder has an unsupported access list."))
