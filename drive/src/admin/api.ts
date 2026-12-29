@@ -219,7 +219,13 @@ export class AdminApi {
       method:"DELETE",headers:{Authorization:"Bearer "+token},redirect:"error",credentials:"omit",mode:"same-origin",referrerPolicy:"same-origin",keepalive:true,
     }).catch(()=>{});
   }
+  // Automatic updates authenticate without counting as activity, here or on
+  // the server. Only use this with the server's progress routes.
+  observe<T>(path:string):Promise<T> { return this.send<T>(path,"GET"); }
   async request<T>(path:string,method="GET",body?:unknown,loginKey?:string,signal?:AbortSignal):Promise<T> {
+    return this.send<T>(path,method,body,loginKey,signal,!loginKey);
+  }
+  private async send<T>(path:string,method:string,body?:unknown,loginKey?:string,signal?:AbortSignal,active=false):Promise<T> {
     const token=loginKey ?? this.#session;
     if (!token) throw new Error("Sign in to Sync admin.");
     const res=await fetch("/admin/api"+path,{
@@ -234,7 +240,7 @@ export class AdminApi {
       const data=await res.json().catch(()=>({}));
       throw new Error(data.error || "Request failed ("+res.status+"). Try again.");
     }
-    if (!loginKey) this.touch();
+    if (active) this.touch();
     return res.status===204 ? (undefined as T) : await res.json() as T;
   }
 }

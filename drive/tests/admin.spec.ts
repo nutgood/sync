@@ -150,6 +150,56 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
   }finally{await drive.cleanup();}
 });
 
+test("progress updates of a running move do not keep an unattended console signed in",async({page,browser,request})=>{
+  const {drive,key}=instance();
+  const owner=await browser.newPage();
+  try {
+    await drive.start();
+    await register(owner,drive.setup,"robin");
+    await sync(owner);
+    const headers=auth(await session(request,drive,key));
+    const users:UserPage=await (await request.get(drive.origin+"/admin/api/users?kind=person",{headers})).json();
+    const path="/admin/api/users/"+users.users[0].id+"/storage";
+    expect((await request.get(drive.origin+path+"/progress")).status()).toBe(401);
+    expect(await (await request.get(drive.origin+path+"/progress",{headers})).json())
+      .toEqual(await (await request.get(drive.origin+path,{headers})).json());
+    let polls=0;
+    let requests=0;
+    // Keep the operation in progress for as long as the console watches it.
+    await page.route(url=>url.pathname===path || url.pathname===path+"/progress",async route=>{
+      if (route.request().url().includes("/progress")) polls++; else requests++;
+      const response=await route.fetch();
+      const json=await response.json();
+      json.spaces[0].operation={revision:"a",stage:"copying",source:null,destination:null,reviewed_bytes:1,reviewed_objects:1,
+        inherited_bytes:0,planned_bytes:1,copied_objects:0,copied_bytes:0,updated_ms:Date.now(),problem:null};
+      await route.fulfill({response,json});
+    });
+    await page.clock.install();
+    await admin(page,drive,key);
+    await page.goto(drive.origin+"/admin/#users/"+users.users[0].id);
+    const section=page.getByRole("region",{name:"Space storage"});
+    await expect(section).toContainText("Moving");
+    const advance=async(minutes:number)=>{
+      const before=polls;
+      await page.clock.fastForward(minutes*60_000);
+      await expect.poll(()=>polls).toBeGreaterThan(before);
+    };
+    await advance(20);
+    // Actual use starts another 30 minutes.
+    await button(page,"Refresh data").click();
+    await expect(button(page,"Refresh data")).toBeEnabled();
+    await advance(20);
+    await expect(section).toContainText("Moving");
+    expect(requests).toBeLessThan(3);
+    await page.clock.fastForward(11*60_000);
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("expired");
+  } finally {
+    await owner.close();
+    await drive.cleanup();
+  }
+});
+
 test("admin manages per-user namespaces, quotas, invitations, services and device holds",async ({browser,page,request})=>{
   test.setTimeout(150_000);
   const {drive,key}=instance();

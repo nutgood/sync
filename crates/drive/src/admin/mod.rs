@@ -148,7 +148,12 @@ pub fn router(
         .route("/invitations/{id}", delete(actions::revoke_invite))
         .route("/audit", get(journal::list))
         .route_layer(middleware::from_fn_with_state(admin.clone(), authorize));
+    // The console polls these on its own. They must stay read-only.
+    let background = Router::new()
+        .route("/users/{id}/storage/progress", get(placement::list))
+        .route_layer(middleware::from_fn_with_state(admin.clone(), observe));
     let mut api = protected
+        .merge(background)
         .route("/config", get(sso::config))
         .layer(DefaultBodyLimit::max(4096));
     if has_key {
@@ -236,13 +241,23 @@ async fn issue(admin: &Admin, label: String, provider_expiry: Option<Ms>) -> Rep
     ))
 }
 
-async fn authorize(State(admin): State<Service>, mut req: Request, next: Next) -> Result<Response> {
+async fn authorize(State(admin): State<Service>, req: Request, next: Next) -> Result<Response> {
     let key = digest(bearer(req.headers())?);
-    let now = admin.state.now_ms();
-    let operator = admin.sessions.authorize(key, now).await?;
+    let operator = admin.sessions.authorize(key, admin.state.now_ms()).await?;
+    Ok(proceed(operator, req, next).await)
+}
+
+/// Automatic updates must not keep an unattended console signed in.
+async fn observe(State(admin): State<Service>, req: Request, next: Next) -> Result<Response> {
+    let key = digest(bearer(req.headers())?);
+    let operator = admin.sessions.observe(key, admin.state.now_ms()).await?;
+    Ok(proceed(operator, req, next).await)
+}
+
+async fn proceed(operator: Operator, mut req: Request, next: Next) -> Response {
     req.headers_mut().remove(header::AUTHORIZATION);
     req.extensions_mut().insert(operator);
-    Ok(next.run(req).await)
+    next.run(req).await
 }
 
 // Only operators need the current lock holders. Keep this out of

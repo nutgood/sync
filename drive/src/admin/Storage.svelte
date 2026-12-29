@@ -72,18 +72,19 @@
   const assignment=(pool:string,layout:Layout):Assignment|null=>pool?{pool,layout}:null;
   const mode=(profile:Profile|null)=>profile==="plaintext"?"Server-readable":"End-to-end encrypted";
 
-  async function load(index=cursors.length-1,after=cursors[index]) {
+  async function load(index=cursors.length-1,after=cursors[index],background=false) {
     const request=++generation;
     clearTimeout(timer);
     try {
-      const next=await api.request<Page>(path+(after?"?after="+after:""));
+      const query=after?"?after="+after:"";
+      const next=await (background ? api.observe<Page>(path+"/progress"+query) : api.request<Page>(path+query));
       if (disposed||request!==generation) return;
       problem="";
       page=next;
       cursors=[...cursors.slice(0,index),after];
       if (selected&&!next.spaces.some(s=>s.id===selected)) close();
       if(next.spaces.some(s=>s.operation?.stage==="reviewing"||s.operation?.stage==="copying")) {
-        timer=setTimeout(()=>void load(),1500);
+        timer=setTimeout(()=>void load(undefined,undefined,true),1500);
       }
     } catch(e) {
       if (!disposed&&request===generation) problem=errorText(e);

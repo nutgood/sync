@@ -2,7 +2,7 @@
 //! short-lived and usable only on nodes with matching operator policy.
 use std::sync::Mutex;
 
-use fsync_server::{Dir, KeyRange, MetaStore, Table, WriteTx, store::tables::MapTable};
+use fsync_server::{Dir, KeyRange, MetaStore, Table, WriteTx, run_read, store::tables::MapTable};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -31,13 +31,16 @@ impl Session {
     fn valid(&self, now: Ms) -> bool {
         self.expires > now && self.idle > now
     }
-    fn touch(&mut self, key: Id, now: Ms) -> Operator {
-        // Concurrent requests can arrive in a different order at the database.
-        self.idle = self.idle.max(now.saturating_add(IDLE));
+    fn operator(&self, key: Id) -> Operator {
         Operator {
             key,
             label: self.label.clone(),
         }
+    }
+    fn touch(&mut self, key: Id, now: Ms) -> Operator {
+        // Concurrent requests can arrive in a different order at the database.
+        self.idle = self.idle.max(now.saturating_add(IDLE));
+        self.operator(key)
     }
 }
 
@@ -161,6 +164,25 @@ impl Sessions {
         }
     }
 
+    /// Check a ticket without extending its idle time.
+    pub(super) async fn observe(&self, key: Id, now: Ms) -> Result<Operator> {
+        match &self.mode {
+            Mode::Local(entries) => {
+                let entries = entries.lock().map_err(|_| UNAVAILABLE)?;
+                let session = entries.get(&key).filter(|s| s.valid(now));
+                Ok(session.ok_or(UNAUTHORIZED)?.operator(key))
+            }
+            Mode::Shared(policy) => {
+                let id = ticket(policy, &key);
+                run_read(self.db.clone(), move |tx| {
+                    let session = SESSIONS.get(tx, &id)?.filter(|s| s.valid(now));
+                    Ok(session.ok_or(UNAUTHORIZED)?.operator(key))
+                })
+                .await
+            }
+        }
+    }
+
     pub(super) async fn logout(&self, key: Id, event: journal::Event) -> Result<()> {
         let id = match &self.mode {
             Mode::Local(entries) => {
@@ -221,6 +243,31 @@ mod tests {
         let event = journal::Event::new(&op, 5, "Sign out", None, "Test".into()).unwrap();
         a.logout(op.key, event).await.unwrap();
         assert!(b.authorize([3; 32], 6).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn background_requests_never_extend_the_idle_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(SqliteStore::open(dir.path().join("test.db")).unwrap());
+        for mode in [Mode::Local(Mutex::default()), Mode::Shared([7; 32])] {
+            let store = Sessions {
+                db: db.clone(),
+                mode,
+            };
+            issue(&store, 1, 0, LIFETIME).await;
+            for now in [1, IDLE / 2, IDLE - 1] {
+                let op = store.observe([1; 32], now).await.unwrap();
+                assert_eq!(op.label, "test");
+            }
+            assert!(store.observe([1; 32], IDLE).await.is_err());
+            assert!(store.authorize([1; 32], IDLE).await.is_err());
+            // Real activity still counts, up to the end of the session.
+            issue(&store, 2, 0, 2 * IDLE).await;
+            store.authorize([2; 32], IDLE - 1).await.unwrap();
+            store.observe([2; 32], 2 * IDLE - 2).await.unwrap();
+            assert!(store.observe([2; 32], 2 * IDLE - 1).await.is_err());
+            assert!(store.observe([3; 32], 1).await.is_err());
+        }
     }
 
     #[tokio::test]
