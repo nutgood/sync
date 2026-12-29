@@ -6,10 +6,15 @@
 //!
 //! The scope is the authenticated principal (`a:<account>`, `i:<issuer>|<subject>`,
 //! `l:<token hash>`, `p:<ip>`). The middleware authenticates the request itself before
-//! consulting the store (a stored response is never replayed to a caller that could not
-//! have made the request); a request that does not authenticate passes through to the
-//! handler, which rejects it. A local mutex coalesces duplicate requests before
-//! they compete for a shared claim. Responses with status 429 or ≥ 500 are not stored.
+//! consulting the store: a stored response is never replayed to a caller that could not
+//! have made the request. A session or link credential is checked and charged (S-7.12)
+//! before the body is buffered, so a replay costs as much of the budget as any call. A
+//! request without a usable ID token passes through to the handler, which rejects it. A
+//! local mutex coalesces duplicate requests before they compete for a shared claim.
+//! Responses with status 429 or ≥ 500 are not stored.
+//!
+//! A claimed request runs to its end even if the client disconnects. Otherwise its claim
+//! would keep refusing the client's own retry until it expires.
 
 mod receipt;
 pub(crate) use receipt::receipt;
@@ -28,11 +33,11 @@ use http_body_util::BodyExt;
 
 use crate::auth::request_mac::{AuthScheme, H_ID_TOKEN, auth_scheme};
 use crate::auth::{
-    client_ip, lookup_link, read_body, request_target, route_body_limit, session_from_headers,
-    verify_id_token,
+    Charged, PendingSession, Principal, authenticate_link, authenticate_session_headers, client_ip,
+    read_body, request_target, route_body_limit, verify_id_token,
 };
 use crate::clock::{DAY, Ms};
-use crate::error::ApiError;
+use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use crate::store::run_write;
 use crate::store::tables::{self, IdemRow};
@@ -113,49 +118,45 @@ pub fn req_hash(method: &str, path_and_query: &str, body: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-/// The authenticated scope of a buffered request, or `None` if it does not authenticate
-/// (then the handler produces the error and nothing is stored).
-async fn scope_of(
+/// Who claims to be calling, as far as the headers tell.
+enum Claimed {
+    /// Valid headers. The MAC still has to match the body.
+    Session(Box<PendingSession>),
+    Link(Principal),
+    /// An ID token, in a header or the body, or nobody in particular.
+    Other,
+}
+
+/// The scope of a buffered request without a credential, or `None` if its ID token is not
+/// valid (then the handler produces the error and nothing is stored).
+async fn identity_scope(
     state: &AppState,
     parts: &axum::http::request::Parts,
     body: &Bytes,
-) -> Option<String> {
-    match auth_scheme(&parts.headers) {
-        AuthScheme::Session(_) => {
-            let p = session_from_headers(state, parts).await.ok()?;
-            let ctx = p.finish(&fsync_crypto::session::body_hash(body)).ok()?;
-            Some(format!("a:{}", hex::encode(ctx.account_id)))
-        }
-        AuthScheme::Link(b) => {
-            let (_, _, th) = lookup_link(state, &b).await.ok()??;
-            Some(format!("l:{}", hex::encode(th)))
-        }
-        AuthScheme::Other => None,
-        AuthScheme::None => {
-            let token = match parts.headers.get(H_ID_TOKEN) {
-                Some(v) => Some(v.to_str().ok()?.to_string()),
-                None if is_json(&parts.headers) => {
-                    serde_json::from_slice::<serde_json::Value>(body)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("id_token")
-                                .and_then(|t| t.as_str())
-                                .map(str::to_string)
-                        })
-                }
-                None => None,
-            };
-            match token {
-                Some(t) => {
-                    let id = verify_id_token(state, &t).await.ok()?;
-                    Some(format!("i:{}|{}", id.issuer, id.subject))
-                }
-                None => Some(format!(
-                    "p:{}",
-                    client_ip(state, &parts.headers, &parts.extensions)
-                )),
-            }
-        }
+) -> ApiResult<Option<String>> {
+    let token = match parts.headers.get(H_ID_TOKEN) {
+        Some(v) => match v.to_str() {
+            Ok(t) => Some(t.to_string()),
+            Err(_) => return Ok(None),
+        },
+        None if is_json(&parts.headers) => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("id_token")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_string)
+            }),
+        None => None,
+    };
+    let Some(token) = token else {
+        let ip = client_ip(state, &parts.headers, &parts.extensions);
+        return Ok(Some(format!("p:{ip}")));
+    };
+    match verify_id_token(state, &token).await {
+        Ok(id) => Ok(Some(format!("i:{}|{}", id.issuer, id.subject))),
+        // The handler would only wait for the same identity provider again.
+        Err(e) if e.status().is_server_error() => Err(e),
+        Err(_) => Ok(None),
     }
 }
 
@@ -193,40 +194,84 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
             .into_response();
     }
     let key = String::from_utf8_lossy(key_hdr.as_bytes()).into_owned();
-    let (parts, body) = req.into_parts();
+    match keyed(state, key, req, next).await {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn keyed(state: AppState, key: String, req: Request, next: Next) -> ApiResult<Response> {
+    let (mut parts, body) = req.into_parts();
     // The route's own S-7.2 limit (from Content-Length before reading, then while
     // reading), so the middleware never buffers more than the handler would accept.
     let limit = route_body_limit(&parts.method, parts.uri.path());
+    let scheme = auth_scheme(&parts.headers);
     // DOS-4: the large routes are Session-only; without a session credential the handler
     // refuses the request before buffering, so the middleware must not buffer either.
-    if limit.max > crate::auth::MIB
-        && !matches!(auth_scheme(&parts.headers), AuthScheme::Session(_))
-    {
-        return next.run(Request::from_parts(parts, body)).await;
-    }
-    let body = match read_body(&parts.headers, body, limit).await {
-        Ok(b) => b,
-        Err(e) => return e.into_response(),
+    let refused = match scheme {
+        AuthScheme::Session(_) => false,
+        AuthScheme::Other => true,
+        AuthScheme::Link(_) | AuthScheme::None => limit.max > crate::auth::MIB,
     };
-    let Some(scope) = scope_of(&state, &parts, &body).await else {
-        return next.run(Request::from_parts(parts, Body::from(body))).await;
+    if refused {
+        return Ok(next.run(Request::from_parts(parts, body)).await);
+    }
+    let claimed = match scheme {
+        AuthScheme::Session(_) => Claimed::Session(Box::new(
+            authenticate_session_headers(&state, &parts).await?,
+        )),
+        AuthScheme::Link(b) => Claimed::Link(authenticate_link(&state, &parts, &b).await?),
+        // `ip_rate_limit` charged the IP bucket.
+        AuthScheme::None | AuthScheme::Other => Claimed::Other,
+    };
+    if !matches!(claimed, Claimed::Other) {
+        parts.extensions.insert(Charged);
+    }
+    let body = read_body(&state, &parts.headers, body, limit).await?;
+    let scope = match claimed {
+        Claimed::Session(p) => {
+            let ctx = p.finish(&fsync_crypto::session::body_hash(&body))?;
+            format!("a:{}", hex::encode(ctx.account_id))
+        }
+        Claimed::Link(p) => p.idem_scope(),
+        Claimed::Other => match identity_scope(&state, &parts, &body).await? {
+            Some(scope) => scope,
+            None => {
+                let req = Request::from_parts(parts, Body::from(body));
+                return Ok(next.run(req).await);
+            }
+        },
     };
     let rh = req_hash(parts.method.as_str(), &request_target(&parts), &body);
-    let _guard = state.idem.lock(&scope, &key).await;
-    let claim = match receipt::start(&state, scope, key, rh).await {
-        Ok(Start::Run(claim)) => claim,
-        Ok(Start::Replay(row)) => return stored_response(&row),
-        Err(e) => return e.into_response(),
+    let guard = state.idem.lock(&scope, &key).await;
+    let run = async move {
+        let _guard = guard;
+        let claim = match receipt::start(&state, scope, key, rh).await? {
+            Start::Run(claim) => claim,
+            Start::Replay(row) => return Ok(stored_response(&row)),
+        };
+        let resp = REQUEST
+            .scope(
+                claim.clone(),
+                next.run(Request::from_parts(parts, Body::from(body))),
+            )
+            .await;
+        Ok(settle(&state, claim, resp).await)
     };
-    let resp = REQUEST
-        .scope(
-            claim.clone(),
-            next.run(Request::from_parts(parts, Body::from(body))),
-        )
-        .await;
+    // An embedded worker has no disconnects. Keep its request in one task.
+    #[cfg(target_arch = "wasm32")]
+    return run.await;
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::runtime::spawn(run)
+        .await
+        .map_err(|e| ApiError::internal(format!("keyed request: {e}")))?
+}
+
+/// Replaces the claim by the response, or releases it after a transient failure.
+async fn settle(state: &AppState, claim: Arc<receipt::Claim>, resp: Response) -> Response {
     let status = resp.status().as_u16();
     if status == 429 || status >= 500 {
-        if let Ok(Some(saved)) = claim.finish(&state, None).await {
+        if let Ok(Some(saved)) = claim.finish(state, None).await {
             return stored_response(&saved);
         }
         return resp;
@@ -238,7 +283,7 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
     {
         Ok(c) => c.to_bytes(),
         Err(e) => {
-            let _ = claim.finish(&state, None).await;
+            let _ = claim.finish(state, None).await;
             tracing::warn!("idempotent response not buffered: {e}");
             return ApiError::internal("response body").into_response();
         }
@@ -250,7 +295,7 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
         .unwrap_or("")
         .to_string();
     let reply = claim.reply(status, content_type, bytes.to_vec());
-    match claim.finish(&state, Some(reply)).await {
+    match claim.finish(state, Some(reply)).await {
         Ok(Some(saved)) => stored_response(&saved),
         Ok(None) => Response::from_parts(rparts, Body::from(bytes)),
         Err(_) => ApiError::unavailable().into_response(),

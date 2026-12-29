@@ -231,9 +231,9 @@ impl Server {
             chunk_locks: ChunkLocks::new(),
             // At most 64 MiB of encoded commits waiting to be processed.
             // Unlike staged uploads these are read directly into memory.
-            commit_slots: Arc::new(tokio::sync::Semaphore::new(
+            commit_slots: auth::commit::CommitSlots::new(
                 64 * 1024 * 1024 / fsync_proto::api::COMMIT_BYTES as usize,
-            )),
+            ),
             // Eight batches with eight PUTs used to occupy all the spool
             // slots. Preserve that I/O bound even for single-object commits.
             commit_puts: tokio::sync::Semaphore::new(64),

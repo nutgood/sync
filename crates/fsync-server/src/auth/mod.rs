@@ -24,6 +24,7 @@ pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use axum::body::Body;
 #[cfg(not(target_arch = "wasm32"))]
@@ -173,18 +174,49 @@ pub fn client_ip(state: &AppState, headers: &HeaderMap, ext: &axum::http::Extens
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
-/// Reads a whole body within `limit`, checking `Content-Length` first (S-7.2).
-pub async fn read_body(headers: &HeaderMap, body: Body, limit: BodyLimit) -> ApiResult<Bytes> {
-    if let Some(len) = headers
+/// Marks a request whose S-7.12 bucket is already charged: the idempotency middleware
+/// authenticates and charges before it buffers a body, then the handler authenticates again.
+#[derive(Clone, Copy)]
+pub(crate) struct Charged;
+
+/// Charges the IP bucket, unless the request was charged before.
+async fn charge_ip(state: &AppState, parts: &Parts) -> ApiResult<()> {
+    if parts.extensions.get::<Charged>().is_some() {
+        return Ok(());
+    }
+    let ip = client_ip(state, &parts.headers, &parts.extensions);
+    state
+        .limits()
+        .request(&format!("p:{ip}"), state.rate.ip_rate())
+        .await
+}
+
+/// The slowest client, in bytes per second, whose buffered body is still accepted.
+const MIN_BODY_RATE: u64 = 16 << 10;
+
+/// Reads a whole body within `limit`, checking `Content-Length` first (S-7.2). A stalled
+/// or endlessly slow body fails after the idle period plus the time its size justifies.
+pub async fn read_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+    limit: BodyLimit,
+) -> ApiResult<Bytes> {
+    let declared = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        && len > limit.max as u64
-    {
+        .and_then(|v| v.parse::<u64>().ok());
+    let most = declared.unwrap_or(limit.max as u64);
+    if most > limit.max as u64 {
         return Err(limit.error());
     }
+    let within =
+        Duration::from_secs(state.cfg.uploads.idle_timeout_secs + most.div_ceil(MIN_BODY_RATE));
     let limited = http_body_util::Limited::new(body, limit.max);
-    match limited.collect().await {
+    let read = crate::runtime::time::timeout(within, limited.collect())
+        .await
+        .map_err(|_| ApiError::unavailable().detail("the request body stalled"))?;
+    match read {
         Ok(c) => Ok(c.to_bytes()),
         Err(e) if e.is::<http_body_util::LengthLimitError>() => Err(limit.error()),
         Err(e) => Err(ApiError::invalid(format!("reading body: {e}"))),
@@ -251,7 +283,7 @@ pub async fn session_from_headers(state: &AppState, parts: &Parts) -> ApiResult<
 }
 
 /// S-7.3 steps 1-3 and 5 from the headers (no body read). Charges the account's rate
-/// bucket on success, the IP bucket on failure (S-7.12).
+/// bucket on success, the IP bucket on failure (S-7.12), once per request.
 pub async fn authenticate_session_headers(
     state: &AppState,
     parts: &Parts,
@@ -261,6 +293,9 @@ pub async fn authenticate_session_headers(
         .session
         .measure(session_from_headers(state, parts))
         .await;
+    if parts.extensions.get::<Charged>().is_some() {
+        return result;
+    }
     let (key, rate) = match &result {
         Ok(p) => (
             format!("a:{}", hex::encode(p.ctx.account_id)),
@@ -308,17 +343,24 @@ pub async fn lookup_link(
 
 /// S-7.4: `bearer` = B64 of 32 bytes; `token_hash = bearer_hash(bearer)`; the link's
 /// space must be active and the link member must still exist. Charges the link's bucket
-/// (per-IP rates, keyed by token hash) or, on failure, the IP bucket.
-pub async fn authenticate_link(state: &AppState, bearer: &str, ip: IpAddr) -> ApiResult<Principal> {
+/// (per-IP rates, keyed by token hash) or, on failure, the IP bucket, once per request.
+pub async fn authenticate_link(
+    state: &AppState,
+    parts: &Parts,
+    bearer: &str,
+) -> ApiResult<Principal> {
+    let ip = client_ip(state, &parts.headers, &parts.extensions);
     match lookup_link(state, bearer).await? {
         Some((space_id, link_id, token_hash)) => {
-            state
-                .limits()
-                .request(
-                    &format!("l:{}", hex::encode(token_hash)),
-                    state.rate.ip_rate(),
-                )
-                .await?;
+            if parts.extensions.get::<Charged>().is_none() {
+                state
+                    .limits()
+                    .request(
+                        &format!("l:{}", hex::encode(token_hash)),
+                        state.rate.ip_rate(),
+                    )
+                    .await?;
+            }
             Ok(Principal::Link {
                 ip,
                 space_id,
@@ -327,10 +369,7 @@ pub async fn authenticate_link(state: &AppState, bearer: &str, ip: IpAddr) -> Ap
             })
         }
         None => {
-            state
-                .limits()
-                .request(&format!("p:{ip}"), state.rate.ip_rate())
-                .await?;
+            charge_ip(state, parts).await?;
             Err(ApiError::unauthorized())
         }
     }
@@ -430,7 +469,7 @@ impl FromRequest<AppState> for Authed {
         let principal = match auth_scheme(&parts.headers) {
             AuthScheme::Session(_) => {
                 let pending = authenticate_session_headers(state, &parts).await?;
-                let body = read_body(&parts.headers, body, limit).await?;
+                let body = read_body(state, &parts.headers, body, limit).await?;
                 let ctx = pending.finish(&body_hash(&body))?;
                 return Ok(Authed {
                     principal: Principal::Session { ip, session: ctx },
@@ -440,7 +479,7 @@ impl FromRequest<AppState> for Authed {
                 });
             }
             AuthScheme::Link(bearer) => {
-                let p = authenticate_link(state, &bearer, ip).await?;
+                let p = authenticate_link(state, &parts, &bearer).await?;
                 // Links only read (S-7.4): no route above 1 MiB takes one (DOS-4).
                 if limit.max > MIB {
                     return Err(ApiError::unauthorized());
@@ -463,7 +502,7 @@ impl FromRequest<AppState> for Authed {
                 None => Principal::Public { ip },
             },
         };
-        let body = read_body(&parts.headers, body, limit).await?;
+        let body = read_body(state, &parts.headers, body, limit).await?;
         Ok(Authed {
             principal,
             body,
@@ -494,10 +533,7 @@ impl axum::extract::FromRequestParts<AppState> for PublicIp {
             auth_scheme(&parts.headers),
             AuthScheme::Session(_) | AuthScheme::Link(_)
         ) {
-            state
-                .limits()
-                .request(&format!("p:{ip}"), state.rate.ip_rate())
-                .await?;
+            charge_ip(state, parts).await?;
         }
         Ok(PublicIp(ip))
     }

@@ -58,9 +58,7 @@ pub struct AppInner {
     pub readiness: crate::readiness::Readiness,
     /// Limits and use of this process's realtime connections.
     pub realtime: crate::http::realtime::Realtime,
-    /// Caps small request bodies, including disconnected commits that are
-    /// still completing a transaction or waiting for storage.
-    pub(crate) commit_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) commit_slots: crate::auth::commit::CommitSlots,
     /// Concurrent small object writes across all bounded commits.
     pub(crate) commit_puts: tokio::sync::Semaphore,
     /// Bounded scratch for file staging and optional parallel read-ahead.
