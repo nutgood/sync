@@ -105,6 +105,10 @@
         {/if}
       </div>
     {/each}
+    {#if devices?.enrollmentService}
+      <h3>Server enrollment</h3>
+      <p>Your server can give new devices access to server-readable spaces when you sign in. It cannot unlock encrypted spaces.</p>
+    {/if}
     <div class="vertical">
       <h3>Account ID</h3><code class="verify-code">{account}</code>
       <CopyButton text={account} label="Copy account ID"/>

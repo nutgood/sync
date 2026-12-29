@@ -914,10 +914,10 @@ impl Drive {
             }
             Devices => {
                 let devices = self.device()?.devices();
-                let known: Vec<_> = devices
-                    .list()
-                    .await?
-                    .iter()
+                let all = devices.list_with_services().await?;
+                let enrollment_service = all.iter().any(|d| d.is_enrollment_service());
+                let known: Vec<_> = all.iter()
+                    .filter(|d| !d.is_enrollment_service())
                     .map(|d| json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device,
                     "recoveryUnavailable":d.recovery_unavailable}))
                     .collect();
@@ -929,7 +929,7 @@ impl Drive {
                 };
                 return Ok(
                     json!({"known":known,"pending":pending, "canApprove":can_approve,
-                    "canRemove":devices.can_remove(),
+                    "canRemove":devices.can_remove(),"enrollmentService":enrollment_service,
                     "revoking":devices.revocation_pending().await?}),
                 );
             }

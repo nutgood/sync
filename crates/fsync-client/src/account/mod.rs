@@ -152,6 +152,13 @@ pub struct DeviceInfo {
     pub recovery_unavailable: bool,
 }
 
+impl DeviceInfo {
+    /// The service signer for server-readable spaces cannot sign in as a device.
+    pub fn is_enrollment_service(&self) -> bool {
+        self.client_id == fsync_proto::chain::PLAINTEXT_ISSUER
+    }
+}
+
 /// An enrollment request seen by an existing device (C-3.3).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -745,8 +745,11 @@ on `Event::SpaceAccessChanged` even when the file tree has not changed.
   credential is never sent to the signer. The server retains only its
   signing credential and the dedicated plaintext account key in the paired
   metadata backup. The signer cannot open a session. Removing or disabling
-  it stops new grants. Removing a device invalidates its access, without
-  erasing copies of readable data it already downloaded.
+  it stops new grants. `Devices::list()` and recovery list only the
+  user's devices. To inspect the signer, call `Devices::list_with_services()`
+  and check `DeviceInfo::is_enrollment_service()`. Removing a device
+  invalidates its access, without erasing copies of readable data it
+  already downloaded.
 * Membership creation, invite completion and rotation must reject a
   plaintext enrollment key for an E2EE space before wrapping any keys.
   Both clients and servers enforce this rule. A device's existing approval

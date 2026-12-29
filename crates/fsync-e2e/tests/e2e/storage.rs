@@ -1090,6 +1090,47 @@ fn enabling_plaintext_cannot_replace_an_older_encrypted_home() {
 }
 
 #[test]
+fn recovering_all_user_devices_keeps_server_enrollment_available() {
+    use fsync_e2e::env::confirm_ceremony;
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let person = env.person("recovery-readable@example.org");
+        let opts = || DeviceOpts {
+            run: false,
+            ..DeviceOpts::http_only()
+        };
+        let owner = env.device(&person, "owner", opts()).await;
+        let account = owner.sync.sign_in_plaintext().await.unwrap();
+        let ceremony = owner.sync.master_key_ceremony().unwrap();
+        confirm_ceremony(&owner.sync).await;
+        let reader = env.device(&person, "reader", opts()).await;
+        assert_eq!(reader.sync.sign_in_plaintext().await.unwrap(), account);
+        let devices = owner.sync.devices();
+        assert_eq!(devices.list().await.unwrap().len(), 2);
+        let all = devices.list_with_services().await.unwrap();
+        assert_eq!(all.len(), 3);
+        let issuer = all
+            .iter()
+            .find(|d| d.is_enrollment_service())
+            .unwrap()
+            .device_id;
+
+        let recovered = env.device(&person, "recovered", opts()).await;
+        let recovery = recovered.sync.recover(&ceremony.text).await.unwrap();
+        assert_eq!(recovery.other_devices.len(), 2);
+        assert!(recovery.other_devices.iter().all(|d| d.device_id != issuer));
+        recovery.complete(&recovered.sync, vec![]).await.unwrap();
+        confirm_ceremony(&recovered.sync).await;
+        let remaining = recovered.sync.devices().list().await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].this_device);
+        let new_reader = env.device(&person, "new reader", opts()).await;
+        assert_eq!(new_reader.sync.sign_in_plaintext().await.unwrap(), account);
+        assert!(new_reader.sync.plaintext_only());
+    });
+}
+
+#[test]
 fn the_first_readable_browser_can_resume_removing_another_device() {
     use fsync_e2e::{Action, Matcher, calls};
     run_local(async {

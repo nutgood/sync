@@ -77,6 +77,8 @@ test("OIDC readable home and a second space work on a fresh browser without vaul
     await expect(button(fresh, "Unlock encrypted spaces")).toHaveCount(0);
     await button(page, "Devices").click();
     await expect(dialog(page)).toContainText("without pairing");
+    await expect(dialog(page)).toContainText("Server enrollment");
+    await expect(dialog(page).locator(".activity-row")).toHaveCount(2);
     await expect(button(page, "Remove")).toBeVisible();
     await button(page, "Close").click();
     await button(fresh, "Devices").click();

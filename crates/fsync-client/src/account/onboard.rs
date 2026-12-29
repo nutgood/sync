@@ -1179,7 +1179,9 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
             .collect(),
         other_devices: devices_of(&chain, &id)
             .into_iter()
-            .filter(|d| d.device_id != device_id)
+            // Revoking all other devices does not mean permanently
+            // disabling sign-in to server-readable spaces.
+            .filter(|d| d.device_id != device_id && !d.is_enrollment_service())
             .collect(),
     })
 }

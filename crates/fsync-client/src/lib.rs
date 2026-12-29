@@ -1400,8 +1400,18 @@ impl Devices {
         !self.inner.plaintext_only() && self.can_remove()
     }
 
-    /// From the own verified chain.
+    /// Connected devices on the verified account chain. This excludes the
+    /// server's enrollment service, which cannot open a session.
     pub async fn list(&self) -> Result<Vec<DeviceInfo>, Error> {
+        let mut devices = self.list_with_services().await?;
+        devices.retain(|d| !d.is_enrollment_service());
+        Ok(devices)
+    }
+
+    /// Include the enrollment service when inspecting an account. Do not
+    /// offer ordinary device removal for it. Revoking its signing identity
+    /// permanently stops new server-readable grants for this account.
+    pub async fn list_with_services(&self) -> Result<Vec<DeviceInfo>, Error> {
         let id = self.inner.identity()?;
         let chain = account::onboard::own_chain(&self.inner).await?;
         Ok(account::devices_of(&chain, &id))

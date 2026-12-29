@@ -86,6 +86,7 @@ export interface PairRequest {
 export interface Devices {
   canRemove?: boolean;
   canApprove?: boolean;
+  enrollmentService?: boolean;
   revoking: boolean;
   known: { id: Id; label: string; clientId: string; current: boolean; recoveryUnavailable?: boolean }[];
   pending: PairRequest[];
