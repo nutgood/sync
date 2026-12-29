@@ -3091,8 +3091,14 @@ fn a_malformed_caption_affects_only_its_own_link() {
         let captions = "SELECT count(*) FROM album_assets WHERE caption IS NOT NULL";
         let garbled = vec![0xa5; 40];
         // Text sealed by the object API, no body, then bytes nobody can open.
-        for raw in [None, Some(vec![]), Some(garbled)] {
+        for (raw, repair_as_owner) in [
+            (Some(vec![]), false),
+            (None, false),
+            (None, true),
+            (Some(garbled), false),
+        ] {
             let other_format = raw.is_none();
+            let empty = raw.as_ref().is_some_and(Vec::is_empty);
             let opaque = encrypted(&lib) && raw.as_ref().is_some_and(|b| !b.is_empty());
             let mut sub = reader.subscribe(None, []).await.unwrap();
             follow(&reader, &mut sub, 1_048_576).await;
@@ -3124,6 +3130,22 @@ fn a_malformed_caption_affects_only_its_own_link() {
             assert_eq!(scalar(&db, captions), V::Integer(3));
             assert_eq!(db.invalid_links(&lib).unwrap(), [(vec![2], vec![16])]);
             assert_eq!(lib.malformed_link(&key).unwrap(), opaque);
+            if empty {
+                change(
+                    &mut view,
+                    "UPDATE album_assets SET position=6 WHERE caption IS NULL",
+                );
+                let report = view.flush(&mut reader, 1).await.unwrap();
+                assert_eq!((report.accepted, report.conflicts), (1, 0));
+                db.refresh(&mut lib).await.unwrap();
+                assert_eq!(
+                    scalar(
+                        &db,
+                        "SELECT position FROM album_assets WHERE caption IS NULL"
+                    ),
+                    V::Integer(6)
+                );
+            }
             if other_format {
                 // A position-only edit must preserve an SDK caption which
                 // has no SQLite representation, from either side.
@@ -3148,6 +3170,38 @@ fn a_malformed_caption_affects_only_its_own_link() {
                     lib.link_attributes(&key).unwrap(),
                     Some(b"Just text".to_vec())
                 );
+                // Supplying a replacement caption also resolves the blocked
+                // move. Neither side needs to discard its other drafts.
+                let (binding, handle) = if repair_as_owner {
+                    (&mut db, &mut lib)
+                } else {
+                    (&mut view, &mut reader)
+                };
+                change(
+                    binding,
+                    "UPDATE album_assets SET position=8 WHERE caption IS NULL",
+                );
+                assert_eq!(binding.flush(handle, 1).await.unwrap().conflicts, 1);
+                change(
+                    binding,
+                    "UPDATE album_assets SET caption='Repaired' WHERE caption IS NULL",
+                );
+                let report = binding.flush(handle, 1).await.unwrap();
+                assert_eq!(
+                    (report.accepted, report.conflicts, report.pending),
+                    (1, 0, 0)
+                );
+                db.refresh(&mut lib).await.unwrap();
+                consume(&mut view, &reader).await;
+                for binding in [&db, &view] {
+                    assert_eq!(
+                        scalar(
+                            binding,
+                            "SELECT position FROM album_assets WHERE caption='Repaired'"
+                        ),
+                        V::Integer(8)
+                    );
+                }
             }
             // The signed head stays in the coverage of the whole library.
             lib.checkpoint().await.unwrap();

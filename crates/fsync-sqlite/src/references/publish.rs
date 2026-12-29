@@ -169,7 +169,9 @@ impl Draft {
     // replace the original bytes with that placeholder. Require a caption
     // to explicitly replace them, or let the user undo the move.
     fn check_caption(&self, body: Option<&[u8]>) -> Result<()> {
-        if self.caption.is_none() && body.is_some_and(|b| payload::read_link(b).is_err()) {
+        if self.caption.is_none()
+            && body.is_some_and(|b| !b.is_empty() && payload::read_link(b).is_err())
+        {
             return Err(Error::Stale);
         }
         Ok(())
@@ -265,12 +267,19 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
     if matches!(d.kind, Trash | DeleteCollection | Unlink) {
         return remove_prior(db, d, kind);
     }
+    // A move of a link with an unreadable caption can be repaired by
+    // explicitly supplying a caption. Keep the same identity and base:
+    // prepare() still checks for a real revision conflict before sending.
+    let repair =
+        d.kind == Annotate && d.caption.is_some() && d.target.is_some() && d.expected.is_some();
     let Some((seq, action)) = db
         .prepare_cached(
             "SELECT seq,action FROM (SELECT * FROM __fsync_ref_queue
           WHERE kind=?1 AND album IS ?2 AND asset IS ?3 AND seq<?4
           ORDER BY seq DESC LIMIT 1)
-          WHERE operation IS NULL AND (conflict=0 OR conflict=4) AND (action=1 OR (action=2 AND target IS ?5 AND expected IS ?6))",
+          WHERE operation IS NULL
+          AND (conflict IN (0,4) OR (?7 AND action=2 AND conflict=1 AND caption IS NULL))
+          AND (action=1 OR (action=2 AND target IS ?5 AND expected IS ?6))",
         )?
         .query_row(
             params![
@@ -279,7 +288,8 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
                 d.asset,
                 d.sequence,
                 d.target.as_ref().map(|x| x.as_ref()),
-                d.expected.as_ref().map(|x| x.as_ref())
+                d.expected.as_ref().map(|x| x.as_ref()),
+                repair
             ],
             |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u8>(1)?)),
         )
