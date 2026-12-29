@@ -55,6 +55,22 @@ private struct Reader {
     }
 }
 
+/// A time limit that only counts while the process can run. A locked phone or
+/// a sleeping Mac also stops the worker, so that time says nothing about it.
+package enum ActiveTime {
+    package static func wait<C: Clock>(_ limit: Duration, step: Duration = .seconds(5),
+                                       clock: C) async throws where C.Duration == Duration {
+        var remaining = limit
+        while remaining > .zero {
+            let tick = min(step, remaining)
+            let start = clock.now
+            try await clock.sleep(until: start.advanced(by: tick), tolerance: nil)
+            // Waking far too late means the process was suspended meanwhile.
+            if start.duration(to: clock.now) < tick + step { remaining -= tick }
+        }
+    }
+}
+
 @MainActor
 package final class Worker {
     #if os(iOS)
@@ -176,7 +192,7 @@ package final class Worker {
             waiting[id] = continuation
             if !["download", "upload", "copyEntry", "previewLocation", "addLocation", "finder"].contains(action) {
                 timers[id] = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(90)) } catch { return }
+                    do { try await ActiveTime.wait(.seconds(90), clock: ContinuousClock()) } catch { return }
                     self?.timers.removeValue(forKey: id)
                     self?.waiting.removeValue(forKey: id)?.resume(throwing:
                         DriveError.message("Drive hasn’t answered. Check the current state before trying again."))
