@@ -1406,10 +1406,11 @@ impl Binding {
                     |r| r.get::<_, bool>(0),
                 )?
             {
-                let attributes = lib
-                    .link_attributes(key)?
-                    .ok_or(fsync_client::Error::KeyUnavailable)?;
-                let (position, caption) = payload::read_link(&attributes)?;
+                let attributes = lib.link_attributes(key)?;
+                if attributes.is_none() && !lib.malformed_link(key)? {
+                    return Err(fsync_client::Error::KeyUnavailable.into());
+                }
+                let (position, caption) = payload::show_link(attributes.as_deref());
                 let [_, _, links] = self.tables.names();
                 db.execute("UPDATE __fsync_ref_state SET applying=1", [])?;
                 db.execute(

@@ -1,6 +1,6 @@
 //! Re-protect current labels, link attributes and read grants after a no-history
 //! join. Reuse the canonical payload. Never hand out a prior generation key.
-use super::*;
+use super::{feed::Protected, *};
 
 /// Result of a bounded publisher pass. Repeat until `more` is false.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -214,17 +214,21 @@ impl Library {
                 }
                 Work::Caption(k) => {
                     let l = &self.graph.links.get(&k.id).ok_or(Error::NotFound)?.1;
-                    let body = self
-                        .project(
-                            &l.audience,
-                            &self.attribute_ad(&k, &l.audience),
-                            &l.attributes.body,
-                        )?
-                        .ok_or(Error::KeyUnavailable)?;
-                    let op = self
-                        .prepare_annotation(&k, &body, l.attributes.public.clone())?
-                        .maintenance();
-                    self.submit(op).await?;
+                    let op = match self.protected(&k, &l.audience, &l.attributes.body)? {
+                        Protected::Open(body) => {
+                            self.prepare_annotation(&k, &body, l.attributes.public.clone())?
+                        }
+                        // Nobody can open these, whatever the epoch. Move the
+                        // same bytes along, so that current members see one
+                        // malformed link rather than wait for an older key.
+                        Protected::Malformed => self.annotate_as(
+                            &k,
+                            self.graph.audience(&k.collection)?.clone(),
+                            l.attributes.clone(),
+                        )?,
+                        Protected::Preparing => return Err(Error::KeyUnavailable),
+                    };
+                    self.submit(op.maintenance()).await?;
                     result.annotations += 1;
                 }
                 Work::Access(path) => {

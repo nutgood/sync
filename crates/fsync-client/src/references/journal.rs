@@ -1,7 +1,7 @@
 //! Owner replay. A server list of recipients never authorizes key release.
 //! Apply signed mutations in order and compare keyring changes with independently
 //! verified Sync state. Commit events and the local pin as one durable batch.
-use super::*;
+use super::{feed::Protected, *};
 use fsync_proto::keyring::state::KeyringState;
 
 use imbl::{OrdMap, OrdSet};
@@ -516,16 +516,16 @@ impl Library {
                 if old.audience == a.audience || old.attributes.public != a.attributes.public {
                     return None;
                 }
-                let decode = |epoch: &Epoch, body: &Bytes| {
-                    self.project(epoch, &self.attribute_ad(&a.key, epoch), body)
-                        .ok()
-                        .flatten()
-                };
-                (
-                    a.previous,
-                    decode(&old.audience, &old.attributes.body)?,
-                    decode(&a.audience, &a.attributes.body)?,
-                )
+                let (from, to) = (&old.attributes.body, &a.attributes.body);
+                let decode = |e: &Epoch, body: &Bytes| self.protected(&a.key, e, body).ok();
+                match (decode(&old.audience, from)?, decode(&a.audience, to)?) {
+                    (Protected::Open(old), Protected::Open(new)) => (a.previous, old, new),
+                    // Malformed fields are carried forward byte for byte.
+                    (Protected::Malformed, Protected::Malformed) => {
+                        (a.previous, from.0.clone(), to.0.clone())
+                    }
+                    _ => return None,
+                }
             }
             _ => return None,
         };

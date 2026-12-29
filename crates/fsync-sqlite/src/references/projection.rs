@@ -233,21 +233,22 @@ impl Binding {
                     revision,
                     previous,
                     attributes,
+                    malformed,
                     public,
                 } => {
                     if !public.is_empty() || key.policy != self.policy {
                         return Err(Error::InvalidChange);
                     }
-                    let Some(data) = attributes.filter(|_| {
-                        !withheld.contains(&(1, key.object.id))
-                            && !withheld.contains(&(2, key.collection.id))
-                    }) else {
+                    if (attributes.is_none() && !malformed)
+                        || withheld.contains(&(1, key.object.id))
+                        || withheld.contains(&(2, key.collection.id))
+                    {
                         waiting.execute(params![3, key.id.as_ref(), revision.as_ref(), 0])?;
                         continue;
-                    };
+                    }
                     let album = local_id(db, 2, &key.collection, false)?;
                     let asset = local_id(db, 1, &key.object, false)?;
-                    let (position, caption) = payload::read_link(&data)?;
+                    let (position, caption) = payload::show_link(attributes.as_deref());
                     if !self.publisher
                         && let Some(prior) = previous
                     {

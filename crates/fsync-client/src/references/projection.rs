@@ -1,6 +1,6 @@
 //! Typed local projection for application databases. Only one relation is bound
 //! to each join table. Other paths still count for the effective read decision.
-use super::*;
+use super::{feed::Protected, *};
 use std::borrow::Cow;
 
 /// One projected row. Inputs remain opaque bytes until decoded by the local
@@ -38,6 +38,9 @@ pub enum Row<'a> {
         previous: Option<Hash32>,
         /// Protected local fields.
         attributes: Option<Cow<'a, [u8]>>,
+        /// The signed fields cannot be opened by anyone in this audience.
+        /// The association itself is valid. Annotate or unlink to repair it.
+        malformed: bool,
         /// Only fields the policy discloses.
         public: &'a [Value],
     },
@@ -70,15 +73,21 @@ impl<'a> Row<'a> {
             revision: l.revision,
             previous: l.previous.as_deref().copied(),
             attributes: l.attributes.as_deref().map(Cow::Borrowed),
+            malformed: l.malformed,
             public: &l.public,
         }
     }
 
     /// The protected fields are available for this particular revision.
+    /// Malformed fields are final, not awaiting a key.
     pub fn available(&self) -> bool {
         match self {
             Self::Object { metadata, .. } | Self::Collection { metadata, .. } => metadata.is_some(),
-            Self::Link { attributes, .. } => attributes.is_some(),
+            Self::Link {
+                attributes,
+                malformed,
+                ..
+            } => attributes.is_some() || *malformed,
         }
     }
 }
@@ -198,14 +207,22 @@ impl Library {
 
     /// Read the current protected attributes of a live association from
     /// the owner's verified graph. Useful for reconciling a duplicate add.
+    /// Returns None while the key is unavailable, and for the malformed
+    /// fields reported by [Self::malformed_link].
     pub fn link_attributes(&self, key: &LinkKey) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.current_attributes(key)?.open())
+    }
+
+    /// Whether a contributor signed attributes that cannot be opened. They
+    /// affect only this association. Annotate or unlink it to repair it.
+    pub fn malformed_link(&self, key: &LinkKey) -> Result<bool, Error> {
+        Ok(self.current_attributes(key)? == Protected::Malformed)
+    }
+
+    fn current_attributes(&self, key: &LinkKey) -> Result<Protected, Error> {
         self.link_revision(key)?;
         let link = &self.graph.links.get(&key.id).ok_or(Error::NotFound)?.1;
-        self.project(
-            &link.audience,
-            &self.attribute_ad(key, &link.audience),
-            &link.attributes.body,
-        )
+        self.protected(key, &link.audience, &link.attributes.body)
     }
 
     /// Project the publisher's verified journal, including private objects,
@@ -263,16 +280,13 @@ impl Library {
                     .get(&l.key.id)
                     .copied()
                     .ok_or_else(invalid)?;
-                let data = self.project(
-                    &l.audience,
-                    &self.attribute_ad(&l.key, &l.audience),
-                    &l.attributes.body,
-                )?;
+                let data = self.protected(&l.key, &l.audience, &l.attributes.body)?;
                 Ok(Row::Link {
                     key: &l.key,
                     revision,
                     previous: None,
-                    attributes: data.map(Cow::Owned),
+                    malformed: data == Protected::Malformed,
+                    attributes: data.open().map(Cow::Owned),
                     public: &l.attributes.public,
                 })
             });

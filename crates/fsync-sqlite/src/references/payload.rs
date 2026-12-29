@@ -67,6 +67,15 @@ pub fn read_album(body: &[u8]) -> Result<Option<String>> {
     }
     Ok(name)
 }
-pub fn read_link(body: &[u8]) -> Result<(Option<i64>, Option<String>)> {
+pub type LinkFields = (Option<i64>, Option<String>);
+
+pub fn read_link(body: &[u8]) -> Result<LinkFields> {
     unpack(LINK, body)
+}
+
+/// Link attributes come from any contributor, who may use another format or
+/// none at all. Show a link we cannot read without an order or caption. Its
+/// signed head still guards edits, so writing either field repairs it.
+pub fn show_link(body: Option<&[u8]>) -> LinkFields {
+    body.and_then(|b| read_link(b).ok()).unwrap_or_default()
 }

@@ -3067,3 +3067,92 @@ fn an_explicit_owner_retry_recovers_after_two_racing_key_renewals() {
         );
     });
 }
+
+#[test]
+fn a_malformed_caption_affects_only_its_own_link() {
+    use fsync_proto::{Bytes, references::Action as Shared};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "contributor").await;
+        let cousin = device(&env, "cousin").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, mut reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader, Role::Writer], blank()).await;
+        let key = lib
+            .association(
+                policy,
+                &db.collection(&[2]).unwrap(),
+                &db.object(&[16]).unwrap(),
+            )
+            .unwrap()
+            .clone();
+        let vacation = owner.sync.space("Vacation").await.unwrap();
+        let captions = "SELECT count(*) FROM album_assets WHERE caption IS NOT NULL";
+        let garbled = vec![0xa5; 40];
+        // Text sealed by the object API, no body, then bytes nobody can open.
+        for raw in [None, Some(vec![]), Some(garbled)] {
+            let opaque = encrypted(&lib) && raw.as_ref().is_some_and(|b| !b.is_empty());
+            let mut sub = reader.subscribe(None, []).await.unwrap();
+            follow(&reader, &mut sub, 1_048_576).await;
+            let mut edit = sub
+                .prepare_annotation(&reader, key.id, b"Just text", vec![])
+                .unwrap();
+            if let Some(raw) = raw {
+                edit = reader
+                    .resign(edit, |s| {
+                        let Shared::Annotate(a) = &mut s.action else {
+                            panic!()
+                        };
+                        a.attributes.body = Bytes(raw);
+                    })
+                    .unwrap();
+            }
+            reader.submit(edit).await.unwrap();
+            follow(&reader, &mut sub, 1_048_576).await;
+            let link = sub.catalog().unwrap().links.get(&key.id).unwrap();
+            assert_eq!(
+                (link.malformed, link.attributes.is_none()),
+                (opaque, opaque)
+            );
+            consume(&mut view, &reader).await;
+            assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(4));
+            assert_eq!(scalar(&view, captions), V::Integer(3));
+            assert_eq!(view.invalid_links(&reader).unwrap().len(), 1);
+            db.refresh(&mut lib).await.unwrap();
+            assert_eq!(scalar(&db, captions), V::Integer(3));
+            assert_eq!(db.invalid_links(&lib).unwrap(), [(vec![2], vec![16])]);
+            assert_eq!(lib.malformed_link(&key).unwrap(), opaque);
+            // The signed head stays in the coverage of the whole library.
+            lib.checkpoint().await.unwrap();
+            consume(&mut view, &reader).await;
+            assert!(view.status().unwrap().verified);
+            if opaque {
+                // It cannot hold back a new member of either album.
+                let joined =
+                    invite_and_join(&owner, &vacation, "/", &cousin, Role::Reader, "/probe").await;
+                while lib.provision(joined, 32).await.unwrap().more {}
+                lib.checkpoint().await.unwrap();
+                let late = cousin.sync.reference_library(lib.scope()).unwrap();
+                let mut sub = late.subscribe(None, [joined]).await.unwrap();
+                follow(&late, &mut sub, 1_048_576).await;
+                assert!(sub.progress().verified);
+                let links = &sub.catalog().unwrap().links;
+                assert_eq!(links.len(), 2);
+                for (id, link) in links {
+                    assert_eq!(link.malformed, *id == key.id);
+                    assert_eq!(link.attributes.is_none(), *id == key.id);
+                }
+                db.refresh(&mut lib).await.unwrap();
+            }
+            change(
+                &mut db,
+                "UPDATE album_assets SET caption='Fixed' WHERE album_id=x'02' AND asset_id=x'10'",
+            );
+            assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+            consume(&mut view, &reader).await;
+            assert_eq!(scalar(&view, captions), V::Integer(4));
+            assert!(view.invalid_links(&reader).unwrap().is_empty());
+        }
+    })
+}

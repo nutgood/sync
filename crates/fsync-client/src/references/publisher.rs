@@ -453,6 +453,18 @@ impl Library {
         Err(invalid())
     }
 
+    /// Sign an altered copy of a prepared operation, as a client that skips
+    /// our own validation could (C-2.12).
+    #[cfg(feature = "test-hooks")]
+    pub fn resign(&self, p: Pending, edit: impl FnOnce(&mut Statement)) -> Result<Pending, Error> {
+        let Pending(mut staged, maintenance) = p;
+        let mut statement = staged.operation.statement;
+        edit(&mut statement);
+        let me = self.inner.ready_identity()?;
+        staged.operation = statement.sign(&me.creds.keys.sig)?;
+        Ok(Pending(staged, maintenance))
+    }
+
     async fn release(&mut self, p: &Pending, receipt: &Receipt) -> Result<(), Error> {
         if receipt.existing.is_some() || !p.deliveries() {
             return Ok(());
@@ -937,6 +949,15 @@ impl Library {
     ) -> Result<Pending, Error> {
         let audience = self.graph.audience(&k.collection)?.clone();
         let attributes = self.attrs(k, &audience, private, public)?;
+        self.annotate_as(k, audience, attributes)
+    }
+
+    pub(super) fn annotate_as(
+        &self,
+        k: &LinkKey,
+        audience: Epoch,
+        attributes: Attributes,
+    ) -> Result<Pending, Error> {
         let previous = *self.graph.attributes.get(&k.id).ok_or(Error::NotFound)?;
         self.prepare(
             Action::Annotate(ChangeAttributes {

@@ -59,7 +59,11 @@ pub struct SharedLink {
     /// Exact link identity, policy and both endpoint incarnations.
     pub key: LinkKey,
     /// Protected position, caption, or other application fields.
+    /// None while the key is unavailable, or if they are malformed.
     pub attributes: Option<Vec<u8>>,
+    /// A contributor signed fields which nobody in this audience can open.
+    /// Everything else about the link is valid. A new annotation repairs it.
+    pub malformed: bool,
     /// Explicitly disclosed integer fields.
     pub public: Vec<Value>,
     /// Digest for compare-and-set updates of these attributes.
@@ -684,10 +688,12 @@ impl Subscription {
                 if !p.accepts(&attrs.public) {
                     return Err(invalid());
                 }
-                let data = lib.project(epoch, &lib.attribute_ad(&l.key, epoch), &attrs.body)?;
+                let data = lib.protected(&l.key, epoch, &attrs.body)?;
+                let malformed = data == Protected::Malformed;
                 let link = SharedLink {
                     key: l.key.clone(),
-                    attributes: data,
+                    attributes: data.open(),
+                    malformed,
                     public: attrs.public.clone(),
                     revision: version,
                     previous,
@@ -705,7 +711,9 @@ impl Subscription {
                 }
                 if let Some(changes) = &mut self.changes
                     && self.catalog.links.get(&path.id).is_none_or(|old| {
-                        old.revision != link.revision || old.attributes != link.attributes
+                        old.revision != link.revision
+                            || old.attributes != link.attributes
+                            || old.malformed != link.malformed
                     })
                 {
                     changes.links.insert(path.id);
@@ -1117,6 +1125,23 @@ store::cbor_record!(Journal {
     published: "published"
 });
 
+/// Link attributes under a verified signature.
+#[derive(PartialEq, Eq)]
+pub(super) enum Protected {
+    Open(Vec<u8>),
+    Preparing,
+    Malformed,
+}
+
+impl Protected {
+    pub fn open(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Open(data) => Some(data),
+            _ => None,
+        }
+    }
+}
+
 struct Received {
     ack_now: bool,
     stats: Progress,
@@ -1144,6 +1169,28 @@ impl Library {
             Err(e) => Err(e),
         }
     }
+    /// Any contributor to an album signs its link attributes, and neither the
+    /// service nor the signature proves that the body opens. Contain a bad
+    /// body to its own link. A key we don't hold yet still means preparing.
+    pub(super) fn protected(
+        &self,
+        key: &LinkKey,
+        e: &Epoch,
+        body: &Bytes,
+    ) -> Result<Protected, Error> {
+        if self.readable() || body.0.is_empty() {
+            return Ok(Protected::Open(body.0.clone()));
+        }
+        Ok(match self.audience_secret(e) {
+            Ok(secret) => match keys::open(&secret, &self.attribute_ad(key, e), body) {
+                Ok(data) => Protected::Open(data.to_vec()),
+                Err(_) => Protected::Malformed,
+            },
+            Err(Error::KeyUnavailable) => Protected::Preparing,
+            Err(e) => return Err(e),
+        })
+    }
+
     async fn verify_annotation(&self, op: &Signed, e: &Epoch) -> Result<(), Error> {
         self.verify(op, false).await?;
         self.check_epoch(e)?;
