@@ -990,7 +990,7 @@ mod tests {
             std::fs::write(root.join(name), "12345").unwrap();
         }
         let watch = Watch::default();
-        assert_eq!(f.survey(&watch).unwrap().len(), 5);
+        assert_eq!(f.list(Some(&watch)).unwrap().complete().unwrap().len(), 5);
         let tally = watch.tally();
         assert_eq!((tally.files, tally.folders, tally.bytes), (3, 2, 15));
         assert_eq!(
@@ -1002,7 +1002,7 @@ mod tests {
             ]
         );
         watch.stop();
-        assert_eq!(f.survey(&watch), Err(Failure::Stopped));
+        assert!(matches!(f.list(Some(&watch)), Err(Failure::Stopped)));
         // A stopped listing leaves nothing behind that affects the next one.
         assert_eq!(f.scan().unwrap().len(), 5);
     }
@@ -1024,7 +1024,7 @@ mod tests {
             }
         });
         let watch = Watch::default();
-        let seen = f.survey(&watch).unwrap();
+        let seen = f.list(Some(&watch)).unwrap().complete().unwrap();
         writer.join().unwrap();
         assert!(seen.len() >= 200);
         assert_eq!(watch.tally().files, seen.len() as u64);

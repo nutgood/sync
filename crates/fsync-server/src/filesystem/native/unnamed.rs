@@ -78,7 +78,7 @@ mod tests {
         for name in ["docs/ok.txt", "docs/one", "docs/moved"] {
             disk::write(root.join(name), name).unwrap();
         }
-        let before = files.list().unwrap();
+        let before = files.list(None).unwrap();
         assert!(before.is_complete());
         disk::rename(root.join("docs/moved"), root.join("docs/a\\b\n")).unwrap();
         disk::write(root.join("docs").join(OsStr::from_bytes(b"\xff")), "").unwrap();
@@ -91,7 +91,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let found = files.list().unwrap();
+        let found = files.list(None).unwrap();
         assert_eq!(
             found.files.keys().collect::<Vec<_>>(),
             ["docs", "docs/ok.txt"]
