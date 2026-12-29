@@ -2,7 +2,7 @@
 use super::*;
 use crate::ratelimit::{Budget, Charge, Rate};
 use crate::store::{DatabaseActivity, ReadFn, WriteFn};
-use crate::{Config, MetaStore, Server, ServerDeps, StoreError};
+use crate::{Config, MetaStore, Server, ServerDeps, StoreError, Worker};
 use axum::{Router, body::Body, routing::get};
 use std::sync::atomic::AtomicU32;
 use tokio::sync::Notify;
@@ -77,6 +77,13 @@ impl ClusterStore for Scripted {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Setup {
+    coordinated: bool,
+    workers: bool,
+    shutdown_timeout_secs: u64,
+}
+
 struct Node {
     _data: tempfile::TempDir,
     state: AppState,
@@ -91,18 +98,29 @@ struct Node {
 
 impl Node {
     async fn start(coordinated: bool, shutdown_timeout_secs: u64) -> Self {
+        let node = Self::launch(Setup {
+            coordinated,
+            workers: false,
+            shutdown_timeout_secs,
+        })
+        .await;
+        node.until("serving", |n| n.state.serving()).await;
+        node
+    }
+
+    async fn launch(setup: Setup) -> Self {
         let data = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mut cfg = Config {
             data_dir: data.path().to_owned(),
             public_url: url.clone(),
-            shutdown_timeout_secs,
+            shutdown_timeout_secs: setup.shutdown_timeout_secs,
             ..Default::default()
         };
-        cfg.workers.enabled = false;
+        cfg.workers.enabled = setup.workers;
         let mut deps = ServerDeps::from_config(&cfg).await.unwrap();
-        let script = coordinated.then(|| {
+        let script = setup.coordinated.then(|| {
             Arc::new(Scripted {
                 db: deps.meta.clone(),
                 up: watch::channel(true).0,
@@ -133,7 +151,7 @@ impl Node {
         let task = tokio::spawn(server.serve_router(app, listener, async {
             let _ = stopped.await;
         }));
-        let node = Node {
+        Node {
             _data: data,
             state,
             script,
@@ -142,9 +160,7 @@ impl Node {
             release,
             stop: Some(stop),
             task,
-        };
-        node.until("serving", |n| n.state.serving()).await;
-        node
+        }
     }
 
     async fn until(&self, what: &str, test: impl Fn(&Self) -> bool) {
@@ -215,6 +231,40 @@ async fn shutdown_finishes_running_requests_before_releasing_admission() {
         node.ended().await;
         assert!(script.is_none_or(|s| s.released.load(Ordering::SeqCst)));
     }
+}
+
+/// A single server has no heartbeat that would end its maintenance.
+#[tokio::test]
+async fn maintenance_stops_when_a_single_server_drains() {
+    let mut node = Node::launch(Setup {
+        coordinated: false,
+        workers: true,
+        shutdown_timeout_secs: 30,
+    })
+    .await;
+    node.until("leading", |n| n.state.worker_leader()).await;
+    let state = node.state.clone();
+    // A kick stays pending until a worker takes it.
+    let pending = async || {
+        state.kicks.kick(Worker::Housekeeping);
+        sleep(Duration::from_millis(500)).await;
+        let wait = state.kicks.wait(Worker::Housekeeping);
+        tokio::time::timeout(Duration::from_millis(10), wait)
+            .await
+            .is_ok()
+    };
+    // The first pass can take a while on a busy machine.
+    let started = std::time::Instant::now();
+    while pending().await {
+        assert!(started.elapsed() < Duration::from_secs(20), "no worker");
+    }
+    let held = node.held().await;
+    node.signal().await;
+    sleep(Duration::from_millis(100)).await;
+    assert!(pending().await, "a worker still runs");
+    node.release.notify_one();
+    assert_eq!(held.await.unwrap().0, 200);
+    node.ended().await;
 }
 
 #[tokio::test]

@@ -283,7 +283,13 @@ pub(crate) async fn serve(
 
 pub(crate) async fn start(state: &AppState) -> io::Result<Tasks> {
     if !state.coordination.required {
-        return Ok(maintenance(state));
+        let workers = maintenance(state);
+        let state = state.clone();
+        // No heartbeat ends maintenance here when the server drains.
+        return Ok(Tasks(vec![tokio::spawn(async move {
+            let _workers = workers;
+            state.coordination.draining().await;
+        })]));
     }
     let (started, started_rx) = oneshot::channel();
     let state = state.clone();
