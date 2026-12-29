@@ -70,9 +70,8 @@ async fn read(mut r: reqwest::Response, max: usize) -> Result<Vec<u8>> {
             StatusCode::UNAUTHORIZED => {
                 message("Sign-in failed. Check your account details and try again.")
             }
-            StatusCode::FORBIDDEN => {
-                message("Access denied. Set up this account in Drive on the web first.")
-            }
+            StatusCode::FORBIDDEN => Error::Refused,
+            StatusCode::UNPROCESSABLE_ENTITY => Error::Unsupported,
             StatusCode::TOO_MANY_REQUESTS => {
                 message("Too many sign-in attempts. Try again in a minute.")
             }
@@ -192,7 +191,9 @@ impl Site {
         .await?;
         g.login(user.clone(), user)
     }
-    pub async fn start(&self) -> Result<(String, Attempt)> {
+    /// With `fresh`, the provider asks who is signing in. Otherwise one with
+    /// an open session can return the account that Drive just refused.
+    pub async fn start(&self, fresh: bool) -> Result<(String, Attempt)> {
         if self.issuer.is_none() {
             return Err(message("This Drive uses a username and password."));
         }
@@ -202,7 +203,16 @@ impl Site {
             state: String,
             browser: String,
         }
-        let start: Start = request(&self.api, "oidc/start", Some(json!({}))).await?;
+        let begin = |body| request::<Start>(&self.api, "oidc/start", Some(body));
+        let start = if fresh {
+            match begin(json!({"fresh": true})).await {
+                // An older Sync API does not know the field.
+                Err(Error::Unsupported) => begin(json!({})).await?,
+                result => result?,
+            }
+        } else {
+            begin(json!({})).await?
+        };
         let mut url = parse(&start.url)?;
         let value = |k: &str| {
             url.query_pairs()
@@ -224,7 +234,7 @@ impl Site {
         // Wrap the opaque server state so the callback page can distinguish
         // app requests from an expired web login. The entire value is
         // checked here on return. Only the original state is sent to Sync.
-        let query: Vec<_> = url
+        let mut query: Vec<_> = url
             .query_pairs()
             .map(|(k, v)| {
                 let value = if k == "state" {
@@ -235,6 +245,9 @@ impl Site {
                 (k.into_owned(), value)
             })
             .collect();
+        if fresh && !query.iter().any(|(k, _)| k == "prompt") {
+            query.push(("prompt".into(), "login".into()));
+        }
         url.query_pairs_mut().clear().extend_pairs(query);
         Ok((
             url.into(),

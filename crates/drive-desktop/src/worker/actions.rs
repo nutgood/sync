@@ -130,6 +130,7 @@ impl Worker {
                     ));
                 }
                 self.site = Some(Site::discover(&drive, api.as_deref()).await?);
+                self.refused = false;
                 self.phase = "login";
                 self.detail = None;
             }
@@ -140,6 +141,7 @@ impl Worker {
                 }
                 self.site = None;
                 self.attempt = None;
+                self.refused = false;
                 self.phase = "server";
             }
             Password { username, password } => {
@@ -152,7 +154,7 @@ impl Worker {
             }
             BeginOidc => {
                 self.phase_is(&["login"])?;
-                let (url, attempt) = self.site()?.start().await?;
+                let (url, attempt) = self.site()?.start(self.refused).await?;
                 self.attempt = Some(attempt);
                 return Ok(Some(json!({"url":url})));
             }
@@ -162,8 +164,13 @@ impl Worker {
                     .attempt
                     .take()
                     .ok_or_else(|| message("Start sign-in from this device."))?;
-                let login = attempt.complete(self.site()?, &callback).await?;
-                self.authenticated(login).await?;
+                let login = attempt.complete(self.site()?, &callback).await;
+                match &login {
+                    Ok(_) => self.refused = false,
+                    Err(Error::Refused) => self.refused = true,
+                    Err(_) => {}
+                }
+                self.authenticated(login?).await?;
             }
             OpenReadable => self.open_readable().await?,
             UnlockSpaces => return Ok(Some(self.unlock_spaces().await?)),

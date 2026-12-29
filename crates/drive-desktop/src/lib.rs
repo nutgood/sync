@@ -28,10 +28,15 @@ enum Error {
     Changed,
     #[error(transparent)]
     Text(#[from] documents::TextFault),
+    /// The provider returned an account that this Drive does not accept.
+    #[error("Access denied. Set up this account in Drive on the web first.")]
+    Refused,
     #[error("Check your internet connection and try again.")]
     Network,
     #[error("The server returned an unexpected response.")]
     InvalidResponse,
+    #[error("This Drive server needs an update.")]
+    Unsupported,
     #[error("Could not access a local file. {0}")]
     Io(#[from] io::Error),
     #[error("Drive couldn't read its local index. Keep your files and restart Drive.")]

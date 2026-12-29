@@ -27,6 +27,8 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle, time::MissedTickBehavior};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod account_choice;
 mod actions;
 mod activity;
 mod devices;
@@ -292,6 +294,9 @@ struct Worker {
     label: String,
     site: Option<Site>,
     attempt: Option<Attempt>,
+    /// Drive refused the provider's account. Ask for another one until a
+    /// sign-in succeeds, even if an attempt is cancelled in between.
+    refused: bool,
     conn: Option<Sync>,
     home: Option<Space>,
     creds: Credentials,
@@ -354,6 +359,7 @@ impl Worker {
             label: String::new(),
             site: None,
             attempt: None,
+            refused: false,
             conn: None,
             home: None,
             creds: Credentials::default(),

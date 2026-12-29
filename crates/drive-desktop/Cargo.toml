@@ -31,6 +31,7 @@ rustix = { version = "1.1", features = ["fs"] }
 unicode-normalization = "0.1"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
+axum.workspace = true
 fsync-e2e = { path = "../fsync-e2e" }
 tempfile.workspace = true
 fsync-server = { workspace = true, features = ["testing"] }
