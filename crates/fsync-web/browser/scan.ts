@@ -79,7 +79,9 @@ export class Scans {
   }
 
   async read(file:Blob,start:number,size:number,overlap:number,keys?:Bytes):Promise<Block> {
-    if (keys) {
+    // Only the largest open file reads ahead. A small save can run beside a
+    // large upload, and must neither take nor stop its helpers.
+    if (keys && (!this.source || file.size>=this.source.size)) {
       this.close();
       this.source=file;
       this.keys=keys;
@@ -120,7 +122,7 @@ export class Scans {
       else this.schedule(slot,start+group.length*size,size,overlap);
       return block;
     }
-    this.close();
+    if (this.source===file) this.close();
     const block = new Uint8Array(await file.slice(start,start+size).arrayBuffer());
     if (block.length!==Math.min(size,file.size-start)) throw new Error("File changed during upload.");
     return [block,undefined];

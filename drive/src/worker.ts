@@ -10,7 +10,7 @@ import { Verifiers } from "../../crates/fsync-web/browser/verify";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import { Connections, type Client } from "./ports";
-import type { DriveEvent, Entry, Login, OpenDrive, Packet, RequestData, StagedFile } from "./types";
+import { ROOT, type DriveEvent, type Entry, type Login, type OpenDrive, type Packet, type RequestData, type StagedFile } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const connections = new Connections();
@@ -333,7 +333,8 @@ async function handle(client:Client, { id, request, blob, stream, preview }: Pac
         const run=()=>handle(client,{id:0,request:{op,...fields} as RequestData,blob:file});
         // Nested folder uploads use the same paginated directory snapshot
         // as the visible folder. Do not let either replace the other's cursor.
-        const result=op==="list" ? await enqueue("pages",run) : await run();
+        // New folders queue with the other short writes for the same reason.
+        const result=op==="list" ? await enqueue("pages",run) : op==="mkdir" ? await enqueue("writes",run) : await run();
         if (op==="upload" && file && "name" in fields &&
             (extension(fields) ? file.size<=maxFile : isPdf(fields) && file.size<=maxPdf)) {
           office.push({space:fields.space,node:result});
@@ -482,25 +483,41 @@ async function handle(client:Client, { id, request, blob, stream, preview }: Pac
 // while keeping local recovery, downloads and previews independent. Only
 // commands that share a cursor or mutate data need a common queue.
 const lanes = {
+  session:Promise.resolve(), uploads:Promise.resolve(), saves:Promise.resolve(), streams:Promise.resolve(),
   libraryUploads:Promise.resolve(),libraryEdits:Promise.resolve(),libraryStreams:Promise.resolve(),
   downloads:Promise.resolve(), exports:Promise.resolve(), previews:Promise.resolve(),
   thumbnails:Promise.resolve(), pages:Promise.resolve(), writes:Promise.resolve(),
   presence:Promise.resolve(), drafts:Promise.resolve(),
 };
-function enqueue<T>(lane:keyof typeof lanes,run:()=>Promise<T>){
+type Lane = keyof typeof lanes;
+function enqueue<T>(lane:Lane,run:()=>Promise<T>){
   const job=lanes[lane].then(run,run);
   lanes[lane]=job.then(()=>{},()=>{});
   return job;
 }
-function lane({request, preview, stream, libraryEdit}: Packet) {
+// These commands rely on every selected file being stored first. Always
+// take several lanes in this order.
+const settled:Lane[] = ["uploads","saves","writes"];
+function lane({request, blob, preview, stream, libraryEdit}: Packet):Lane|Lane[]|undefined {
   switch (request.op) {
+    // Opening, joining and reloading tabs must never wait for file data.
+    case "login": case "link": case "resume": case "attach": case "describe": case "handoff":
+    case "home": case "forgetRemoved": return "session";
+    // Preparing a selection can take minutes and commits each file in one
+    // short step at the end. Edits and small saves go ahead meanwhile.
+    case "uploadBatch": return "uploads";
+    case "upload": case "saveOffice": case "putBlob": return blob && blob.size>maxFile ? "uploads" : "saves";
+    // Sharing part of a drive moves it to a new space. Finish uploads into
+    // the original folder before that, and before emptying Trash.
+    case "shareLink": case "invite": case "grantService": return request.node===ROOT ? "writes" : settled;
+    case "discardTrash": case "enableNative": case "adoptNative": return settled;
     case "latestDraft": case "stageDraft": case "discardDraft": case "drafts": return "drafts";
     case "readPreview": return preview ?? "previews";
     case "readZip": return "downloads";
     // A streaming save can last hours. Keep short downloads and ZIP
     // exports available to other tabs, even when the destination stalls.
     case "filesystemRead": return stream ? "libraryStreams" : preview ?? "downloads";
-    case "read": case "getBlob": return preview ?? "downloads";
+    case "read": case "getBlob": return stream ? "streams" : preview ?? "downloads";
     case "filesystemSpaces": case "filesystem": return;
     case "filesystemPart": return libraryEdit || request.length<=4*1024*1024 ? "libraryEdits" : "libraryUploads";
     case "exportPending": return "exports";
@@ -595,7 +612,8 @@ connections.listen(ready,(client,data) => {
       }
     }
   };
-  const key = lane(data);
-  if (key) void enqueue(key,run);
-  else void run();
+  const keys = lane(data) ?? [];
+  const start = (Array.isArray(keys) ? keys : [keys]).reduceRight(
+    (next,key) => () => enqueue(key,next),run);
+  void start();
 },releaseSlots);

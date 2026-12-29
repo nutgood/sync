@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { ChunkPool, type SealInput } from "../../crates/fsync-web/browser/chunk-pool";
 import { Helpers } from "../../crates/fsync-web/browser/helpers";
+import { Scans } from "../../crates/fsync-web/browser/scan";
 
 test("worker startup overlaps compilation and closing the pool discards a late module", async () => {
   const compiled = new WebAssembly.Module(Uint8Array.of(0,97,115,109,1,0,0,0));
@@ -75,4 +76,42 @@ test("a failed bundle or a closed tab drains pending work and clears keys still 
       expect(stops).toBe(failure==="startup"?0:1);
     } finally {pool.close();port1.close();port2.close();}
   }
+});
+
+test("a small save reads beside a large upload without taking its scanners",async()=>{
+  const size=1024;
+  const helpers:MessagePort[]=[];
+  const scans=new Scans(()=>{
+    const {port1,port2}=new MessageChannel();
+    helpers.push(port2);
+    port2.onmessage=async({data}:MessageEvent<{slice:Blob;prefix:number}|null>)=>{
+      if (!data) { port2.close(); return; }
+      const bytes=new Uint8Array(await data.slice.arrayBuffer());
+      port2.postMessage([bytes.subarray(data.prefix),new Uint32Array([7])]);
+    };
+    return port1;
+  });
+  const large=new Blob([new Uint8Array(size*8).fill(1)]);
+  const small=new Blob([new Uint8Array(size*3).fill(2)]);
+  const keys=()=>new Uint8Array(176).fill(9);
+  const block=async(file:Blob,n:number,key?:Uint8Array<ArrayBuffer>)=>{
+    const [bytes,hints]=await scans.read(file,n*size,size,16,key);
+    return {length:bytes.length,value:bytes[0],parallel:!!hints};
+  };
+  try {
+    expect(await block(large,0,keys())).toEqual({length:size,value:1,parallel:true});
+    const opened=helpers.length;
+    expect(await block(small,0,keys())).toEqual({length:size,value:2,parallel:false});
+    expect(await block(large,1)).toEqual({length:size,value:1,parallel:true});
+    expect(await block(small,1)).toEqual({length:size,value:2,parallel:false});
+    expect(scans.release(small)).toBe(false);
+    expect(await block(large,2)).toEqual({length:size,value:1,parallel:true});
+    expect(helpers.length).toBe(opened);
+    expect(scans.release(large)).toBe(true);
+    // A larger file takes over from a small one, which finishes on its own.
+    expect((await block(small,0,keys())).parallel).toBe(true);
+    expect((await block(large,0,keys())).parallel).toBe(true);
+    expect(await block(small,1)).toEqual({length:size,value:2,parallel:false});
+    expect((await block(large,1)).parallel).toBe(true);
+  } finally { scans.close(); helpers.forEach(port=>port.close()); }
 });

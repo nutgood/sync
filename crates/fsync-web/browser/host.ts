@@ -93,6 +93,7 @@ export function installHost(settings: Settings) {
     },
   });
 
+  let staging = 0;
   async function stage<T>(source: Blob | Blob[], write: () => Promise<T>) {
     // WebKit may expose IndexedDB without StorageManager in workers.
     // Quota preflight is advisory. The durable write still checks errors.
@@ -103,9 +104,11 @@ export function installHost(settings: Settings) {
     if (quota && usage != null && size > quota - usage &&
         (size > quota || !await store().hasCache()))
       throw new DOMException("There is not enough browser storage to stage this file.", "QuotaExceededError");
-    meter.preparing(true);
+    if (staging++===0) meter.preparing(true);
     try { return await write(); }
-    finally { scans.close(); settings.stopScanners(); meter.preparing(false); }
+    finally {
+      if (--staging===0) { scans.close(); settings.stopScanners(); meter.preparing(false); }
+    }
   }
   return { stage, meter, releaseSlots: () => scans.releaseSlots() };
 }
