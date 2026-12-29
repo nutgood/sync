@@ -145,7 +145,7 @@ Before removing a file, Sync locks the ownership record used by uploads and chec
 3. Run `./drive --data /srv/drive migrate-postgres`. This copies metadata and counters and leaves chunks in place. Existing SQLite files remain on disk. An older standalone `drive.sqlite3` identity database is imported once at startup. Protect old files and backups as sensitive data.
 4. Restart with the same data directory, PostgreSQL settings and public URL. Check a known file from another browser and confirm a new upload survives a restart. Keep the offline backup. The original SQLite files stop receiving updates.
 
-A random `postgres-volume` marker ties the data directory to the database. A missing mount, changed database or missing connection settings stops startup. Keep the marker with the encrypted objects. If an import is interrupted, correct the underlying problem and rerun it with the same database and directory. Never remove the marker to bypass an error. To roll back before accepting further writes, restore the full pre-migration backup in a separate directory with the old settings.
+A random `postgres-volume` marker ties the data directory to the database. A missing mount, changed database or missing connection settings stops startup. Keep the marker with the encrypted objects. An interrupted first start leaves a pending marker and the next start resumes from it. If an import is interrupted, correct the underlying problem and rerun it with the same database and directory. Never remove the marker to bypass an error. To roll back before accepting further writes, restore the full pre-migration backup in a separate directory with the old settings.
 
 ## Back up and recover
 

@@ -115,11 +115,24 @@ pub(crate) fn check_scratch(cfg: &Config) -> Result<(), StoreError> {
     let local = cfg.s3.as_ref().is_some_and(|s3| s3.sqlite);
     let expected: &[u8] = if local { b"sqlite-s3-v1\n" } else { b"" };
     let guard = dir.join("s3-scratch");
-    let existing = guard.try_exists().map_err(io)?;
-    if existing && fs::read(&guard).map_err(io)? != expected {
-        return Err(error(
-            "Different S3 metadata backend for this data directory",
-        ));
+    let mut existing = guard.try_exists().map_err(io)?;
+    if existing {
+        let found = fs::read(&guard).map_err(io)?;
+        if found != expected {
+            // An older version could stop between creating and writing the marker. It
+            // had not opened any metadata then. An empty marker is also the valid one
+            // of an external database, whose scratch directory has a tmp directory.
+            let unused = expected.starts_with(&found)
+                && !cfg.meta_path().try_exists().map_err(io)?
+                && !cfg.tmp_dir().try_exists().map_err(io)?;
+            if !unused {
+                return Err(error(
+                    "Different S3 metadata backend for this data directory",
+                ));
+            }
+            fs::remove_file(&guard).map_err(io)?;
+            existing = false;
+        }
     }
     if cfg.meta_path().try_exists().map_err(io)? && !(local && existing) {
         return Err(error("Refusing to attach existing file metadata to S3"));
@@ -138,11 +151,8 @@ pub(crate) fn check_scratch(cfg: &Config) -> Result<(), StoreError> {
         return Err(error("S3 scratch space must not be shared over NFS"));
     }
     if !existing {
-        let mut marker = fs::File::create_new(guard).map_err(io)?;
-        marker.write_all(expected).map_err(io)?;
-        marker.sync_all().map_err(io)?;
-        #[cfg(unix)]
-        fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        create_marker(&guard, expected)?;
+        sync_marker_dir(dir)?;
     }
     Ok(())
 }
@@ -185,6 +195,30 @@ fn marker(path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(io(e)),
     }
+}
+
+/// Publish a complete new marker or none. A full disk or a crash must not leave a
+/// partial file that blocks every later start. Never replaces an existing marker.
+fn create_marker(path: &Path, content: &[u8]) -> Result<(), StoreError> {
+    let suffix = crate::ids::random_u64().map_err(|_| error("cannot name a volume marker"))?;
+    let mut temp = path.as_os_str().to_owned();
+    temp.push(format!(".{suffix:016x}.tmp"));
+    let temp = Path::new(&temp);
+    let written = fs::File::create_new(temp)
+        .and_then(|mut file| {
+            file.write_all(content)?;
+            file.sync_all()
+        })
+        .and_then(|()| match fs::hard_link(temp, path) {
+            // Some network filesystems have no links. The data directory lock
+            // excludes a second server there.
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists && !path.try_exists()? => {
+                fs::rename(temp, path)
+            }
+            linked => linked,
+        });
+    let _ = fs::remove_file(temp);
+    written.map_err(io)
 }
 
 pub(crate) fn empty(tx: &mut dyn ReadTx) -> Result<bool, StoreError> {
@@ -236,7 +270,14 @@ pub(crate) fn attach(cfg: &Config, db: &dyn MetaStore, migrate: bool) -> Result<
         }
         return sync_marker_dir(dir);
     }
-    let unfinished = marker(&pending)?;
+    let unfinished = match fs::metadata(&pending) {
+        // The database never saw this ID. An older version stopped while writing it.
+        Ok(file) if existing.is_none() && file.len() < 32 => {
+            fs::remove_file(&pending).map_err(io)?;
+            None
+        }
+        _ => marker(&pending)?,
+    };
     if let Some(id) = existing {
         if unfinished.as_deref() != Some(&id) {
             return Err(error(MISMATCH));
@@ -275,9 +316,7 @@ pub(crate) fn attach(cfg: &Config, db: &dyn MetaStore, migrate: bool) -> Result<
         None => {
             let id =
                 crate::ids::random_bytes::<32>().map_err(|_| error("cannot generate volume id"))?;
-            let mut file = fs::File::create_new(&pending).map_err(io)?;
-            file.write_all(&id).map_err(io)?;
-            file.sync_all().map_err(io)?;
+            create_marker(&pending, &id)?;
             id.to_vec()
         }
     };
@@ -405,6 +444,102 @@ mod tests {
         fs::write(cfg.data_dir.join(PENDING), [1; 32]).unwrap();
         assert!(attach(&cfg, &first, false).is_err());
         assert!(verify_volume(&cfg, &first).is_err());
+    }
+
+    #[test]
+    fn a_partial_pending_marker_is_replaced_only_before_first_use() {
+        for partial in [&b""[..], &[9; 7]] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = Config {
+                data_dir: dir.path().join("data"),
+                ..Default::default()
+            };
+            fs::create_dir_all(cfg.blobs_dir()).unwrap();
+            cfg.database.url = Some("postgresql://unused/test".into());
+            let pending = cfg.data_dir.join(PENDING);
+            let active = cfg.data_dir.join(MARKER);
+
+            let used = SqliteStore::open(dir.path().join("used.sqlite")).unwrap();
+            used.write(&mut |tx| tx.put(Table::Host, ID, &[7; 32]))
+                .unwrap();
+            fs::write(&pending, partial).unwrap();
+            assert!(attach(&cfg, &used, false).is_err());
+            assert_eq!(fs::read(&pending).unwrap(), partial);
+
+            let fresh = SqliteStore::open(dir.path().join("fresh.sqlite")).unwrap();
+            attach(&cfg, &fresh, false).unwrap();
+            verify_volume(&cfg, &fresh).unwrap();
+            // Only the active marker and the object directory remain.
+            assert_eq!(fs::read_dir(&cfg.data_dir).unwrap().count(), 2);
+
+            // A damaged active marker always fails closed.
+            fs::write(&active, partial).unwrap();
+            assert!(attach(&cfg, &fresh, false).is_err());
+            let empty = SqliteStore::open(dir.path().join("empty.sqlite")).unwrap();
+            assert!(attach(&cfg, &empty, false).is_err());
+            assert_eq!(fs::read(&active).unwrap(), partial);
+        }
+    }
+
+    #[test]
+    fn a_marker_is_created_completely_and_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker");
+        create_marker(&path, b"first").unwrap();
+        assert!(create_marker(&path, b"second").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_partial_scratch_marker_is_replaced_only_before_first_use() {
+        let setup = |sqlite: bool, content: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s3 = None;
+            crate::blob::S3Config::apply_env(&mut s3, |key| {
+                Some(
+                    match key {
+                        "FSYNC_S3_BUCKET" => "test",
+                        "FSYNC_S3_REGION" => "test",
+                        _ => return None,
+                    }
+                    .into(),
+                )
+            })
+            .unwrap();
+            let mut s3 = s3.unwrap();
+            s3.sqlite = sqlite;
+            let cfg = Config {
+                data_dir: dir.path().to_owned(),
+                s3: Some(s3),
+                ..Default::default()
+            };
+            fs::write(dir.path().join("s3-scratch"), content).unwrap();
+            (dir, cfg)
+        };
+        for partial in [&b""[..], b"sqlite-"] {
+            let (dir, cfg) = setup(true, partial);
+            fs::write(dir.path().join("drive.lock"), b"").unwrap();
+            check_scratch(&cfg).unwrap();
+            assert_eq!(
+                fs::read(dir.path().join("s3-scratch")).unwrap(),
+                b"sqlite-s3-v1\n"
+            );
+            check_scratch(&cfg).unwrap();
+            // Scratch space that was in use may belong to an external database.
+            let (_dir, cfg) = setup(true, partial);
+            fs::create_dir(cfg.tmp_dir()).unwrap();
+            assert!(check_scratch(&cfg).is_err());
+            let (_dir, cfg) = setup(true, partial);
+            fs::write(cfg.meta_path(), b"existing").unwrap();
+            assert!(check_scratch(&cfg).is_err());
+        }
+        let (_dir, cfg) = setup(true, b"unknown");
+        assert!(check_scratch(&cfg).is_err());
+        let (_dir, cfg) = setup(false, b"sqlite-s3-v1\n");
+        assert!(check_scratch(&cfg).is_err());
+        let (_dir, cfg) = setup(false, b"");
+        check_scratch(&cfg).unwrap();
     }
 
     #[test]
