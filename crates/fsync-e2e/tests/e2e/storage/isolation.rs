@@ -153,7 +153,9 @@ fn bad_external_items_never_block_or_delete_their_neighbors() {
         for pass in 0..3 {
             let status = n.scan().await;
             assert_eq!(status.state, Publication::Failed, "{status:?}");
-            assert_eq!(paths(&status), expected);
+            assert_eq!(paths(&status), expected, "{status:?}");
+            let denied = status.issues.iter().find(|i| i.path == "locked").unwrap();
+            assert!(denied.reason.contains("permissions"), "{}", denied.reason);
             assert_eq!(status.published, before.published, "still the last one");
             assert_eq!(n.drive("/a.txt").await.unwrap(), b"from the NAS");
             assert_eq!(n.drive("/z/b.txt").await.unwrap(), b"from the NAS");

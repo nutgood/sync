@@ -37,8 +37,9 @@ impl From<Fault> for Failure {
         match e {
             Fault::Conflict | Fault::Missing => Failure::Changed,
             Fault::Bad(_) => Failure::Unsupported,
-            // Trying again does not help until the host changes something.
-            e if e.permission() => Failure::Permissions,
+            // An inaccessible entry is local to its path during reconciliation.
+            // A first import must still stop rather than retry it as an outage.
+            e if e.permission() => Failure::AccessDenied,
             _ => Failure::Unavailable,
         }
     }

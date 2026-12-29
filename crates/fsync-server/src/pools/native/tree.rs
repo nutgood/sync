@@ -31,6 +31,9 @@ pub(crate) enum Failure {
     Ownership,
     #[cfg(target_os = "linux")]
     Permissions,
+    /// The host denied access to a specific path.
+    #[cfg(target_os = "linux")]
+    AccessDenied,
     /// A name one side accepts and the other cannot hold.
     Name,
     /// The immutable Sync bytes of one item could not be read.
@@ -46,6 +49,12 @@ impl Failure {
     /// Whether the failure can belong to one path. Everything else casts
     /// doubt on the root, the lease or the replica and must end the pass.
     pub fn local(self) -> bool {
+        // The permission audit for replacing files still stops the whole
+        // pass. An ordinary denied read can be isolated to its subtree.
+        #[cfg(target_os = "linux")]
+        if self == Self::AccessDenied {
+            return true;
+        }
         matches!(
             self,
             Self::Unavailable
@@ -108,6 +117,10 @@ impl Failure {
             #[cfg(target_os = "linux")]
             Self::Permissions => {
                 "Sync can’t read, create or replace an item here and keep its permissions. Ask the host to check write access and inherited access rules, then try again."
+            }
+            #[cfg(target_os = "linux")]
+            Self::AccessDenied => {
+                "The host denied access to this path. Check its owner and permissions."
             }
             Self::Identity => "The native root changed. Restore the original directory or bucket.",
             Self::Replica => {
