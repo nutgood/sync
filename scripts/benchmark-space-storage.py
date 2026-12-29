@@ -38,7 +38,8 @@ STUDY = "study.json"
 HARNESS = (
     Path(__file__).resolve(), DRIVE / "package-lock.json", DRIVE / "tests/transfer-bench.spec.ts",
     DRIVE / "tests/selection-bench.spec.ts", DRIVE / "tests/actions.ts", DRIVE / "tests/fixtures.ts",
-    DRIVE / "tests/drive-web.ts", DRIVE / "tests/benchmark",
+    DRIVE / "tests/drive-web.ts", DRIVE / "tests/benchmark", DRIVE / "tests/ports.ts",
+    DRIVE / "playwright.config.ts", DRIVE / "src/recovery.ts",
 )
 LAYOUTS = ("managed", "native")
 MODES = ("e2ee", "plaintext")
@@ -158,6 +159,28 @@ def snapshot(build, folder):
     build.bin_dir, build.web = folder, folder / "web"
 
 
+def browser_env():
+    # Do not inherit a deployment, data directory, test profile or Node preload.
+    env = {k: v for k, v in os.environ.items()
+           if k != "NODE_OPTIONS" and not k.startswith(("DRIVE_", "FSYNC_", "AWS_"))}
+    if os.environ.get("DRIVE_BROWSER_PATH"):
+        env["DRIVE_BROWSER_PATH"] = os.environ["DRIVE_BROWSER_PATH"]
+    return env
+
+
+def browser_version():
+    # Ask the same headless browser that Playwright will launch. A path alone
+    # misses in-place updates, including updates to Playwright's bundled build.
+    probe = """
+        import {chromium} from "@playwright/test";
+        const executablePath = process.env.DRIVE_BROWSER_PATH || process.env.CHROMIUM_PATH || undefined;
+        const browser = await chromium.launch({executablePath});
+        try { console.log(browser.version()); } finally { await browser.close(); }
+    """
+    return subprocess.check_output(["node", "--input-type=module", "-e", probe],
+                                   text=True, cwd=DRIVE, env=browser_env()).strip()
+
+
 def describe(args, builds, links, sizes):
     """What every measurement of a study must share."""
     browser = os.environ.get("DRIVE_BROWSER_PATH") or os.environ.get("CHROMIUM_PATH")
@@ -165,6 +188,7 @@ def describe(args, builds, links, sizes):
         "networks": list(links), "sizes": list(sizes), "trials": args.trials,
         "selection_only": args.selection_only,
         "browser": os.path.realpath(browser) if browser else "bundled",
+        "browser version": browser_version(),
         "harness": digest(*HARNESS), "admin assets": digest(DRIVE / "dist-admin"),
     }
     for name, build in builds.items():
@@ -227,10 +251,7 @@ def run(args, tmp, mode, layout, trial, links, sizes):
 
 def measure(args, tmp, mode, layout, trial, links, workloads, path):
     sizes = [n for n in workloads if n]
-    # Do not inherit a deployment, bucket, data directory or test environment.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("DRIVE_", "FSYNC_", "AWS_"))}
-    if "DRIVE_BROWSER_PATH" in os.environ:
-        env["DRIVE_BROWSER_PATH"] = os.environ["DRIVE_BROWSER_PATH"]
+    env = browser_env()
     env.update(
         DRIVE_BIN=str(args.bin_dir / "drive"), DRIVE_BENCH_WEB_BIN=str(args.bin_dir / "drive-web"),
         DRIVE_BENCH_WEB=str(args.web), FSYNC_TEST_PROFILE=mode, DRIVE_BENCH_LAYOUT=layout,

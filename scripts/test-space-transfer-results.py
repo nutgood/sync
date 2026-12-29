@@ -166,7 +166,7 @@ class StorageMeasurements(unittest.TestCase):
                 with self.subTest(saved=saved), self.assertRaises(ValueError):
                     bench["study_seed"](Path(tmp), True, {})
 
-    def study(self, root, *arguments, fail_after=None):
+    def study(self, root, *arguments, fail_after=None, version="123.0"):
         """Run the command with fake builds. Each browser run becomes one verified row per case."""
         for name in ("current", "baseline"):
             if not (root / name).exists():
@@ -182,6 +182,7 @@ class StorageMeasurements(unittest.TestCase):
         calls = []
 
         def browser(command, check, cwd, env):
+            self.assertNotIn("NODE_OPTIONS", env)
             if len(calls) == fail_after:
                 raise RuntimeError("interrupted")
             # Never put the inherited environment in a failure message.
@@ -202,7 +203,9 @@ class StorageMeasurements(unittest.TestCase):
                    "--web", str(root / "current/dist-drive"), *map(str, arguments)]
         errors = io.StringIO()
         try:
-            with (mock.patch.dict(scope, DRIVE=web), mock.patch.object(sys, "argv", command),
+            with (mock.patch.dict(scope, DRIVE=web, browser_version=lambda: version),
+                  mock.patch.dict(os.environ, NODE_OPTIONS="--require=unrelated"),
+                  mock.patch.object(sys, "argv", command),
                   mock.patch.object(scope["subprocess"], "run", browser),
                   contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors)):
                 bench["main"]()
@@ -244,6 +247,19 @@ class StorageMeasurements(unittest.TestCase):
                     calls, error = self.study(root, *arguments, "--resume")
                     self.assertEqual(calls, [])
                     self.assertIn(label, error)
+            changed = self.study(root, *paired, "--resume", version="124.0")
+            self.assertEqual(changed[0], [])
+            self.assertRegex(changed[1], "Different: browser version$")
+            for change in ("tests/ports.ts", "playwright.config.ts", "src/recovery.ts"):
+                source = bench["DRIVE"] / change
+                self.assertIn(source, bench["HARNESS"])
+                replacement = root / source.name
+                replacement.write_text("different")
+                files = tuple(replacement if p == source else p for p in bench["HARNESS"])
+                with mock.patch.dict(bench["main"].__globals__, HARNESS=files):
+                    calls, error = self.study(root, *paired, "--resume")
+                    self.assertFalse(calls)
+                    self.assertRegex(error, "Different: harness$")
             with mock.patch.dict(os.environ, DRIVE_BROWSER_PATH="/other/browser"):
                 self.assertRegex(self.study(root, *paired, "--resume")[1], "Different: browser$")
             self.assertEqual({p.name: p.read_bytes() for p in (root / "out").iterdir()}, measured)

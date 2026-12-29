@@ -119,9 +119,12 @@ python3 scripts/benchmark-space-storage.py /tmp/drive-zip --full --selection-onl
 After an interruption, repeat the command with `--resume`. The runner checks
 each saved measurement and runs only the missing combinations. `study.json`
 in the output directory holds the input seed, the arguments, the browser path
-and SHA-256 hashes of both builds, their web assets and the test harness. The
-runner recreates the inputs from the seed and refuses to resume if anything
-else differs. It measures private copies of the builds, so you can rebuild
+and version, and SHA-256 hashes of both builds, their web assets and the test
+harness. The runner clears inherited `NODE_OPTIONS`, recreates the inputs from
+the seed and refuses to resume if any recorded setting differs. Older
+studies without a browser version need a new output directory.
+
+The runner measures private copies of the builds, so you can rebuild
 during a run. It also rejects a directory without `study.json`, incomplete
 lines, duplicate measurements, unexpected files and directories with a
 finished CSV. Keep `study.json` with the CSV.
