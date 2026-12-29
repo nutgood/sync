@@ -1,8 +1,9 @@
 import { cpSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "@playwright/test";
-import { add, button, heading, newFolder, open, reloadDocument, signOut, sync } from "./actions";
+import { add, button, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, signOut, sync } from "./actions";
 import { credentials, expect, finishSetup, Instance, register, test } from "./fixtures";
+import { proxied } from "./proxy";
 
 test.beforeEach(async({page})=>{
   test.skip(!await page.evaluate(()=>typeof SharedWorker==="function"),"Requires shared workers");
@@ -113,4 +114,112 @@ for (const name of ["instantiateStreaming","instantiate"]) {
     await finishSetup(page);
     expect((await count() as {workers:number}).workers).toBe(1);
   } finally { await server.cleanup(); }
+});
+
+const unreachable=(page:Page)=>heading(page,"Can’t reach Drive");
+const writers=(page:Page)=>page.evaluate(async()=>
+  (await navigator.locks.query()).held?.filter(lock=>lock.name?.startsWith("drive-v1-")).length);
+
+for (const path of ["/v1/identity/config","/v1/me"]) {
+  test("tabs that reload during a server error at "+path+" reopen without a password",async({page,context})=>{
+    const site=await proxied();
+    try {
+      await register(page,site.server.setup.replace(site.server.origin,site.origin));
+      await add(page,"Notes.txt","Leave at dawn");
+      await sync(page);
+      const other=await context.newPage();
+      await other.goto(site.origin);
+      await expect(open(other,"Notes.txt")).toBeVisible();
+      const logins=()=>site.seen.filter(p=>p==="/v1/identity/login").length;
+      expect(logins()).toBe(1);
+
+      site.fault=p=>p===path ? 503 : undefined;
+      await Promise.all([reloadDocument(page),reloadDocument(other)]);
+      for (const tab of [page,other]) await expect(unreachable(tab)).toBeVisible();
+      await screenshot(page,"server-unreachable");
+      await button(page,"Try again").click();
+      await expect(unreachable(page)).toBeVisible();
+      // Reloading the page is another way to try again.
+      await reloadDocument(page);
+      await expect(unreachable(page)).toBeVisible();
+
+      site.fault=undefined;
+      await button(page,"Try again").click();
+      // The other tab follows as soon as one of them gets through.
+      for (const tab of [page,other]) await expect(open(tab,"Notes.txt")).toBeVisible();
+      expect(await writers(page)).toBe(1);
+      expect(logins()).toBe(1);
+      await add(other,"After.txt","Back online");
+      await expect(open(page,"After.txt")).toBeVisible();
+      await reloadDocument(page);
+      await expect(open(page,"After.txt")).toBeVisible();
+      expect(logins()).toBe(1);
+    } finally { await site.close(); }
+  });
+}
+
+test("a pass spent on a failed check stays spent, and a retry ends at the original deadline",async({page})=>{
+  const site=await proxied();
+  try {
+    await page.addInitScript(()=>{
+      const saved=sessionStorage.getItem("sync.reload.drive");
+      if (saved) Object.defineProperty(window,"arrived",{value:saved});
+    });
+    await register(page,site.server.setup.replace(site.server.origin,site.origin));
+    site.fault=p=>p==="/v1/me" ? 503 : undefined;
+    await reloadDocument(page);
+    await expect(unreachable(page)).toBeVisible();
+    const first=await page.evaluate(()=>(window as Window & {arrived?:string}).arrived!);
+    await reloadDocument(page);
+    await expect(unreachable(page)).toBeVisible();
+    const second=await page.evaluate(()=>(window as Window & {arrived?:string}).arrived!);
+    expect(JSON.parse(second).handoff.id).not.toBe(JSON.parse(first).handoff.id);
+    expect(JSON.parse(second).at).toBe(JSON.parse(first).at);
+    // Replay the spent pass against a healthy server.
+    await page.evaluate(saved=>addEventListener("pagehide",()=>sessionStorage.setItem("sync.reload.drive",saved)),first);
+    site.fault=undefined;
+    await reloadDocument(page);
+    await expect(button(page,"Sign in")).toBeVisible();
+    await expect(heading(page,"My drive")).toHaveCount(0);
+
+    await credentials(page,"robin",false);
+    await expect(heading(page,"My drive")).toBeVisible();
+    site.fault=p=>p==="/v1/me" ? 503 : undefined;
+    await page.evaluate(()=>addEventListener("pagehide",()=>{
+      const key="sync.reload.drive";
+      sessionStorage.setItem(key,JSON.stringify({...JSON.parse(sessionStorage.getItem(key)!),at:Date.now()-82_000}));
+    }));
+    await reloadDocument(page);
+    await expect(unreachable(page)).toBeVisible({timeout:7000});
+    await expect(button(page,"Sign in")).toBeVisible();
+    expect(await page.evaluate(()=>sessionStorage.length)).toBe(0);
+  } finally { await site.close(); }
+});
+
+test("a device removed during a server error is refused by the next try",async({page,browser})=>{
+  const site=await proxied();
+  const other=await browser.newPage();
+  try {
+    await register(page,site.server.setup.replace(site.server.origin,site.origin));
+    await add(page,"Notes.txt","Leave at dawn");
+    await sync(page);
+    await pair(page,other,site.origin);
+    await expect(open(other,"Notes.txt")).toBeVisible();
+    site.fault=p=>p==="/v1/me" ? 503 : undefined;
+    await reloadDocument(other);
+    await expect(unreachable(other)).toBeVisible();
+    site.fault=undefined;
+    await button(page,"Devices").click();
+    await button(page,"Remove").click();
+    await button(page,"Remove device").click();
+    await expect(dialog(page)).not.toContainText("Second browser");
+    await button(other,"Try again").click();
+    await expect(button(other,"Sign in")).toBeVisible();
+    await reloadDocument(other);
+    await expect(button(other,"Sign in")).toBeVisible();
+    await expect(open(other,"Notes.txt")).toHaveCount(0);
+  } finally {
+    await other.close();
+    await site.close();
+  }
 });

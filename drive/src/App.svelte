@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { announceOpen, openSessions, sessionLeases, waitForTabs } from "./tabs";
+  import { announceOpen, observeOpen, openSessions, sessionLeases, waitForTabs } from "./tabs";
   import { onMount, untrack } from "svelte";
   import { arriving, discard, leave, reloadWindow, type Arrival, type Handoff } from "./reload";
   import { ShieldAlert } from "@lucide/svelte";
@@ -36,6 +36,7 @@
   let resumePass:Handoff|undefined;
   let unclaimed:Arrival|undefined;
   let waiting = $state.raw<AbortController>();
+  let unreachable = $state.raw<{retry:()=>void; cancel:()=>void}>();
   let hidden = false;
   let restoring = $state(untrack(()=>secure && !separate && !viewing && !invite && !handoff));
   let bridge: Bridge | null = null;
@@ -130,6 +131,49 @@
     }
   }
 
+  // The server or the worker script is unavailable, perhaps for a moment.
+  // Keep the pass for the rest of its 90 seconds and let the user try again.
+  async function retryLater(pass:Arrival) {
+    let stop:(()=>void)|undefined;
+    let timer:ReturnType<typeof setTimeout>|undefined;
+    try {
+      await new Promise<void>((retry,cancel)=>{
+        const end=()=>cancel(new Error("Reload expired."));
+        unreachable={retry,cancel:end};
+        timer=setTimeout(end,Math.max(0,pass.leftAt+reloadWindow-Date.now()));
+        // Another tab of the same session got through.
+        stop=observeOpen(resumed=>{ if (resumed && resumed===pass.session) retry(); });
+      });
+    } finally {
+      clearTimeout(timer);
+      stop?.();
+      unreachable=undefined;
+    }
+  }
+
+  async function reopen(pass:Arrival) {
+    for (;;) {
+      const client=new Bridge({session:pass.session});
+      // Join the worker before leaving it. It may still hold this device open.
+      const previous=bridge;
+      bridge=client;
+      unclaimed=pass;
+      const off=client.on(e=>{ if (e.type==="claimed") unclaimed=undefined; });
+      try {
+        await waitForUpdate(client,pass);
+        await client.connected;
+        if (hidden) return;
+        if (Date.now()>=pass.leftAt+reloadWindow) throw new Error("Reload expired.");
+        const result=await client.call("resume",{handoff:pass});
+        if (!("retry" in result)) return {client,active:result};
+        pass=unclaimed={...pass,...result.retry};
+      } catch (err) {
+        if (hidden || !unclaimed || !(err instanceof WorkerStartError)) throw err;
+      } finally { off(); previous?.stop(); }
+      await retryLater(pass);
+    }
+  }
+
   async function openBrowser(pass?:Arrival, selected?:string) {
     restoring=true;
     choices=[];
@@ -145,25 +189,23 @@
       // A public link, setup invitation or provider callback always stays isolated.
       const id=selected ?? pass?.session ?? (!pass && available.length===1 ? available[0] : undefined);
       if (!id && !pass) return;
-      const client=new Bridge({session:id});
-      bridge=client;
-      if (pass) {
-        unclaimed=pass;
-        await waitForUpdate(client,pass);
-        // Never spend the pass on a connection that nobody answers.
-        await client.connected;
-        if (hidden) return;
-        if (Date.now()>=pass.leftAt+reloadWindow) throw new Error("Reload expired.");
-        unclaimed=undefined;
-      } else attaching=id;
-      const active=pass ? await client.call("resume",{handoff:pass}) : await client.call("attach");
-      attaching=undefined;
+      let opened;
+      if (pass) opened=await reopen(pass);
+      else {
+        const client=new Bridge({session:id});
+        bridge=client;
+        attaching=id;
+        opened={client,active:await client.call("attach")};
+        attaching=undefined;
+      }
+      if (!opened) return;
+      const {client,active}=opened;
       await ready(client,active.display,active.phase,active.provider,active.emailUnverified);
       if (pass?.session) announceOpen(pass.session);
     } catch {
       if (hidden) return;
+      discard(unclaimed);
       unclaimed=undefined;
-      discard(pass);
       reset(pass ? "Sign in to reopen this drive. Your saved changes are still in this browser." :
         "Couldn’t connect to the open drive. Reload the other tab to check for an update.");
       retryAttach=attaching;
@@ -341,6 +383,14 @@
     <div class="inline" role="status"><Spinner/>Waiting for the other tabs…</div>
     <p>After {reloadWindow/1000} seconds, you’ll need to sign in again.</p>
     <Button class="wide" onclick={()=>waiting?.abort()}>Return to sign in</Button>
+  </AuthFrame>
+{:else if unreachable}
+  <AuthFrame>
+    <h1>Can’t reach Drive</h1>
+    <p>The server may be restarting. Your saved changes are still in this browser.</p>
+    <Button class="primary wide" onclick={unreachable.retry}>Try again</Button>
+    <p>After {reloadWindow/1000} seconds, you’ll need to sign in again.</p>
+    <Button class="wide" onclick={unreachable.cancel}>Return to sign in</Button>
   </AuthFrame>
 {:else if restoring}
   <AuthFrame><div class="inline"><Spinner/>Reopening Drive…</div></AuthFrame>

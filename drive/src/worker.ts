@@ -1,5 +1,5 @@
 import { directRequest, identityURL, syncOrigin as origin } from "./endpoint";
-import { prepare, claim, discard, type Handoff } from "./reload";
+import { prepare, claim, discard, reloadWindow, type Handoff } from "./reload";
 import { localKeyStorage, type Saved } from "./key-tasks";
 import { installHost, type Download } from "../../crates/fsync-web/browser/host";
 import { sleep } from "../../crates/fsync-web/browser/network";
@@ -10,7 +10,7 @@ import { Verifiers } from "../../crates/fsync-web/browser/verify";
 import init, { Drive } from "./wasm/sync";
 import { credential, passwordKey, Replica } from "./store";
 import { Connections, type Client } from "./ports";
-import { ROOT, type DriveEvent, type Entry, type Login, type OpenDrive, type Packet, type RequestData, type StagedFile } from "./types";
+import { ROOT, type DriveEvent, type Entry, type Login, type OpenDrive, type Packet, type RequestData, type Resumed, type StagedFile } from "./types";
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 const connections = new Connections();
@@ -46,12 +46,16 @@ async function prepareReload(saved:Saved) {
 }
 
 async function reloadTicket(client:Client) {
-  if (!unlock || !identity || !profile || !running || closing || removed || paused) return;
+  if (!running || removed) return;
+  return mint(client,Date.now()+30*24*60*60*1000);
+}
+
+async function mint(client:Client,expires:number) {
+  if (!unlock || !identity || !profile || closing || paused) return;
   const raw = await unlock();
   const saved:Saved={...identity,...profile,unlock:Array.from(raw),token:loginToken};
   raw.fill(0);
   try {
-    const expires=Date.now()+30*24*60*60*1000;
     const ticket = await localKeyStorage ? await prepare(reloadScope,saved,expires) :
       await client.keyJob("prepare",{scope:reloadScope,saved,expires});
     if (!closing && !paused) return ticket;
@@ -63,7 +67,10 @@ let paused = false;
 let closing = false;
 let removed = false;
 
-async function auth(path: string, data?: object) {
+// The server can't answer right now. This says nothing about the account.
+class ServerBusy extends Error {}
+
+async function auth(path: string, data?: object, patience = 30_000) {
   const registering = path === "login" && data && "invite" in data && data.invite;
   function interrupted(): never {
     // A setup invite may already have been consumed. Never resend it on
@@ -72,15 +79,16 @@ async function auth(path: string, data?: object) {
       event({type:"setupInterrupted"});
       throw new Error("Setup was interrupted. Try signing in with the details you just entered. If that fails, return to setup.");
     }
-    throw new Error("Could not reach the drive. Check your connection.");
+    throw new ServerBusy("Could not reach the drive. Check your connection.");
   }
   const response = await fetch(identityURL + path, {
     ...directRequest, method: data ? "POST" : "GET",
     headers: data ? { "content-type": "application/json" } : {},
-    body: data && JSON.stringify(data), signal: AbortSignal.timeout(30_000),
+    body: data && JSON.stringify(data), signal: AbortSignal.timeout(patience),
   }).catch(interrupted);
   if (!response.ok) {
     if (registering && response.status >= 500) interrupted();
+    if (!data && (response.status >= 500 || response.status === 429)) throw new ServerBusy("Could not reach the drive. Try again later.");
     if ([400, 401, 403, 409, 429].includes(response.status)) throw new Error((await response.text()).slice(0, 160));
     throw new Error("Could not sign in. Check the drive server.");
   }
@@ -119,23 +127,58 @@ async function signIn(client:Client,input: Login) {
   return phase;
 }
 
-async function resume(client:Client,pass:Handoff) {
+// Only an outage, an overload or a server fault. A refusal of this session
+// or device is final.
+function temporary(err:unknown) {
+  return err instanceof Error && (err.name==="DriveOffline" ||
+    /^Sync server returned (unavailable|internal|rate_limited)\b/.test(err.message));
+}
+
+// The last check ended without an answer from the server. This device stays
+// open here but locked, so that a later pass for it can repeat the check.
+let unchecked = false;
+
+async function resume(client:Client,pass:Handoff):Promise<Resumed> {
+  // A pass works once. Don't spend it on a server that can't answer.
+  let instance:string|undefined;
+  if (!active) {
+    try { instance=(await auth("config",undefined,10_000)).salt; }
+    catch (err) {
+      if (err instanceof ServerBusy) return {retry:pass};
+      throw err;
+    }
+  }
+  if (client.closed) throw new Error("This tab was closed.");
+  client.send({event:{type:"claimed"}});
   const saved=await localKeyStorage ? await claim<Saved>(reloadScope,pass) :
     await client.keyJob("claim",{scope:reloadScope,pass});
-  const {salt,username,token,display,provider,label}=saved;
+  const {salt,username,token,display,provider,label,emailUnverified}=saved;
   try {
-    if (active && !closing && identity?.username===username && identity.salt===salt) return active;
-    if (engine || db) throw new Error("This browser already has a session.");
+    const same=identity?.username===username && identity.salt===salt;
+    if (active && !closing && same) return active;
+    if ((engine || db) && !(unchecked && same)) throw new Error("This browser already has a session.");
     // A new installation at the same address must not inherit a session.
-    if ((await auth("config")).salt!==salt) throw new Error("This server has changed.");
+    if (instance!==salt) throw new Error("This server has changed.");
     loginToken=token && token.expires>Date.now()?token:undefined;
     identity={username,salt};
-    db=await Replica.open(new Uint8Array(saved.unlock),salt,username,()=>prepareReload(saved));
-    engine=await Drive.open(origin,label,scope.location.origin);
+    unchecked=true;
+    if (db) await prepareReload(saved);
+    else db=await Replica.open(new Uint8Array(saved.unlock),salt,username,()=>prepareReload(saved));
+    engine??=await Drive.open(origin,label,scope.location.origin);
     const phase=await command({op:"resume"});
     if (phase.phase!=="ready") throw new Error("Sign in again.");
-    active={phase,display,provider,emailUnverified:saved.emailUnverified};
+    unchecked=false;
+    active={phase,display,provider,emailUnverified};
     return active;
+  } catch (err) {
+    if (unchecked && !client.closed && temporary(err)) {
+      // The claimed pass is gone. Seal a new one for this tab, good only
+      // for the rest of its reload.
+      const retry=await mint(client,Date.now()+reloadWindow);
+      if (retry) return {retry};
+    }
+    if (unchecked) loginToken=unlock=profile=undefined;
+    throw err;
   } finally { saved.unlock.fill(0); }
 }
 
@@ -246,7 +289,7 @@ async function handle(client:Client, { id, request, blob, stream, preview }: Pac
       return signIn(client,request);
     case "resume": {
       const result=await resume(client,request.handoff);
-      connections.join(client);
+      if (!("retry" in result)) connections.join(client);
       return result;
     }
     case "describe":

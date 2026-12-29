@@ -159,7 +159,7 @@ export type DriveEvent =
   | { type:"staging"; count:number; file:string; adding?:StagedFile }
   | { type: "progress"; done: number; total: number }
   | { type: "downloadProgress"; done: number; total: number }
-  | { type: "registered" | "setupInterrupted" };
+  | { type: "registered" | "setupInterrupted" | "claimed" };
 
 export type IndexMode = "type" | "size";
 export interface IndexRow extends Pick<Entry,"id"|"name"|"size"|"media"|"version"> { group: string }
@@ -194,6 +194,8 @@ export type Shared = ShareURL & ({ member: Id } | InvitePolicy);
 export type OpenDrive = {
   phase:Extract<Phase,{phase:"ready"}>; display:string; provider?:string; emailUnverified?:boolean;
 };
+// The server couldn't check the device. The pass is still, or again, unused.
+export type Resumed = OpenDrive | {retry:import("./reload").Handoff};
 import type { Library, Range as NativeRange, Action as NativeAction, Response as NativeReply } from "./filesystem/types";
 export type CallMap = {
   filesystemSpaces: [{}, Library[]];
@@ -202,7 +204,7 @@ export type CallMap = {
   filesystemPart: [{library:string;upload:string;attempt:{start:number;id:string};offset:number;length:number}, number];
   sql: [InSpace & {action: import("./database/api").Action}, unknown];
   login: [Login, Phase];
-  resume: [{handoff:import("./reload").Handoff}, OpenDrive];
+  resume: [{handoff:import("./reload").Handoff}, Resumed];
   describe: [None, {display:string;provider?:string;emailUnverified?:boolean;account:string}];
   attach: [None, OpenDrive];
   handoff: [None, import("./reload").Handoff | undefined];
