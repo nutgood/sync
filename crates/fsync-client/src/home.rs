@@ -92,6 +92,14 @@ impl Sync {
         if self.plaintext_only() && mode == Confidentiality::E2ee {
             return Err(Error::KeyUnavailable);
         }
+        let member = view
+            .local_member(&self.inner, &crate::MemberId::from(view.state.owner()))
+            .ok_or(Error::KeyUnavailable)?;
+        if !member.role.can_write() {
+            return Err(Error::InvalidArgument(
+                "This drive is read-only on this device. Open it on a device with write access or use account recovery.".into(),
+            ));
+        }
         Ok(HomeRoot {
             space_id: space.id(),
             confidentiality: mode,
@@ -122,6 +130,8 @@ impl Sync {
     /// `new_profile` is only applied at initial creation. A changed default
     /// never replaces an existing root. Before enabling readable homes, show
     /// users who can see their content. Offline startup uses the local binding.
+    /// A home requires write access. A device with read-only recovery
+    /// access can still open the space by ID.
     pub async fn home(&self, name: &str, new_profile: Confidentiality) -> Result<Space, Error> {
         let inner = &self.inner;
         let cache = self.home_key()?;

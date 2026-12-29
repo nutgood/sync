@@ -455,6 +455,11 @@ fn recoverable_app_key_survives_losing_the_app_and_primary_devices() {
             .confirm_master_key(&ceremony_answers(&new))
             .await
             .unwrap();
+        assert_eq!(
+            restored.sync.space("notebook").await.unwrap().id(),
+            own.id(),
+            "a restored primary prefers the original personal drive"
+        );
         let restored_notes = restored.sync.space_by_id(notes.id()).await.unwrap();
         assert_eq!(
             crate::util::read(&restored_notes, "/hello.txt")

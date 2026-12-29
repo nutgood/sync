@@ -71,6 +71,28 @@ fn title(state: ReadState) -> Vec<u8> {
 }
 
 #[test]
+fn recovered_audience_access_is_read_only_on_the_primary() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "app-audience").await;
+        let app = env
+            .second_device(
+                &owner,
+                "app",
+                DeviceOpts::default(),
+                fsync_client::KeyChoice::Own,
+            )
+            .await;
+        let audience = app.sync.create_space("App album").await.unwrap();
+        app.flush().await;
+        owner.flush().await;
+        owner.sync.space_by_id(audience.id()).await.unwrap();
+        let lib = create(&owner).await;
+        assert_eq!(lib.audience_role(audience.id()).unwrap(), Role::Reader);
+    });
+}
+
+#[test]
 fn publication_is_two_phase_and_restartable() {
     run_local(async {
         let env = TestEnv::start(options()).await;

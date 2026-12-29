@@ -199,9 +199,9 @@ pub(crate) async fn maintain(inner: &Inner) -> Result<Maintenance, Error> {
         let Some(view) = c.view() else { continue };
         let signed = &view.state;
         if c.is_faulted()
-            || !signed
-                .role_at(signed.len(), &me)
-                .is_some_and(crate::Role::is_admin)
+            || !view
+                .local_member(inner, &me)
+                .is_some_and(|m| m.role.is_admin())
         {
             continue;
         }

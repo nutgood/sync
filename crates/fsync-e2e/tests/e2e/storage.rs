@@ -885,6 +885,36 @@ fn legacy_reader() {
 }
 
 #[test]
+fn a_recovery_reader_cannot_cache_an_app_root_as_a_writable_home() {
+    run_local(async {
+        // Enabling selectable roots advertises the home-binding API.
+        let mut config = Config::default();
+        config.spaces.allow_plaintext = true;
+        let env = TestEnv::start(TestOptions {
+            config: Some(config),
+            ..Default::default()
+        })
+        .await;
+        let p = env.person("read-home@example.org");
+        let primary = env.account(&p, "First", DeviceOpts::http_only()).await;
+        let app = env
+            .second_device(&primary, "App", DeviceOpts::http_only(), KeyChoice::Own)
+            .await;
+        let home = app.sync.home(HOME, Confidentiality::E2ee).await.unwrap();
+        app.flush().await;
+        let bound = primary.sync.home_settings().await.unwrap().home.unwrap();
+        assert_eq!(bound.space_id, home.id());
+        for _ in 0..2 {
+            assert!(
+                matches!(primary.sync.home(HOME, Confidentiality::E2ee).await,
+                Err(fsync_client::Error::InvalidArgument(message)) if message.contains("read-only"))
+            );
+        }
+        assert!(primary.sync.space_by_id(home.id()).await.is_ok());
+    });
+}
+
+#[test]
 fn concurrent_first_sign_ins_bind_one_home_and_keep_it_offline() {
     run_local(async {
         let env = TestEnv::start(plaintext_login_options()).await;

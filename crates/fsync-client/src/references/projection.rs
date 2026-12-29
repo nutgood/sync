@@ -158,8 +158,8 @@ impl Library {
     pub fn audience_role(&self, space: SpaceId) -> Result<crate::Role, Error> {
         let view = self.view(space)?;
         let member = MemberId::from(self.inner.ready_identity()?.account_id());
-        view.state
-            .role_at(view.state.len(), &member)
+        view.local_member(&self.inner, &member)
+            .map(|m| m.role)
             .ok_or(Error::KeyUnavailable)
     }
 

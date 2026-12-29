@@ -724,10 +724,11 @@ impl Sync {
                 unresolved.get_or_insert(Error::KeyUnavailable);
                 continue;
             };
+            let Some(member) = view.local_member(inner, &MemberId::from(id.account_id())) else {
+                continue;
+            };
             if view.state.owner() != id.account_id()
-                || !view
-                    .local_member(inner, &MemberId::from(id.account_id()))
-                    .is_some_and(|m| m.role == Role::Owner)
+                || member.role != Role::Owner
                 || view.state.parent().is_some()
                 || view.state.namespace() != ns
             {
@@ -747,11 +748,17 @@ impl Sync {
             if let Some(t) = &st.tree
                 && tree::root_meta_text(t, SPACE_NAME_FIELD).await?.as_deref() == Some(name)
             {
-                matches.push(sum.space_id);
+                // Master recovery can give the same device direct grants
+                // to a private app root and a personal root of this name.
+                // Preserve the primary's choice across that recovery.
+                let personal = inner
+                    .chain(&id.account_id())
+                    .is_some_and(|chain| chain.primary_key_id() == member.key_id);
+                matches.push((!personal, sum.space_id));
             }
         }
-        matches.sort();
-        if let Some(s) = matches.first() {
+        matches.sort_unstable();
+        if let Some((_, s)) = matches.first() {
             let space = self.handle(*s);
             let space = if let Some(mode) = expected {
                 space.require_confidentiality(mode)?

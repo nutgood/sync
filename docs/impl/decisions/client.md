@@ -1971,9 +1971,12 @@ The client implements `fsync_prolly::{PageStore, PageSink}` (prolly-tree.md PT-4
 - `Sync::space(name)`: (1) `space_name` cache; (2) else page through
   `GET /v1/spaces?namespace=<config.namespace>`, and for each space with
   `owner = own account` and `parent = null` not yet named locally, sync it (C-15.3) and read
-  the root's `fsync.space.name`; (3) among matches pick the lowest `space_id`; (4) none →
-  `create_space(name)` (C-18.5). Duplicates (two devices creating the same name while
-  offline) are visible in `spaces()`; the lowest `space_id` is used deterministically.
+  the root's `fsync.space.name`. (3) Among writable roots, prefer one using the
+  primary key. Break ties by the lowest `space_id`. This keeps the personal root
+  selected when recovery also restores direct grants for other applications.
+  (4) With no match, use `create_space(name)` (C-18.5). Duplicate roots remain
+  visible in `spaces()`. A read-only grant can open a space by ID but cannot
+  select it as a writable home.
 
 ### C-11.5 Mounts
 

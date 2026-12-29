@@ -368,6 +368,15 @@ fn standing_grants_follow_only_owned_namespace_roots_and_respect_removal() {
             .await;
         other.sync.create_space("Private").await.unwrap();
         other.flush().await;
+        // The primary can read this root in its own namespace, but cannot
+        // grant a machine access to a key held by another app.
+        let app = env
+            .second_device(&owner, "App", quiet(), KeyChoice::Own)
+            .await;
+        let app_root = app.sync.create_space("App root").await.unwrap();
+        app.flush().await;
+        owner.flush().await;
+        assert!(owner.sync.space_by_id(app_root.id()).await.is_ok());
 
         let (agent, account) = service(&env, &owner).await;
         let root = owner.sync.space("First").await.unwrap();

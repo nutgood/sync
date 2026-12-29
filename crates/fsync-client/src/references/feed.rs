@@ -1513,8 +1513,8 @@ impl Subscription {
         }
         let me = lib.inner.ready_identity()?;
         let role = view
-            .state
-            .role_at(epoch.length, &MemberId::from(me.account_id()))
+            .local_member(&lib.inner, &MemberId::from(me.account_id()))
+            .map(|m| m.role)
             .ok_or_else(|| service(ErrorCode::NotMember))?;
         if admin && !role.is_admin() {
             return Err(service(ErrorCode::NotAdmin));
