@@ -201,6 +201,9 @@ pub(crate) struct Pins {
     // A missing blob may still be referenced by another pin when a
     // different root finishes refreshing. Never mark it present on rebuild.
     missing: RefCell<HashSet<ChunkId>>,
+    // Blobs in the pinned area that cannot be used. Delete one just before
+    // storing the verified copy that replaces it.
+    damaged: RefCell<HashSet<ChunkId>>,
     // If a host drops a pin future mid-commit, reload the durable index
     // before any later mutation decides which blobs can be collected.
     interrupted: Cell<bool>,
@@ -243,6 +246,19 @@ impl Pins {
     /// Whether a committed index or a download needs this blob.
     fn tracked(&self, id: &ChunkId) -> bool {
         self.contains(&id.0) || self.work.claimed(id)
+    }
+
+    /// Whether interrupted first saves hold verified containers.
+    pub(crate) fn holds_partials(&self) -> bool {
+        self.work.partials()
+    }
+
+    /// Give them up, because the device needs the space.
+    pub(crate) fn release_partials(&self) {
+        if self.work.partials() {
+            self.work.forget_partials();
+            self.wake();
+        }
     }
 
     fn changed(&self) {
@@ -405,7 +421,8 @@ impl Space {
     }
 
     /// Pin by ID, including the root. Removing a pin needs no tree reads.
-    /// It also stops a download of this selection that is still running.
+    /// It also stops a download of this selection that is still running, which
+    /// then returns [`Error::PinCancelled`].
     /// A failed download publishes no partial selection.
     pub async fn pin_node(&self, node: NodeId, offline: bool) -> Result<Option<PinInfo>, Error> {
         self.inner.ready_identity()?;
@@ -461,12 +478,21 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
     let mut apps = BTreeMap::new();
     let mut purge = WriteBatch::default();
     let mut pending_in = HashMap::new();
-    let present: HashSet<_> = inner
+    let mut present: HashSet<_> = inner
         .db
         .blob_list(BlobKind::Pinned)
         .await?
         .into_iter()
         .collect();
+    // Known to be unusable, so not a copy of anything.
+    let damaged: Vec<_> = {
+        let known = pins.damaged.borrow();
+        known
+            .iter()
+            .filter(|c| present.remove(&c.0))
+            .copied()
+            .collect()
+    };
     for (k, bytes) in inner.db.scan_prefix(table::OFFLINE_PIN, &[]).await? {
         let space = k
             .get(..16)
@@ -535,6 +561,11 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
             inner.db.blob_delete(BlobKind::Pinned, &id).await?;
         }
     }
+    for id in damaged {
+        if !pins.missing.borrow().contains(&id) && !pins.tracked(&id) {
+            let _ = inner.db.blob_delete(BlobKind::Pinned, &id.0).await;
+        }
+    }
     pins.changed();
     pins.interrupted.set(false);
     Ok(())
@@ -564,7 +595,14 @@ async fn remove(inner: &Inner, key: Key) -> Result<(), Error> {
 async fn collect(inner: &Inner, ids: impl Iterator<Item = ChunkId>) -> Result<(), Error> {
     for id in ids {
         if !inner.pins.tracked(&id) {
-            inner.db.blob_delete(BlobKind::Pinned, &id.0).await?;
+            match inner.db.blob_delete(BlobKind::Pinned, &id.0).await {
+                // A bad sector must not hold up a removal.
+                Err(e) if e.unreadable() && inner.pins.damaged.borrow().contains(&id) => {}
+                result => {
+                    result?;
+                    inner.pins.damaged.borrow_mut().remove(&id);
+                }
+            }
         }
     }
     Ok(())
@@ -664,6 +702,7 @@ struct Budget {
     space: SpaceId,
     owner: Owner,
     revision: u64,
+    stored: Cell<bool>,
 }
 
 impl Budget {
@@ -715,6 +754,7 @@ impl Budget {
             space,
             owner,
             revision: pins.revision.get(),
+            stored: Cell::new(false),
         }
     }
 
@@ -864,13 +904,39 @@ impl Sink<'_> {
         let pins = &inner.pins;
         let owner = self.budget.owner;
         if !pins.work.claim(owner, chunk, pins.contains(&id.0)) {
-            // A cleanup may be deleting an earlier copy right now.
-            let _guard = pins.gate.lock().await;
-            inner.db.blob_put(BlobKind::Pinned, &id.0, bytes).await?;
-            pins.work.claim(owner, chunk, true);
+            match self.store(inner, chunk, bytes).await {
+                // Cached copies can be fetched again. Make room outside the
+                // gate, so that other selections and removals can go on.
+                Err(StoreError::QuotaExceeded)
+                    if crate::objects::cache::reclaim(inner, n).await =>
+                {
+                    self.store(inner, chunk, bytes).await?;
+                }
+                result => result?,
+            }
+            self.budget.stored.set(true);
         }
         self.chunks.borrow_mut().insert(id, n);
         Ok(())
+    }
+
+    async fn store(&self, inner: &Inner, chunk: JobChunk, bytes: &[u8]) -> Result<(), StoreError> {
+        let pins = &inner.pins;
+        let id = chunk.0;
+        // A cleanup may be deleting an earlier copy right now.
+        let _guard = pins.gate.lock().await;
+        if pins.damaged.borrow().contains(&id) {
+            inner.db.blob_delete(BlobKind::Pinned, &id.0).await?;
+            pins.damaged.borrow_mut().remove(&id);
+        }
+        inner.db.blob_put(BlobKind::Pinned, &id.0, bytes).await?;
+        pins.work.claim(self.budget.owner, chunk, true);
+        Ok(())
+    }
+
+    /// Whether this attempt received anything new so far.
+    pub(crate) fn progressed(&self) -> bool {
+        self.budget.stored.get()
     }
 
     fn finish(self) -> Vec<JobChunk> {

@@ -28,7 +28,7 @@ use crate::inner::{Inner, KeyringView, SpaceCell, SpaceState, SpaceStatus};
 use crate::keyring::keys::{Deriver, EpochKeys};
 use crate::log::receipts::Receipts;
 use crate::store::{Intent, TreeBase, outbox_key, put_rec, seq_key, table};
-use crate::tree::{ClientPages, VerifiedTree};
+use crate::tree::{ClientPages, Local, VerifiedTree};
 
 /// One checkpoint eligible for C-9.7 step 1, with its epoch `e(c)`.
 #[derive(Clone, Debug)]
@@ -117,11 +117,18 @@ pub(crate) fn choose(
 /// manifest's own chunk (server.md SI-8), checked against its ID and kept as a `Page` blob
 /// while it is the base (C-5.5).
 async fn checkpoint_object(inner: &Inner, s: &SpaceId, m: &ManifestId) -> Result<Vec<u8>, Error> {
-    if let Some(v) = inner.db.blob_get(BlobKind::Page, &m.0).await? {
+    let id = ChunkId(m.0);
+    // A damaged copy must not look like a checkpoint to object to.
+    let local = crate::tree::local_page(inner, &id).await?;
+    if let Local::Intact(v) = local {
         return Ok(v);
     }
     let bytes = fetch_object(inner, s, m).await?;
-    inner.db.blob_put(BlobKind::Page, &m.0, &bytes).await?;
+    if matches!(local, Local::Damaged) {
+        crate::tree::replace_page(inner, &id, &bytes).await;
+    } else {
+        inner.db.blob_put(BlobKind::Page, &m.0, &bytes).await?;
+    }
     Ok(bytes)
 }
 

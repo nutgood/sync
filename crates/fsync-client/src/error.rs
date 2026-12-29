@@ -40,6 +40,9 @@ pub enum Error {
     /// This device cannot currently fit an otherwise valid document in memory.
     #[error("This device needs more memory to open the document. Close other apps and try again.")]
     DocumentMemory,
+    /// The offline selection was removed while it was being saved.
+    #[error("saving this offline copy was cancelled")]
+    PinCancelled,
     /// This device's document engine stopped before the edit could be verified.
     #[error("Sync could not read a document on this device. Keep your local data and try again.")]
     DocumentEngine,

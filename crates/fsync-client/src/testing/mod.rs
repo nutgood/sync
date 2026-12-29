@@ -96,6 +96,8 @@ pub(crate) fn config(label: &str) -> crate::SyncConfig {
     c
 }
 
+type Blob = (crate::host::BlobKind, [u8; 32]);
+
 /// A [`MemoryStore`](crate::store::memory::MemoryStore) that counts `OUTBOX` and
 /// `PENDING_OBJ` scans and `Cache` blob reads (cost regressions, PORT-2/3/4).
 #[derive(Clone, Default)]
@@ -118,9 +120,21 @@ pub(crate) struct CountingStore {
     pub stall_cache: Rc<Cell<bool>>,
     pub stall_cache_delete: Rc<Cell<bool>>,
     pub commit_quota: Rc<Cell<bool>>,
+    /// Bytes that all blobs together may use. Deletions always succeed.
+    pub capacity: Rc<Cell<Option<u64>>>,
+    /// Blobs whose sectors have gone bad. Deleting one clears it.
+    pub unreadable: Rc<std::cell::RefCell<std::collections::HashSet<Blob>>>,
     /// Simulate a store committing a prefix of a grouped cache write.
     pub cache_full_at: Rc<Cell<Option<[u8; 32]>>>,
     pub cache_put_error: Rc<std::cell::RefCell<Option<crate::host::StoreError>>>,
+}
+
+impl CountingStore {
+    fn over(&self, more: u64) -> bool {
+        self.capacity
+            .get()
+            .is_some_and(|limit| self.inner.blob_bytes() + more > limit)
+    }
 }
 
 impl crate::host::LocalStore for CountingStore {
@@ -159,7 +173,11 @@ impl crate::host::LocalStore for CountingStore {
     }
 
     async fn commit(&self, batch: crate::host::WriteBatch) -> Result<(), crate::host::StoreError> {
-        if self.commit_quota.get() {
+        let grows = batch
+            .ops
+            .iter()
+            .any(|op| matches!(op, crate::WriteOp::Put { .. }));
+        if self.commit_quota.get() || grows && self.over(batch.bytes()) {
             return Err(crate::host::StoreError::QuotaExceeded);
         }
         let jobs = batch
@@ -220,6 +238,9 @@ impl crate::host::LocalStore for CountingStore {
         if self.inner.blob_get(kind, id).await?.is_some() {
             return Ok(());
         }
+        if self.over(bytes.len() as u64) {
+            return Err(crate::host::StoreError::QuotaExceeded);
+        }
         self.inner.blob_put(kind, id, bytes).await
     }
 
@@ -259,6 +280,9 @@ impl crate::host::LocalStore for CountingStore {
         if kind == crate::host::BlobKind::Cache {
             self.cache_gets.set(self.cache_gets.get() + 1);
         }
+        if self.unreadable.borrow().contains(&(kind, *id)) {
+            return Err(crate::host::StoreError::Io("bad sector".into()));
+        }
         self.inner.blob_get(kind, id).await
     }
 
@@ -270,6 +294,7 @@ impl crate::host::LocalStore for CountingStore {
         if kind == crate::host::BlobKind::Cache && self.stall_cache_delete.get() {
             std::future::pending::<()>().await;
         }
+        self.unreadable.borrow_mut().remove(&(kind, *id));
         self.inner.blob_delete(kind, id).await
     }
 

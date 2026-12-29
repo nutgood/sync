@@ -32,7 +32,7 @@ use crate::config::{
 };
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::events::Event;
-use crate::host::WriteBatch;
+use crate::host::{StoreError, WriteBatch};
 use crate::inner::{Inner, SpaceCell, SpaceStatus, Wake};
 use crate::log::{Applied, apply_records, guard};
 use crate::outbox::{Flushed, flush_space};
@@ -437,7 +437,9 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
     // Last: once a new master key is issued, spaces wait for its ceremony.
     keep(crate::account::onboard::resume_master_key(inner).await)?;
     inner.pins.wake();
-    keep(crate::objects::cache::evict(inner).await)
+    keep(crate::objects::cache::evict(inner).await)?;
+    inner.set_storage_full(false);
+    Ok(())
 }
 
 /// C-15.1: pages through `GET /v1/spaces` and follows what is listed.
@@ -705,6 +707,8 @@ async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<
         .values()
         .map(|(until, _)| until.saturating_sub(inner.now_ms()))
         .min();
+    // A session pulls every space first, so both directions could store.
+    inner.set_storage_full(false);
     Ok(pass)
 }
 
@@ -885,7 +889,8 @@ enum Tick {
     Flushed(Result<Option<u64>, Error>, FlushRetries),
 }
 
-/// `Sync::run` (C-3.1, C-15): returns on shutdown or a fatal store error.
+/// `Sync::run` (C-3.1, C-15): returns on shutdown or a fatal store error. A full
+/// store is not fatal: nothing was applied, so the loop waits and tries again.
 pub(crate) async fn run(inner: Rc<Inner>) -> Result<(), Error> {
     let Some(mut wake_rx) = inner.wake_rx.borrow_mut().take() else {
         return Err(Error::InvalidArgument("run() is already running".into()));
@@ -908,6 +913,30 @@ pub(crate) async fn run(inner: Rc<Inner>) -> Result<(), Error> {
 }
 
 async fn run_loop(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    backoff: &mut Backoff,
+) -> Result<(), Error> {
+    // A session resets its own backoff as soon as it connects, long before
+    // it stores anything. Count these failures apart.
+    let mut full = Backoff::new();
+    loop {
+        match run_sessions(inner, wake_rx, backoff).await {
+            Err(Error::Store(StoreError::QuotaExceeded)) => {
+                if !inner.status.borrow().storage_full {
+                    full.reset();
+                    inner.set_storage_full(true);
+                }
+                if wait(inner, wake_rx, full.next_delay()).await? {
+                    return Ok(());
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn run_sessions(
     inner: &Inner,
     wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
     backoff: &mut Backoff,

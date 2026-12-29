@@ -43,6 +43,13 @@ impl MemoryStore {
         self.state.borrow_mut().fail_next_commit = true;
     }
 
+    /// Bytes held in every blob area.
+    #[cfg(test)]
+    pub(crate) fn blob_bytes(&self) -> u64 {
+        let state = self.state.borrow();
+        state.blobs.values().map(|b| b.len() as u64).sum()
+    }
+
     /// Number of KV rows in `table`.
     pub fn row_count(&self, table: TableId) -> usize {
         self.state

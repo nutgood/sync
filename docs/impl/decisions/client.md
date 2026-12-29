@@ -502,6 +502,8 @@ impl Sync {
     pub async fn open(config: SyncConfig, host: Host) -> Result<Sync, Error>;
     /// Background loop: session upkeep, realtime/long-poll sync, outbox flushing, checkpoints,
     /// invite completion, maintenance. Returns only on shutdown() or a fatal store error.
+    /// A full store (StoreError::QuotaExceeded) is not fatal. The commit is retried once after
+    /// evicting cache. If that fails, the loop sets Status::storage_full and retries with backoff.
     pub fn run(&self) -> futures::future::LocalBoxFuture<'static, Result<(), Error>>;
     pub fn shutdown(&self);
     /// Drives sync and the outbox until every followed space is caught up with the server
@@ -765,7 +767,7 @@ impl Sync {
 pub struct Status { pub online: bool, pub realtime: bool, pub pending_batches: u64,
     pub pending_bytes: u64, pub blocked: Vec<(SpaceId, u64, ErrorCode)>, pub faulted: Vec<SpaceId>,
     pub update_required: BTreeSet<SpaceId>, pub waiting_for_memory: BTreeSet<SpaceId>,
-    pub document_errors: BTreeSet<SpaceId> }
+    pub document_errors: BTreeSet<SpaceId>, pub storage_full: bool }
 impl EventStream { pub async fn next(&mut self) -> Option<Event>; }
 pub enum Event {
     SpaceUpdated { space: SpaceId, seq: u64 },
@@ -798,6 +800,7 @@ pub enum Error {
     #[error("quota exceeded")] QuotaExceeded,
     #[error("transaction exceeds the batch limit")] TxTooLarge,
     #[error("no key for this space or epoch")] KeyUnavailable,
+    #[error("saving this offline copy was cancelled")] PinCancelled,
     #[error("This device needs more memory to open the document. Close other apps and try again.")] DocumentMemory,
     #[error("Sync could not read a document on this device. Keep your local data and try again.")] DocumentEngine,
     #[error("Update Sync before opening this space. Keep your local data.")] UnsupportedEngine,
@@ -820,6 +823,10 @@ pub enum Error {
 // syncs other spaces and tries again after a minute. Catching up clears
 // a replay warning. A local edit that stopped before signing keeps its
 // warning until it can proceed or is discarded. Unfollowing clears both.
+//
+// storage_full is set only by run(), after a commit failed even with the
+// cache evicted. A pass that stores everything clears it. Nothing from the
+// failed commit was applied, and queued writes stay in the outbox.
 pub struct TamperReport {
     pub space: Option<SpaceId>, pub account: Option<AccountId>,
     pub check: TamperCheck, pub seq: Option<u64>, pub keyring_n: Option<u32>, pub detail: String,

@@ -275,3 +275,123 @@ fn a_cancelled_repair_keeps_the_index_and_a_late_one_spares_a_good_copy() {
         assert!(intact(&store, BlobKind::Cache).await);
     });
 }
+
+fn fail(store: &CountingStore, kind: BlobKind, id: &[u8; 32]) {
+    store.unreadable.borrow_mut().insert((kind, *id));
+}
+
+async fn fail_all(store: &CountingStore, kind: BlobKind) -> usize {
+    let ids = store.blob_list(kind).await.unwrap();
+    for id in &ids {
+        fail(store, kind, id);
+    }
+    ids.len()
+}
+
+#[test]
+fn unreadable_cache_entries_are_replaced() {
+    let (srv, store, sync, space) = device(64 << 20);
+    block_on(async {
+        let bytes = data(7, 3_000_000);
+        let file = put(&space, "/movie", &bytes).await;
+        sync.flush().await.unwrap();
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+        assert!(fail_all(&store, BlobKind::Cache).await > 1);
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+        assert!(store.unreadable.borrow().is_empty());
+        let ids = requested(&srv);
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+        assert!(ids.borrow().is_empty());
+
+        // Offline this is a missing file, not a broken store.
+        fail_all(&store, BlobKind::Cache).await;
+        srv.set_break_after(|req| req.url.ends_with("/chunks/read"));
+        assert!(matches!(file.read_all().await, Err(Error::Offline)));
+        srv.set_break_after(|_| false);
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+    });
+}
+
+#[test]
+fn an_unreadable_pin_is_kept_until_its_replacement_arrives() {
+    let (srv, store, sync, space) = device(0);
+    block_on(async {
+        let bytes = data(8, 60_000);
+        let file = put(&space, "/map", &bytes).await;
+        sync.flush().await.unwrap();
+        file.pin(true).await.unwrap();
+        let ids = store.blob_list(BlobKind::Pinned).await.unwrap();
+        let root = file.read_all().await.unwrap();
+        assert_eq!(root, bytes);
+        fail_all(&store, BlobKind::Pinned).await;
+        srv.set_break_after(|req| req.url.ends_with("/chunks/read"));
+        assert!(matches!(file.read_all().await, Err(Error::Offline)));
+        assert_eq!(file.pin_status().unwrap().state, PinState::Unavailable);
+        assert!(sync.refresh_pins().await.is_err());
+        // The device may only have failed for a moment.
+        assert_eq!(store.blob_list(BlobKind::Pinned).await.unwrap(), ids);
+
+        srv.set_break_after(|_| false);
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+        sync.refresh_pins().await.unwrap();
+        assert_eq!(file.pin_status().unwrap().state, PinState::Ready);
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+        file.pin(false).await.unwrap();
+        assert!(store.blob_list(BlobKind::Pinned).await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn damaged_checkpoint_pages_are_replaced_after_a_restart() {
+    let (srv, store, sync, space) = device(64 << 20);
+    block_on(async {
+        for i in 0..40 {
+            put(&space, &format!("/docs/{i}"), &[i; 200]).await;
+        }
+        sync.flush().await.unwrap();
+        space.checkpoint_now().await.unwrap();
+        let id = space.id();
+        drop((space, sync));
+        let entries = srv.log_len(&id);
+        let mut pages = store.blob_list(BlobKind::Page).await.unwrap();
+        pages.sort_unstable();
+        assert!(!pages.is_empty());
+        for unreadable in [false, true] {
+            if unreadable {
+                fail_all(&store, BlobKind::Page).await;
+            } else {
+                damage_all(&store, BlobKind::Page).await;
+            }
+            // Keep them while nothing can take their place.
+            srv.set_break_after(|req| req.url.ends_with("/chunks/read"));
+            let offline = open(&srv, &store, 0);
+            let space = offline.space_by_id(id).await.unwrap();
+            assert!(matches!(space.list("/docs").await, Err(Error::Offline)));
+            drop((space, offline));
+            let mut left = store.blob_list(BlobKind::Page).await.unwrap();
+            left.sort_unstable();
+            assert_eq!(left, pages);
+
+            srv.set_break_after(|_| false);
+            let online = open(&srv, &store, 0);
+            let space = online.space_by_id(id).await.unwrap();
+            assert_eq!(space.list("/docs").await.unwrap().len(), 40);
+            for i in 0..40 {
+                assert!(space.node(&format!("/docs/{i}")).await.unwrap().is_some());
+            }
+            online.flush().await.unwrap();
+            drop((space, online));
+            assert!(intact(&store, BlobKind::Page).await);
+
+            // The replacements serve a cold start without a connection.
+            srv.set_break_after(|req| req.url.ends_with("/chunks/read"));
+            let again = open(&srv, &store, 0);
+            let space = again.space_by_id(id).await.unwrap();
+            assert_eq!(space.list("/docs").await.unwrap().len(), 40);
+            srv.set_break_after(|_| false);
+        }
+        // Nobody objected to a good checkpoint over a bad disk.
+        assert_eq!(srv.log_len(&id), entries);
+    });
+}

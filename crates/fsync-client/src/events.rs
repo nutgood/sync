@@ -33,6 +33,9 @@ pub struct Status {
     pub waiting_for_memory: BTreeSet<SpaceId>,
     /// Spaces where the local document engine stopped. The previous state is intact.
     pub document_errors: BTreeSet<SpaceId>,
+    /// The background loop could not store a change, even after making room
+    /// in the cache. It keeps retrying. Queued writes stay on this device.
+    pub storage_full: bool,
 }
 
 /// A warning shown before completing an invitation to a new account (C-13.4).

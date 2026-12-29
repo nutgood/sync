@@ -291,10 +291,17 @@ async fn commit(inner: &Inner, group: &[BlobWrite<'_>]) -> Result<(), Error> {
 pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
     // Explicit offline copies are independent of the ordinary cache and
     // remain available even when the latter has a zero-byte budget.
-    if inner.pins.has_blob(id)
-        && let Some(bytes) = inner.db.blob_get(BlobKind::Pinned, id).await?
-    {
-        return Ok(Some(bytes));
+    if inner.pins.has_blob(id) {
+        let found = match inner.db.blob_get(BlobKind::Pinned, id).await {
+            Err(e) if e.unreadable() => {
+                crate::pins::discard_damaged(inner, id).await?;
+                reread(inner, BlobKind::Pinned, id, inner.pins.has_blob(id)).await
+            }
+            found => found?,
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
     }
     // load() reconciles this index against the complete cache at startup.
     // Missing IDs cannot be cache hits. Pending and pinned containers are
@@ -302,7 +309,14 @@ pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>,
     if !inner.cache_lru.borrow().index.contains_key(id) {
         return Ok(None);
     }
-    let v = inner.db.blob_get(BlobKind::Cache, id).await?;
+    let v = match inner.db.blob_get(BlobKind::Cache, id).await {
+        Err(e) if e.unreadable() => {
+            discard_cached(inner, id).await?;
+            let tracked = inner.cache_lru.borrow().index.contains_key(id);
+            reread(inner, BlobKind::Cache, id, tracked).await
+        }
+        found => found?,
+    };
     // A replacement can finish while the store is completing this read.
     // Never reinsert a key whose durable copy has just been evicted.
     if let Some(b) = &v
@@ -311,6 +325,14 @@ pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>,
         inner.cache_lru.borrow_mut().touch(*id, b.len() as u64);
     }
     Ok(v)
+}
+
+/// A copy that was `kept` after a failed read could be read the second time.
+async fn reread(inner: &Inner, kind: BlobKind, id: &[u8; 32], kept: bool) -> Option<Vec<u8>> {
+    if !kept {
+        return None;
+    }
+    inner.db.blob_get(kind, id).await.ok().flatten()
 }
 
 fn matches(id: &[u8; 32], bytes: &[u8]) -> bool {
@@ -330,26 +352,76 @@ pub(crate) async fn get_intact(inner: &Inner, id: &[u8; 32]) -> Result<Option<Ve
     }
 }
 
-/// Delete the pinned and cached copies of `id` that no longer match it. Look
+/// Delete the pinned and cached copies of `id` that are unreadable or no
+/// longer match it, so that a verified copy can take their place. Look
 /// at the stored bytes again under each area's lock: another reader may have
 /// replaced them already. Pending uploads can be the only copy of a write
 /// and are never touched.
 pub(crate) async fn discard_damaged(inner: &Inner, id: &[u8; 32]) -> Result<(), Error> {
     crate::pins::discard_damaged(inner, id).await?;
+    discard_cached(inner, id).await
+}
+
+async fn discard_cached(inner: &Inner, id: &[u8; 32]) -> Result<(), Error> {
     let _update = inner.cache_writes.updates.lock().await;
-    let Some(bytes) = inner.db.blob_get(BlobKind::Cache, id).await? else {
-        return Ok(());
-    };
-    if matches(id, &bytes) {
-        return Ok(());
+    match inner.db.blob_get(BlobKind::Cache, id).await {
+        Ok(None) => return Ok(()),
+        Ok(Some(bytes)) if matches(id, &bytes) => return Ok(()),
+        Err(e) if !e.unreadable() => return Err(e.into()),
+        Ok(Some(_)) | Err(_) => {}
     }
-    // As for an eviction, stop tracking it only after the store is done.
-    inner.db.blob_delete(BlobKind::Cache, id).await?;
+    // As for an eviction, stop tracking it only after the store is done. A
+    // blob the host cannot remove either is simply no longer used.
+    match inner.db.blob_delete(BlobKind::Cache, id).await {
+        Err(e) if !e.unreadable() => return Err(e.into()),
+        _ => {}
+    }
     let mut batch = WriteBatch::default();
     batch.delete(table::META, cache_size_key(id));
-    inner.db.commit(batch).await?;
+    match inner.db.commit_once(batch).await {
+        Err(StoreError::QuotaExceeded) => {}
+        result => result?,
+    }
     inner.cache_lru.borrow_mut().remove(id);
     Ok(())
+}
+
+// A full disk usually needs room for more than the write that noticed it.
+const RECLAIM_BYTES: u64 = 8 << 20;
+// Whoever holds the cache lock only waits for the store, but a caller can
+// stop polling it. The write fails then, as it did before.
+const RECLAIM_WAIT_MS: u64 = 2_000;
+
+/// Whether [`reclaim`] has anything to give up.
+pub(crate) fn reclaimable(inner: &Inner) -> bool {
+    inner.cache_lru.borrow().total() > 0 || inner.pins.holds_partials()
+}
+
+/// Storage is full. Drop the oldest disposable copies so that a write of
+/// `bytes` can be tried again. True if it is worth trying. Pending uploads,
+/// pages and offline copies are never touched.
+///
+/// Can run under the pin gate or a space lock: nothing takes either of them
+/// while it holds the cache lock, and the wait for that lock is bounded.
+pub(crate) async fn reclaim(inner: &Inner, bytes: u64) -> bool {
+    // Measured first, so that concurrent failures share one eviction.
+    let cached = inner.cache_lru.borrow().total();
+    let need = bytes.saturating_mul(2).max(RECLAIM_BYTES);
+    if cached < need {
+        // Released under the pin gate, so in time for a later attempt.
+        inner.pins.release_partials();
+    }
+    if cached == 0 {
+        return false;
+    }
+    let limit = cached.saturating_sub(need);
+    let wait = inner.host.clock.sleep_ms(RECLAIM_WAIT_MS);
+    let lock = inner.cache_writes.updates.lock();
+    let _update = match futures::future::select(lock, wait).await {
+        futures::future::Either::Left((update, _)) => update,
+        futures::future::Either::Right(_) => return false,
+    };
+    evict_locked(inner, limit).await.is_ok()
 }
 
 /// Deletes the least recently used `Cache` blobs beyond `cache_limit_bytes`.
@@ -372,7 +444,12 @@ async fn evict_locked(inner: &Inner, limit: u64) -> Result<(), Error> {
     for id in &victims {
         b.delete(table::META, cache_size_key(id));
     }
-    inner.db.commit(b).await?;
+    match inner.db.commit_once(b).await {
+        // The blobs are gone, which is what frees the space. `load` drops
+        // rows without a blob, and a new copy overwrites its row.
+        Err(StoreError::QuotaExceeded) => {}
+        result => result?,
+    }
     let mut lru = inner.cache_lru.borrow_mut();
     for id in &victims {
         lru.remove(id);
@@ -406,13 +483,18 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
     for id in &listed {
         let size = match sizes.remove(id) {
             Some(n) => n,
-            None => match inner.db.blob_get(BlobKind::Cache, id).await? {
-                Some(x) => {
+            None => match inner.db.blob_get(BlobKind::Cache, id).await {
+                Err(e) if e.unreadable() => {
+                    let _ = inner.db.blob_delete(BlobKind::Cache, id).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+                Ok(Some(x)) => {
                     let n = x.len() as u64;
                     b.put(table::META, cache_size_key(id), encode_uint(n));
                     n
                 }
-                None => continue,
+                Ok(None) => continue,
             },
         };
         inner.cache_lru.borrow_mut().touch(*id, size);

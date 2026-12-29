@@ -377,56 +377,58 @@ pub(crate) struct Inner {
 
 impl Inner {
     pub(crate) fn new(host: Host, config: SyncConfig) -> Rc<Inner> {
-        let db = Db::new(host.store.clone());
-        let api = Api::new(host.clone(), config.origin().to_string(), db.clone());
         let (wake_tx, wake_rx) = mpsc::unbounded();
-        Rc::new_cyclic(|me| Inner {
-            me: me.clone(),
-            host,
-            db,
-            config,
-            api,
-            events: Events::default(),
-            identity: RefCell::new(None),
-            identity_rec: RefCell::new(None),
-            enrollment: RefCell::new(None),
-            master_pending: RefCell::new(None),
-            ceremony_groups: core::cell::Cell::new(None),
-            reset_at_ms: RefCell::new(None),
-            account_lock: Mutex::new(()),
-            account_hint: Cell::new(None),
-            create_lock: Mutex::new(()),
-            lookup_lock: Mutex::new(()),
-            list_lock: Mutex::new(()),
-            install_lock: Mutex::new(()),
-            intent_lock: Mutex::new(()),
-            outbox_counts_stale: Cell::new(false),
-            chain_lock: Mutex::new(()),
-            reference_lock: Mutex::new(Default::default()),
-            chains: RefCell::new(HashMap::new()),
-            spaces: RefCell::new(BTreeMap::new()),
-            sek_cache: RefCell::new(HashMap::new()),
-            status: RefCell::new(Status::default()),
-            shutdown: Cell::new(false),
-            file_groups: Cell::default(),
-            queued_file: Cell::default(),
-            wake_tx,
-            wake_rx: RefCell::new(Some(wake_rx)),
-            seen_skips: Cell::new(0),
-            edges_checked: RefCell::new(Default::default()),
-            cache_lru: RefCell::new(Default::default()),
-            cache_writes: Default::default(),
-            pins: crate::pins::Pins::default(),
-            staging: Default::default(),
-            transfers: Default::default(),
-            streaming: crate::objects::streaming::Queue::default(),
-            recent_read: Default::default(),
-            small_reads: Default::default(),
-            live: crate::live::State::default(),
-            link: RefCell::new(None),
-            ckpt_due: RefCell::new(HashMap::new()),
-            ckpt_seen: RefCell::new(Default::default()),
-            awaiting: RefCell::new(Default::default()),
+        Rc::new_cyclic(|me| {
+            let db = Db::new(host.store.clone(), me.clone());
+            let api = Api::new(host.clone(), config.origin().to_string(), db.clone());
+            Inner {
+                me: me.clone(),
+                host,
+                db,
+                config,
+                api,
+                events: Events::default(),
+                identity: RefCell::new(None),
+                identity_rec: RefCell::new(None),
+                enrollment: RefCell::new(None),
+                master_pending: RefCell::new(None),
+                ceremony_groups: core::cell::Cell::new(None),
+                reset_at_ms: RefCell::new(None),
+                account_lock: Mutex::new(()),
+                account_hint: Cell::new(None),
+                create_lock: Mutex::new(()),
+                lookup_lock: Mutex::new(()),
+                list_lock: Mutex::new(()),
+                install_lock: Mutex::new(()),
+                intent_lock: Mutex::new(()),
+                outbox_counts_stale: Cell::new(false),
+                chain_lock: Mutex::new(()),
+                reference_lock: Mutex::new(Default::default()),
+                chains: RefCell::new(HashMap::new()),
+                spaces: RefCell::new(BTreeMap::new()),
+                sek_cache: RefCell::new(HashMap::new()),
+                status: RefCell::new(Status::default()),
+                shutdown: Cell::new(false),
+                file_groups: Cell::default(),
+                queued_file: Cell::default(),
+                wake_tx,
+                wake_rx: RefCell::new(Some(wake_rx)),
+                seen_skips: Cell::new(0),
+                edges_checked: RefCell::new(Default::default()),
+                cache_lru: RefCell::new(Default::default()),
+                cache_writes: Default::default(),
+                pins: crate::pins::Pins::default(),
+                staging: Default::default(),
+                transfers: Default::default(),
+                streaming: crate::objects::streaming::Queue::default(),
+                recent_read: Default::default(),
+                small_reads: Default::default(),
+                live: crate::live::State::default(),
+                link: RefCell::new(None),
+                ckpt_due: RefCell::new(HashMap::new()),
+                ckpt_seen: RefCell::new(Default::default()),
+                awaiting: RefCell::new(Default::default()),
+            }
         })
     }
 
@@ -508,6 +510,12 @@ impl Inner {
             self.pins.reconnected();
         }
         self.update_status(|s| s.online = online);
+    }
+
+    pub(crate) fn set_storage_full(&self, full: bool) {
+        if self.status.borrow().storage_full != full {
+            self.update_status(|s| s.storage_full = full);
+        }
     }
 
     pub(crate) fn document_wait(&self, cell: &SpaceCell, cause: Option<&Error>) {

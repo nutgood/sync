@@ -463,6 +463,9 @@ pub(crate) struct Reader {
 
 const SMALL_FILE: u64 = 256 * 1024;
 
+// Pause before asking again for what a lost connection left out.
+const RESUME_MS: u64 = 750;
+
 impl crate::ReadStream {
     /// Request an interactive read such as a preview. Start each fetch
     /// independently of bulk downloads. Set this before the first read.
@@ -645,7 +648,7 @@ impl Reader {
         // Use the minimum window until a fresh sample arrives.
         self.source.pace.set(ReadPace::REPROBE);
         inner.recent_read.reset();
-        let backoff = inner.host.clock.sleep_ms(750);
+        let backoff = inner.host.clock.sleep_ms(RESUME_MS);
         if let Some(cancel) = inner.host.read_cancel() {
             use futures::future::{Either, select};
             futures::pin_mut!(backoff);
@@ -727,9 +730,29 @@ impl Reader {
         inner: &Inner,
         pin: Option<&crate::pins::Sink<'_>>,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let (_, limit) = self.source.pace.get().window(1, READ_GROUP_MAX);
-        let group = self.take_group(limit);
-        let prepared = self.source.prepare(inner, group, pin.is_some()).await?;
+        let mut resumed = false;
+        let prepared = loop {
+            let (_, limit) = self.source.pace.get().window(1, READ_GROUP_MAX);
+            let group = self.take_group(limit);
+            match self
+                .source
+                .prepare(inner, group.clone(), pin.is_some())
+                .await
+            {
+                // One lost request must not fail a large selection. Ask once
+                // more, in smaller groups, unless nothing arrived before it.
+                Err(Error::Offline) if !resumed && pin.is_some_and(|sink| sink.progressed()) => {
+                    resumed = true;
+                    for span in group.into_iter().rev() {
+                        self.spans.push_front(span);
+                    }
+                    self.source.pace.set(ReadPace::REPROBE);
+                    inner.recent_read.reset();
+                    inner.host.clock.sleep_ms(RESUME_MS).await;
+                }
+                result => break result?,
+            }
+        };
         self.source.open(inner, prepared, pin, true).await
     }
 }

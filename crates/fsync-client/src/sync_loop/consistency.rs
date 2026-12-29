@@ -1,6 +1,6 @@
 //! Races between durable store writes, network replies and realtime frames.
 use super::*;
-use crate::host::Method;
+use crate::host::{LocalStore, Method};
 use crate::objects::tests::setup;
 use crate::testing::flows::{second_device, server, signed_up};
 use crate::testing::{CountingStore, TestIdTokens, config, yield_now};
@@ -812,6 +812,148 @@ fn cancelled_enqueue(background: bool) {
     srv.set_break_after(|_| false);
     block_on(sync.flush()).unwrap();
     assert_eq!(sync.status().pending_batches, 0);
+    assert!(matches!(
+        handle.progress().phase,
+        crate::TransferPhase::Synced(_)
+    ));
+}
+
+/// Poll `run()` until `stop`. It must not return on its own.
+async fn drive(worker: &mut (impl Future + Unpin), stop: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        assert!(futures::poll!(&mut *worker).is_pending(), "run() ended");
+        if stop() {
+            return;
+        }
+    }
+    panic!("never got there");
+}
+
+#[test]
+fn a_full_disk_pauses_the_loop_and_keeps_queued_edits() {
+    full_disk(false);
+}
+
+#[test]
+fn a_full_disk_pauses_a_realtime_loop_too() {
+    full_disk(true);
+}
+
+fn full_disk(realtime: bool) {
+    let srv = server();
+    let store = CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("owner@example.org"));
+    let mut cfg = config("laptop");
+    cfg.policy.use_realtime = realtime;
+    let sync = block_on(crate::Sync::open(cfg, host)).unwrap();
+    signed_up(&sync);
+    let local = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let (writer, remote) = crate::invites::tests::join(&srv, &sync, &local, "writer@example.org");
+    if realtime {
+        srv.enable_realtime();
+    }
+    block_on(async {
+        sync.flush().await.unwrap();
+        let mut worker = sync.run();
+        drive(&mut worker, || sync.status().online).await;
+        // Let the session settle, then fill the disk behind a queued edit.
+        for _ in 0..200 {
+            assert!(futures::poll!(&mut worker).is_pending());
+        }
+        local.mkdir("/mine").await.unwrap();
+        store.commit_quota.set(true);
+        remote.mkdir("/theirs").await.unwrap();
+        writer.flush().await.unwrap();
+        drive(&mut worker, || sync.status().storage_full).await;
+        // Not a tight loop: attempts end up a minute apart.
+        for _ in 0..500 {
+            assert!(futures::poll!(&mut worker).is_pending());
+        }
+        assert!(sync.status().storage_full);
+        assert_eq!(sync.status().pending_batches, 1);
+        assert!(local.node("/mine").await.unwrap().is_some());
+        // A new edit is refused instead of being half stored.
+        assert!(matches!(
+            local.mkdir("/refused").await,
+            Err(Error::Store(StoreError::QuotaExceeded))
+        ));
+        assert!(local.node("/refused").await.unwrap().is_none());
+
+        store.commit_quota.set(false);
+        drive(&mut worker, || {
+            let status = sync.status();
+            !status.storage_full && status.pending_batches == 0
+        })
+        .await;
+        assert!(local.node("/theirs").await.unwrap().is_some());
+        sync.shutdown();
+        worker.await.unwrap();
+        writer.flush().await.unwrap();
+        assert!(remote.node("/mine").await.unwrap().is_some());
+    });
+}
+
+#[test]
+fn a_commit_takes_room_from_the_cache_and_never_from_queued_uploads() {
+    let srv = server();
+    let store = CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("full@example.org"));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(async {
+        let put = |path: &'static str, seed: u8, n: usize| {
+            let bytes = crate::PutSource::Bytes(crate::objects::tests::data(seed, n));
+            space.put(path, bytes, crate::PutOptions::default())
+        };
+        put("/old", 1, 3_000_000).await.unwrap();
+        sync.flush().await.unwrap();
+        srv.set_break_after(|_| true);
+        let queued = put("/queued", 2, 2_000_000).await.unwrap();
+        let mut pending = store.blob_list(crate::BlobKind::Pending).await.unwrap();
+        let cached = sync.inner.cache_lru.borrow().total();
+        assert!(cached > 3_000_000);
+
+        store.capacity.set(Some(store.inner.blob_bytes()));
+        space.mkdir("/new").await.unwrap();
+        assert!(space.node("/new").await.unwrap().is_some());
+        assert!(sync.inner.cache_lru.borrow().total() < cached);
+        let mut left = store.blob_list(crate::BlobKind::Pending).await.unwrap();
+        pending.sort_unstable();
+        left.sort_unstable();
+        assert_eq!(pending, left);
+
+        // Someone who stopped polling a cache write cannot block an edit.
+        let again = put("/cached", 3, 100_000).await;
+        srv.set_break_after(|_| false);
+        again.unwrap();
+        sync.flush().await.unwrap();
+        assert!(sync.inner.cache_lru.borrow().total() > 0);
+        store.capacity.set(Some(store.inner.blob_bytes()));
+        store.stall_cache.set(true);
+        let held = [9; 32];
+        let mut write = Box::pin(crate::objects::cache::put(&sync.inner, &held, b"held"));
+        assert!(futures::poll!(&mut write).is_pending());
+        let mut edit = Box::pin(space.mkdir("/late"));
+        let mut refused = false;
+        for _ in 0..100 {
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut edit) {
+                refused = matches!(result, Err(Error::Store(StoreError::QuotaExceeded)));
+                break;
+            }
+        }
+        assert!(refused);
+        drop((edit, write));
+        store.stall_cache.set(false);
+        space.mkdir("/late").await.unwrap();
+        assert_eq!(
+            queued.read_all().await.unwrap(),
+            crate::objects::tests::data(2, 2_000_000)
+        );
+    });
 }
 
 #[test]

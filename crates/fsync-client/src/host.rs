@@ -234,6 +234,18 @@ impl WriteBatch {
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
+
+    /// Key and value bytes, without a host's own overhead.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.ops
+            .iter()
+            .map(|op| match op {
+                WriteOp::Put { key, value, .. } => key.len() + value.len(),
+                WriteOp::Delete { key, .. } => key.len(),
+                WriteOp::DeleteRange { start, end, .. } => start.len() + end.len(),
+            } as u64)
+            .sum()
+    }
 }
 
 /// Local store failure (C-2.4).
@@ -251,6 +263,14 @@ pub enum StoreError {
     /// Another process holds the store.
     #[error("locked by another process")]
     Locked,
+}
+
+impl StoreError {
+    /// A failed read that says nothing about other blobs: a bad sector, or
+    /// bytes that no longer pass the host's own check.
+    pub(crate) fn unreadable(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Corrupt(_))
+    }
 }
 
 /// The local replica: an ordered KV store with atomic commits plus a blob area (C-2.4).

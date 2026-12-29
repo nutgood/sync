@@ -110,7 +110,7 @@ stream intact in a checkpoint, but a pin does not preserve events removed by
 selection into `Refreshing`. A failed refresh reports `StorageFull` for a
 local store quota error, `TooLarge` for budget or index limits, or
 `Unavailable` for other failures. Counts reflect the last successful capture.
-A failed initial capture leaves no partial selection. On replacement failure
+A failed initial capture never appears as a selection. On replacement failure
 the previous index stays intact. A read of a new head can still require a
 connection.
 
@@ -119,8 +119,14 @@ it reads any content, so an oversized selection stops without downloading
 its files. After a failed refresh the client keeps the containers it already
 verified, within the pin limit across all selections, and the next attempt
 continues from there. They are released on success, removal, a full store or
-`TooLarge`, and swept at startup. The first download of a new selection
-keeps nothing if it fails.
+`TooLarge`, and swept at startup.
+
+The first download of a new selection keeps its verified containers for an
+hour if the connection or the server failed, so calling `pin` again continues
+from there. Nothing lists such a selection, and it is not retried on its own.
+Removing it, any other error, a restart or a device that needs the space
+releases them. Within one attempt, each group of reads is asked for once more,
+in smaller groups, if the connection drops after some of the download arrived.
 
 Background refreshes wait 30 seconds after a failure and double that up to
 30 minutes while attempts add nothing. A changed space or a new connection
@@ -130,7 +136,7 @@ tries at once.
 
 Downloads run outside the lock that guards the local index. Removing a
 selection cancels its download without waiting for the network, and a call
-that was still adding it returns `HostError::Cancelled`. Selections that
+that was still adding it returns `Error::PinCancelled`. Selections that
 download at the same time are checked against the shared limit again before
 each one is committed.
 
@@ -144,8 +150,19 @@ revocation cannot erase data already downloaded.
 A cached or pinned container that no longer matches its ID is deleted when
 a read finds it, and fetched and verified again once. If it was pinned, the
 selections that need it report `Unavailable` until a refresh stores it again.
-Offline, that read returns `Offline`. Pending uploads are never discarded,
-even if they are damaged, since they can be the only copy of a write.
+Offline, that read returns `Offline`. The same applies if the store cannot
+read or decrypt a container. Since that can pass, a pinned one is replaced
+only when a verified copy is at hand. A checkpoint page that is damaged or
+unreadable is replaced from the cache or the server in the same way. Pending
+uploads, and pages that wait for upload, are never discarded, even if they are
+damaged, since they can be the only copy of a write.
+
+When the store is full, the client evicts ordinary cache entries and tries the
+write once more. This covers offline copies, staged uploads and every local
+commit. Queued writes and finished offline copies are never evicted. If there
+is still no room, a new selection fails with `StorageFull`, while `Sync::run`
+pauses, sets `Status.storage_full` and retries with backoff. Local edits that
+were already saved stay queued.
 
 ## What counts toward the limit
 

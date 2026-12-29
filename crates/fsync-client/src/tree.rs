@@ -39,6 +39,40 @@ pub(crate) fn page_error(e: Error) -> PageError {
     PageError::Backend(Box::new(e))
 }
 
+/// A page or checkpoint root kept outside the evictable cache.
+pub(crate) enum Local {
+    Intact(Vec<u8>),
+    Absent,
+    /// Unreadable, or not the bytes its ID stands for.
+    Damaged,
+}
+
+pub(crate) async fn local_page(
+    inner: &Inner,
+    id: &ChunkId,
+) -> Result<Local, crate::host::StoreError> {
+    match inner.db.blob_get(BlobKind::Page, &id.0).await {
+        Ok(Some(v)) if fsync_chunk::chunk_id(&v) == *id => Ok(Local::Intact(v)),
+        Ok(None) => Ok(Local::Absent),
+        Ok(Some(_)) => Ok(Local::Damaged),
+        Err(e) if e.unreadable() => Ok(Local::Damaged),
+        Err(e) => Err(e),
+    }
+}
+
+/// Store a verified copy of a damaged page. Never delete one without a copy
+/// in hand: it may still be waiting for a checkpoint upload. Best effort, as
+/// the caller can go on with the copy it has.
+pub(crate) async fn replace_page(inner: &Inner, id: &ChunkId, bytes: &[u8]) -> bool {
+    // Hosts skip a write if the blob exists.
+    inner.db.blob_delete(BlobKind::Page, &id.0).await.is_ok()
+        && inner
+            .db
+            .blob_put(BlobKind::Page, &id.0, bytes)
+            .await
+            .is_ok()
+}
+
 impl ClientPages {
     pub(crate) fn new(inner: &Inner, space: SpaceId, mode: fsync_proto::Confidentiality) -> Self {
         ClientPages {
@@ -67,16 +101,25 @@ impl PageStore for ClientPages {
         let terr = |e: crate::host::StoreError| page_error(e.into());
         let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ids.len());
         let mut missing = Vec::new();
+        let mut damaged = BTreeSet::new();
         for id in ids {
-            let mut v = inner
-                .db
-                .blob_get(BlobKind::Page, &id.0)
-                .await
-                .map_err(terr)?;
+            let mut v = match local_page(&inner, id).await.map_err(terr)? {
+                Local::Intact(v) => Some(v),
+                Local::Absent => None,
+                Local::Damaged => {
+                    damaged.insert(*id);
+                    None
+                }
+            };
             if v.is_none() {
                 v = crate::objects::cache::get_intact(&inner, &id.0)
                     .await
                     .map_err(page_error)?;
+                if let Some(v) = &v
+                    && damaged.contains(id)
+                {
+                    replace_page(&inner, id, v).await;
+                }
             }
             if v.is_none() {
                 missing.push(*id);
@@ -122,9 +165,11 @@ impl PageStore for ClientPages {
                     if fsync_chunk::chunk_id(&v) != *id {
                         return Err(PageError::Transport("chunks/read: wrong page".into()));
                     }
-                    crate::objects::cache::put(&inner, &id.0, &v)
-                        .await
-                        .map_err(page_error)?;
+                    if !(damaged.contains(id) && replace_page(&inner, id, &v).await) {
+                        crate::objects::cache::put(&inner, &id.0, &v)
+                            .await
+                            .map_err(page_error)?;
+                    }
                     *slot = Some(v);
                 }
             }

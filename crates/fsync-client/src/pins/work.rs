@@ -9,13 +9,21 @@ use futures::future::{AbortHandle, Abortable};
 use futures::lock::MutexGuard;
 
 use super::*;
-use crate::host::HostError;
 
 /// A selection of either kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Slot {
     Node(Key),
     Stream(AppKey),
+}
+
+impl Slot {
+    fn space(&self) -> SpaceId {
+        match self {
+            Self::Node(key) => key.0,
+            Self::Stream(key) => key.0,
+        }
+    }
 }
 
 /// The attempt that claims containers.
@@ -33,6 +41,10 @@ struct Part {
     /// False until the bytes are known to be in the pinned area.
     stored: bool,
 }
+
+// How long a selection that could not be saved the first time keeps what it
+// verified. Nothing lists it, so only another attempt can use it.
+const PARTIAL_MS: u64 = 60 * 60_000;
 
 // Background retries run on the sync loop's ticks and wakeups. An attempt
 // that kept new bytes starts over at the shortest delay.
@@ -108,6 +120,9 @@ pub(super) struct Work {
     /// Attempts at the same selection take turns. Others run independently.
     lanes: RefCell<BTreeMap<Slot, Weak<Mutex<()>>>>,
     parts: RefCell<BTreeMap<Slot, HashMap<ChunkId, Part>>>,
+    /// Interrupted first saves whose parts another attempt can still use, and
+    /// when they were interrupted.
+    partial: RefCell<BTreeMap<Slot, u64>>,
 }
 
 impl Work {
@@ -118,12 +133,15 @@ impl Work {
     pub(super) fn begin<'a>(&self, pins: &'a Pins, slot: Slot) -> Ticket<'a> {
         let id = self.next.get();
         self.next.set(id + 1);
+        self.partial.borrow_mut().remove(&slot);
         self.active.borrow_mut().insert(id, (slot, None));
         Ticket { pins, id, slot }
     }
 
     /// Stop every attempt that began before this call, without waiting.
+    /// Nor does a failed attempt before it keep anything.
     pub(super) fn cancel(&self, slot: Slot) {
+        self.partial.borrow_mut().remove(&slot);
         let mut stopped = Vec::new();
         self.active.borrow_mut().retain(|_, (other, handle)| {
             if *other == slot {
@@ -246,6 +264,7 @@ impl Work {
 
     /// Give up every claim of one selection. The caller collects the result.
     pub(super) fn release(&self, slot: Slot) -> Vec<ChunkId> {
+        self.partial.borrow_mut().remove(&slot);
         self.parts
             .borrow_mut()
             .remove(&slot)
@@ -253,13 +272,33 @@ impl Work {
             .unwrap_or_default()
     }
 
-    fn abandoned(&self, pins: &Pins) -> Vec<Slot> {
+    pub(super) fn partials(&self) -> bool {
+        !self.partial.borrow().is_empty()
+    }
+
+    pub(super) fn forget_partials(&self) {
+        self.partial.borrow_mut().clear();
+    }
+
+    fn abandoned(&self, inner: &Inner) -> Vec<Slot> {
+        let pins = &inner.pins;
+        let now = inner.now_ms();
         let active = self.active.borrow();
+        // The clock may jump. Never keep them because of a time to come.
+        self.partial.borrow_mut().retain(|slot, since| {
+            now.checked_sub(*since).is_some_and(|age| age < PARTIAL_MS)
+                && followed(inner, slot.space()).is_some()
+        });
+        let partial = self.partial.borrow();
         self.parts
             .borrow()
             .keys()
             .copied()
-            .filter(|s| !pins.selected(*s) && !active.values().any(|(a, _)| a == s))
+            .filter(|s| {
+                !pins.selected(*s)
+                    && !partial.contains_key(s)
+                    && !active.values().any(|(a, _)| a == s)
+            })
             .collect()
     }
 }
@@ -288,7 +327,7 @@ impl Ticket<'_> {
         if self.live() {
             Ok(())
         } else {
-            Err(HostError::Cancelled.into())
+            Err(Error::PinCancelled)
         }
     }
 
@@ -301,11 +340,11 @@ impl Ticket<'_> {
         let (handle, registration) = AbortHandle::new_pair();
         match self.pins.work.active.borrow_mut().get_mut(&self.id) {
             Some((_, current)) => *current = Some(handle),
-            None => return Err(HostError::Cancelled.into()),
+            None => return Err(Error::PinCancelled),
         }
         Abortable::new(work, registration)
             .await
-            .unwrap_or_else(|_| Err(HostError::Cancelled.into()))
+            .unwrap_or_else(|_| Err(Error::PinCancelled))
     }
 }
 
@@ -319,15 +358,17 @@ impl Drop for Ticket<'_> {
 }
 
 /// Take the pin gate, for local index and blob changes only. Never await the
-/// network, a space or the cache while holding it.
+/// network, a space or a cached read while holding it. A commit may still
+/// evict cached blobs to make room, which waits only for the store.
 pub(super) async fn enter(inner: &Inner) -> Result<MutexGuard<'_, ()>, Error> {
     let pins = &inner.pins;
     let guard = pins.gate.lock().await;
     if pins.interrupted.get() {
         load(inner).await?;
     }
-    // A dropped or cancelled first download has no selection to retry.
-    for slot in pins.work.abandoned(pins) {
+    // A dropped or cancelled first download has no selection to retry. An
+    // interrupted one keeps its parts for a while.
+    for slot in pins.work.abandoned(inner) {
         discard(inner, slot, Vec::new()).await?;
     }
     Ok(guard)
@@ -344,8 +385,9 @@ pub(super) async fn discard(inner: &Inner, slot: Slot, more: Vec<ChunkId>) -> Re
     Ok(())
 }
 
-/// Drop a pinned container whose bytes no longer match its ID. Selections
-/// that need it become unavailable until a refresh stores it again.
+/// Stop using a pinned container that is unreadable or whose bytes no longer
+/// match its ID. Selections that need it become unavailable until a refresh
+/// stores it again.
 pub(crate) async fn discard_damaged(inner: &Inner, id: &[u8; 32]) -> Result<(), Error> {
     let pins = &inner.pins;
     if !pins.has_blob(id) {
@@ -353,14 +395,18 @@ pub(crate) async fn discard_damaged(inner: &Inner, id: &[u8; 32]) -> Result<(), 
     }
     let _guard = enter(inner).await?;
     let chunk = ChunkId(*id);
-    if let Some(bytes) = inner.db.blob_get(BlobKind::Pinned, id).await?
-        && fsync_chunk::chunk_id(&bytes) == chunk
-    {
-        return Ok(());
-    }
-    // Hosts skip a write if the blob exists, so it has to go first.
+    let wrong = match inner.db.blob_get(BlobKind::Pinned, id).await {
+        Ok(Some(bytes)) if fsync_chunk::chunk_id(&bytes) == chunk => return Ok(()),
+        Ok(_) => true,
+        Err(e) if e.unreadable() => false,
+        Err(e) => return Err(e.into()),
+    };
+    // Hosts skip a write if the blob exists, so it has to go first. If it can
+    // only not be read, that may pass: leave it until there is a new copy.
     pins.interrupted.set(true);
-    inner.db.blob_delete(BlobKind::Pinned, id).await?;
+    if !wrong || inner.db.blob_delete(BlobKind::Pinned, id).await.is_err() {
+        pins.damaged.borrow_mut().insert(chunk);
+    }
     pins.work.lost(&chunk);
     if pins.held.borrow_mut().remove(&chunk).is_some() {
         pins.missing.borrow_mut().insert(chunk);
@@ -389,11 +435,13 @@ pub(crate) async fn discard_damaged(inner: &Inner, id: &[u8; 32]) -> Result<(), 
 }
 
 /// End a failed attempt under the gate. A selection that is still listed is
-/// retried, so it keeps what was verified. Drop everything when that cannot
-/// help, or when the device needs the space.
+/// retried, so it keeps what was verified. A new one keeps it for the next
+/// attempt if the connection or the server failed. Drop everything when that
+/// cannot help, or when the device needs the space.
 pub(super) async fn give_up(inner: &Inner, slot: Slot, err: &Error) -> Result<(), Error> {
     let pins = &inner.pins;
-    if !pins.selected(slot)
+    let new = !pins.selected(slot);
+    if new && !crate::membership::transient(err)
         || matches!(
             err,
             Error::InvalidArgument(_)
@@ -406,6 +454,9 @@ pub(super) async fn give_up(inner: &Inner, slot: Slot, err: &Error) -> Result<()
     }
     let limit = inner.config.policy.pin_limit_bytes;
     let dropped = pins.work.retain(pins, slot, limit);
+    if new && pins.work.parts.borrow().contains_key(&slot) {
+        pins.work.partial.borrow_mut().insert(slot, inner.now_ms());
+    }
     let before = pins.interrupted.replace(true);
     collect(inner, dropped.into_iter()).await?;
     pins.interrupted.set(before);

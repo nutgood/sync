@@ -8,7 +8,7 @@ pub mod memory;
 mod transaction;
 pub(crate) use transaction::Background;
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use fsync_proto::codec::{
     Bytes, Decode, DecodeError, Decoder, Encode, Encoder, MapDecoder, from_slice,
@@ -18,6 +18,7 @@ use fsync_proto::ids::{
 };
 
 use crate::host::{BlobKind, BlobWrite, DynStore, StoreError, TableId, WriteBatch};
+use crate::inner::Inner;
 
 /// Implements `KEYS`, `Encode` and strict `Decode` for a record whose fields are all
 /// required text keys, listed in canonical key order (C-5.2).
@@ -1204,6 +1205,8 @@ pub fn encode_uint(v: u64) -> Vec<u8> {
 pub(crate) struct Db {
     pub(crate) store: Rc<dyn DynStore>,
     active: Rc<transaction::Scope>,
+    /// Owner of the disposable cache, which makes room when storage is full.
+    owner: Weak<Inner>,
 }
 
 fn corrupt(what: &str, e: DecodeError) -> StoreError {
@@ -1211,11 +1214,19 @@ fn corrupt(what: &str, e: DecodeError) -> StoreError {
 }
 
 impl Db {
-    pub(crate) fn new(store: Rc<dyn DynStore>) -> Self {
+    pub(crate) fn new(store: Rc<dyn DynStore>, owner: Weak<Inner>) -> Self {
         Db {
             store,
             active: Rc::default(),
+            owner,
         }
+    }
+
+    /// The client, if it still has disposable data to give up.
+    fn reclaimable(&self) -> Option<Rc<Inner>> {
+        self.owner
+            .upgrade()
+            .filter(|inner| crate::objects::cache::reclaimable(inner))
     }
 
     pub(crate) async fn get(&self, t: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1261,6 +1272,28 @@ impl Db {
         if b.is_empty() {
             return Ok(());
         }
+        // One write to the caller: a disconnect waits for the second attempt
+        // too, and nothing is published in memory unless it succeeds.
+        let _write = self.active.writing();
+        let Some(inner) = self.reclaimable() else {
+            return self.store.commit(b).await;
+        };
+        let bytes = b.bytes();
+        match self.store.commit(b.clone()).await {
+            Err(StoreError::QuotaExceeded)
+                if Box::pin(crate::objects::cache::reclaim(&inner, bytes)).await =>
+            {
+                self.store.commit(b).await
+            }
+            result => result,
+        }
+    }
+
+    /// As [`Self::commit`], for the cache itself while it holds its own lock.
+    pub(crate) async fn commit_once(&self, b: WriteBatch) -> Result<(), StoreError> {
+        if b.is_empty() {
+            return Ok(());
+        }
         let _write = self.active.writing();
         self.store.commit(b).await
     }
@@ -1271,7 +1304,18 @@ impl Db {
         id: &[u8; 32],
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        self.store.blob_put(k, id, bytes).await
+        match self.store.blob_put(k, id, bytes).await {
+            // Pins make room themselves, outside the lock they hold here.
+            Err(StoreError::QuotaExceeded)
+                if matches!(k, BlobKind::Pending | BlobKind::Page)
+                    && let Some(inner) = self.reclaimable()
+                    && Box::pin(crate::objects::cache::reclaim(&inner, bytes.len() as u64))
+                        .await =>
+            {
+                self.store.blob_put(k, id, bytes).await
+            }
+            result => result,
+        }
     }
 
     pub(crate) async fn commit_blobs(

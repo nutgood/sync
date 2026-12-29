@@ -428,6 +428,9 @@ async fn store_pending(
             // upload, and fail before publication if the retry still fails.
             let reserve = 2
                 * (PendingWrites::budget(inner) as u64 + fsync_chunk::consts::MAX_CHUNK_CIPHERTEXT);
+            if cached < reserve {
+                inner.pins.release_partials();
+            }
             super::cache::evict_to(inner, cached.saturating_sub(reserve)).await?;
             commit().await?;
         }

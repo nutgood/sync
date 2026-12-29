@@ -204,7 +204,8 @@ fn quota_and_mid_download_failure_preserve_other_pins() {
         assert!(b.pin(true).await.is_err());
         assert!(reads.get() > 1);
         srv.set_break_after(|_| false);
-        assert_eq!(held(&store).await, initial);
+        // Its manifest waits for another attempt, but a full disk needs it.
+        assert!(held(&store).await.is_superset(&initial));
         store.commit_quota.set(true);
         assert!(matches!(
             b.pin(true).await,
@@ -462,10 +463,7 @@ fn a_stalled_download_does_not_block_another_selection() {
         // Removing a selection that is still being added cancels it.
         assert!(futures::poll!(&mut slow).is_pending());
         assert!(promptly(a.pin(false)).await.unwrap().is_none());
-        assert!(matches!(
-            promptly(slow).await,
-            Err(Error::Host(crate::HostError::Cancelled))
-        ));
+        assert!(matches!(promptly(slow).await, Err(Error::PinCancelled)));
         assert!(a.pin_status().is_none());
         assert_eq!(sync.pin_usage().0, only_b);
         b.pin(false).await.unwrap();
@@ -710,8 +708,8 @@ fn an_incomplete_refresh_is_released_on_unpin_and_swept_on_restart() {
         let committed = held(&store).await;
         let allowed = Rc::new(Cell::new(true));
         let odd = allowed.clone();
-        // Each selection gets its manifest and loses the content.
-        let (_, _) = watch_reads(&srv, move |n| odd.get() && n % 2 == 0);
+        // Each selection gets its manifest and loses the content twice.
+        let (_, _) = watch_reads(&srv, move |n| odd.get() && n % 3 != 1);
         put(&space, "/one/b", &data(121, 1_500_000)).await;
         sync.flush().await.unwrap();
         let one = held(&store).await;
@@ -760,5 +758,149 @@ fn a_failed_stream_refresh_keeps_complete_large_events() {
         assert!(promptly(log.pin(false)).await.unwrap().is_none());
         promptly(flush).await.unwrap();
         assert_eq!(sync.pin_usage().0, 0);
+    });
+}
+
+#[test]
+fn a_lost_request_does_not_fail_a_first_save() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let bytes = data(141, 20_000_000);
+        let file = put(&space, "/movie", &bytes).await;
+        sync.flush().await.unwrap();
+        // Every other request after the manifest is lost.
+        let (reads, delivered) = watch_reads(&srv, |n| n % 2 == 0);
+        file.pin(true).await.unwrap();
+        assert!(reads.get() > 4);
+        assert_eq!(delivered.borrow().len(), stored(&delivered).len());
+        assert!(held(&store).await.is_superset(&stored(&delivered)));
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        assert_eq!(file.read_all().await.unwrap(), bytes);
+    });
+}
+
+#[test]
+fn an_interrupted_first_save_continues_and_can_be_cancelled() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        for (path, seed) in [("/trip/a", 151), ("/trip/b", 152), ("/trip/c", 153)] {
+            put(&space, path, &data(seed, 90_000)).await;
+        }
+        sync.flush().await.unwrap();
+        let trip = space.node("/trip").await.unwrap().unwrap();
+        // Three manifests and one file arrive before the connection fails.
+        let limit = Rc::new(Cell::new(4));
+        let allowed = limit.clone();
+        let (reads, delivered) = watch_reads(&srv, move |n| n > allowed.get());
+        assert!(matches!(trip.pin(true).await, Err(Error::Offline)));
+        assert!(trip.pin_status().is_none());
+        assert!(sync.pins().unwrap().is_empty());
+        assert_eq!(delivered.borrow().len(), 4);
+        assert!(held(&store).await.is_superset(&stored(&delivered)));
+        // Neither an ordinary sync nor another failure drops them.
+        sync.flush().await.unwrap();
+        limit.set(reads.get() + 1);
+        assert!(trip.pin(true).await.is_err());
+        assert_eq!(delivered.borrow().len(), 5);
+        limit.set(usize::MAX);
+        assert_eq!(trip.pin(true).await.unwrap().unwrap().files, 3);
+        assert_eq!(delivered.borrow().len(), 6);
+        assert_eq!(delivered.borrow().len(), stored(&delivered).len());
+        trip.pin(false).await.unwrap();
+        assert!(held(&store).await.is_empty());
+
+        // The person changes their mind instead of trying again.
+        let start = reads.get();
+        limit.set(start + 4);
+        assert!(trip.pin(true).await.is_err());
+        assert!(!held(&store).await.is_empty());
+        assert!(trip.pin(false).await.unwrap().is_none());
+        assert!(held(&store).await.is_empty());
+
+        // Or never comes back.
+        limit.set(reads.get() + 4);
+        assert!(trip.pin(true).await.is_err());
+        srv.clock.advance(59 * 60_000);
+        refresh(&sync.inner, false).await.unwrap();
+        assert!(!held(&store).await.is_empty());
+        srv.clock.advance(60_000);
+        refresh(&sync.inner, false).await.unwrap();
+        assert!(held(&store).await.is_empty());
+
+        // A restart has nothing that remembers the attempt.
+        limit.set(reads.get() + 4);
+        assert!(trip.pin(true).await.is_err());
+        assert!(!held(&store).await.is_empty());
+        drop((trip, space, sync));
+        let _sync = open(&srv, &store, LIMIT);
+        assert!(held(&store).await.is_empty());
+    });
+}
+
+#[test]
+fn an_interrupted_first_save_yields_to_a_write_on_a_full_disk() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let a = put(&space, "/a", &data(161, 9_000)).await;
+        let b = put(&space, "/b", &data(162, 6_000_000)).await;
+        sync.flush().await.unwrap();
+        a.pin(true).await.unwrap();
+        let committed = held(&store).await;
+        // The manifest and the first group arrive.
+        let (_, _) = watch_reads(&srv, |n| n > 2);
+        assert!(b.pin(true).await.is_err());
+        assert!(held(&store).await.len() > committed.len() + 1);
+        store.capacity.set(Some(store.inner.blob_bytes()));
+        let _ = space.mkdir("/first").await;
+        refresh(&sync.inner, false).await.unwrap();
+        assert_eq!(held(&store).await, committed);
+        space.mkdir("/second").await.unwrap();
+        assert!(a.pin_status().is_some());
+        assert_eq!(held(&store).await, committed);
+    });
+}
+
+/// A replica whose storage holds only its blobs and `spare` bytes more.
+fn full(store: &CountingStore, spare: u64) {
+    store.capacity.set(Some(store.inner.blob_bytes() + spare));
+}
+
+#[test]
+fn a_save_takes_room_from_the_cache_but_not_from_other_copies() {
+    let (srv, store, sync, space) = device(LIMIT);
+    let id = space.id();
+    drop((space, sync));
+    let host = Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new(EMAIL));
+    let mut cfg = config("laptop");
+    cfg.policy.pin_limit_bytes = LIMIT;
+    let sync = block_on(Sync::open(cfg, host)).unwrap();
+    let space = block_on(sync.space_by_id(id)).unwrap();
+    block_on(async {
+        let a = put(&space, "/a", &data(171, 50_000)).await;
+        let b = put(&space, "/b", &data(172, 3_000_000)).await;
+        let c = put(&space, "/c", &data(173, 3_000_000)).await;
+        sync.flush().await.unwrap();
+        a.pin(true).await.unwrap();
+        assert!(sync.inner.cache_lru.borrow().total() > 6_000_000);
+        full(&store, 0);
+        b.pin(true).await.unwrap();
+        assert_eq!(b.pin_status().unwrap().state, PinState::Ready);
+        // Nothing disposable is left for the next one.
+        let limit = store.inner.blob_bytes();
+        let cached = sync.inner.cache_lru.borrow().total();
+        store.capacity.set(Some(limit - cached));
+        let kept = held(&store).await;
+        assert!(matches!(
+            c.pin(true).await,
+            Err(Error::Store(StoreError::QuotaExceeded))
+        ));
+        assert_eq!(held(&store).await, kept);
+        for node in [&a, &b] {
+            assert_eq!(node.pin_status().unwrap().state, PinState::Ready);
+        }
+        assert!(c.pin_status().is_none());
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        assert_eq!(b.read_all().await.unwrap(), data(172, 3_000_000));
     });
 }
