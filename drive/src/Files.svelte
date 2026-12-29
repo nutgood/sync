@@ -14,7 +14,7 @@
   import { load, outdated, OutdatedError } from "./release";
   import Outdated from "./Outdated.svelte";
   import { short } from "./common";
-  import { download, downloadZip, samples } from "./content";
+  import { canText, download, downloadZip, samples } from "./content";
   import { DriveState } from "./drive-state.svelte";
   import { anchor, type MenuAnchor, type Order } from "./library";
   import type { Session } from "./session";
@@ -257,6 +257,16 @@
     }
     const path = searching ? [] : loc.path;
     drive.go(searching ? "drive" : loc.view,[...path,{...target(file),name:file.name}]);
+  }
+
+  // A different tab can save between this tab's last listing and a click.
+  // Follow text revisions without restarting a movie or switching mounts.
+  function previewFile(opened:Item) {
+    if (!canText(opened)) return opened;
+    const current = files?.find(f => f.space === opened.space && f.id === opened.id);
+    return current && current.mount === opened.mount && current.kind === "file" &&
+      !current.deleted && current.name === opened.name && current.version && canText(current)
+      ? current : opened;
   }
 
   function openFile(file:Item){
@@ -738,9 +748,10 @@
     {:else if dialog?.kind === "machines"}<MachineDialog {...act} file={dialog.file}/>
     {:else if dialog?.kind === "versions"}<VersionList {...act} file={dialog.file} canEdit={canEdit(dialog.file)}/>
     {:else if dialog?.kind === "preview"}
-      <Preview {...act} folder={here} {home} file={dialog.file} canEdit={canEdit(dialog.file)}
-        share={canShare(dialog.file) ? () => {if (dialog?.kind === "preview") show({kind:"share",file:dialog.file});} : undefined}
-        history={viewer ? undefined : () => {if (dialog?.kind === "preview") show({kind:"versions",file:dialog.file});}}/>
+      {const file = $derived(previewFile(dialog.file))}
+      <Preview {...act} folder={here} {home} {file} canEdit={canEdit(file)}
+        share={canShare(file) ? () => show({kind:"share",file}) : undefined}
+        history={viewer ? undefined : () => show({kind:"versions",file})}/>
     {/if}
     {#if Office}
       <Office bind:this={workspace} {spaces} {session} {status} {canEdit} {canShare}

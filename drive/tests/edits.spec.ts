@@ -185,6 +185,35 @@ test("a worker failure locks the replica but the current draft can be rescued",a
   await expect(button(page,"Sign in")).toBeVisible();
 });
 
+test("a text preview follows another tab until editing starts",async ({drive,page,context}) => {
+  test.skip(!await page.evaluate(()=>typeof SharedWorker==="function"),"Requires shared workers");
+  await register(page,drive.setup,"notebook");
+  await add(page,"Log.txt","First draft");
+  await sync(page);
+  const other=await context.newPage();
+  await other.goto(drive.origin);
+  await expect(open(other,"Log.txt")).toBeVisible();
+  await open(page,"Log.txt").click();
+  await expect(dialog(page).locator("pre")).toHaveText("First draft");
+  await edit(other,"Log.txt","Second draft");
+  await expect(dialog(page).locator("pre")).toHaveText("Second draft");
+
+  await button(page,"Edit").click();
+  const contents=field(page,"Contents");
+  await expect(contents).toHaveValue("Second draft");
+  await contents.fill("My changes");
+  await edit(other,"Log.txt","Third draft");
+  // Wait until this tab has also received the newer listing.
+  await newFolder(other,"New folder");
+  await expect(page.locator('[aria-label="Open New folder"]')).toBeAttached();
+  await expect(contents).toHaveValue("My changes");
+  await button(page,"Save version").click();
+  await expect(dialog(page).getByRole("alert")).toContainText(/reopen|changed/i);
+  await expect(contents).toHaveValue("My changes");
+  await open(other,"Log.txt").click();
+  await expect(dialog(other).locator("pre")).toHaveText("Third draft");
+});
+
 test("a text preview reads the version it was listed with",async ({drive,page}) => {
   await page.addInitScript(() => {
     window.previewVersions = [];
