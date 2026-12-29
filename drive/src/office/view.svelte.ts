@@ -153,18 +153,18 @@ export class View {
       await saveCover(this.session.bridge,this.file,cover,publish);
     } catch { /* An optional thumbnail must not interrupt editing. */ }
   }
-  private async originalPdf(){
+  private async originalPdf(hold:boolean){
     const {version,size}=this.file;
     if(!version || !size || size<=2*1024*1024) return pdf.preview(this.file,await this.bytes());
     const {openPdf}=await import("./pdf");
     this.signal.throwIfAborted();
     const file={...target(this.file),version};
-    return openPdf({size,signal:this.signal,read:(start,end,signal)=>
+    return openPdf({size,hold,signal:this.signal,read:(start,end,signal)=>
       this.server?this.server.read(this.file,signal,start,end):
         this.session.bridge.preview({...file,range:[start,end]},false,signal)});
   }
   private async showPdf(bytes:Blob|undefined,publish:boolean){
-    const doc=bytes?await pdf.preview(this.file,bytes):await this.originalPdf();
+    const doc=bytes?await pdf.preview(this.file,bytes):await this.originalPdf(true);
     if(this.signal.aborted || this.full || this.editor){doc.dispose();return;}
     this.pdf?.dispose();
     this.previewBytes=bytes;
@@ -224,7 +224,7 @@ export class View {
     if(this.original || this.server) return;
     if(!this.file.version || this.session.viewer || !this.options.edit || this.pushed) return;
     if(this.handler===pdf){
-      const pages=await this.originalPdf();
+      const pages=await this.originalPdf(false);
       try {
         const cover=await pdf.thumbnail(pages);
         this.signal.throwIfAborted();

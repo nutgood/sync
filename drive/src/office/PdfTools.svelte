@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { AlignLeft, ChevronDown, ChevronUp, File, RotateCw, Search, X } from "@lucide/svelte";
+  import Button from "../ui/Button.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import type { Pages } from "./pdf";
 
@@ -13,7 +14,9 @@
   let note=$state("");
   let finding=$state(false);
   let previous=$state(0);
+  let stalled=$state(false);
   let run=0;
+  $effect(()=>pdf.watch(value=>stalled=value));
   $effect(()=>{if(previous && previous!==page) stop();});
   function stop(){
     ++run;
@@ -73,7 +76,11 @@
       <IconButton label="Next matching page" disabled={!search.trim()} onclick={()=>find(1)}><ChevronDown size={16}/></IconButton>
     {/if}
   </form>
-  <span role="status">{note}</span>
+  {#if stalled}
+    <span class="stalled" role="alert">Part of this PDF couldn’t be loaded. <Button class="small" onclick={()=>pdf.retry()}>Retry</Button></span>
+  {:else}
+    <span role="status">{note}</span>
+  {/if}
   <div class="tools">
     <button class="mode" aria-label={plain?"Show page layout":"Show selectable text"} aria-pressed={plain} onclick={()=>plain=!plain}>
       {#if plain}<File size={17}/>{:else}<AlignLeft size={17}/>{/if}
@@ -94,11 +101,12 @@
   form :global(svg) {flex:none}
   [role="status"] {font-size:12px;margin-right:auto}
   [role="status"]:empty{display:none}
+  .stalled {display:flex;align-items:center;gap:8px;font-size:12px;margin-right:auto}
   .tools {gap:2px}
   @media(max-width:710px) {
     .pdf-tools {flex-wrap:wrap;gap:4px;padding:5px 12px}
     form {flex:1;width:auto}
     .mode span {display:none}
-    [role="status"] {order:3;width:100%;font-size:12px;text-align:center}
+    [role="status"],.stalled {order:3;width:100%;font-size:12px;text-align:center;justify-content:center}
   }
 </style>

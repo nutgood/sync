@@ -4,6 +4,8 @@ import { button, field, open, screenshot } from "./actions";
 import { observe } from "./preview-reads";
 import { previewRange } from "../src/preview-range";
 
+declare global { interface Window { offlineReads:boolean; failedReads:number } }
+
 test("a failed preview range retries the same bytes and respects cancellation",async()=>{
   const controller=new AbortController();
   let requests=0;
@@ -56,6 +58,49 @@ test("a short tail read recovers inside the open PDF",async({drive,page},info)=>
   await expect(page.locator('canvas[aria-label="Page 2"]')).toBeVisible();
   await button(page,"Show selectable text").click();
   await expect(page.getByRole("article")).toContainText("Recording observations");
+});
+
+test("a PDF recovers on the same page after its connection fails for longer than the retries",async({drive,page},info)=>{
+  const name="Harbour plan.pdf";
+  const path=info.outputPath(name);
+  writeDocument(path,8*1024*1024,4*1024*1024);
+  await page.addInitScript(()=>{
+    window.failedReads=0;
+    for(const proto of [Worker.prototype,MessagePort.prototype]){
+      proto.postMessage=new Proxy(proto.postMessage,{
+        apply(send,receiver,args){
+          const [message]=args, range=message?.request?.range;
+          if(message?.request?.op==="read" && message.preview==="previews" && range && window.offlineReads){
+            // An empty reply stands for a transfer that was cut off.
+            window.failedReads++;
+            args[0]={...message,request:{...message.request,range:[range[0],range[0]+1]}};
+          }
+          return Reflect.apply(send,receiver,args);
+        }
+      });
+    }
+  });
+  await register(page,drive.setup);
+  await field(page,"Select files to upload").setInputFiles(path);
+  await expect(open(page,name)).toBeVisible({timeout:60000});
+  await expect(page.locator(".transfer")).toHaveCount(0,{timeout:60000});
+  await open(page,name).click();
+  await expect(page.locator('canvas[aria-label="Page 1"]')).toBeVisible();
+  await page.evaluate(()=>{window.offlineReads=true;});
+  await field(page,"Go to page").fill("3");
+  await field(page,"Go to page").press("Enter");
+  const alert=page.getByRole("alert").filter({hasText:"Part of this PDF"});
+  await expect(alert).toBeVisible();
+  const failed=await page.evaluate(()=>window.failedReads);
+  expect(failed).toBeGreaterThanOrEqual(3);
+  await button(page,"Retry").click();
+  await expect.poll(()=>page.evaluate(()=>window.failedReads)).toBeGreaterThanOrEqual(failed+3);
+  await expect(alert).toBeVisible();
+  await page.evaluate(()=>{window.offlineReads=false;});
+  await button(page,"Retry").click();
+  await expect(page.locator('canvas[aria-label="Page 3"]')).toBeVisible();
+  await expect(alert).toHaveCount(0);
+  await expect(field(page,"Go to page")).toHaveValue("3");
 });
 
 test("large PDFs open by range, search across pages, rotate and show selectable text",async({drive,page},info)=>{

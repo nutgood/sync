@@ -9,21 +9,50 @@ const pixels=6_000_000;
 
 const chunk=256*1024;
 type Read=(start:number,end:number,signal:AbortSignal)=>Promise<Blob>;
-export type RangeSource={size:number;read:Read;signal:AbortSignal};
+// With hold, a failed read waits for a retry instead of closing the document.
+// Only a visible reader can offer one. Background jobs must fail instead.
+export type RangeSource={size:number;read:Read;signal:AbortSignal;hold?:boolean};
 
 class Ranges extends PDFDataRangeTransport {
   private life=new AbortController();
+  private held:[number,number][]=[];
+  private watchers=new Set<(stalled:boolean)=>void>();
+  hold=false;
   failed?:()=>void;
   constructor(private source:RangeSource, first:Uint8Array) {
     super(source.size,first);
   }
-  override abort() { this.life.abort(); }
+  override abort() {
+    this.life.abort();
+    this.held=[];
+    this.watchers.clear();
+  }
+  watch(fn:(stalled:boolean)=>void) {
+    this.watchers.add(fn);
+    fn(!!this.held.length);
+    return ()=>{this.watchers.delete(fn);};
+  }
+  retry=()=>{
+    if(!this.held.length) return;
+    const waiting=this.held;
+    this.held=[];
+    this.notify();
+    for(const [begin,end] of waiting) this.requestDataRange(begin,end);
+  };
+  private notify() { for(const fn of this.watchers) fn(!!this.held.length); }
   override requestDataRange(begin:number,end:number) {
     const signal=this.life.signal;
     if(signal.aborted) return;
     void this.read(begin,end).then(data=>{
-      if(!signal.aborted) this.onDataRange(begin,data);
-    }).catch(()=>{ if(!signal.aborted) this.failed?.(); });
+      if(signal.aborted) return;
+      this.onDataRange(begin,data);
+      this.retry();
+    }).catch(()=>{
+      if(signal.aborted) return;
+      if(!this.hold) { this.failed?.(); return; }
+      this.held.push([begin,end]);
+      this.notify();
+    });
   }
   private async read(begin:number,end:number) {
     if(!Number.isSafeInteger(begin)||!Number.isSafeInteger(end)||begin<0||end>this.length||begin>=end)
@@ -56,27 +85,37 @@ export async function openPdf(source:Blob|RangeSource) {
     useWorkerFetch:false, useWasm:false, enableXfa:false, maxImageSize:32_000_000,
     canvasMaxAreaInBytes:96*1024*1024, useSystemFonts:true, isOffscreenCanvasSupported:false,
   });
-  let closed=false;
+  let closed=false, unreachable=false;
   const dispose=()=>{
     if(closed) return;
     closed=true;
     file?.signal.removeEventListener("abort",dispose);
+    if(range) removeEventListener("online",range.retry);
     range?.abort();
     void task.destroy().catch(()=>{});
   };
-  if(range) range.failed=dispose;
+  if(range) range.failed=()=>{unreachable=true;dispose();};
   file?.signal.addEventListener("abort",dispose,{once:true});
   try {
     const doc=await task.promise;
-    return new Pages(doc,dispose,!!file);
+    if(range && file?.hold) {
+      range.hold=true;
+      addEventListener("online",range.retry);
+    }
+    return new Pages(doc,dispose,range);
   } catch {
     dispose();
+    if(unreachable) throw Error("This PDF couldn’t be loaded. Check your connection and open it again.");
     throw Error("This PDF can’t be previewed. Download the original to open it locally.");
   }
 }
 
 export class Pages {
-  constructor(private doc:PDFDocumentProxy,readonly dispose:()=>void,readonly ranged:boolean){}
+  constructor(private doc:PDFDocumentProxy,readonly dispose:()=>void,private range?:Ranges){}
+  get ranged(){return !!this.range;}
+  // Tells a reader when pages wait for bytes that couldn't be loaded.
+  watch(fn:(stalled:boolean)=>void){return this.range?.watch(fn) ?? (()=>{});}
+  retry(){this.range?.retry();}
   get count(){return this.doc.numPages;}
   async draw(canvas:HTMLCanvasElement,index:number,width:number,height:number,signal?:AbortSignal,turn=0) {
     const page=await this.doc.getPage(index);
