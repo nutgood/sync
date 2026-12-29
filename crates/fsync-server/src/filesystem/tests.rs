@@ -1453,7 +1453,8 @@ fn expiry_is_opt_in_and_independent_for_nested_deletions() {
                 usage.files,
                 usage.history_bytes
             ),
-            (2, 8, 0, 8)
+            // Trash holds the only copy of the file inside the folder.
+            (2, 8, 0, 4)
         );
         clock.set(2 * DAY - 1);
         assert_eq!(db.expire_trash(10).unwrap(), 0);
@@ -1461,7 +1462,7 @@ fn expiry_is_opt_in_and_independent_for_nested_deletions() {
         assert_eq!(db.expire_trash(10).unwrap(), usize::from(enabled));
         if enabled {
             let u = db.usage().unwrap();
-            assert_eq!((u.trash_bytes, u.history_bytes, u.trash_items), (4, 4, 1));
+            assert_eq!((u.trash_bytes, u.history_bytes, u.trash_items), (4, 0, 1));
         }
         clock.set(1000 * DAY);
         assert_eq!(db.expire_trash(10).unwrap(), usize::from(enabled));
@@ -2718,6 +2719,64 @@ fn migration_reports_legacy_blockers_without_mutating_the_source_or_index() {
     assert_eq!(fs::read(root.join("existing")).unwrap(), b"changed");
     assert_eq!(fs::read(root.join(".DS_Store")).unwrap(), b"ignored");
     assert!(root.join("link").is_symlink());
+}
+
+#[test]
+fn uncaptured_items_move_to_trash_without_room_for_a_copy() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let root = d.join("photos");
+    let clock = ManualClock::new(10);
+    let db = open(d, &format!("{cfg}max_history_bytes=1\n"), clock.clone()).unwrap();
+    fs::write(root.join("small"), "a small file").unwrap();
+    let large = vec![b'x'; super::capture::INTERACTIVE_LIMIT as usize + 9];
+    fs::write(root.join("large"), &large).unwrap();
+    fs::create_dir_all(root.join("album/nested")).unwrap();
+    fs::write(root.join("album/nested/photo"), "a photo").unwrap();
+    db.scan(0).unwrap();
+    let objects = || fs::read_dir(d.join("state/objects")).unwrap().count();
+    for name in ["small", "large", "album"] {
+        let item = db.named(0, name).unwrap().unwrap().entry;
+        assert!(!item.recoverable);
+        let request = fsync_proto::filesystem::Action::Delete {
+            target: item.target(),
+        };
+        // No reservation, and so no copy before or after the lock.
+        assert!(
+            super::transfer::Copies::plan(&db, &[1; 48], &request)
+                .unwrap()
+                .is_none()
+        );
+        let Reply::Entry { entry: gone } = db.action(&[1; 48], request).unwrap() else {
+            panic!()
+        };
+        assert!(gone.recoverable, "{name}");
+        assert!(!root.join(name).exists());
+        assert_eq!(objects(), 0);
+        if name == "small" {
+            assert_eq!(content(&db, &gone), "a small file");
+        }
+        let back = db.restore(gone.target(), None, None, None).unwrap();
+        assert_eq!((back.node, back.version), (item.node, item.version));
+        assert_eq!(objects(), 0);
+    }
+    assert_eq!(fs::read(root.join("large")).unwrap(), large);
+    assert_eq!(
+        fs::read(root.join("album/nested/photo")).unwrap(),
+        b"a photo"
+    );
+    // Entries which Sync cannot manage still stop the deletion.
+    symlink(d, root.join("album/nested/link")).unwrap();
+    let album = db.named(0, "album").unwrap().unwrap().entry;
+    assert!(matches!(db.delete(album.target()), Err(Fault::Bad(_))));
+    fs::remove_file(root.join("album/nested/link")).unwrap();
+    let gone = db.delete(album.target()).unwrap();
+    drop(db);
+    // With more room, the restored files get their snapshots after all.
+    let db = open(d, &cfg, clock).unwrap();
+    db.restore(gone.target(), None, None, None).unwrap();
+    db.scan(0).unwrap();
+    assert!(db.named(0, "small").unwrap().unwrap().entry.recoverable);
 }
 
 #[test]

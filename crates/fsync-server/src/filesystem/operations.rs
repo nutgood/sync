@@ -130,8 +130,9 @@ impl Catalog {
         .commit(self)
     }
 
-    /// Take a stable, complete snapshot before moving a subtree to Trash.
+    /// Check a complete, stable view before moving a subtree to Trash.
     /// Special files are not managed and may never be discarded by Sync.
+    /// The physical Trash entry keeps every byte, so this never copies.
     fn protect_tree(&self, item: &Item, depth: usize) -> Result<()> {
         if depth > 256 {
             return Err(Fault::Bad("Directory nesting exceeds 256 levels."));
@@ -145,8 +146,6 @@ impl Catalog {
         for child in self.children(node)? {
             if child.entry.kind == Kind::Folder {
                 self.protect_tree(&child, depth + 1)?;
-            } else if self.info.history == History::Full {
-                self.capture(&child, &dir)?;
             }
         }
         if before != Stamp::require(&dir)? {
@@ -168,13 +167,17 @@ impl Catalog {
         let (item, dir) = self.live(target)?;
         if item.entry.kind == Kind::Folder {
             self.protect_tree(&item, 0)?;
-            if self.info.history == History::Full && !self.tree_complete(target.node)? {
-                return Err(Fault::Conflict);
-            }
         } else {
             self.require_restorable(&item, &dir)?;
-            if self.info.history == History::Full {
-                self.capture(&item, &dir)?;
+            // A separate snapshot also survives a writer which still has
+            // the file open. It is optional, as Trash holds the original.
+            if self.info.history == History::Full
+                && item.stamp.size <= super::capture::INTERACTIVE_LIMIT
+            {
+                match self.capture(&item, &dir) {
+                    Err(e) if e.full() => {}
+                    result => result?,
+                }
             }
         }
         let key = token()?;
@@ -473,7 +476,11 @@ impl Catalog {
             Some(target),
         );
         if self.info.history == History::Full {
-            intent.object = Some(self.backup(&source, &stamp)?);
+            // The scanner saves this version later if there is no room now.
+            intent.object = match self.backup(&source, &stamp) {
+                Err(e) if e.full() => None,
+                result => Some(result?),
+            };
         }
         intent.protected = Some(ProtectedTrash {
             stamp,
