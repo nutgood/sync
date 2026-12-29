@@ -56,7 +56,7 @@
         {#if review.versions}<li>Earlier versions · {review.versions.toLocaleString()}</li>{/if}
         {#if review.trash}<li>Items in Trash · {review.trash.toLocaleString()}</li>{/if}
         {#if review.uploads}<li>Unfinished uploads · {review.uploads.toLocaleString()}</li>{/if}
-        {#if review.pending}<li>Recovery or cleanup tasks · {review.pending.toLocaleString()}</li>{/if}
+        {#if review.pending}<li>Version copies, recovery or cleanup in progress · {review.pending.toLocaleString()}</li>{/if}
         {#if review.ignored}<li>Ignored files or folders · {review.ignored.toLocaleString()}</li>{/if}
         {#if review.unsupported}<li>Unsupported files or folders · {review.unsupported.toLocaleString()}</li>{/if}
         {#if review.changed}<li>Files that differ from the index. Let the server rescan them.</li>{/if}

@@ -1138,7 +1138,9 @@ test("native video starts and seeks without downloading the entire file",async({
 test("library migration reports ignored files before the owner disconnects",async({page,drive})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-review-"));
   try {
-    const root=await configure(page,drive,base);
+    // Isolate the ignored entry. A full-history library can also block
+    // migration while its first background snapshots are in progress.
+    const root=await configure(page,drive,base,"managed");
     const ignored=join(root,".DS_Store");
     await writeFile(ignored,"private metadata");
     await button(page,"Library storage").click();

@@ -2840,6 +2840,30 @@ fn grouped_parts_commit_only_the_contiguous_window_and_survive_reopen() {
 }
 
 #[test]
+fn a_library_cannot_migrate_midway_through_a_version_copy() {
+    let (temp, cfg) = setup();
+    let d = temp.path();
+    let db = open(d, &cfg, ManualClock::new(50)).unwrap();
+    fs::write(d.join("photos/existing"), b"original").unwrap();
+    db.reconcile(0).unwrap();
+    let node = db.named(0, "existing").unwrap().unwrap().entry.node;
+    let capture = db.prepare_capture(node).unwrap().unwrap();
+    let review = || {
+        let Reply::Migration {
+            review, blocked, ..
+        } = db.review_migration().unwrap()
+        else {
+            panic!()
+        };
+        (review.pending, blocked)
+    };
+    assert_eq!(review(), (1, true));
+    let result = capture.copy();
+    capture.finish(&db, result).unwrap();
+    assert_eq!(review(), (0, false));
+}
+
+#[test]
 fn migration_reports_legacy_blockers_without_mutating_the_source_or_index() {
     use fsync_proto::filesystem::{Access, Action};
     assert!(!Action::ReviewMigration.mutates());
