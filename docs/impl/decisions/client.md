@@ -632,6 +632,7 @@ impl Space {
     pub async fn remove_member(&self, account: AccountId) -> Result<(), Error>;
     pub async fn invites(&self) -> Result<Vec<InviteAdminView>, Error>;     // GET .../invites
     pub async fn complete_invite(&self, invite: InviteId, confirm: bool) -> Result<(), Error>;
+    pub async fn resend_invite(&self, invite: InviteId) -> Result<(), Error>;
     pub async fn cancel_invite(&self, invite: InviteId) -> Result<(), Error>;
     pub async fn checkpoint_now(&self) -> Result<CheckpointInfo, Error>;
     pub async fn checkpoints(&self) -> Result<Vec<CheckpointInfo>, Error>;  // GET .../checkpoints
@@ -2145,7 +2146,12 @@ See [upgrades](../document-checkpoints.md#after-an-upgrade).
    with the entry (C-8.5). The entry can commit without its reply arriving, so `I` is
    stored first. A refused invitation leaves an unused row.
 4. `Delivery::Instance`: `POST /v1/spaces/{id}/invites/{invite_id}/send {}` →
-   `202`. `Delivery::SelfDelivered`: the host delivers `link`.
+   `202`. If sending fails after the signed invitation is saved,
+   `Error::InviteNotSent` carries the space ID, invitation ID and cause.
+   Call `space.resend_invite(invite_id)` or run `fsync resend <space-id> <invite-id>`
+   to send that invitation again. Creating another one would leave two open links.
+   With `Delivery::SelfDelivered` the host delivers the link. The server cannot
+   send the secret fragment.
 5. Link: `<instance origin>/invite/<hex(invite_id)>` and, when self-delivered,
    `#<B64(I)>` (proto `invite::invite_url`). `instance origin` is `SyncConfig.instance`
    without a trailing `/`.
@@ -2203,6 +2209,10 @@ wrap and cannot complete it (C-13.4 step 3).
    then `sig` with proto's `Acceptance::sign(&dsig)`, i.e.
    `dsig.sign(Acceptance::SIG_CTX, &[&acceptance.signed_body()])` (which covers `mac`).
    `POST /v1/invites/{invite_id}/accept` (CBOR) → `202`.
+   If the reply is lost, the same device can retry with the same link and
+   account key. The server can confirm the original acceptance even if an
+   admin has already completed the grant (S-10.7.3). A different device or
+   a different key cannot replace the acceptance this way.
 7. Follow the space (C-15.1); when `GET /v1/spaces` lists it (or `NOTIFY space_added`),
    sync it. Until the member entry exists the invitation shows as pending.
 

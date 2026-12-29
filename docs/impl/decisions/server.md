@@ -1671,10 +1671,11 @@ S-9.4.7 decides authorization; bytes per S-10.6.5.
   from an ID token with `email_verified = true` (spec 14.2: "verified email claim is used
   for invitations").
 - **Accept** (S-10.7.3). **Completion:** S-9.3.1 member add.
-- **Removed device:** an `accepted` invite whose acceptance names a device that no longer
-  holds `account_key_id` (removed, or left out of a rotation) reads as `pending` without an
-  acceptance in every call of S-10.7, so it can be sent and accepted again. Computed at read
-  time from the account chain; the row changes with the next send or acceptance.
+- **Removed device or reset account.** An `accepted` invitation returns to
+  `pending` if the accepting account was reset, or if the device that signed
+  the acceptance was removed or lost the selected key. The server checks this
+  when it reads the invitation. The next send or acceptance updates the stored
+  row. A temporary account suspension keeps the acceptance in place.
 - **Delivery link:** `{public_url}/invite/{invite_id hex}`.
 
 ### S-9.10 Accounts
@@ -2170,8 +2171,15 @@ deleted spaces).
 
 **S-10.7.3 `POST /v1/invites/{invite_id}/accept`** — Auth: Session. Body one `Acceptance`
 (`application/cbor`). txn:
-1. Invite exists (`not_found`); status `cancelled`, `accepted`, `completed` →
-   `invite_used`; `expires_ms <= now` → `invite_expired`.
+1. Look up the invitation (`not_found`) and check for a stale acceptance (S-9.9).
+   The original account with the invited verified address may retry the same
+   signed acceptance after a lost reply. The server verifies the signature
+   and compares every signed field. It returns 202 without changing the
+   acceptance or sending another notification if the invitation is still
+   `accepted` and unexpired, or if it is `completed` and the account is
+   still a member. Other requests for a cancelled, accepted or completed
+   invitation return `invite_used`. An expired pending invitation returns
+   `invite_expired`.
 2. `session.email` present and equal (S-9.9) to the invite email → else
    `invite_email_mismatch` (spec 7.4 step 3: "which the server MUST enforce").
 3. Decode `Acceptance` canonically; `invite_id`, `space_id` match the invite;
@@ -2180,7 +2188,10 @@ deleted spaces).
    generation → else `key_not_held`. Verify `sig` with that device's `DSig`
    (`proto::verify_acceptance`, P-10) → else `unauthorized`. `suite` ≥ space minimum →
    else `suite_rejected`. A `mac` is stored, never checked (admin device checks it).
-5. Set `status = accepted`, `acceptance = {raw, account_id, account_key_id, accepted_ms}`.
+5. If the account already belongs to this space, return `invalid_request`
+   with kind `already_member`. An administrator can change its existing role.
+   Otherwise set `status = accepted` and
+   `acceptance = {raw, account_id, account_key_id, accepted_ms}`.
 Effect: `NOTIFY invite_accepted` (ref = invite_id hex) to every admin/owner account of the
 space. Response 202.
 
@@ -3492,7 +3503,7 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
   subject, then `Batches`. A removed member's subscription stops right after the KEYRING
   push (S-11.5) and never receives batches committed in the same request.
 - **Invite status precedence (S-10.7.1, S-10.7.3 step 1).** Send and accept check the
-  stored status first (`cancelled`, `accepted`, `completed` → `invite_used`) and the expiry
+  stored status first (except for the matching retry in S-10.7.3) and the expiry
   second (`invite_expired`); an accepted invite past its expiry is `invite_used`. Listings
   and the public view keep S-9.9's derived `expired`.
 
