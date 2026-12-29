@@ -150,6 +150,11 @@ pub const CHUNKS_READ: Call = c(P, "/v1/spaces/{space_id}/chunks/read");
 /// `GET /v1/realtime` (WebSocket upgrade)
 pub const REALTIME: Call = c(G, "/v1/realtime");
 
+/// `POST /v1/spaces/{space_id}/storage/import/review`
+pub const IMPORT_REVIEW: Call = c(P, "/v1/spaces/{space_id}/storage/import/review");
+/// `GET /v1/spaces/{space_id}/storage/import/review`
+pub const IMPORT_PROGRESS: Call = c(G, "/v1/spaces/{space_id}/storage/import/review");
+
 /// Every call of the API reference (C-20.5): exactly 40.
 pub const ALL: [Call; 40] = [
     DISCOVERY,
@@ -202,7 +207,11 @@ pub fn template_of(method: MethodKey, path: &str) -> Option<&'static str> {
     let path = path.split(['?', '#']).next().unwrap_or(path);
     let segs: Vec<&str> = path.split('/').collect();
     let mut best: Option<(usize, &'static str)> = None;
-    for call in ALL.iter().chain([&COMMIT]).filter(|c| c.method == method) {
+    for call in ALL
+        .iter()
+        .chain([&COMMIT, &IMPORT_REVIEW, &IMPORT_PROGRESS])
+        .filter(|c| c.method == method)
+    {
         let t: Vec<&str> = call.template.split('/').collect();
         if t.len() != segs.len() {
             continue;

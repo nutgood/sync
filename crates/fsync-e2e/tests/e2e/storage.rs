@@ -2917,6 +2917,7 @@ fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
 }
 
 #[cfg(target_os = "linux")]
+mod import_review;
 mod isolation;
 #[cfg(target_os = "linux")]
 mod server_sharing;
