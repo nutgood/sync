@@ -39,13 +39,13 @@ export class ServerDocuments {
     return this.api.read(this.resolve(file),start,end,signal);
   }
   private async write(key:string,name:(saves:Saves)=>string|Promise<string>,data:Blob,old?:NativeEntry,
-    signal=new AbortController().signal){
+    signal=new AbortController().signal,copyOf?:string){
     if(this.paused)throw new DocumentUnreachable(signIn,false,true);
     if(!this.writable)throw Error("This library is not writable right now.");
     const saves=this.saves.get(key)??new Saves(this.api);
     this.saves.set(key,saves);
     try{
-      const file=await saves.write(await name(saves),data,{parent:Number(this.folder.node),old,signal});
+      const file=await saves.write(await name(saves),data,{parent:Number(this.folder.node),old,signal,copyOf});
       return this.item(file);
     }catch(e){
       if(conflict(e)){
@@ -62,7 +62,7 @@ export class ServerDocuments {
   async copy(file:Item,data:Blob,signal?:AbortSignal){
     const {parent}=this.resolve(file);
     const copy=await this.write("copy "+file.id,async saves=>
-      saves.pending??copyName(file.name,(await this.api.list(parent,false,signal)).entries),data,undefined,signal);
+      saves.pending??copyName(file.name,(await this.api.list(parent,false,signal)).entries),data,undefined,signal,file.name);
     // The original keeps what was published. Editing goes on in the copy.
     void this.forget();
     return copy;

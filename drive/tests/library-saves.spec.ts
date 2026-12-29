@@ -71,6 +71,48 @@ test("saving a copy again after a lost reply doesn’t make another copy",async(
   expect(result).toEqual({"Log.odt":"original","Log (copy).odt":"b"});
 });
 
+for(const kind of ["Office","text","copy"] as const) test("a changed file after a lost reply leaves a way to save a new "+kind,async({sources:page})=>{
+  const lib=await start(page,"Log.odt");
+  const result=await lib.evaluate(async(lib,kind)=>{
+    const server=lib.documents(),file=server.item(lib.entry("Log.odt"));
+    const name=kind==="copy"?"Log (copy).odt":kind==="text"?"Draft.txt":"Draft.odt";
+    const save=(name:string,data:Blob)=>kind==="copy"?server.copy(file,data):
+      kind==="text"?lib.browser.write(name,data):server.create(name,data);
+    lib.lose.reply.add("finish");
+    const first=await save(name,new Blob(["Mine"])).then(()=>"saved",(e:Error)=>e.message);
+    lib.lose.reply.clear();
+    lib.change(name,"Theirs");
+    // A same-name creation must never overwrite their version. The user
+    // can rename the draft, or let Save a copy choose the next free name.
+    let same="";
+    if(kind==="Office")same=await save(name,new Blob(["Second"])).then(()=>"saved",(e:Error)=>e.message);
+    await save("Next"+name.slice(-4),new Blob(["Latest"]));
+    return {first,same,name,contents:await lib.contents(),unfinished:lib.unfinished()};
+  },kind);
+  const {name}=result;
+  expect(result).toEqual({
+    name,first:"Couldn’t confirm the save. Check your connection and save again.",
+    same:kind==="Office"?"That name is already used. Choose a different name.":"",
+    contents:{"Log.odt":"original",[name]:"Theirs",[kind==="copy"?"Log (copy 2).odt":"Next"+name.slice(-4)]:"Latest"},
+    unfinished:0,
+  });
+});
+
+test("a taken rename destination does not detach the editor from its own save",async({sources:page})=>{
+  const lib=await start(page,"Taken.odt");
+  const result=await lib.evaluate(async lib=>{
+    const server=lib.documents();
+    lib.lose.reply.add("finish");
+    await server.create("First.odt",new Blob(["draft"])).catch(()=>{});
+    lib.lose.reply.clear();
+    const taken=await server.create("Taken.odt",new Blob(["wrong"])).then(()=>"saved",(e:Error)=>e.message);
+    await server.create("Final.odt",new Blob(["latest"]));
+    return {taken,contents:await lib.contents()};
+  });
+  expect(result).toEqual({taken:"That name is already used. Choose a different name.",
+    contents:{"Taken.odt":"original","Final.odt":"latest"}});
+});
+
 for(const reported of ["before","by"]) test("an Office edit is saved once after signing in again, with the session lost "+reported+" the save",async({sources:page})=>{
   const lib=await start(page,"Log.odt");
   const doc=await lib.evaluateHandle(lib=>lib.edit("Log.odt"));

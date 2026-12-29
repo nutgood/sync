@@ -1,8 +1,8 @@
-import { retry, target, Unconfirmed, type LibraryClient } from "./client";
+import { conflict, copyName, retry, target, Unconfirmed, type LibraryClient } from "./client";
 import type { NativeEntry } from "./types";
 
 type Options={
-  parent:number;old?:NativeEntry;signal:AbortSignal;
+  parent:number;old?:NativeEntry;signal:AbortSignal;copyOf?:string;
   progress?:(done:number,total:number)=>void;resolve?:(name:string)=>Promise<string|undefined>;
 };
 
@@ -19,10 +19,25 @@ export class Saves {
   // The name chosen for a save that is still being settled.
   get pending(){return this.upload || this.published ? this.name : undefined;}
 
-  async write(name:string,data:Blob,{parent,old,signal,progress=()=>{},resolve}:Options){
-    try{
+  async write(name:string,data:Blob,{parent,old,signal,progress=()=>{},resolve,copyOf}:Options){
+    const attempt=async()=>{
       const base=await this.settle(name,signal)??old;
-      const file=await this.api.write(base?.parent??parent,base?.name??name,data,base,signal,progress,"edit",resolve);
+      return this.api.write(base?.parent??parent,base?.name??name,data,base,signal,progress,"edit",resolve);
+    };
+    try{
+      const file=await attempt().catch(async e=>{
+        // Only a new document or copy can start afresh. A replacement
+        // must still warn that someone changed the original.
+        const saved=this.published;
+        if(old || !saved || !conflict(e))throw e;
+        const {entries}=await this.api.list(saved.parent,false,signal);
+        // If only the destination is occupied, keep our original receipt
+        // so another rename doesn't leave two copies of the same draft.
+        if(entries.some(f=>f.node===saved.node && f.revision===saved.revision))throw e;
+        this.published=undefined;
+        if(copyOf!==undefined)name=copyName(copyOf,entries);
+        return attempt();
+      });
       this.published=undefined;
       return file;
     }catch(e){
