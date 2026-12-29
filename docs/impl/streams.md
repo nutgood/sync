@@ -68,6 +68,9 @@ space.flush().await?;
   including concurrent changes that arrived before snapshot publication.
   Older periods remain available via `read` to authorized members. A
   snapshot can deliberately represent a new baseline at a grant boundary.
+  The client does not check what a snapshot was computed from. Compute it from
+  entries that every member can read, or refuse to compact when
+  `StreamReader::history_generation()` is not zero.
 - `Space::log().append(name, version, data)` uses the same outbox.
   `Space::log().read(after, limit)` returns the locally retained signed
   batches across all operation kinds. `LogPage.base` is the retained log

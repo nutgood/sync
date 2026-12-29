@@ -85,6 +85,9 @@ counted in the state and again after it.
 
 ```rust
 let reader = counter.stream().reader().await?;
+if reader.history_generation() > 0 {
+    return Ok(()); // Members can read different parts of the stream.
+}
 let mut total = 0;
 // `reduce` is the reducer registered for this stream.
 reader.replay(|entry| {
@@ -96,7 +99,13 @@ reader.guarded().compact(reader.verified(), &total.to_be_bytes()).await?;
 ```
 
 `guarded()` rejects the replacement if a grant without history arrives after
-the reader was opened.
+the reader was opened. The check at the start covers an earlier grant. After
+one, the total of an earlier member includes events that later members must
+not learn about, and the total of a later member leaves those events out for
+everyone. An application that wants a new baseline anyway has to choose what
+it contains, as described under
+[sharing history](streams.md#sharing-history-and-recovery).
+
 The mosaic does not compact its stream. Each event fits in up to 64 parts of
 15 KiB, subject to the instance batch limit.
 

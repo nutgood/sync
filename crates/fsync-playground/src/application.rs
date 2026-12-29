@@ -54,9 +54,18 @@ fn reduce(total: &mut u64, entry: &Entry) -> std::result::Result<(), Error> {
 /// Replace the stream's verified prefix with its total. The total and the
 /// position it covers must come from the same reader. A second reader could
 /// already see a later play, which would then be counted in the total and
-/// again after it. The guard rejects the write if a grant without history
-/// arrives in between, since the older total would reveal earlier plays.
+/// again after it.
+///
+/// After a grant without history, members no longer see the same plays. A total
+/// from an earlier member would reveal plays to later ones, and a total from a
+/// later member would drop them for everyone else. The check covers a grant
+/// before the reader was opened, and the guard one that arrives in between.
 async fn compact(reader: &StreamReader) -> std::result::Result<(EntryId, u64), Error> {
+    if reader.history_generation() > 0 {
+        return Err(Error::InvalidArgument(
+            "Some members cannot read the earlier plays, so no single total fits everyone.".into(),
+        ));
+    }
     let mut total = 0;
     reader
         .replay(|entry| {
@@ -290,6 +299,7 @@ impl Playground {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fsync_client::{AccountStatus, Delivery, Role, ShareOptions};
 
     async fn play(space: &Space, n: u64) {
         let log = space.stream(STREAM, 1).unwrap();
@@ -341,5 +351,58 @@ mod tests {
         assert_eq!(saved["count"], 1111);
         space.flush().await.unwrap();
         assert_eq!(total(&space).await, 1111);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn a_total_never_crosses_a_grant_without_history() {
+        let lab = Playground::open(false).await.unwrap();
+        for op in ["seed", "app-open"] {
+            lab.execute(&json!({"op":op,"device":0})).await.unwrap();
+        }
+        let owner = &lab.devices[0].sync;
+        let guest = &lab.devices[2].sync;
+        Playground::signup(guest).await.unwrap();
+        let space = owner
+            .space_by_id(lab.recordings.get().unwrap())
+            .await
+            .unwrap();
+        owner.flush().await.unwrap();
+        let invite = space
+            .share(
+                "/",
+                ShareOptions {
+                    to_email: "sam@example.org".into(),
+                    role: Role::Writer,
+                    with_history: false,
+                    delivery: Delivery::SelfDelivered,
+                    expires_in_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        guest.accept_invite(&invite.link, None).await.unwrap();
+        let AccountStatus::Ready { account_id, .. } = guest.account_status() else {
+            panic!("The guest has no account");
+        };
+        space
+            .complete_invite_for(invite.invite_id, account_id)
+            .await
+            .unwrap();
+        owner.flush().await.unwrap();
+        guest.flush().await.unwrap();
+        play(&space, 10).await;
+        owner.flush().await.unwrap();
+        guest.flush().await.unwrap();
+        let shared = guest.space_by_id(space.id()).await.unwrap();
+        // Only the owner can read the play from before the grant.
+        for (space, count) in [(&space, 11), (&shared, 10)] {
+            assert_eq!(total(space).await, count);
+            let reader = space.stream(STREAM, 1).unwrap().reader().await.unwrap();
+            assert!(matches!(
+                compact(&reader).await,
+                Err(Error::InvalidArgument(_))
+            ));
+            assert_eq!(total(space).await, count);
+        }
     }
 }
