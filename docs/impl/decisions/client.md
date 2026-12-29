@@ -1662,11 +1662,15 @@ checked as part of the batch (C-9.2 step 1); a failure there is tamper, never `F
    (no effect on every client; no `FaultyOp` event, a newer writer is not faulty). There is
    no lower bound: a payload with
    `engine_version < V` is applied. Independently, if the current policy's
-   minimum exceeds version 1 for either `fsync-tree` or `loro`, refuse
+   minimum exceeds 2 for `fsync-tree` or 1 for `loro`, refuse
    the space with `UnsupportedEngine`. This is a compatibility failure.
 2. Dispatch on `kind` (every input is passed to the reducer at `OpPos {seq, idx: i}`):
    - `tree`, `meta` → `fsync_tree` reducer (`apply(seq, i, op)`), which also checks
-     `node_tag == MAC(STK, node_id)`.
+     `node_tag == MAC(STK, node_id)`. Before dispatch, check every `meta` op
+     that names `fsync.trash.discarded`, including removal with `null`.
+     Require a non-root node, the space owner's signature and a tree
+     minimum of at least 2 at the batch's keyring position. Otherwise
+     pass `Invalid(Malformed)` for the whole op and emit `FaultyOp`.
    - `version`, `tombstone`, `moved` → `version_id` was recomputed in step C-9.2.1 (L1);
      check the body's `node_id` against `node_tag` (L3); for `version`, `FK =
      sym_unwrap(K_fk(e*, node), fk_wrap, FileKey{space_id, epoch: e*, version_id})`
@@ -1718,7 +1722,8 @@ Input: an intent's plaintext ops (C-16.1), the space state, this device's identi
 2. Seal each op with `fsync_proto::op::seal_op(&K_op(e*), &space_id, envelope_fields,
    header, body) -> OpEnvelope` (encoding.md E-16; `envelope_fields` = `version = 1`,
    `suite = 1`, `kind`, `epoch = e*`, `node_tag`, `plain`; `header` per E-9.2 with
-   `engine_version = 1`; built on `OpEnvelope::ad`, `pad_payload` (256 B) and `aead` with a
+   `engine_version` equal to the tree policy version (initially 1, then 2)
+   for non-document operations and 1 for `loro`; built on `OpEnvelope::ad`, `pad_payload` (256 B) and `aead` with a
    random nonce). For `version`/`rewrap` the
    payload's `fk_wrap` is built at this point: `sym_wrap(K_fk(e*, node), FK,
    FileKey{space_id, epoch: e*, version_id})` (73 B, crypto.md C-12.3).

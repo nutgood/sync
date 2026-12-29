@@ -512,9 +512,11 @@ fn discard_section(keys: &fsync_prolly::TreeKeys) -> Value {
         steps.push((2, meta_raw(ROOT, payload::encode_meta(&op))));
     }
     const RECEIPT: &str = "fsync.trash.discarded";
+    // The metadata value is a CBOR byte string containing 16 bytes.
+    let receipt = [&[0x50][..], &[1; 16]].concat();
     steps.extend([
         (2, tree(TreeOp::Delete { node })),
-        (2, metas(node, &[(RECEIPT, Some(&[1]))])),
+        (2, metas(node, &[(RECEIPT, Some(&receipt))])),
         // A version 1 restore in a space that now requires engine 2.
         (1, tree(TreeOp::Restore { node })),
         (2, tree(TreeOp::Delete { node })),

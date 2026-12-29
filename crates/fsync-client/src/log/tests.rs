@@ -1434,3 +1434,77 @@ fn key_limited_replica_starts_from_checkpoint() {
         }
     }
 }
+
+#[test]
+fn discard_metadata_requires_the_owner_tree_v2_and_a_non_root_node() {
+    use fsync_tree::{Input, NoEffect, NodeId};
+
+    let (server, owner, space) = crate::objects::tests::setup("owner@example.org");
+    let (writer, peer) = crate::invites::tests::join(&server, &owner, &space, "writer@example.org");
+    let decode = |copy: &crate::Space, node: NodeId, clear: bool, valid: bool| {
+        let cell = copy.cell().unwrap();
+        let view = cell.view().unwrap();
+        let keys = Deriver::new(&copy.inner)
+            .epoch_keys(&copy.id(), view.state.current_epoch().unwrap())
+            .unwrap();
+        let marker = (!clear).then(|| MetaValue::Bytes(vec![1; 16]).to_bytes());
+        let meta = MetaOp {
+            node,
+            set: BTreeMap::from([
+                (crate::trash::FIELD.into(), marker),
+                (
+                    "note".into(),
+                    Some(MetaValue::Text("trip".into()).to_bytes()),
+                ),
+            ]),
+        };
+        let built = build_batch(
+            &copy.id(),
+            &view,
+            &keys,
+            &copy.inner.ready_identity().unwrap(),
+            &cell.rec(),
+            &[plain_meta(&meta)],
+            1 << 20,
+        )
+        .unwrap();
+        let ops = apply::decode_ops(
+            &copy.inner,
+            &copy.id(),
+            &view,
+            Some(&keys),
+            &built.batch,
+            cell.rec().seq + 1,
+        )
+        .unwrap();
+        if valid {
+            assert_eq!(ops[0].input, Input::Meta(meta));
+            assert!(ops[0].event.is_none());
+        } else {
+            // No other field in the same operation may take effect.
+            assert_eq!(ops[0].input, Input::Invalid(NoEffect::Malformed));
+            assert!(matches!(ops[0].event, Some(Event::FaultyOp { .. })));
+        }
+    };
+    let node = NodeId([7; 16]);
+    for clear in [false, true] {
+        decode(&space, node, clear, false);
+    }
+    block_on(space.enable_tree_v2()).unwrap();
+    block_on(writer.flush()).unwrap();
+    assert_eq!(
+        peer.cell()
+            .unwrap()
+            .view()
+            .unwrap()
+            .state
+            .current_policy()
+            .min_engine[fsync_proto::op::TREE_ENGINE],
+        2
+    );
+    for clear in [false, true] {
+        decode(&space, ROOT, clear, false);
+        decode(&peer, node, clear, false);
+        decode(&space, node, clear, true);
+    }
+}

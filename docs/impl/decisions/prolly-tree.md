@@ -867,6 +867,12 @@ irrelevant: map keys are unique): `Some(v)` sets `meta[field] = v`, `null` remov
 Last write in log order wins per field (spec 7.1) because ops apply in log order; no
 timestamps are stored.
 
+A metadata operation that names `fsync.trash.discarded` must come from
+the owner, target a non-root node and use a batch whose tree minimum is at
+least 2. The client checks these conditions before reduction, even if the
+value is `null`. A violation makes the entire operation `Malformed`, including
+changes to other fields. A restore is a separate tree operation (PT-7.4).
+
 Setting a non-null `fsync.trash.discarded` receipt on a deleted node also
 removes all of that node's 98-byte derivative indexes from the journal, across
 both slots and all sharing periods. Clearing the receipt, setting it on a live
@@ -1702,7 +1708,7 @@ whether spec 7.1's cost claims hold.
   `moved`, `tombstone`, `snapshot`, `objection`; payload header and padding removal.
 - E3. Every non-doc payload (`version`, `rewrap`, `meta`, `tree`, `mount`, `moved`,
   `tombstone`, `snapshot`, `view`, `objection`) has header `engine = "fsync-tree"`,
-  `engine_version = 1`; `doc_id` = the document `node_id` for `doc` and document `snapshot`
+  version 1 or 2 under PT-6. `doc_id` = the document `node_id` for `doc` and document `snapshot`
   payloads, `null` for all others (E-9.2 and the E-19.4 vector updated to match). The `tree`
   and `meta` bodies are PT-6.1 / PT-6.2.
 - E4. The payloads (plain + ct) of the other kinds provide the fields of PT-6.3;
