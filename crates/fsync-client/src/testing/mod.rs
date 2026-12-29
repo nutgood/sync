@@ -111,6 +111,7 @@ pub(crate) struct CountingStore {
     pub cache_gets: Rc<Cell<u32>>,
     pub cache_groups: Rc<std::cell::RefCell<Vec<usize>>>,
     pub stall_cache: Rc<Cell<bool>>,
+    pub stall_cache_delete: Rc<Cell<bool>>,
     pub commit_quota: Rc<Cell<bool>>,
     /// Simulate a store committing a prefix of a grouped cache write.
     pub cache_full_at: Rc<Cell<Option<[u8; 32]>>>,
@@ -236,6 +237,9 @@ impl crate::host::LocalStore for CountingStore {
         kind: crate::host::BlobKind,
         id: &[u8; 32],
     ) -> Result<(), crate::host::StoreError> {
+        if kind == crate::host::BlobKind::Cache && self.stall_cache_delete.get() {
+            std::future::pending::<()>().await;
+        }
         self.inner.blob_delete(kind, id).await
     }
 

@@ -84,18 +84,17 @@ impl Lru {
         }
     }
 
-    /// Pops the least recently used entries until the total is at most `limit`.
-    pub(crate) fn over(&mut self, limit: u64) -> Vec<[u8; 32]> {
+    /// Plan the oldest entries to evict. Keep them tracked until the store
+    /// confirms deletion, since a caller can cancel at either await.
+    fn over(&self, limit: u64) -> Vec<[u8; 32]> {
+        let mut total = self.total;
         let mut out = Vec::new();
-        while self.total > limit {
-            let Some((&t, &id)) = self.order.iter().next() else {
+        for id in self.order.values() {
+            if total <= limit {
                 break;
-            };
-            self.order.remove(&t);
-            if let Some((_, size)) = self.index.remove(&id) {
-                self.total -= size;
             }
-            out.push(id);
+            total -= self.index[id].1;
+            out.push(*id);
         }
         out
     }
@@ -325,7 +324,7 @@ pub(super) async fn evict_to(inner: &Inner, limit: u64) -> Result<(), Error> {
 }
 
 async fn evict_locked(inner: &Inner, limit: u64) -> Result<(), Error> {
-    let victims = inner.cache_lru.borrow_mut().over(limit);
+    let victims = inner.cache_lru.borrow().over(limit);
     if victims.is_empty() {
         return Ok(());
     }
@@ -335,6 +334,10 @@ async fn evict_locked(inner: &Inner, limit: u64) -> Result<(), Error> {
         b.delete(table::META, cache_size_key(id));
     }
     inner.db.commit(b).await?;
+    let mut lru = inner.cache_lru.borrow_mut();
+    for id in &victims {
+        lru.remove(id);
+    }
     Ok(())
 }
 
@@ -454,6 +457,32 @@ mod tests {
         assert!(lru.replacements(&[new], 257).is_empty());
     }
 
+    #[test]
+    fn cancelled_eviction_retries_the_same_blobs() {
+        use crate::host::LocalStore;
+        use crate::testing::{CountingStore, TestClock, config};
+        let store = CountingStore::default();
+        let host = crate::Host::new(
+            crate::api::testing::ScriptedTransport::new(),
+            store.clone(),
+            TestClock::new(1),
+        );
+        let inner = Inner::new(host, config("cache"));
+        pollster::block_on(async {
+            put(&inner, &[8; 32], &[0; 20]).await.unwrap();
+            store.stall_cache_delete.set(true);
+            {
+                let mut evict = std::pin::pin!(evict_to(&inner, 0));
+                assert!(futures::poll!(&mut evict).is_pending());
+            }
+            assert_eq!(inner.cache_lru.borrow().total(), 20);
+            store.stall_cache_delete.set(false);
+            evict_to(&inner, 0).await.unwrap();
+            assert!(store.blob_list(BlobKind::Cache).await.unwrap().is_empty());
+            assert_eq!(inner.cache_lru.borrow().total(), 0);
+        });
+    }
+
     /// client.md C-10.6: least recently used first, touching refreshes, totals tracked.
     #[test]
     fn lru_order() {
@@ -463,7 +492,12 @@ mod tests {
         l.touch([3; 32], 10);
         l.touch([1; 32], 10); // refreshed
         assert_eq!(l.total(), 30);
-        assert_eq!(l.over(15), vec![[2; 32], [3; 32]]);
+        let victims = l.over(15);
+        assert_eq!(victims, vec![[2; 32], [3; 32]]);
+        assert_eq!(l.total(), 30);
+        for id in victims {
+            l.remove(&id);
+        }
         assert_eq!(l.total(), 10);
         l.remove(&[1; 32]);
         assert_eq!(l.total(), 0);
