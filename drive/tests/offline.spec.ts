@@ -125,3 +125,85 @@ test("a pinned document reopens and accepts edits offline after a reload",async 
   await open(page,name).click();
   await expect(text).toHaveText("Take the northern trail");
 });
+
+test("a stalled offline save can be cancelled while the drive stays usable",async ({drive,page,browser}) => {
+  await register(page,drive.setup);
+  await add(page,"survey.bin",randomBytes(5_000_000),"application/octet-stream");
+  await sync(page);
+  // The second browser has no copy in its cache.
+  const second = await browser.newPage({viewport:{width:1440,height:920}});
+  try {
+    await inspectWorker(second);
+    await pair(page,second,drive.origin);
+    await expect(open(second,"survey.bin")).toBeVisible();
+    let stalled = 0;
+    let release = () => {};
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await second.context().route("**/chunks/read*",async route => {
+      stalled++;
+      await gate;
+      await route.continue().catch(() => {});
+    });
+    await action(second,"survey.bin","Make available offline");
+    const cancel = button(second,"Cancel offline copy of survey.bin");
+    await expect(cancel).toBeVisible();
+    await expect.poll(() => stalled).toBeGreaterThan(0);
+    await newFolder(second,"Meanwhile");
+    await add(second,"note.txt","written during the save");
+    await action(second,"note.txt","Add star");
+    await expect(cancel).toBeEnabled();
+    await screenshot(second,"offline-saving");
+    await cancel.click();
+    await expect(cancel).toHaveCount(0);
+    await expect(second.getByRole("alert")).toHaveCount(0);
+    await expect(second.getByText("Sign in again")).toHaveCount(0);
+    await expect(second.locator(".toast")).toHaveText("Offline copy cancelled");
+    await expect(saved(second,"survey.bin")).toHaveCount(0);
+    release();
+    await second.context().unroute("**/chunks/read*");
+    await action(second,"survey.bin","Make available offline");
+    await expect(saved(second,"survey.bin")).toHaveCount(1);
+  } finally { await second.close(); }
+});
+
+test("an unreadable browser copy is fetched again",async ({drive,page}) => {
+  await inspectWorker(page);
+  await register(page,drive.setup);
+  const file = randomBytes(1_400_000);
+  await add(page,"map.bin",file,"application/octet-stream");
+  await sync(page);
+  await action(page,"map.bin","Make available offline");
+  await expect(saved(page,"map.bin")).toHaveCount(1);
+  await signOut(page);
+  // Break the stored records, not only their contents.
+  expect(await page.evaluate(async () => {
+    const name = (await indexedDB.databases()).find(item => item.name?.startsWith("drive-v1-"))!.name!;
+    const db = await new Promise<IDBDatabase>((resolve,reject) => {
+      const r = indexedDB.open(name);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    try {
+      return await new Promise<number>((resolve,reject) => {
+        const tx = db.transaction("blobs","readwrite");
+        const cursor = tx.objectStore("blobs").openCursor();
+        let broken = 0;
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          if (/^[14]:/.test(String(row.key))) { row.update({version:9}); broken++; }
+          row.continue();
+        };
+        tx.oncomplete = () => resolve(broken);
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally { db.close(); }
+  })).toBeGreaterThan(1);
+  await page.reload();
+  await credentials(page,"robin",false);
+  await expect(open(page,"map.bin")).toBeVisible();
+  const result = await bytes(page,() => action(page,"map.bin","Download"));
+  expect(file.equals(result.data)).toBe(true);
+  await sync(page);
+  await expect(saved(page,"map.bin")).toHaveCount(1,{timeout:60_000});
+});

@@ -6,9 +6,11 @@
   import Button from "./ui/Button.svelte";
   import IconButton from "./ui/IconButton.svelte";
 
-  let {offline, home, busy, canSave, pin, retry, spaces, openDatabase, removeDatabase}: {
+  type Address = {space: string; node: string};
+  let {offline, home, busy, canSave, saving, save, remove, spaces, openDatabase, removeDatabase}: {
     offline: Offline; home: string; busy: boolean; canSave: boolean;
-    pin: (item: {space: string; node: string}, on: boolean) => void; retry: () => void;
+    saving: (item: Address) => boolean;
+    save: (item: Address, name: string, first: boolean) => void; remove: (item: Address) => void;
     spaces: ReadonlyMap<string,Space>;
     openDatabase: (item:OfflineDatabase) => void; removeDatabase: (item:OfflineDatabase) => void;
   } = $props();
@@ -20,7 +22,7 @@
     ready: "This item is unavailable.",
     refreshing: "Updating the offline copy…",
     storageFull: "Browser storage is full. Remove another offline copy to free space.",
-    tooLarge: "This selection has grown too large. Save a smaller folder instead.",
+    tooLarge: "Not enough offline space for the current version. Remove another offline copy, or save a smaller folder instead.",
     unavailable: "Couldn’t finish updating. Reconnect and try again.",
   };
 </script>
@@ -32,7 +34,7 @@
   </div>
   <p>Files and databases share this limit. Keep this tab open to work offline. Signing in again requires a connection.</p>
   {#if !saved && canSave}
-    <Button icon={HardDriveDownload} disabled={busy} onclick={() => pin({space:home,node:ROOT},true)}>Save My drive offline</Button>
+    <Button icon={HardDriveDownload} disabled={busy || saving({space:home,node:ROOT})} onclick={() => save({space:home,node:ROOT},"My drive",true)}>Save My drive offline</Button>
   {/if}
 </section>
 {#if skipped}
@@ -43,9 +45,9 @@
     <CloudAlert size={17}/>
     <p class="grow"><bdi>{item.entry?.name || "Unavailable item"}</bdi> · {messages[item.state]}</p>
     {#if !item.entry}
-      <button class="text-button" disabled={busy} onclick={() => pin(item,false)}>Remove offline copy</button>
-    {:else if item.state !== "refreshing" && item.state !== "tooLarge"}
-      <button class="text-button" disabled={busy} onclick={retry}>Try again</button>
+      <button class="text-button" disabled={busy} onclick={() => remove(item)}>Remove offline copy</button>
+    {:else if item.state !== "refreshing"}
+      <button class="text-button" disabled={busy || saving(item)} onclick={() => save(item,item.entry!.name,false)}>Try again</button>
     {/if}
   </div>
 {/each}

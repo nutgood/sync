@@ -30,7 +30,8 @@ export const test=base.extend<{sources:Page},{vite:string}>({
   sources:async({page,vite},use)=>{
     // Chromium drops requests when any network interface on the machine
     // changes, such as for a container. Node carries the modules instead.
-    await page.route(vite+"**",async route=>route.fulfill({response:await route.fetch()}));
+    // A long compilation can outlast an idle connection, so allow a retry.
+    await page.route(vite+"**",async route=>route.fulfill({response:await route.fetch({maxRetries:3})}));
     await page.route(vite+"blank",route=>route.fulfill({contentType:"text/html",body:"<!doctype html><title>Sources</title><body>",
       headers:{"Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp"}}));
     await page.goto(vite+"blank");

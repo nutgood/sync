@@ -524,6 +524,9 @@ function lane({request, blob, preview, stream, libraryEdit}: Packet):Lane|Lane[]
     // Serialize leaves after shows, separately from uploads and durable writes.
     case "docPresence": return "presence";
     case "scan": case "list": case "viewIndex": case "logPage": case "blobList": return "pages";
+    // Saving an offline copy can last as long as a download. The engine keeps
+    // these apart from other changes, and removing one has to stop its save.
+    case "pin": return;
     case "wait": case "cancelPair": case "signOut": case "renew": case "defer":
     case "reviewNative": case "storageStatus": case "usage": case "pending": case "cancel": case "spaces": case "entry": case "offline":
     case "approve": case "decline": case "devices": case "invitations":
@@ -596,6 +599,7 @@ connections.listen(ready,(client,data) => {
       client.send({ id: data.id, error: message || "Drive operation failed.",
         offline: err instanceof Error && err.name === "DriveOffline",
         rejected: err instanceof Error && err.name === "DriveRejected",
+        cancelled: err instanceof Error && err.name === "DriveCancelled",
         retryAfter: (err as {retryAfter?:number} | null)?.retryAfter });
     } finally {
       if (batch) {

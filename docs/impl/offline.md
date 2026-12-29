@@ -14,6 +14,8 @@ the device can remove the whole replica, including unsent edits.
   matches the current local replica. An amber cloud signals an update issue.
   Choose **Keep offline separately** on a child to keep it after removing
   the folder selection. **Save My drive offline** covers the home file tree.
+  Saving runs beside other work. Choose **Cancel** in the transfer panel, or
+  **Cancel offline copy** in the item's menu, to stop a first save.
   Select nested shares and databases separately.
 - **SQLite.** Open **App data** in the space that holds the database. Open
   the version you want and choose **Keep database offline** in the toolbar,
@@ -202,7 +204,7 @@ Run from the workspace root.
 cargo test --locked -p fsync-client --lib -- pins:: repair_tests:: document::verification_tests
 cargo test --locked -p fsync-client-native blob_layout
 cargo test --locked -p fsync-e2e --test e2e -- pins:: sqlite::pinned_database
-./drive.sh test offline.spec.ts sqlite.spec.ts
+./drive.sh test offline.spec.ts offline-saves.spec.ts sqlite.spec.ts
 ```
 
 The [native database test](../../crates/fsync-e2e/tests/e2e/sqlite.rs)

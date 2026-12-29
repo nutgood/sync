@@ -4,10 +4,11 @@
   import { readable } from "./common";
   import type { Transfers } from "./transfers";
   import type { SyncStatus } from "./types";
+  import type { OfflineSave } from "./offline-saves.svelte";
 
   type Progress = {done:number; total:number};
-  let { job, file, uploadEncrypted, privateTransfers, queued, progress, download, saving, status, traffic, paused, details }: {
-    job:string; file:string; uploadEncrypted:boolean; privateTransfers:boolean; queued:number; progress:Progress; download:Progress; saving:boolean;
+  let { job, saves, cancelSave, file, uploadEncrypted, privateTransfers, queued, progress, download, saving, status, traffic, paused, details }: {
+    job:string; saves:OfflineSave[]; cancelSave:(save:OfflineSave)=>void; file:string; uploadEncrypted:boolean; privateTransfers:boolean; queued:number; progress:Progress; download:Progress; saving:boolean;
     status:SyncStatus | null; traffic:Transfers; paused:boolean; details?:()=>void;
   } = $props();
   const uploading = $derived(Boolean(status?.online && status.pending && status.bytes &&
@@ -33,7 +34,7 @@
   {/if}
 {/snippet}
 
-{#if job || queued || (showNetwork && uploading)}
+{#if job || queued || saves.length || (showNetwork && uploading)}
   <aside class={["tray",{transfer:!!job || !!queued}]} aria-label="File transfers">
     {#if queued}
       <div class="task">
@@ -61,6 +62,18 @@
         {/if}
       </div>
     {/if}
+    {#each saves as save (save.space + "/" + save.node)}
+      <div class="task">
+        <div class="line">
+          <Spinner/>
+          <span class="single-line grow" role="status">{save.cancelled ? "Cancelling" : "Saving offline"} · <bdi>{save.name}</bdi></span>
+          {#if save.first}
+            <button type="button" class="cancel" disabled={save.cancelled} aria-label={"Cancel offline copy of " + save.name}
+              onclick={() => cancelSave(save)}>Cancel</button>
+          {/if}
+        </div>
+      </div>
+    {/each}
     {#if showNetwork && uploading && status && details}
       <button type="button" class="task network" onclick={details} aria-label="Show upload progress">
         <span class="line"><CloudUpload size={17}/><strong>{traffic.uploading?"Uploading":traffic.delay||"Sync queued"}</strong><ChevronRight size={16}/></span>
@@ -82,6 +95,9 @@
   }
   .task { padding:15px 18px; display:block; width:100%; text-align:left; color:inherit }
   .task+.task { border-top:1px solid #ffffff25 }
+  .cancel { color:#a9ccff; font-weight:600; padding:4px 6px; margin:-4px -6px; border-radius:6px }
+  .cancel:hover:enabled,.cancel:focus-visible { background:#263959 }
+  .cancel:disabled { opacity:.6 }
   .network { border-radius:0 }
   .network:hover,.network:focus-visible { background:#263959 }
   .line,.info { display:flex; align-items:center; gap:10px; min-width:0 }

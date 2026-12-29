@@ -50,7 +50,7 @@ fn error(e: Error) -> JsValue {
         Error::Host(HostError::Other(reason)) if reason == host::SIGNED_OUT => {
             "SignInRequiredError"
         }
-        Error::Host(HostError::Cancelled) => "AbortError",
+        Error::Host(HostError::Cancelled) | Error::PinCancelled => "AbortError",
         Error::Offline => "OfflineError",
         Error::DocumentMemory => "DocumentMemoryError",
         Error::DocumentEngine => "DocumentEngineError",
@@ -63,7 +63,7 @@ fn error(e: Error) -> JsValue {
     };
     let message = match &e {
         Error::Server { code, .. } => format!("Sync server returned {}", code.as_str()),
-        Error::Host(HostError::Cancelled) => "Transfer cancelled".into(),
+        Error::Host(HostError::Cancelled) | Error::PinCancelled => "Transfer cancelled".into(),
         Error::InvalidArgument(reason) => reason.clone(),
         _ => e.to_string(),
     };

@@ -10,6 +10,8 @@ export function message(err: unknown) {
 }
 
 export class OfflineError extends Error {}
+// Someone stopped the operation, here or in another tab.
+export class CancelledError extends Error {}
 // The engine refused the request itself, so a retry can't help.
 export class RejectedError extends Error {}
 
@@ -93,7 +95,7 @@ export class Bridge {
       if ("transferred" in data) { waiter?.progress?.(data.transferred); return; }
       if (data.error) {
         const {retryAfter} = data;
-        waiter?.reject(Object.assign(data.offline ? new OfflineError(data.error) : data.rejected ? new RejectedError(data.error) : new Error(data.error),{retryAfter}));
+        waiter?.reject(Object.assign(data.offline ? new OfflineError(data.error) : data.rejected ? new RejectedError(data.error) : data.cancelled ? new CancelledError(data.error) : new Error(data.error),{retryAfter}));
       }
       else waiter?.resolve(data.value);
     };

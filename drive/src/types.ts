@@ -313,4 +313,4 @@ export type Packet = {
   libraryEdit?: boolean;
 };
 export type WorkerMessage = Packet | { cancelPreview: number } | { detach: true } | { lease:string };
-export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id:number; transferred:number } | { id: number; value?: unknown; error?: string; offline?: boolean; rejected?: boolean; retryAfter?: number } | { event: DriveEvent };
+export type Reply = { tabs:number } | { storage:MessagePort } | { scan:MessagePort | null } | { verify:MessagePort | null } | { transfers: import("./transfers").Transfers } | { boot: boolean } | { id:number; transferred:number } | { id: number; value?: unknown; error?: string; offline?: boolean; rejected?: boolean; cancelled?: boolean; retryAfter?: number } | { event: DriveEvent };

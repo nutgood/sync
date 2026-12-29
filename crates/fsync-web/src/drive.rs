@@ -88,8 +88,13 @@ fn public_error(err: Error) -> JsValue {
             offline.set_name("DriveOffline");
             return offline.into();
         }
+        Error::PinCancelled => {
+            let cancelled = js_sys::Error::new("Saving this offline copy was cancelled.");
+            cancelled.set_name("DriveCancelled");
+            return cancelled.into();
+        }
         Error::Store(fsync_client::StoreError::QuotaExceeded) =>
-            "Browser storage is full. Free some space without clearing this drive’s site data, then sign in again.".into(),
+            "Browser storage is full. Free some space without clearing this drive’s site data, then try again.".into(),
         Error::Host(fsync_client::HostError::Cancelled) => "Sign in again to continue.".into(),
         other => other.to_string(),
     };

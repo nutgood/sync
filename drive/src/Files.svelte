@@ -2,7 +2,7 @@
   import { CircleAlert } from "@lucide/svelte";
   import { onMount, tick, untrack } from "svelte";
   import { ambiguousTemplate, isCompound, supported } from "./office/formats";
-  import { CircleCheck, CircleMinus, HardDriveDownload } from "@lucide/svelte";
+  import { CircleCheck, CircleMinus, CircleX, HardDriveDownload } from "@lucide/svelte";
   import { Bot, NotebookPen, PanelsTopLeft, SquareTerminal } from "@lucide/svelte";
   import {
     ArrowDownToLine, Check, ChevronDown, ChevronRight, Cloud, CloudCheck, CloudOff, Copy, Download, FilePenLine,
@@ -37,6 +37,7 @@
   import MoveDialog from "./MoveDialog.svelte";
   import NameDialog from "./NameDialog.svelte";
   import OfflineSummary from "./OfflineSummary.svelte";
+  import { OfflineSaves, type OfflineSave } from "./offline-saves.svelte";
   import Option from "./Option.svelte";
   import Preview from "./Preview.svelte";
   import SharedFile from "./SharedFile.svelte";
@@ -149,6 +150,7 @@
   let menu = $state.raw<Popover>();
   let toast = $state("");
   let job = $state("");
+  const offlineSaves = new OfflineSaves(bridge);
   let localQueues = $state(0);
   let gathering = $state(0);
   const queued = $derived(Math.max(localQueues,drive.staging.count));
@@ -350,12 +352,24 @@
       success(file.starred ? "Removed from Starred" : "Added to Starred");
     });
   }
-  function pin({space,node}: {space:string; node:string}, on:boolean) {
-    void perform(on ? "Saving offline copy…" : "Removing offline copy…",async () => {
-      const result = await bridge.call("pin",{space,node,on});
-      if (!result) success("Offline selection removed");
+  async function keepOffline(item: {space:string; node:string}, name:string, first:boolean) {
+    if (offlineSaves.find(item)) return;
+    drive.error = "";
+    try {
+      const result = await offlineSaves.save(item,name,first);
+      if (!result) success("Offline copy cancelled");
       else if (result.skipped) success("Saved offline with skipped items. See Offline files for details.");
       else success(result.state === "ready" ? "Available offline in this browser" : "Updating offline copy…");
+    } catch (err) { drive.error = message(err); }
+    finally { drive.changed(); }
+  }
+  function cancelOffline(save: OfflineSave) {
+    offlineSaves.cancel(save).catch(err => drive.error = message(err));
+  }
+  function removeOffline({space,node}: {space:string; node:string}) {
+    void perform("Removing offline copy…",async () => {
+      await bridge.call("pin",{space,node,on:false});
+      success("Offline selection removed");
     });
   }
   function unpinDatabase({space,name,version}: OfflineDatabase) {
@@ -386,7 +400,7 @@
   }
 </script>
 
-<svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || ($tabs===1 && (queued || status?.pending))) { e.preventDefault(); e.returnValue = true; }}}
+<svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || offlineSaves.items.length || ($tabs===1 && (queued || status?.pending))) { e.preventDefault(); e.returnValue = true; }}}
   ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
   ondragover={e => {e.preventDefault(); if (!library && e.dataTransfer) e.dataTransfer.dropEffect = canDrop && carriesFiles(e) ? "copy" : "none";}}
   ondrop={drop}/>
@@ -429,12 +443,15 @@
       <Option icon={f.starred ? StarOff : Star} disabled={!!job} action={() => mark(f)}>{f.starred ? "Remove star" : "Add star"}</Option>
     {/if}
     {#if !viewer && (f.kind === "file" || f.kind === "folder" || f.kind === "document")}
-      {#if f.pin?.direct}
-        <Option icon={CircleMinus} disabled={!!job} action={() => pin(target(f),false)}>Remove offline copy</Option>
+      {const ongoing = $derived(offlineSaves.find(target(f)))}
+      {#if ongoing?.first}
+        <Option icon={CircleX} disabled={ongoing.cancelled} action={() => cancelOffline(ongoing)}>Cancel offline copy</Option>
+      {:else if f.pin?.direct}
+        <Option icon={CircleMinus} disabled={!!job} action={() => removeOffline(target(f))}>Remove offline copy</Option>
       {:else if f.pin}
-        <Option icon={CircleCheck} disabled={!!job} action={() => pin(target(f),true)}>Keep offline separately</Option>
+        <Option icon={CircleCheck} action={() => keepOffline(target(f),f.name,true)}>Keep offline separately</Option>
       {:else}
-        <Option icon={HardDriveDownload} disabled={!!job} action={() => pin(target(f),true)}>Make available offline</Option>
+        <Option icon={HardDriveDownload} action={() => keepOffline(target(f),f.name,true)}>Make available offline</Option>
       {/if}
     {/if}
     <Option icon={Info} action={() => show({kind:"info",file:f})}>Details</Option>
@@ -557,7 +574,7 @@
           {/if}
           {#if view === "offline" && drive.offline}
             <OfflineSummary offline={drive.offline} {home} busy={!!job || drive.checking}
-              canSave={!!rootSpace?.root} {pin} retry={() => drive.sync()} {spaces}
+              canSave={!!rootSpace?.root} saving={item => !!offlineSaves.find(item)} save={keepOffline} remove={removeOffline} {spaces}
               openDatabase={database=>show({kind:"apps",database})} removeDatabase={unpinDatabase}/>
           {/if}
           {#if skipped.length}
@@ -731,10 +748,10 @@
         change={act.changed} notify={success}/>
     {/if}
     {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
-    <TransferTray {job} {uploadEncrypted} {privateTransfers} file={drive.staging.file} {queued} {saving} progress={drive.progress}
+    <TransferTray {job} saves={offlineSaves.items} cancelSave={cancelOffline} {uploadEncrypted} {privateTransfers} file={drive.staging.file} {queued} {saving} progress={drive.progress}
       download={drive.downloadProgress} {status} traffic={$transfers} paused={drive.paused}
       details={!viewer && syncSpace && !dialog ? () => show({kind:"sync"}) : undefined}/>
-    {#if !job && !queued && toast}
+    {#if !job && !queued && !offlineSaves.items.length && toast}
       <div class="toast" role="status"><Check size={17}/>{toast}</div>
     {/if}
   </div>

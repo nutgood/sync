@@ -9,7 +9,7 @@
     ready: "Available offline",
     refreshing: "Updating offline copy…",
     storageFull: "Browser storage is full. Remove another offline copy and try again.",
-    tooLarge: "This database exceeds the offline storage limit.",
+    tooLarge: "Not enough offline space for this database. Remove another offline copy and try again.",
     unavailable: "Couldn’t update this copy. Reconnect and try again.",
   };
 </script>
