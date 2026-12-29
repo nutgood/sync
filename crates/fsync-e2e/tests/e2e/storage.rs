@@ -1479,6 +1479,83 @@ async fn published(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::
     state
 }
 
+/// Publication has to settle around files which Sync leaves alone, also
+/// when both sides use such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_nas_metadata_is_left_alone() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    run_local(async {
+        let temp = tempfile::tempdir().unwrap();
+        let env = TestEnv::start(native_options(&temp)).await;
+        let device = env
+            .device(
+                &env.person("metadata@example.org"),
+                "Web",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        device.sync.sign_in_plaintext().await.unwrap();
+        let a = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let root = temp
+            .path()
+            .join("private/spaces")
+            .join(a.id().to_hex())
+            .join("files");
+        put(&a, "/Plans/a.txt", b"plan").await;
+        device.flush().await;
+        a.enable_native().await.unwrap();
+        published(&env, &a).await;
+        fs::create_dir_all(root.join("#recycle/old")).unwrap();
+        fs::write(root.join("#recycle/old/b.txt"), b"deleted on the NAS").unwrap();
+        fs::write(root.join("Plans/.DS_Store"), b"Finder").unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o2770)).unwrap();
+        // Drive has its own file under a name that is taken on the NAS.
+        put(&a, "/Plans/.DS_Store", b"from Drive").await;
+        put(&a, "/New/c.txt", b"new").await;
+        device.flush().await;
+        native_scan(&env, &a).await;
+        published(&env, &a).await;
+        device.flush().await;
+        let mode = fs::metadata(root.join("New")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o2770);
+        assert!(a.node("/#recycle").await.unwrap().is_none());
+        let copies: Vec<_> = fs::read_dir(root.join("Plans"))
+            .unwrap()
+            .map(|e| fs::read(e.unwrap().path()).unwrap())
+            .collect();
+        assert!(copies.contains(&b"Finder".to_vec()));
+        assert!(copies.contains(&b"from Drive".to_vec()));
+
+        // The folder leaves Drive for good. The NAS keeps its own file.
+        fs::write(root.join("New/.DS_Store"), b"Finder").unwrap();
+        let folder = a.node("/New").await.unwrap().unwrap();
+        folder.delete().await.unwrap();
+        device.flush().await;
+        for _ in 0..2 {
+            published(&env, &a).await;
+            device.flush().await;
+            assert!(a.node("/New").await.unwrap().is_none());
+            assert!(!root.join("New/c.txt").exists());
+            assert_eq!(fs::read(root.join("New/.DS_Store")).unwrap(), b"Finder");
+        }
+        put(&a, "/New/d.txt", b"back").await;
+        device.flush().await;
+        native_scan(&env, &a).await;
+        published(&env, &a).await;
+        assert_eq!(fs::read(root.join("New/d.txt")).unwrap(), b"back");
+        assert_eq!(
+            fs::read(root.join("#recycle/old/b.txt")).unwrap(),
+            b"deleted on the NAS"
+        );
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_disk_roundtrip() {
