@@ -1,9 +1,33 @@
 //! Per-space native storage controls. A service account is an ordinary
 //! member. The server receives no owner key and can't self-authorize writes.
 use crate::{
-    Confidentiality, Error, Layout, Role, Space, StorageStatus, Sync,
+    Confidentiality, Error, ImportReview, Layout, ReviewCommand, ReviewState, Role, Space,
+    StorageStatus, Sync,
     machine::{MachineGrant, MachineRegistration},
 };
+use fsync_proto::{ErrorCode, native::QUICK_REVIEW_MS};
+
+fn missing(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Server {
+            code: ErrorCode::NotFound,
+            ..
+        }
+    )
+}
+
+/// Worth another attempt while the server keeps working.
+fn passing(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Offline
+            | Error::Server {
+                code: ErrorCode::Unavailable | ErrorCode::RateLimited,
+                ..
+            }
+    )
+}
 
 impl Space {
     fn checked_storage(&self, status: StorageStatus) -> Result<StorageStatus, Error> {
@@ -86,19 +110,100 @@ impl Space {
         self.storage_status().await
     }
 
-    /// Inspect the configured source without importing it. Present the
-    /// returned label, counts, byte total and external write access for review.
-    pub async fn review_native(&self) -> Result<crate::ImportPlan, Error> {
+    /// Start, stop or follow the server's check of the configured source.
+    /// Pass `None` to read its progress about once a second while its state
+    /// is `Running`. The check continues without this client. Start it again
+    /// if it was `Interrupted`. No command imports anything.
+    pub async fn import_review(
+        &self,
+        command: Option<ReviewCommand>,
+    ) -> Result<ImportReview, Error> {
         if self.confidentiality()? != Confidentiality::Plaintext {
             return Err(Error::InvalidArgument(
                 "Import needs a plaintext space.".into(),
             ));
         }
-        let plan = self.inner.api.review_native(self.id).await?;
-        if plan.space_id != self.id || plan.name.is_empty() || plan.ticket.len() != 64 {
+        let review = match self
+            .inner
+            .api
+            .import_review(self.id, command.as_ref())
+            .await
+        {
+            Err(e)
+                if missing(&e)
+                    && matches!(command, Some(ReviewCommand::Start | ReviewCommand::Restart)) =>
+            {
+                // An older server lists the source within one request.
+                let plan = self.inner.api.review_native(self.id).await?;
+                ImportReview {
+                    space_id: plan.space_id,
+                    name: plan.name.clone(),
+                    id: String::new(),
+                    state: ReviewState::Ready,
+                    files: plan.files,
+                    folders: plan.folders,
+                    bytes: plan.bytes,
+                    skipped: Vec::new(),
+                    elapsed_ms: 0,
+                    plan: Some(plan),
+                    reason: None,
+                }
+            }
+            result => result?,
+        };
+        let complete = match &review.plan {
+            Some(plan) => {
+                plan.space_id == self.id && plan.name == review.name && plan.ticket.len() == 64
+            }
+            None => review.state != ReviewState::Ready,
+        };
+        if review.space_id != self.id || review.name.is_empty() || !complete {
             return Err(Error::Protocol("invalid native import review".into()));
         }
-        Ok(plan)
+        Ok(review)
+    }
+
+    /// Follow a check until it ends. A lost connection or a restarted server
+    /// must not discard a long listing.
+    async fn reviewed(&self, mut review: ImportReview) -> Result<crate::ImportPlan, Error> {
+        let mut pause = 100;
+        let mut failures = 0;
+        loop {
+            let command = match review.state {
+                ReviewState::Running => None,
+                ReviewState::Interrupted => Some(ReviewCommand::Start),
+                ReviewState::Ready => {
+                    return review
+                        .plan
+                        .ok_or_else(|| Error::Protocol("invalid native import review".into()));
+                }
+                ReviewState::Failed | ReviewState::Cancelled => {
+                    let mut problem =
+                        fsync_proto::Problem::new(ErrorCode::InvalidRequest, "Invalid request");
+                    problem.detail = review.reason;
+                    return Err(Error::server(problem));
+                }
+            };
+            self.inner.host.clock.sleep_ms(pause).await;
+            pause = (pause * 2).min(2_000);
+            match self.import_review(command).await {
+                Ok(next) => {
+                    review = next;
+                    failures = 0;
+                }
+                Err(e) if passing(&e) && failures < 30 => failures += 1,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Inspect the configured source without importing it. Present the
+    /// returned label, counts, byte total and external write access for review.
+    /// This waits for the whole listing. Use [`Self::import_review`] to show
+    /// progress or to stop.
+    pub async fn review_native(&self) -> Result<crate::ImportPlan, Error> {
+        let review = self.import_review(Some(ReviewCommand::Start)).await?;
+        self.reviewed(review).await
     }
 
     /// Approve the reviewed import and enable ongoing two-way updates.
@@ -110,9 +215,27 @@ impl Space {
                 "Import into the reviewed empty space.".into(),
             ));
         }
-        // A stale dialog should not even register a writer. The server
-        // independently rechecks the submitted plan and first listing.
-        if self.review_native().await? != plan {
+        // A stale dialog should not even register a writer. Do not repeat a
+        // long check for this. The server requires the plan it last showed
+        // and lists the source again before the first import.
+        let last = match self.import_review(None).await {
+            Ok(review) => Some(review),
+            Err(e) if missing(&e) => None,
+            Err(e) => return Err(e),
+        };
+        let current = match last {
+            Some(ImportReview {
+                state: ReviewState::Ready,
+                elapsed_ms: QUICK_REVIEW_MS..,
+                plan: Some(current),
+                ..
+            }) => current,
+            _ => {
+                let review = self.import_review(Some(ReviewCommand::Restart)).await?;
+                self.reviewed(review).await?
+            }
+        };
+        if current != plan {
             return Err(Error::InvalidArgument(
                 "The source changed. Review the import again.".into(),
             ));

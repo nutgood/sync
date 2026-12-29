@@ -659,6 +659,21 @@ impl Api {
         .await
     }
 
+    pub(crate) async fn import_review(
+        &self,
+        id: SpaceId,
+        command: Option<&crate::ReviewCommand>,
+    ) -> Result<crate::ImportReview, Error> {
+        let path = format!("/v1/spaces/{id}/storage/import/review");
+        let request = match command {
+            Some(command) => Req::new(Method::Post, path)
+                .json(command)?
+                .idem(crate::retry::idempotency_key()?),
+            None => Req::new(Method::Get, path),
+        };
+        self.json_resp(request).await
+    }
+
     pub(crate) async fn publisher_offer(
         &self,
         id: SpaceId,

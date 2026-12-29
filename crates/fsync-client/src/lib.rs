@@ -36,7 +36,8 @@ mod log;
 pub mod machine;
 mod native;
 pub use fsync_proto::native::{
-    ImportPlan, Layout, Publication, ServerAccess, ServerSharing, StorageIssue, StorageStatus,
+    ImportPlan, ImportReview, Layout, Publication, ReviewCommand, ReviewState, ServerAccess,
+    ServerSharing, SkippedItems, StorageIssue, StorageStatus,
 };
 mod membership;
 mod meta;
