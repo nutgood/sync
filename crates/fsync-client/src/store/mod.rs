@@ -1290,7 +1290,7 @@ impl Db {
         }
     }
 
-    /// Allocates intent IDs `meta."next_intent"`: returns the next ID and the write that
+    /// Hold the client's intent_lock until commit. Allocates intent IDs `meta."next_intent"`: returns the next ID and the write that
     /// advances it (committed with the intent, C-10.1 step 6).
     pub(crate) async fn next_intent(&self, count: u64) -> Result<(u64, WriteBatch), StoreError> {
         let cur: u64 = match self.get(table::META, meta_key::NEXT_INTENT).await? {
@@ -1301,7 +1301,10 @@ impl Db {
         b.put(
             table::META,
             meta_key::NEXT_INTENT,
-            encode_uint(cur.saturating_add(count)),
+            encode_uint(
+                cur.checked_add(count)
+                    .ok_or_else(|| StoreError::Corrupt("outbox ID exhausted".into()))?,
+            ),
         );
         Ok((cur, b))
     }

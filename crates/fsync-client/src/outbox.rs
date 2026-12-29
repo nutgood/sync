@@ -610,6 +610,7 @@ pub(crate) async fn enqueue_guarded(
             "an intent needs at least one op".into(),
         ));
     }
+    let allocation = inner.intent_lock.lock().await;
     let (id, mut b) = inner.db.next_intent(1).await?;
     let intent = Intent {
         id,
@@ -633,6 +634,7 @@ pub(crate) async fn enqueue_guarded(
     b.extend(extra(id));
     inner.transfers.committing()?;
     inner.db.commit(b).await?;
+    drop(allocation);
     inner.transfers.queued(*s, id, pending_bytes);
     if let Some(c) = inner.space_cell(s) {
         crate::tree::invalidate(&c);
@@ -659,6 +661,7 @@ pub(crate) async fn enqueue_many(
     intents: Vec<(String, Vec<PlainOp>)>,
     extra: impl FnOnce(Vec<u64>) -> WriteBatch,
 ) -> Result<Vec<u64>, Error> {
+    let allocation = inner.intent_lock.lock().await;
     let (first, mut b) = inner.db.next_intent(intents.len() as u64).await?;
     let mut ids = Vec::with_capacity(intents.len());
     for (k, (label, ops)) in intents.into_iter().enumerate() {
@@ -687,6 +690,7 @@ pub(crate) async fn enqueue_many(
     }
     b.extend(extra(ids.clone()));
     inner.db.commit(b).await?;
+    drop(allocation);
     if let Some(c) = inner.space_cell(s) {
         crate::tree::invalidate(&c);
     }
@@ -1728,6 +1732,52 @@ async fn unblock(inner: &Inner, quota_only: bool) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_spaces_do_not_reuse_queued_intent_ids() {
+        use crate::testing::{CountingStore, TestClock, config};
+        use fsync_tree::{NodeId, TreeOp};
+
+        let store = CountingStore {
+            yield_intent_read: true,
+            ..Default::default()
+        };
+        let host = crate::Host::new(
+            crate::api::testing::ScriptedTransport::new(),
+            store,
+            TestClock::new(1),
+        );
+        let inner = Inner::new(host, config("outbox"));
+        let a = SpaceId([1; 16]);
+        let b = SpaceId([2; 16]);
+        let ops = || {
+            vec![crate::log::build::plain_tree(&TreeOp::Delete {
+                node: NodeId([3; 16]),
+            })]
+        };
+        let one = |space, label: &str| {
+            enqueue(&inner, space, label.into(), ops(), vec![], 0, |_| {
+                WriteBatch::default()
+            })
+        };
+        pollster::block_on(async {
+            let batch = (0..3).map(|i| (format!("a{i}"), ops())).collect();
+            let (first, other) = futures::join!(
+                enqueue_many(&inner, &a, batch, |_| WriteBatch::default()),
+                one(&b, "b"),
+            );
+            let later = one(&a, "later").await.unwrap();
+            let rows = intents(&inner, &a).await.unwrap();
+            assert_eq!(
+                rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
+                ["a0", "a1", "a2", "later"]
+            );
+            let mut ids = first.unwrap();
+            ids.extend([other.unwrap(), later]);
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2, 3, 4, 5]);
+        });
+    }
 
     #[test]
     fn pending_write_view() {

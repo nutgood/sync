@@ -100,6 +100,7 @@ pub(crate) fn config(label: &str) -> crate::SyncConfig {
 /// `PENDING_OBJ` scans and `Cache` blob reads (cost regressions, PORT-2/3/4).
 #[derive(Clone, Default)]
 pub(crate) struct CountingStore {
+    pub yield_intent_read: bool,
     pub inner: crate::store::memory::MemoryStore,
     pub outbox_scans: Rc<Cell<u32>>,
     pub pending_scans: Rc<Cell<u32>>,
@@ -122,7 +123,14 @@ impl crate::host::LocalStore for CountingStore {
         table: crate::host::TableId,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, crate::host::StoreError> {
-        self.inner.get(table, key).await
+        let result = self.inner.get(table, key).await;
+        if self.yield_intent_read
+            && table == crate::store::table::META
+            && key == crate::store::meta_key::NEXT_INTENT
+        {
+            yield_now().await;
+        }
+        result
     }
 
     async fn scan(

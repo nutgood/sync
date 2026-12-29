@@ -262,6 +262,9 @@ pub(crate) struct Inner {
     /// Apply complete listings in order. A delayed reconnect must not
     /// undo a newer foreground refresh after a grant or revocation.
     pub list_lock: Mutex<()>,
+    /// Spaces share a single durable intent counter. Keep allocation and the
+    /// outbox commit together even when the host yields between store calls.
+    pub intent_lock: Mutex<()>,
     pub chain_lock: Mutex<()>,
     /// Compare and advance durable journal pins across open library handles.
     pub reference_lock: Mutex<crate::references::FeedHandles>,
@@ -327,6 +330,7 @@ impl Inner {
             create_lock: Mutex::new(()),
             lookup_lock: Mutex::new(()),
             list_lock: Mutex::new(()),
+            intent_lock: Mutex::new(()),
             chain_lock: Mutex::new(()),
             reference_lock: Mutex::new(Default::default()),
             chains: RefCell::new(HashMap::new()),
