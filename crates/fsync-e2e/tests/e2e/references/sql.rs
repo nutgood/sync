@@ -3156,3 +3156,64 @@ fn a_malformed_caption_affects_only_its_own_link() {
         }
     })
 }
+
+#[test]
+fn a_deleted_new_audience_does_not_hold_up_other_drafts() {
+    use fsync_sqlite::references::Conflict;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (mut lib, mut db, _, _) = albums(&owner, &guest, [Role::Reader; 2]).await;
+        let ended = space(&owner, "Trip", &[]).await;
+        change(&mut db, "INSERT INTO albums VALUES(x'03','Trip')");
+        db.bind_audience(&[3], ended).unwrap();
+        interrupt_before(&owner, "/v1/references/commit");
+        assert!(db.flush(&mut lib, 1).await.is_err());
+        assert!(db.drafts(0, 1).unwrap()[0].operation.is_some());
+        let second = env
+            .second_device(
+                &owner,
+                "Other",
+                DeviceOpts::default(),
+                fsync_client::KeyChoice::Primary,
+            )
+            .await;
+        let trip = second.sync.space("Trip").await.unwrap();
+        assert_eq!(trip.id(), ended);
+        trip.delete().await.unwrap();
+        change(
+            &mut db,
+            "INSERT INTO assets VALUES(x'30','Later',x'01');
+             INSERT INTO album_assets VALUES(x'03',x'30',1,'Held')",
+        );
+        let result = db.flush(&mut lib, 4).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.conflicts),
+            (1, 2, 1)
+        );
+        let draft = db.drafts(0, 1).unwrap().pop().unwrap();
+        assert_eq!(draft.conflict, Some(Conflict::Audience));
+        assert!(draft.audience.is_none() && draft.operation.is_none());
+        // The same choice is refused before anything is sent, also when it
+        // is the first of a group.
+        let live = space(&owner, "Next trip", &[]).await;
+        change(
+            &mut db,
+            "INSERT INTO albums VALUES(x'04','Another'),(x'05','Third')",
+        );
+        for (album, space) in [(3, ended), (4, ended), (5, live)] {
+            db.bind_audience(&[album], space).unwrap();
+        }
+        let result = db.flush(&mut lib, 8).await.unwrap();
+        assert_eq!(
+            (result.accepted, result.pending, result.conflicts),
+            (1, 3, 2)
+        );
+        db.bind_audience(&[3], live).unwrap();
+        db.bind_audience(&[4], live).unwrap();
+        let result = db.flush(&mut lib, 8).await.unwrap();
+        assert_eq!((result.accepted, result.pending), (3, 0));
+    })
+}

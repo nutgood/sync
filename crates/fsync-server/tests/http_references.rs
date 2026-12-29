@@ -602,6 +602,29 @@ async fn a_clock_step_back_cannot_end_the_recovery_window() {
 }
 
 #[tokio::test]
+async fn an_ended_audience_is_gone_even_before_its_first_use() {
+    let mut g = Graph::start(TestOptions::default()).await;
+    let unused = scope(&g.h, &g.owner, &g.session, &[]).await;
+    let mine = scope(&g.h, &g.reader, &g.other, &[]).await;
+    let bind = |i, space: &Sp| {
+        Action::Collect(Collection {
+            endpoint: collection(i),
+            previous: None,
+            audience: epoch(space),
+            metadata: Bytes::default(),
+        })
+    };
+    let pending = g.sign(bind(4, &unused));
+    g.h.sdelete(&g.session, &format!("/v1/spaces/{}", unused.hex()))
+        .await;
+    g.send(&pending).await.expect(410, "gone");
+    g.reject(bind(5, &unused), "gone").await;
+    // A space of another owner is still refused as before.
+    g.reject(bind(6, &mine), "not_member").await;
+    g.create_album(7).await;
+}
+
+#[tokio::test]
 async fn a_contributor_must_sign_with_the_chain_their_membership_names() {
     let mut g = Graph::start(TestOptions::default()).await;
     // Grow the contributor's chain before the owner adds them.

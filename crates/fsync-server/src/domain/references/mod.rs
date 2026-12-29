@@ -218,7 +218,13 @@ impl Request<'_> {
         Ok(())
     }
     fn bind(&self, tx: &mut dyn WriteTx, lib: &Library, expected: &Epoch) -> ApiResult<()> {
-        let auth = self.auth(tx, expected.space, Need::Owner)?;
+        let auth = match self.auth(tx, expected.space, Need::Owner) {
+            // The signed epoch was read from this space's keyring, so it did
+            // exist. The caller already proved ownership of this library. Say
+            // that the audience has ended, so a queued grant is not retried.
+            Err(e) if e.code() == &ErrorCode::NotFound => return Err(gone()),
+            outcome => outcome?,
+        };
         if auth.space.owner != lib.owner.0
             || auth.space.namespace != lib.namespace
             || (auth.space.confidentiality == fsync_proto::Confidentiality::Plaintext)

@@ -37,13 +37,25 @@ pub enum Conflict {
     Permission = 2,
     /// The affected audience or policy needs attention.
     Policy = 3,
-    /// The new album has no approved audience. Use [Binding::bind_audience].
+    /// The new album has no approved audience, or the space chosen for it
+    /// was deleted. Use [Binding::bind_audience].
     Audience = 4,
     /// Another device linked the same pair with different attributes.
     Duplicate = 5,
 }
 
 impl Conflict {
+    // A deleted space can never approve this album. Let the user pick
+    // another one. The original choice was never published.
+    fn of(d: &Draft, e: &fsync_client::Error) -> Option<Self> {
+        let ended = matches!(e, fsync_client::Error::NotFound)
+            || matches!(e.code(), Some(ErrorCode::Gone | ErrorCode::NotFound));
+        if d.kind == Operation::Collect && ended {
+            return Some(Self::Audience);
+        }
+        Self::server(e)
+    }
+
     fn server(e: &fsync_client::Error) -> Option<Self> {
         match e.code() {
             Some(ErrorCode::PolicyChanged) => Some(Self::Policy),
@@ -774,7 +786,8 @@ impl Binding {
         self.live()?;
         let changed = db.execute(
             "UPDATE __fsync_ref_queue SET operation=NULL,record=NULL,sent=0,conflict=?1,
-                expected=coalesce(renewed,expected),renewed=NULL
+                expected=coalesce(renewed,expected),renewed=NULL,
+                audience=CASE WHEN ?1=4 THEN NULL ELSE audience END
                 WHERE seq=?2 AND operation IS ?3 AND conflict=0",
             params![
                 reason.map_or(0, |r| r as u8),
@@ -1053,7 +1066,7 @@ impl Binding {
                     Err(e) if !d.sent => {
                         let conflict = match &e {
                             Error::Stale => Some(Conflict::Changed),
-                            Error::Sync(error) => Conflict::server(error),
+                            Error::Sync(error) => Conflict::of(&d, error),
                             _ => None,
                         };
                         if let Some(reason) = conflict {
@@ -1109,7 +1122,7 @@ impl Binding {
                     };
                 match publication {
                     Publication::Rejected(e) => {
-                        let Some(reason) = Conflict::server(&e) else {
+                        let Some(reason) = Conflict::of(&d, &e) else {
                             return Err(e.into());
                         };
                         if matches!(d.kind, Operation::Rename | Operation::Annotate)
@@ -1509,7 +1522,7 @@ impl Binding {
             Ok(Some(group)) => group,
             Ok(None) => return Ok(Group::Single),
             Err(e)
-                if Conflict::server(&e).is_some()
+                if Conflict::of(first, &e).is_some()
                     || matches!(e, fsync_client::Error::KeyUnavailable) =>
             {
                 return Ok(Group::Single);
