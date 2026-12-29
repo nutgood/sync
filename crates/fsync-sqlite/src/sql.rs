@@ -41,20 +41,18 @@ fn authorize(mode: u8, ctx: AuthContext<'_>) -> Authorization {
         return Allow;
     }
     match ctx.action {
-        Read { table_name, .. }
+        // Only the journal's own hooks can read or write the journal.
+        Read { table_name, .. } | Insert { table_name } | Update { table_name, .. }
             if ctx.database_name == Some("temp")
                 && table_name.starts_with(crate::replacement::PREFIX) =>
         {
-            Deny
+            if mode == WRITE && crate::replacement::is_hook(table_name, ctx.accessor) {
+                Allow
+            } else {
+                Deny
+            }
         }
         Select | Read { .. } | Recursive => Allow,
-        Insert { table_name }
-            if mode == WRITE
-                && ctx.database_name == Some("temp")
-                && crate::replacement::is_hook(table_name, ctx.accessor) =>
-        {
-            Allow
-        }
         Function { function_name }
             if ![
                 "load_extension",

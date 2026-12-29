@@ -186,33 +186,50 @@ fn skipped_and_nested_updates_of_a_referenced_key_keep_each_identity() {
     let hop = "CREATE TRIGGER audit AFTER UPDATE ON slot BEGIN SELECT 1; END;
          CREATE TRIGGER hop AFTER UPDATE OF pos ON item WHEN NEW.pos<100
          BEGIN UPDATE slot SET pos=pos+100 WHERE pos=NEW.pos; END;";
+    // A row can come and go at the new key before the update.
+    let evict = "CREATE TRIGGER room BEFORE UPDATE OF pos ON slot WHEN NEW.pos<>OLD.pos
+         BEGIN DELETE FROM slot WHERE pos=NEW.pos; INSERT INTO slot VALUES(NEW.pos,0); END;
+         CREATE TRIGGER refill AFTER UPDATE OF pos ON item
+         BEGIN INSERT INTO slot VALUES(OLD.pos,0); END;";
     for (trigger, edit, expected) in [
         (
             hop,
             "UPDATE slot SET pos=7 WHERE pos=1",
-            [[2, 22], [107, 11]],
+            vec![[2, 22], [107, 11]],
         ),
         (
             hop,
             "DELETE FROM item WHERE id=2; UPDATE slot SET pos=9 WHERE pos=2;
              UPDATE slot SET pos=2 WHERE pos=1",
-            [[9, 22], [102, 11]],
+            vec![[9, 22], [102, 11]],
         ),
         (
             "",
             "UPDATE OR IGNORE slot SET pos=1 WHERE pos=2; UPDATE slot SET pos=3 WHERE pos=2",
-            [[1, 11], [3, 22]],
+            vec![[1, 11], [3, 22]],
         ),
         (
             "",
             "UPDATE slot SET pos=9 WHERE pos=1; UPDATE slot SET pos=1 WHERE pos=2;
              UPDATE slot SET pos=2 WHERE pos=9",
-            [[1, 22], [2, 11]],
+            vec![[1, 22], [2, 11]],
+        ),
+        // REPLACE removes the row at the new key without a trigger. The
+        // cascade then moves the arriving row on.
+        (
+            hop,
+            "UPDATE OR REPLACE slot SET pos=2 WHERE pos=1",
+            vec![[102, 11]],
+        ),
+        (
+            evict,
+            "UPDATE OR REPLACE slot SET pos=2 WHERE pos=1",
+            vec![[1, 0], [2, 11]],
         ),
         (
             shift,
             "UPDATE slot SET pos=1 WHERE pos=2",
-            [[1, 22], [101, 11]],
+            vec![[1, 22], [101, 11]],
         ),
     ] {
         let schema = Schema::new(format!("{ddl}{trigger}")).column("slot", "n", Merge::Counter);
@@ -226,7 +243,10 @@ fn skipped_and_nested_updates_of_a_referenced_key_keep_each_identity() {
             edit,
             "UPDATE slot SET n=n+pos",
             "SELECT pos,n FROM slot ORDER BY pos",
-            &expected.map(|row| row.map(Value::Integer).to_vec()),
+            &expected
+                .into_iter()
+                .map(|row| row.map(Value::Integer).to_vec())
+                .collect::<Vec<_>>(),
         );
     }
 }

@@ -5,7 +5,9 @@
 //!
 //! SQLite runs foreign key actions after it changes a parent row but before
 //! the AFTER triggers of that change. A cascade can therefore refill a key
-//! before this journal hears that the previous row has left it.
+//! before this journal hears that the previous row has left it. In turn, a
+//! BEFORE trigger or the removal of a row by REPLACE can do the same just
+//! before the change. Only the presence of the moving row tells them apart.
 use crate::{
     Error, Result,
     model::{Atom, Key},
@@ -33,10 +35,15 @@ const DELETED: i64 = 2;
 const LEFT: i64 = 3;
 const ARRIVED: i64 = 4;
 const LEAVING: i64 = 5;
-/// Another row still has the new key of the update just announced.
-const OCCUPIED: i64 = 6;
+/// The new key of the update just announced. Always follows [LEAVING].
+const TOWARD: i64 = 6;
+/// The same after that update has finished.
+const REACHED: i64 = 7;
+/// The row of an announced update still has this old key, while the entry
+/// that comes next affects its new key.
+const PRESENT: i64 = 8;
 /// An update that left its key alone. Never written by a trigger.
-const STILL: i64 = 7;
+const STILL: i64 = 9;
 
 #[derive(Default)]
 pub(crate) struct Trace {
@@ -96,26 +103,16 @@ impl Trace {
                 }
                 LEAVING => {
                     let Some(&end) = ends.get(&i) else { continue };
-                    let to = destination(&log, end)?;
-                    // Anything nested in here normally follows the update,
-                    // as part of its foreign key actions. The exception is
-                    // a BEFORE trigger which makes room at the new key. No
-                    // one has to leave a key that is already vacant.
                     done.insert(end);
-                    let nested = &log[i + 1..end];
-                    let occupied = nested
-                        .iter()
-                        .take_while(|(op, _)| *op == OCCUPIED)
-                        .any(|(_, k)| k == to);
-                    match vacated(nested, key, to).filter(|_| occupied) {
-                        Some(n) => waiting.entry(i + 1 + n).or_default().push(end),
-                        None => self.update(key.clone(), to.clone()),
+                    match earlier(&log, &ends, i, end)? {
+                        Some(n) => waiting.entry(n).or_default().push(end),
+                        None => self.update(key.clone(), destination(&log, end)?.clone()),
                     }
                 }
                 LEFT if !done.contains(&i) => {
                     self.update(key.clone(), destination(&log, i)?.clone());
                 }
-                LEFT | ARRIVED | DELETED | OCCUPIED | STILL => {}
+                LEFT | ARRIVED | DELETED | TOWARD | REACHED | PRESENT | STILL => {}
                 _ => return Err(Error::InvalidChange),
             }
             // The innermost update was announced last and happens first.
@@ -134,18 +131,44 @@ fn destination(log: &[(i64, Key)], left: usize) -> Result<&Key> {
     }
 }
 
-/// Where another row left `to` while `from` was still occupied. If the
-/// cascade of that very departure refills `to`, the log looks the same as
-/// when `from` moved first, which is what this then assumes. The opposite
-/// mistake needs a REPLACE that removes the other row, followed by a cascade
-/// that takes the arrival away from `to` again.
-fn vacated(nested: &[(i64, Key)], from: &Key, to: &Key) -> Option<usize> {
-    let first = nested.iter().position(|(op, key)| match *op {
-        INSERTED | ARRIVED => key == from || key == to,
-        LEFT | DELETED => key == to,
-        _ => false,
-    })?;
-    matches!(nested[first].0, LEFT | DELETED).then_some(first)
+/// The last nested entry about the new key which precedes the update itself.
+/// Anything after that follows it, as part of its foreign key actions.
+fn earlier(
+    log: &[(i64, Key)],
+    ends: &BTreeMap<usize, usize>,
+    start: usize,
+    end: usize,
+) -> Result<Option<usize>> {
+    let (from, to) = (&log[start].1, destination(log, end)?);
+    let mut present = false;
+    let mut last = None;
+    for (i, (op, key)) in log.iter().enumerate().take(end).skip(start + 1) {
+        match *op {
+            PRESENT => {
+                present |= key == from;
+                continue;
+            }
+            // From here on, a different row is present at the old key.
+            INSERTED if key == from => break,
+            LEAVING => {
+                if let Some(&end) = ends.get(&i)
+                    && destination(log, end)? == from
+                {
+                    break;
+                }
+            }
+            INSERTED | DELETED | LEFT | ARRIVED if key == to => {
+                if !present {
+                    break;
+                }
+                // Never separate the two halves of an update.
+                last = Some(i + usize::from(*op == LEFT));
+            }
+            _ => {}
+        }
+        present &= *op == LEFT;
+    }
+    Ok(last)
 }
 
 pub(crate) fn is_hook(table: &str, trigger: Option<&str>) -> bool {
@@ -162,6 +185,11 @@ impl Journal {
     pub fn begin(db: &Connection, layout: &Layout) -> Result<Self> {
         debug_assert!(!db.is_autocommit());
         let nonce = crate::new_id()?;
+        let triggers: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='trigger')",
+            [],
+            |r| r.get(0),
+        )?;
         let mut logs = Vec::new();
         for (index, table) in layout.tables.iter().enumerate() {
             let name = format!("{PREFIX}{nonce:x}_{index}");
@@ -174,55 +202,96 @@ impl Journal {
                 .map(|i| format!("k{i}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            let column = |i: usize| ident(&table.columns[keys[i]].name);
             let values = |side: &str| {
-                keys.iter()
-                    .map(|&i| format!("{side}.{}", ident(&table.columns[i].name)))
+                (0..keys.len())
+                    .map(|i| format!("{side}.{}", column(i)))
                     .collect::<Vec<_>>()
                     .join(",")
             };
             let old = values("OLD");
             let new = values("NEW");
+            let table = ident(&table.name);
+            let same = |left: &str, right: &str| {
+                (0..keys.len())
+                    .map(|i| format!("{left}.k{i} IS +{right}.{}", column(i)))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            };
+            // Without a trigger of the application, nothing can write to a
+            // key between the announcement and the update.
+            let announced = triggers && layout.cascading.contains(&index);
+            let present = |side: &str| {
+                if !announced {
+                    return String::new();
+                }
+                // Search with the collation of the table, then compare exactly.
+                let here = (0..keys.len())
+                    .map(|i| format!("t.{} IS f.k{i}", column(i)))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let from = (0..keys.len())
+                    .map(|i| format!("f.k{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "INSERT INTO {name} SELECT {PRESENT},{from}
+                     FROM {name} AS n INDEXED BY {name}_open
+                     CROSS JOIN {name} AS f ON f.rowid=n.rowid-1
+                     WHERE n.op={TOWARD} AND ({})
+                     AND EXISTS(SELECT 1 FROM main.{table} AS t WHERE ({here}) AND ({}));",
+                    same("n", side),
+                    same("f", "t")
+                )
+            };
             // SQLite only reports REPLACE's implicit DELETE to triggers
             // with recursion on. The INSERT still starts a new row when
             // recursion is off, including in a schema with a touch trigger.
+            db.execute_batch(&format!("CREATE TEMP TABLE {name}(op,{columns})"))?;
+            let mut finished = String::new();
+            if announced {
+                // Updates that finish leave this index. Those that SQLite
+                // skipped stay in it, so cover enough of the key to tell
+                // them apart. Unary + keeps the affinity of the table away.
+                let prefix = (0..keys.len().min(16))
+                    .map(|i| format!("k{i}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                db.execute_batch(&format!(
+                    "CREATE INDEX temp.{name}_open ON {name}({prefix}) WHERE op={TOWARD}"
+                ))?;
+                finished = format!(
+                    "UPDATE {name} SET op={REACHED} WHERE rowid=(
+                         SELECT n.rowid FROM {name} AS n INDEXED BY {name}_open
+                         CROSS JOIN {name} AS f ON f.rowid=n.rowid-1
+                         WHERE n.op={TOWARD} AND ({}) AND ({})
+                         ORDER BY n.rowid DESC LIMIT 1);",
+                    same("n", "NEW"),
+                    same("f", "OLD")
+                );
+            }
             db.execute_batch(&format!(
-                "CREATE TEMP TABLE {name}(op,{columns});
-                 CREATE TEMP TRIGGER {name}_insert AFTER INSERT ON main.{table}
-                 BEGIN INSERT INTO {name} VALUES({INSERTED},{new}); END;
+                "CREATE TEMP TRIGGER {name}_insert AFTER INSERT ON main.{table}
+                 BEGIN {} INSERT INTO {name} VALUES({INSERTED},{new}); END;
                  CREATE TEMP TRIGGER {name}_delete AFTER DELETE ON main.{table}
-                 BEGIN INSERT INTO {name} VALUES({DELETED},{old}); END;
+                 BEGIN {} INSERT INTO {name} VALUES({DELETED},{old}); END;
                  CREATE TEMP TRIGGER {name}_update AFTER UPDATE ON main.{table}
-                 BEGIN INSERT INTO {name} VALUES({LEFT},{old}),({ARRIVED},{new}); END;",
-                table = ident(&table.name)
+                 BEGIN {finished} {} {}
+                 INSERT INTO {name} VALUES({LEFT},{old}),({ARRIVED},{new}); END;",
+                present("NEW"),
+                present("OLD"),
+                present("OLD"),
+                present("NEW"),
             ))?;
             if layout.cascading.contains(&index) {
-                // Only a trigger of the application can write to this table
-                // before an update takes place.
-                let triggers: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                     WHERE type='trigger' AND tbl_name=? COLLATE NOCASE)",
-                    [&table.name],
-                    |r| r.get(0),
-                )?;
-                let occupant = if triggers {
-                    let same = keys
-                        .iter()
-                        .map(|&i| ident(&table.columns[i].name))
-                        .map(|k| format!("t.{k} IS NEW.{k}"))
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
-                    format!(
-                        "INSERT INTO {name} SELECT {OCCUPIED},{} FROM main.{} AS t WHERE {same};",
-                        values("t"),
-                        ident(&table.name)
-                    )
+                let toward = if announced {
+                    format!(",({TOWARD},{new})")
                 } else {
                     String::new()
                 };
                 db.execute_batch(&format!(
                     "CREATE TEMP TRIGGER {name}_before BEFORE UPDATE ON main.{table}
-                     BEGIN INSERT INTO {name} VALUES({LEAVING},{old}); {occupant} END;",
-                    table = ident(&table.name)
+                     BEGIN INSERT INTO {name} VALUES({LEAVING},{old}){toward}; END;"
                 ))?;
             }
             logs.push(Log {
@@ -274,33 +343,50 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn random_transactions_follow_each_physical_row() {
-        let slots = "CREATE TABLE a(k INTEGER PRIMARY KEY, tag INT DEFAULT (fsync_id()),
-                 up INT REFERENCES a ON UPDATE CASCADE ON DELETE SET NULL);
-             CREATE TABLE b(id INTEGER PRIMARY KEY, k INT REFERENCES a
-                 ON UPDATE CASCADE ON DELETE CASCADE);";
-        // Rows that `room` moves away are not refilled. See `vacated`.
-        let refill = "CREATE TRIGGER moved AFTER UPDATE OF k ON b WHEN NEW.k<10
-                 BEGIN INSERT OR IGNORE INTO a(k) VALUES(OLD.k); END;
-             CREATE TRIGGER removed AFTER DELETE ON b
-                 BEGIN INSERT OR IGNORE INTO a(k) VALUES(OLD.k); END;";
-        let room = "CREATE TRIGGER room BEFORE UPDATE OF k ON a WHEN OLD.k<>NEW.k
-                 BEGIN UPDATE a SET k=k+10 WHERE k=NEW.k; END;";
-        // A cascade can move the row on before its own update returns.
-        let hop = "CREATE TRIGGER hop AFTER UPDATE OF k ON b WHEN NEW.k<10 AND OLD.k<>NEW.k
-                 BEGIN UPDATE a SET k=k+20 WHERE k=NEW.k; END;";
-        let evict = "CREATE TRIGGER evict BEFORE UPDATE OF k ON a WHEN OLD.k<>NEW.k
-                 BEGIN DELETE FROM a WHERE k=NEW.k; END;";
-        let audit = "CREATE TRIGGER audit AFTER UPDATE ON a BEGIN SELECT 1; END;";
-        // Without REPLACE where that would be ambiguous. See `vacated`.
-        let extra = [
-            (String::new(), true),
-            (refill.into(), true),
-            (room.into(), true),
-            (format!("{refill}{room}"), true),
-            (format!("{hop}{audit}"), false),
-            (format!("{hop}{room}"), true),
-            (format!("{hop}{evict}"), true),
-            (format!("{refill}{evict}"), false),
+        let keys = [
+            ("INTEGER PRIMARY KEY", ""),
+            ("REAL PRIMARY KEY NOT NULL", ""),
+            ("PRIMARY KEY", "WITHOUT ROWID"),
+        ];
+        let moved_child = "AFTER UPDATE OF k ON b WHEN OLD.k<>NEW.k AND NEW.k<10";
+        let moving = "BEFORE UPDATE OF k ON a WHEN OLD.k<>NEW.k";
+        // SQLite leaves it undefined what happens to a row that is removed
+        // or moved by its own BEFORE trigger. None of these does that.
+        let actions = [
+            // A cascade refills the key that its parent leaves.
+            (moved_child, "INSERT OR IGNORE INTO a(k) VALUES(OLD.k)"),
+            (
+                "AFTER DELETE ON b",
+                "INSERT OR IGNORE INTO a(k) VALUES(OLD.k)",
+            ),
+            (
+                moved_child,
+                "UPDATE a SET k=OLD.k WHERE k=OLD.k+1 AND k<>NEW.k",
+            ),
+            // It moves or replaces a row before its update has returned.
+            (moved_child, "UPDATE a SET k=k+20 WHERE k=NEW.k"),
+            (
+                moved_child,
+                "DELETE FROM a WHERE k=NEW.k; INSERT OR IGNORE INTO a(k) VALUES(NEW.k)",
+            ),
+            (
+                "AFTER DELETE ON b",
+                "INSERT OR IGNORE INTO a(k) VALUES(OLD.k); UPDATE a SET k=k+30 WHERE k=OLD.k",
+            ),
+            // Others change the new key before the update.
+            (moving, "UPDATE a SET k=k+10 WHERE k=NEW.k"),
+            (moving, "DELETE FROM a WHERE k=NEW.k"),
+            (moving, "INSERT OR IGNORE INTO a(k) VALUES(NEW.k)"),
+            (
+                moving,
+                "DELETE FROM a WHERE k=NEW.k; INSERT OR IGNORE INTO a(k) VALUES(NEW.k)",
+            ),
+            (moving, "UPDATE a SET up=NULL WHERE k IN (OLD.k,NEW.k)"),
+            (
+                "AFTER UPDATE OF k ON a WHEN OLD.k<>NEW.k",
+                "UPDATE a SET k=OLD.k WHERE k=NEW.k+1",
+            ),
+            ("AFTER UPDATE ON a", "SELECT 1"),
         ];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut pick = |n: u64| {
@@ -311,13 +397,23 @@ mod tests {
         };
         let (mut moved, mut replaced) = (0, 0);
         for round in 0..2400 {
-            let (triggers, replace) = &extra[round % extra.len()];
-            let ddl = format!("{slots}{triggers}");
+            let (key, options) = keys[round % keys.len()];
+            let mut ddl = format!(
+                "CREATE TABLE a(k {key}, tag INT DEFAULT (fsync_id()),
+                     up INT REFERENCES a ON UPDATE CASCADE ON DELETE SET NULL) {options};
+                 CREATE TABLE b(id INTEGER PRIMARY KEY, k INT REFERENCES a
+                     ON UPDATE CASCADE ON DELETE CASCADE);"
+            );
+            for (i, (event, action)) in actions.iter().enumerate() {
+                if pick(4) == 0 {
+                    ddl.push_str(&format!("CREATE TRIGGER t{i} {event} BEGIN {action}; END;"));
+                }
+            }
             let layout = Layout::compile(&Schema::new(ddl)).unwrap();
             let db = Engine::new(&layout.schema.ddl).unwrap();
             // The two write paths differ in this setting. Only the full one
             // runs triggers of the application.
-            let recursive = triggers.is_empty() && pick(2) == 0;
+            let recursive = !layout.schema.ddl.contains("TRIGGER") && pick(2) == 0;
             db.conn
                 .pragma_update(None, "recursive_triggers", recursive)
                 .unwrap();
@@ -342,7 +438,7 @@ mod tests {
                 let conflict = match pick(4) {
                     0 => "ABORT",
                     1 => "IGNORE",
-                    2 if *replace => "REPLACE",
+                    2 => "REPLACE",
                     _ => "FAIL",
                 };
                 let (from, to) = (pick(5), pick(5));
@@ -360,11 +456,54 @@ mod tests {
             for (key, tag) in tags(&db) {
                 let actual = trace.origin(&key).filter(|k| before.contains_key(*k));
                 let expected = before.iter().find(|(_, t)| **t == tag).map(|(k, _)| k);
-                assert_eq!(actual, expected, "round {round}: {key:?} after {script:?}");
+                assert_eq!(
+                    actual, expected,
+                    "round {round}: {key:?} after {script:?} with {}",
+                    layout.schema.ddl
+                );
                 moved += usize::from(expected.is_some_and(|k| *k != key));
                 replaced += usize::from(expected.is_none() && before.contains_key(&key));
             }
         }
         assert!(moved > 100 && replaced > 100, "{moved} {replaced}");
+    }
+
+    /// Looking up announced updates must not grow with the number of rows.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn large_shifts_of_referenced_keys_stay_within_the_statement_budget() {
+        for key in [
+            "k INTEGER PRIMARY KEY, g INTEGER",
+            "g INTEGER, k INTEGER, PRIMARY KEY(g,k)",
+        ] {
+            let reference = if key.starts_with('g') { "g,k" } else { "k" };
+            let layout = Layout::compile(&Schema::new(format!(
+                "CREATE TABLE a({key});
+                 CREATE TABLE b(id INTEGER PRIMARY KEY, g INTEGER, k INTEGER,
+                     FOREIGN KEY({reference}) REFERENCES a ON UPDATE CASCADE);
+                 CREATE INDEX i ON b(g,k);
+                 CREATE INDEX j ON b(k);
+                 CREATE TRIGGER room BEFORE UPDATE OF k ON a WHEN NEW.k<>OLD.k
+                     BEGIN UPDATE a SET k=-k WHERE k=NEW.k AND g=NEW.g; END;"
+            )))
+            .unwrap();
+            let db = Engine::new(&layout.schema.ddl).unwrap();
+            db.batch(
+                "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<6000)
+                 INSERT INTO a(g,k) SELECT 1,n FROM r;
+                 INSERT INTO b SELECT k,g,k FROM a;",
+            )
+            .unwrap();
+            let tx = db.conn.unchecked_transaction().unwrap();
+            let journal = Journal::begin(&tx, &layout).unwrap();
+            for sql in [
+                "UPDATE a SET k=k+10000",
+                "UPDATE OR IGNORE a SET k=10001",
+                "UPDATE a SET k=k-10000 WHERE k>0",
+            ] {
+                db.one(sql, [], false).unwrap();
+            }
+            journal.finish(&tx, &layout).unwrap();
+        }
     }
 }

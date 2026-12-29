@@ -136,13 +136,10 @@ to the old row no longer contribute to the visible value. The same applies
 to an explicit delete and reinsert in one transaction, including when a
 cascade and its triggers delete the row or put it back.
 
-Some trigger combinations remain ambiguous, mainly with `REPLACE`. They
-need an `ON UPDATE CASCADE`, a trigger on the table it refers to, and a
-trigger on the referencing table that writes to the same key again. For
-example, `UPDATE OR REPLACE` removes the row at the new key and the second
-trigger then moves the arriving row on. The two rows can be taken for each
-other or for new ones. In such a schema, delete the row at the new key in
-an earlier statement instead of using `REPLACE`.
+A `BEFORE UPDATE` trigger can make room at the new key, with or without
+`REPLACE`. Do not let it delete or move the row being updated itself.
+[SQLite leaves the result undefined](https://www.sqlite.org/lang_createtrigger.html),
+so the adapter cannot tell which identity that row should keep.
 
 For a setting that other devices should keep editing, use `UPDATE` or a
 SQLite UPSERT. The `DO UPDATE` branch preserves the existing identity.
