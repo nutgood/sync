@@ -48,7 +48,7 @@ function greet({host, port, lease}: Link, config: DeviceConfig, wasm: string,
 // It refuses new documents until it exits. A connection made in the instant
 // before that exit can also be lost without any event, so ask again.
 export async function join(config: DeviceConfig, wasm: string, receive: (message: FromWorker) => void) {
-  const leaving = performance.now() + 10_000;
+  let leaving: number | undefined;
   let patience = 4000;
   let silent: Link | undefined;
   for (let refused = 0; ;) {
@@ -64,6 +64,9 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
       const joined = await greet(link, config, wasm, receive, link.lease ? patience : 120_000);
       if (joined) return link;
       if (joined === false) {
+        // Count only the time in which a worker says that it is closing.
+        // A blocked worker can use up a long wait before its first reply.
+        leaving ??= performance.now() + 10_000;
         if (performance.now() > leaving)
           throw Object.assign(new Error("This device is still closing in another tab."), {name: "DeviceBusyError"});
         link.dispose();
@@ -71,6 +74,7 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
       } else {
         if (!link.lease || patience > 30_000) throw new DOMException("Sync did not start in time.", "TimeoutError");
         patience *= 2;
+        leaving = undefined;
         silent = link;
       }
     } catch (error) {
