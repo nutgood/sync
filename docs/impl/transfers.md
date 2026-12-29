@@ -645,8 +645,11 @@ roughly 17 minutes **per application and trial**.
 `localMs` ends when the first device has saved the write. `uploadMs`
 starts at the same action and ends when the second device sees the
 file. `downloadMs` measures saving from that second device. It excludes
-subsequent content comparisons. The SDK writes each file in a selection
-to its own destination. Drive saves a ZIP, which the test unpacks to
+subsequent content comparisons. Drive's timers also include its interface.
+They end when a check every 20 ms finds the file in the list, or every 30 ms
+finds the whole streamed download. The SDK's end in application code. This can
+hide a small SDK slowdown, mostly in transfers under a second. The SDK
+writes each file in a selection to its own destination. Drive saves a ZIP, which the test unpacks to
 check every file. Use medians of matching trials and keep the link,
 browser, storage profile and deployment constant.
 

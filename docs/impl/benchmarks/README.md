@@ -40,9 +40,10 @@ reconnect trials directly or `#drive/earlier` to see the client study.
 Install Chromium with `./node_modules/.bin/playwright install chromium`
 or set `DRIVE_BROWSER_PATH` to an existing Chromium executable. From
 `drive`, run `npm run report:check` to exercise the offline report and
-compare the exported CSV data with the sources. Run `npm run report:pdf`
-for the complete report at `dist/sync-performance.pdf`. For just the 11
-Drive pages, pass `--drive` to the exporter after building the HTML.
+compare the exported CSV data with the sources. It also checks the SDK
+totals below. Run `npm run report:pdf` for the complete report at
+`dist/sync-performance.pdf`. For just the 11 Drive pages, pass `--drive`
+to the exporter after building the HTML.
 For the 25 space transfer combinations, use `npm run report:spaces` and
 `node demo/performance/export.mjs ../dist/sync-spaces.html --spaces`.
 
@@ -79,6 +80,26 @@ the hosting studies and capacity chart.
 ```sh
 npm run report:hosting
 node demo/performance/export.mjs ../dist/sync-hosting.html --hosting
+```
+
+### Check changes to the benchmarks
+
+Run these after changing a harness, a report or a recorded table. They
+need no account or server and record no new measurements. The last two need
+`npm ci` and Chromium.
+
+```sh
+python3 scripts/test-benchmark-commands.py
+python3 scripts/test-space-transfer-results.py
+python3 scripts/test-transfer-results.py
+python3 scripts/test-reference-results.py
+python3 scripts/test-plan-capacity.py
+cargo test --locked -p fsync-bench
+# Cargo builds examples in a workspace test but does not run their tests.
+cargo test --locked -p fsync-e2e --example sqlite_bench
+cd drive
+npx playwright test tests/benchmark/compare.spec.ts tests/benchmark/host.spec.ts
+npm run report:check
 ```
 
 ## What was measured
@@ -431,22 +452,33 @@ Linux x86-64 host with a Ryzen 9 9950X. Several runs shared the machine.
 These results measure the tested client paths. Real mobile radios, packet
 loss, remote object stores and load from other tenants need separate tests.
 
-Across 1,494 browser trials, **all 198 SDK medians met the 10% slowdown
-limit**. The SDK finished sooner in 66 of 99 upload comparisons and 82
-of 99 download comparisons. One download median was equal. The largest
-slowdown was a 100 MB upload on PostgreSQL and S3 with the earlier API.
-It took 4,105.5 ms with the installed SDK and 3,762 ms with Drive (+9.13%).
-The separate browser export study met the limit in all 24 comparisons.
-The limit applies to each median. Individual transfers can take longer.
+Across 1,494 browser trials, **all 140 comparable SDK medians met the 10%
+slowdown limit**. The SDK finished sooner in 66 of 99 uploads and 35 of 41
+comparable downloads. The largest slowdown was a 100 MB upload on
+PostgreSQL and S3 with the earlier API. It took 4,105.5 ms with the
+installed SDK and 3,762 ms with Drive (+9.13%). The separate browser export
+study met the limit in all 24 comparisons. The limit applies to each
+median. Individual transfers can take longer.
 
-In 58 of the 99 download comparisons the two apps saved differently. For
-1 and 10 MB files Drive used the browser download manager and for 24 files
-it built one ZIP. The SDK wrote separate files to browser storage. Drive's
-extra work can hide a slower SDK there, so those 58 results do not establish
-parity. The other 41 downloads and all 99 uploads compare the same work,
-as does the export study. The current
-[comparison command](../transfers.md#measure-the-browser-client) reports
-such downloads without a limit.
+The other 58 download medians do not show parity. For 1 and 10 MB files
+Drive used the browser download manager and for 24 files it built one ZIP.
+The SDK wrote separate files to browser storage. The SDK finished sooner in
+47 of them, one was equal and the rest were within 10%, but Drive's extra
+work can hide a slower SDK. The report and the current
+[comparison command](../transfers.md#measure-the-browser-client) show these
+downloads without counting them.
+
+The comparable medians cover the same transfers, but the timers stop at
+different points. A Drive upload ends when the file appears in its list,
+which the test checks every 20 ms. An SDK upload ends in a `space.watch`
+callback, with no interface to draw. A Drive download starts at the menu and
+ends when a check every 30 ms finds the whole file. An SDK download covers
+only the call that saves it. These extra steps lengthen Drive's times, so they can
+hide a small SDK slowdown in short transfers. 23 of the 99 Drive upload
+medians were below one second. As a guide, taking 20 ms off every Drive
+upload median would put 1 of the 99 over the limit, and 50 ms would put 11
+over. The added time was not measured. It matters little in transfers of
+many seconds.
 
 | View | Rows | Comparison |
 | --- | ---: | --- |
@@ -497,14 +529,15 @@ when several large transfers start at once.
 
 The target is a median SDK time at most 1.10 times the matching Drive
 median. Check uploads and downloads separately for each profile and
-payload. That gives 60 comparisons per deployment on the earlier API
-and another 60 for Current API. The report uses
+payload. That gives 60 medians per deployment on the earlier API
+and another 60 for Current API. In each set of 60, 42 are comparable and 18
+are downloads that the apps saved differently. The report uses
 unrounded measurements. The [reproduction guide](../transfers.md#measure-the-browser-client)
 covers the runner, settings and comparison command.
 
-The separate **Slow links** study checks 18 more medians. Both clients
-transferred 1, 10, 100 and 1,000 MB files with 2 Mbps up, 20 Mbps down and 80 ms
-round trips (`limited`), and with 100 Mbps up, 3 Mbps down and 100 ms
+The separate **Slow links** study has 18 more medians, of which 14 are
+comparable. Both clients transferred 1, 10, 100 and 1,000 MB files with
+2 Mbps up, 20 Mbps down and 80 ms round trips (`limited`), and with 100 Mbps up, 3 Mbps down and 100 ms
 round trips (`narrow`). A 200 MB file started on fiber. After 70 MB of
 download traffic the link switched to `narrow` for 100 seconds and back
 to fiber without closing the sockets. The profile `fiber-narrow-fiber`
@@ -580,8 +613,8 @@ checks another 24 medians separately. It covers 1, 10 and 100 MB files
 and 24 files of 64 kB. The example assembles each download in memory.
 The primary tests use streaming destinations for large files.
 
-All 24 medians met the 10% limit. The largest slowdown was the Chromium
-selection upload at 1,305 ms with the example and 1,247.5 ms with Drive.
+All 24 medians met the 10% limit. Drive's times include its interface here
+too. The largest slowdown was the Chromium selection upload at 1,305 ms with the example and 1,247.5 ms with Drive.
 The ZIP download in that browser took 463 ms and 465 ms respectively.
 On Firefox and WebKit the example saved the ZIP about 90 ms and 105 ms
 sooner than Drive.

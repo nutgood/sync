@@ -46,7 +46,7 @@
     format={elapsed}
     {labels}
     tone="teal"
-    note={speeds[1] + " · Every saved file verified"}
+    note={speeds[1] + " · Every saved file verified" + (browser && !current.timings[1].compared ? " · Apps saved differently" : "")}
   />
 </div>
 <section class="panel series">
@@ -71,8 +71,9 @@
               {#if cell}
                 {const item = $derived(cell.timings[field])}
                 <button
-                  class={{gain: item.change < -0.05, loss: browser ? !item.within : item.change > 0.05}}
-                  aria-label={cell.title + ", " + steps[field].label + " " + difference(item.change)}
+                  class={browser ? {gain: item.compared && item.change < -0.05, loss: item.compared && !item.within} :
+                    {gain: item.change < -0.05, loss: item.change > 0.05}}
+                  aria-label={cell.title + ", " + steps[field].label + " " + difference(item.change) + (browser && !item.compared ? ", saved differently" : "")}
                   aria-pressed={current === cell}
                   onclick={() => (focus = cell.title)}
                 >{difference(item.change)}</button>
@@ -86,7 +87,8 @@
     </tbody>
   </table>
   <p class="caption">
-    {#if browser}<b>{data.within} of {data.total}</b> upload and download medians met the 10% slowdown limit.{/if}
+    {#if browser}<b>{data.within} of {data.total}</b> comparable medians met the 10% slowdown limit.{/if}
+    {#if browser && data.skipped}The other {data.skipped} are downloads that the apps saved differently, shown without color.{/if}
     Negative values mean faster transfers. <span class="explore">Select a result to see both times.</span>
   </p>
 </section>
@@ -148,7 +150,8 @@
         in each direction. Local save time is shown separately.
         A selection contains 24 distinct 64 kB files. Drive saves a ZIP and the SDK writes
         to individual destinations. Drive also saves files up to 64 MiB through the browser
-        download manager. Its extra work in those downloads can hide a slower SDK.
+        download manager. Its extra work in those downloads can hide a slower SDK, so the
+        limit skips them.
       </p>
     {:else if scope === "native"}
       <p>
@@ -182,6 +185,10 @@
     <p>
       {#if !sql}
         Upload ends when the receiver sees every file. Download includes saving.
+        {#if browser}
+          Drive’s times also include its interface. The SDK’s end in application code. This can
+          hide a small SDK slowdown in short transfers.
+        {/if}
         We checked the saved files after timing.
       {/if}
       Rates use decimal MB.

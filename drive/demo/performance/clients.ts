@@ -31,6 +31,11 @@ const networks: Record<string, string> = {
 };
 const link = (r: Sample) => r.suite === "servers" ? r.client :
   r.browser ?? (r.storage === "postgres-s3" ? "s3" : r.profile);
+// Drive streams files over 64 MiB to private storage like the SDK. It saves
+// smaller ones through the browser download manager and a selection as a ZIP,
+// so those downloads are different work. Exports used the manager in both apps.
+const comparable = (r: Sample, field: string) => field !== "download_ms" || r.suite === "exports" ||
+  (+r.files === 1 && +r.file_bytes > 64 * 1024 * 1024);
 const payload = (r: Sample) => +r.files === 1 ? size(+r.file_bytes) : r.files + " files";
 
 function pair(samples: Sample[], names: string[], steps: typeof transfers) {
@@ -49,7 +54,7 @@ function pair(samples: Sample[], names: string[], steps: typeof transfers) {
     const values = runs.map(set => set.map(r => Number(r[key])));
     if (values.some(set => set.some(t => !(t > 0)))) throw Error("Missing timing for " + title);
     const [a, b] = values.map(median);
-    return {values, change: 100 * (b / a - 1), within: 10 * b <= 11 * a, elapsed: b / 1000};
+    return {values, change: 100 * (b / a - 1), within: 10 * b <= 11 * a, compared: comparable(row, key), elapsed: b / 1000};
   });
   const local = row.local_ms ? median(second.map(r => Number(r.local_ms))) : null;
   const commit = row.commit_ms ? median(second.map(r => Number(r.commit_ms))) : null;
@@ -82,6 +87,7 @@ export function cases(key: string) {
   }));
   const pairs = grid.flatMap(row => row.cells).filter(cell => cell !== null);
   const times = pairs.flatMap(cell => cell.timings);
+  const compared = times.filter(t => t.compared);
   const choice = pairs.find(cell => key === "host" && cell.network === "Fiber · S3" && cell.label === "1 GB")
     ?? pairs.find(cell => servers && cell.network === "SDK" && cell.label === "1 GB")
     ?? pairs.find(cell => key === "native" && cell.label === "1 GB")
@@ -90,5 +96,8 @@ export function cases(key: string) {
     ?? pairs.find(cell => cell.network === "Fiber" && cell.label === "1 GB")
     ?? pairs.findLast(cell => cell.network === "Fiber")
     ?? pairs.findLast(cell => cell.network === grid[0].network)!;
-  return {browser, grid, pairs, loads, choice, steps, labels, total: times.length, within: times.filter(t => t.within).length};
+  return {
+    browser, grid, pairs, loads, choice, steps, labels,
+    total: compared.length, within: compared.filter(t => t.within).length, skipped: times.length - compared.length,
+  };
 }

@@ -355,6 +355,9 @@ try {
     const value = Math.abs(delta).toLocaleString("en-US", {maximumFractionDigits: 1});
     return Math.abs(delta) < 0.05 ? "0%" : sign + value + "%";
   };
+  const tally = () => ({uploads: 0, downloads: 0, skipped: 0});
+  const totals = {...tally(), within: tally(), faster: tally()};
+  const exported = {...tally(), within: tally(), faster: tally()};
   for (const [key, label] of Object.entries({
     browser: "Installed", static: "Static", host: "Current API", links: "Slow links", native: "Rust",
     attachments: "SQLite", reads: "Cache", batches: "Batches", exports: "Exports", servers: "API builds",
@@ -380,7 +383,7 @@ try {
     }[key]);
     const grid = page.locator(".results");
     assert.equal(await grid.locator("button").count(), groups.size);
-    let within = 0;
+    let within = 0, compared = 0;
     const measures = key === "attachments"
       ? [["Local", "local_ms"], ["End to end", "saved_ms"]]
       : [["Upload", "visible_ms"], ["Download", "download_ms"]];
@@ -398,14 +401,34 @@ try {
         assert.deepEqual(a.map(r => r.trial), b.map(r => r.trial));
         const baseline = median(a, field), elapsed = median(b, field);
         const limit = elapsed * 10 <= 11 * baseline;
-        if (limit) within++;
+        // Drive saved small files and selections through the download manager.
+        // The standalone app only did that in the export study.
+        const [{files, file_bytes}] = a;
+        const comparable = direction === "Upload" || key === "exports" ||
+          (+files === 1 && +file_bytes > 67108864);
+        if (comparable) compared++;
+        if (comparable && limit) within++;
+        if (compareDrive) {
+          const total = key === "exports" ? exported : totals;
+          const kind = direction === "Upload" ? "uploads" : comparable ? "downloads" : "skipped";
+          total[kind]++;
+          if (limit) total.within[kind]++;
+          if (elapsed < baseline) total.faster[kind]++;
+        }
         const cell = grid.locator('button[aria-label^="' + title + ', ' + direction + ' "]');
         const caption = difference(baseline, elapsed);
         assert.equal(await cell.innerText(), caption, title);
-        assert.equal(await cell.getAttribute("aria-label"), title + ", " + direction + " " + caption);
-        if (compareDrive)
-          assert.equal(await cell.evaluate(el => el.classList.contains("loss")), !limit);
+        assert.equal(await cell.getAttribute("aria-label"), title + ", " + direction + " " + caption + (compareDrive && !comparable ? ", saved differently" : ""));
+        if (compareDrive) {
+          assert.equal(await cell.evaluate(el => el.classList.contains("loss")), comparable && !limit);
+          assert.equal(await cell.evaluate(el => el.classList.contains("gain")),
+            comparable && 100 * (elapsed / baseline - 1) < -0.05);
+        }
         await cell.click();
+        if (compareDrive && direction === "Download") {
+          const note = await page.locator(".pair .note").last().innerText();
+          assert.equal(note.includes("Apps saved differently"), !comparable, title);
+        }
         assert.equal(await grid.locator('[aria-pressed="true"]').count(), 1);
         assert.equal(await cell.getAttribute("aria-pressed"), "true");
         assert.equal(await page.locator(".network strong").textContent(), title);
@@ -416,9 +439,26 @@ try {
         }
       }
     }
-    if (compareDrive)
-      assert.equal(await page.locator(".caption b").innerText(), within + " of " + 2 * groups.size);
+    if (compareDrive) {
+      const caption = page.locator(".caption");
+      assert.equal(await caption.locator("b").innerText(), within + " of " + compared);
+      const skipped = 2 * groups.size - compared;
+      assert.equal((await caption.innerText()).includes("The other " + skipped + " are downloads"), skipped > 0);
+    }
   }
+  // The guide quotes these totals. Only comparable medians can show parity.
+  const {uploads, downloads, skipped} = totals;
+  assert.deepEqual([uploads, downloads, skipped], [99, 41, 58]);
+  assert.deepEqual(totals.within, {uploads, downloads, skipped});
+  const prose = (await readFile(new URL("../../../docs/impl/benchmarks/README.md", import.meta.url), "utf8"))
+    .replace(/\s+/g, " ");
+  for (const claim of [
+    `all ${uploads + downloads} comparable SDK medians met the 10% slowdown limit`,
+    `sooner in ${totals.faster.uploads} of ${uploads} uploads and ${totals.faster.downloads} of ${downloads} comparable downloads`,
+    `The other ${skipped} download medians do not show parity.`,
+    `sooner in ${totals.faster.skipped} of them`,
+    `All ${exported.within.uploads + exported.within.downloads} medians met the 10% limit.`,
+  ]) assert.ok(prose.includes(claim), claim);
   await click("Destinations");
   assert.match(await page.locator("summary").textContent(), /^Method\s+and individual trials$/u);
   const saves = rawRuns(await samples("destinations"));
