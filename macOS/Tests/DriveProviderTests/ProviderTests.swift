@@ -3,6 +3,7 @@ import DriveKit
 import FileProvider
 import FinderKit
 import Foundation
+import UniformTypeIdentifiers
 import XCTest
 
 private let id = String(repeating: "a", count: 32)
@@ -163,5 +164,108 @@ extension ProviderTests {
             try await stalled.value
             XCTFail("Cancelled scan succeeded")
         } catch is CancellationError {}
+    }
+}
+
+private final class NewItem: NSObject, NSFileProviderItem {
+    let itemIdentifier = NSFileProviderItemIdentifier("new")
+    let parentItemIdentifier = NSFileProviderItemIdentifier.rootContainer
+    let filename: String
+    let contentType: UTType
+    let documentSize: NSNumber?
+    init(_ name: String, _ type: UTType, size: NSNumber? = nil) {
+        filename = name
+        contentType = type
+        documentSize = size
+    }
+}
+
+private final class ScriptedSession: ProviderSession {
+    var replies: [String]
+    var operations: [String] = []
+    init(_ replies: String...) { self.replies = replies }
+    func send(_ query: FinderQuery, file: FileHandle?, progress: Progress?) async throws -> FinderReply {
+        operations.append(query.op)
+        let reply = try JSONDecoder().decode(FinderReply.self, from: Data(replies.removeFirst().utf8))
+        try reply.validate()
+        return reply
+    }
+}
+
+private final class PausedHost: NSObject, DriveFinderHost {
+    func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void) {
+        reply(Data(#"{"fault":"cancelled"}"#.utf8))
+    }
+    func cancel(_ ticket: String) {}
+    func materializedItemsChanged() {}
+}
+
+extension ProviderTests {
+    func testNewItemsNeverBecomeEmptyFilesByMistake() throws {
+        let directories: [(String, UTType)] = [("Letters", .folder), ("Letters.rtfd", .rtfd), ("Tool.app", .applicationBundle)]
+        for (name, type) in directories {
+            let query = try ProviderFiles.creation(of: NewItem(name, type), hasContents: false)
+            XCTAssertEqual(query.folder, true, name)
+            XCTAssertFalse(query.writesBytes)
+            XCTAssertEqual(query.parent, FinderWire.root)
+            // Never drop contents by creating an empty folder in their place.
+            XCTAssertThrowsError(try ProviderFiles.creation(of: NewItem(name, type), hasContents: true))
+        }
+        XCTAssertEqual(try ProviderFiles.creation(of: NewItem("a.txt", .plainText), hasContents: true).folder, false)
+        XCTAssertEqual(try ProviderFiles.creation(of: NewItem("a.txt", .plainText, size: 0), hasContents: false).folder, false)
+        for item in [NewItem("a.txt", .plainText), NewItem("a.txt", .plainText, size: 12), NewItem("Link", .symbolicLink, size: 0)] {
+            XCTAssertThrowsError(try ProviderFiles.creation(of: item, hasContents: false))
+        }
+    }
+
+    func testIgnoredNamesStayOnThisMac() throws {
+        for name in [".DS_Store", ".git", "~$Budget.xlsx", "Icon\r", "Movie.crdownload", "Movie.download"] {
+            XCTAssertThrowsError(try ProviderFiles.creation(of: NewItem(name, .data), hasContents: true)) { error in
+                XCTAssertEqual((error as? NSFileProviderError)?.code, .excludedFromSync, name)
+            }
+        }
+        for name in ["Budget~$.xlsx", "Icon", "download", "a.b"] { XCTAssertFalse(FinderWire.excluded(name), name) }
+    }
+
+    func testStaleDeletionIsRejectedWithTheCurrentItem() async throws {
+        let base = ProviderItem(try sampleRecord(folder: true)).itemVersion
+        let identifier = NSFileProviderItemIdentifier(id)
+        func delete(_ session: ScriptedSession) async throws {
+            try await ProviderFiles.delete(identifier, base: base, link: session, progress: Progress(totalUnitCount: 1))
+        }
+        let record = String(decoding: try JSONEncoder().encode(sampleRecord(folder: true)), as: UTF8.self)
+        let changed = ScriptedSession(#"{"fault":"stale"}"#, "{\"item\":\(record)}")
+        do {
+            try await delete(changed)
+            XCTFail("A stale deletion succeeded")
+        } catch {
+            let error = error as NSError
+            XCTAssertEqual(error.domain, NSFileProviderErrorDomain)
+            XCTAssertEqual(error.code, NSFileProviderError.Code.deletionRejected.rawValue)
+            XCTAssertEqual((error.userInfo[NSFileProviderErrorItemKey] as? ProviderItem)?.record.id, id)
+        }
+        XCTAssertEqual(changed.operations, ["delete", "item"])
+        // Another device already removed it.
+        try await delete(ScriptedSession(#"{"fault":"stale"}"#, #"{"fault":"missing"}"#))
+        let current = ScriptedSession("{}")
+        try await delete(current)
+        XCTAssertEqual(current.operations, ["delete"])
+    }
+
+    func testPausingDriveIsNotReportedAsASystemCancellation() async throws {
+        let link = ProviderLink("paused")
+        let connection = NSXPCConnection(listenerEndpoint: try link.makeListenerEndpoint())
+        defer { connection.invalidate(); link.invalidate() }
+        connection.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
+        connection.remoteObjectInterface = NSXPCInterface(with: DriveFinderHandshake.self)
+        connection.exportedObject = PausedHost()
+        connection.resume()
+        let handshake = try XCTUnwrap(connection.remoteObjectProxy as? DriveFinderHandshake)
+        let ready: Bool = await withCheckedContinuation { c in handshake.attach("paused") { c.resume(returning: $0) } }
+        XCTAssertTrue(ready)
+        do {
+            _ = try await link.request(FinderQuery("item", node: id))
+            XCTFail("A cancelled request succeeded")
+        } catch { XCTAssertEqual((error as? NSFileProviderError)?.code, .serverUnreachable) }
     }
 }

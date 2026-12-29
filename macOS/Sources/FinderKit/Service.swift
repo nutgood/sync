@@ -35,6 +35,12 @@ package enum FinderWire {
         }
         return value.rawValue
     }
+    /// Names Drive leaves on this Mac. Keep in step with `ignored` in
+    /// crates/drive-desktop/src/disk.rs, which skips them in local folders.
+    package static func excluded(_ name: String) -> Bool {
+        name.utf8.starts(with: ".".utf8) || name.utf8.starts(with: "~$".utf8) || name == "Icon\r"
+            || name.hasSuffix(".crdownload") || name.hasSuffix(".download")
+    }
     package static func parent(_ value: NSFileProviderItemIdentifier) throws -> String? {
         value == .workingSet ? nil : try node(value)
     }

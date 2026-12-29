@@ -92,7 +92,7 @@ Sharing a folder or file on the web gives it a separate space. Drive follows the
 
 ### Scope and local data
 
-One Mac profile connects to one account. Its home, owned spaces and shared folders are available in the app and Finder. Use the web app for rich document controls and older filesystem libraries. Ordinary Office files sync like other files. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
+One Mac profile connects to one account. Its home, owned spaces and shared folders are available in the app and Finder. Use the web app for rich document controls and older filesystem libraries. Ordinary Office files sync like other files. Packages such as .rtfd bundles sync as folders. The Mac app syncs file contents and modification times. Finder tags, extended attributes, ACLs and package-specific behavior do not round-trip.
 
 Use a dedicated local volume. Avoid nesting Drive under another sync tool. Drive skips dotfiles, temporary Office lock files and partial browser downloads. Symlinks, hard-linked files, nested mounts, unsafe names and names that collide under case or Unicode normalization can require attention. The mirror checks full directory listings and scans file metadata. Size the offline selection for the Mac’s disk, network and memory.
 

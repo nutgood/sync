@@ -66,13 +66,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                            completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         perform { [link] progress in
             do {
-                var query = FinderQuery("create")
-                query.parent = try FinderWire.node(template.parentItemIdentifier)
-                query.name = template.filename
-                query.folder = template.contentType?.conforms(to: .folder) == true
-                if template.contentType == .symbolicLink || (url == nil && query.folder != true && (template.documentSize??.uint64Value ?? 0) > 0) {
-                    throw CocoaError(.fileReadUnsupportedScheme)
-                }
+                let query = try ProviderFiles.creation(of: template, hasContents: url != nil)
                 let item = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
                 completionHandler(item, [], false, nil)
             } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
@@ -121,9 +115,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                            completionHandler: @escaping (Error?) -> Void) -> Progress {
         perform { [link] progress in
             do {
-                var query = FinderQuery("delete", node: try FinderWire.node(identifier))
-                query.metadata = try ProviderFiles.token(baseVersion.metadataVersion)
-                _ = try await link.send(query, file: nil, progress: progress)
+                try await ProviderFiles.delete(identifier, base: baseVersion, link: link, progress: progress)
                 completionHandler(nil)
             } catch { completionHandler(FinderWire.failure(error)) }
         }
@@ -222,6 +214,41 @@ enum ProviderFiles {
 }
 
 extension ProviderFiles {
+    /// Decide what to create before anything reaches the account. An item of
+    /// unknown size without contents must never become an empty file.
+    static func creation(of template: NSFileProviderItem, hasContents: Bool) throws -> FinderQuery {
+        guard !FinderWire.excluded(template.filename) else { throw NSFileProviderError(.excludedFromSync) }
+        var query = FinderQuery("create")
+        query.parent = try FinderWire.node(template.parentItemIdentifier)
+        query.name = template.filename
+        // Packages such as .rtfd and .app conform to directory but not to
+        // folder. The system creates their children as separate items.
+        let directory = template.contentType?.conforms(to: .directory) == true
+        query.folder = directory
+        let empty = template.documentSize??.uint64Value == 0
+        guard template.contentType != .symbolicLink, directory ? !hasContents : hasContents || empty else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        return query
+    }
+
+    /// A folder may have gained files since the system listed it. Hand back
+    /// the current item, so that the system restores it and never retries the
+    /// deletion against contents the user hasn't seen.
+    static func delete(_ identifier: NSFileProviderItemIdentifier, base: NSFileProviderItemVersion,
+                       link: ProviderSession, progress: Progress) async throws {
+        let node = try FinderWire.node(identifier)
+        var query = FinderQuery("delete", node: node)
+        query.metadata = try token(base.metadataVersion)
+        do { _ = try await link.send(query, file: nil, progress: progress) }
+        catch let error as NSFileProviderError where error.code == .versionNoLongerAvailable {
+            let current: FinderRecord
+            do { current = try await link.request(FinderQuery("item", node: node)).requireItem() }
+            catch let error as NSFileProviderError where error.code == .noSuchItem { return }
+            throw NSError.fileProviderErrorForRejectedDeletion(of: ProviderItem(current))
+        }
+    }
+
     static func saveEdit(_ query: FinderQuery, from url: URL, requestedName: String, failOnConflict: Bool,
                          link: ProviderSession, progress: Progress) async throws -> ProviderItem {
         do { return try await save(query, from: url, link: link, progress: progress) }

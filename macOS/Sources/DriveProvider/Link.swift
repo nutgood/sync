@@ -125,6 +125,9 @@ final class ProviderLink: NSObject, NSFileProviderServiceSource, NSXPCListenerDe
             (conn.remoteObjectProxyWithErrorHandler { _ in } as? DriveFinderHost)?.cancel(ticket)
         }
         let result = try JSONDecoder().decode(FinderReply.self, from: data)
+        // Pausing Drive cancels work the system still wants. Report a cause
+        // that Drive releases on resume, not a cancellation nobody asked for.
+        if result.fault == "cancelled", !Task.isCancelled { throw NSFileProviderError(.serverUnreachable) }
         try result.validate()
         return result
     }
