@@ -6,10 +6,12 @@ export interface LoginOptions {
   oidc:{name:string; issuer:string; syncClients:number; registration:"invite"|"open"}|null;
 }
 export interface ServerConfig extends LoginOptions {salt:string}
-type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean};
+type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean; fresh?:boolean};
 type Result = {grant:OidcGrant} | {error:string; refused?:boolean};
-// The provider vouched for an account that Drive does not accept.
+// Drive did not accept the provider's account. Ask for another one until a
+// sign-in succeeds, even if the next attempt is cancelled.
 export class AccountRefused extends Error {}
+class UnknownField extends Error {}
 const storageKey="drive.oidc.pending";
 const apps=[
   {platform:"Mac", marker:"drive-mac-v1.", scheme:"org.fsync.drive.mac"},
@@ -22,7 +24,7 @@ async function request<T>(path:string,data?:unknown) {
     headers:data?{"Content-Type":"application/json"}:{},body:data?JSON.stringify(data):undefined,
   }).catch(()=>{ throw new Error("Couldn’t contact Drive. Check your connection and try again."); });
   if (!res.ok) {
-    const Failure=path==="oidc/finish" && res.status===403 ? AccountRefused : Error;
+    const Failure=path==="oidc/finish" && res.status===403 ? AccountRefused : res.status===422 ? UnknownField : Error;
     if (res.headers.get("Content-Type")?.startsWith("text/plain")) throw new Failure((await res.text()).slice(0,200));
     throw new Error("Sign-in is unavailable. Try again later.");
   }
@@ -56,14 +58,20 @@ export function nativeReturn(params:URLSearchParams, issuer:string):{platform:st
 // A fresh sign-in lets the user pick another account. Otherwise a provider
 // with an open session can silently return the one Drive just refused.
 export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false,fresh=false) {
-  const {url,state,browser}=await request<Pending & {url:string}>("oidc/start",{invite:invite||undefined,fresh:fresh||undefined});
+  const start=(fresh?:true)=>request<Pending & {url:string}>("oidc/start",{invite:invite||undefined,fresh});
+  const {url,state,browser}=await start(fresh||undefined).catch(e=>{
+    // A split deployment can serve this page before its API is updated.
+    if (fresh && e instanceof UnknownField) return start();
+    throw e;
+  });
   const target=new URL(url);
+  if (fresh && !target.searchParams.has("prompt")) target.searchParams.set("prompt","login");
   if (!["http:","https:"].includes(target.protocol) || !state || target.searchParams.get("state")!==state) {
     throw new Error("Invalid sign-in provider configuration.");
   }
   // The binding lives only across this one navigation. Do not store an
   // invitation, join URL, provider token, password or Drive login grant.
-  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel,requestPassword}));
+  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel,requestPassword,fresh}));
   location.replace(target.href);
 }
 
@@ -100,7 +108,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
   const saved=sessionStorage.getItem(storageKey);
   sessionStorage.removeItem(storageKey);
   if (!saved) throw new Error("This sign-in has expired. Start again in the same tab.");
-  const {state,browser,channel,requestPassword}:Pending=JSON.parse(saved);
+  const {state,browser,channel,requestPassword,fresh}:Pending=JSON.parse(saved);
   try {
     if (params.getAll("state").length!==1 || params.get("state")!==state || params.getAll("iss").length>1) {
       throw new Error("This response doesn’t match your sign-in. Please start again.");
@@ -115,7 +123,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
     deliver(channel,{grant});
     return null;
   } catch(e) {
-    if (!channel) throw e;
+    if (!channel) throw fresh && e instanceof Error?new AccountRefused(e.message):e;
     deliver(channel,{error:e instanceof Error?e.message:"Couldn’t complete sign-in.",refused:e instanceof AccountRefused});
     return null;
   }

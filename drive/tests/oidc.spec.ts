@@ -496,6 +496,14 @@ test("another attempt after a refused account asks the provider for a new sign-i
       await expect(page.getByRole("alert")).toContainText("setup link");
       expect(prompt()).toBe(expected);
     }
+    // Cancelling the new sign-in must not bring the refused account back.
+    provider.deny=true;
+    await authButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    provider.deny=false;
+    await authButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("setup link");
+    expect(prompt()).toBe("login");
     // The same account can continue once it has a link.
     await button(page,"Use a setup link").click();
     await field(page,"Setup link").fill(drive.setup);
@@ -517,6 +525,31 @@ test("another attempt after a refused account asks the provider for a new sign-i
       await expect(page.getByRole("alert")).toContainText("setup link");
       expect(prompt()).toBe(expected);
     }
+  } finally {await close();}
+});
+
+test("another account can be chosen while the Sync API is older than the page",async({page})=>{
+  const {drive,provider,close}=await start();
+  const starts:object[]=[];
+  try {
+    await page.context().route("**/v1/identity/oidc/start",async route=>{
+      const body=route.request().postDataJSON();
+      starts.push(body);
+      if (!("fresh" in body)) return route.continue();
+      await route.fulfill({status:422,contentType:"text/plain; charset=utf-8",
+        body:"Failed to deserialize the JSON body into the target type: unknown field `fresh`"});
+    });
+    // Once by redirect and once through the separate sign-in window.
+    for (const path of ["/","/join/test#key"]) {
+      await page.goto(drive.origin+path);
+      for (const expected of [null,"login"]) {
+        await authButton(page).click();
+        await expect(page.getByRole("alert")).toContainText("setup link");
+        expect(provider.lastAuthorization!.getAll("prompt")).toEqual(expected?[expected]:[]);
+      }
+    }
+    expect(starts).toEqual([{},{fresh:true},{},{},{fresh:true},{}]);
+    expect(provider.exchanges).toBe(4);
   } finally {await close();}
 });
 
