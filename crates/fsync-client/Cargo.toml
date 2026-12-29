@@ -37,4 +37,5 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 wasm-bindgen-test = { workspace = true }
 
 [dev-dependencies]
+fsync-document = { workspace = true, features = ["test-hooks"] }
 pollster = { workspace = true }

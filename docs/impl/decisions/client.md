@@ -817,8 +817,9 @@ pub enum Error {
 // DocumentMemory and lists the space in waiting_for_memory. If the
 // engine itself fails, flush returns DocumentEngine and lists the space
 // in document_errors. The worker keeps the previous verified state,
-// syncs other spaces and tries again after a minute. Catching up or
-// unfollowing the space clears the warning.
+// syncs other spaces and tries again after a minute. Catching up clears
+// a replay warning. A local edit that stopped before signing keeps its
+// warning until it can proceed or is discarded. Unfollowing clears both.
 pub struct TamperReport {
     pub space: Option<SpaceId>, pub account: Option<AccountId>,
     pub check: TamperCheck, pub seq: Option<u64>, pub keyring_n: Option<u32>, pub detail: String,

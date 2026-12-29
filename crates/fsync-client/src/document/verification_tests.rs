@@ -163,6 +163,70 @@ fn immediate_checkpoint_snapshots_pending_edits_and_replays_historical_state() {
 }
 
 #[test]
+fn a_document_stop_during_signing_survives_an_unrelated_pull() {
+    for discard in [false, true] {
+        let (srv, sync, space) = setup(USER);
+        block_on(async {
+            let doc = source(&space).await;
+            sync.flush().await.unwrap();
+            let other = second_device(&srv, &sync, USER);
+            let peer = other.space_by_id(space.id()).await.unwrap();
+            let cell = peer.cell().unwrap();
+            let edit = |text: &str| Edit::Splice {
+                at: 0,
+                delete: 0,
+                insert: text.into(),
+            };
+            peer.doc("/source")
+                .await
+                .unwrap()
+                .edit(&[edit("My ")])
+                .await
+                .unwrap();
+            let draft = peer.pending().await.unwrap()[0].intent;
+            let base = cell.rec().seq;
+            doc.edit(&[edit("New ")]).await.unwrap();
+            sync.flush().await.unwrap();
+            let cp = space.checkpoint_now().await.unwrap();
+            srv.truncate(&space.id(), cp.seq + 1);
+            crate::sync_loop::catch_up(&other.inner, &cell)
+                .await
+                .unwrap();
+            assert!(cell.rec().base_seq > base);
+            if discard {
+                let _tiny = fsync_document::test_memory_budget(64);
+                let stopped = crate::outbox::sign_intent(&other.inner, &cell, draft).await;
+                assert!(matches!(stopped, Err(Error::DocumentMemory)), "{stopped:?}");
+            } else {
+                let _panic = fsync_document::test_engine_panic();
+                let stopped = crate::outbox::sign_intent(&other.inner, &cell, draft).await;
+                assert!(matches!(stopped, Err(Error::DocumentEngine)), "{stopped:?}");
+            }
+            crate::sync_loop::catch_up(&other.inner, &cell)
+                .await
+                .unwrap();
+            let status = other.status();
+            assert_eq!(status.waiting_for_memory.contains(&space.id()), discard);
+            assert_eq!(status.document_errors.contains(&space.id()), !discard);
+            assert!(status.faulted.is_empty());
+            if discard {
+                other
+                    .discard_pending_write(space.id(), draft)
+                    .await
+                    .unwrap();
+            } else {
+                other.flush().await.unwrap();
+                sync.flush().await.unwrap();
+                assert!(doc.read().await.unwrap().text().contains("My "));
+            }
+            assert!(peer.pending().await.unwrap().is_empty());
+            assert!(other.status().waiting_for_memory.is_empty());
+            assert!(other.status().document_errors.is_empty());
+        });
+    }
+}
+
+#[test]
 fn checkpoint_settles_multiple_batches_of_verified_documents() {
     let (_srv, sync, space) = setup(USER);
     block_on(async {
@@ -476,7 +540,7 @@ fn only_failures_shared_by_every_device_decide_the_outcome_of_an_update() {
     ));
     assert!(matches!(
         super::verdict::<()>(Err(E::Engine)),
-        Err(Error::Host(_))
+        Err(Error::DocumentEngine)
     ));
     assert!(matches!(super::verdict::<()>(Err(E::Rng)), Err(Error::Rng)));
 }

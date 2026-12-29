@@ -420,7 +420,9 @@ async fn invalid_destination(
             ));
         }
         if (crate::document::has_draft(intent) || crate::document::is_tag(op))
-            && !crate::document::can_sign(inner, cell, &tree, op, &input).await?
+            && !crate::document::can_sign(inner, cell, &tree, op, &input)
+                .await
+                .inspect_err(|e| inner.signing_wait(cell, intent.id, Some(e)))?
         {
             return Ok(Some(DESTINATION_UNREACHABLE));
         }
@@ -923,8 +925,12 @@ async fn sign(
     } else {
         None
     };
-    if invalid.is_some() || !crate::document::reapply(inner, cell, &st, &mut intent, &mut b).await?
-    {
+    let valid = invalid.is_none()
+        && crate::document::reapply(inner, cell, &st, &mut intent, &mut b)
+            .await
+            .inspect_err(|e| inner.signing_wait(cell, id, Some(e)))?;
+    inner.signing_wait(cell, id, None);
+    if !valid {
         // A remote restore or history change might make this valid. Let
         // the normal pre-sign pull run before deciding to block it.
         if budget.is_some() {
@@ -1175,6 +1181,7 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
         }
     }
     inner.db.commit(b).await?;
+    inner.signing_wait(cell, id, None);
     inner
         .transfers
         .update(s, id, crate::TransferPhase::Cancelled, Some(0));
@@ -1321,6 +1328,7 @@ async fn flush_locked(
         cell.check_not_faulted()?;
         cell.check_engine()?;
         let mut list = active_intents(inner, &s).await?;
+        inner.reconcile_signing_stop(cell, &list);
         if let Some(roots) = trash {
             let Some(index) = crate::trash::next_delete(inner, cell, &list, roots).await? else {
                 return Ok(Flushed::Empty);

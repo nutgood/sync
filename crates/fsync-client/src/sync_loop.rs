@@ -552,9 +552,6 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
     for (cell, followed) in changes.values() {
         newly_followed |= *followed;
         cell.rec.borrow_mut().followed = *followed;
-        if !*followed {
-            inner.document_wait(cell, None);
-        }
         inner.refresh_engine_status(cell);
         inner.emit(Event::SpaceAccessChanged { space: cell.id });
     }

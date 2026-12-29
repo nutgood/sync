@@ -118,6 +118,22 @@ pub(crate) struct SpaceState {
     pub chunking: fsync_tree::ChunkingCache,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentStop {
+    Memory,
+    Engine,
+}
+
+impl DocumentStop {
+    fn from_error(cause: Option<&Error>) -> Option<Self> {
+        match cause {
+            Some(Error::DocumentMemory) => Some(Self::Memory),
+            Some(Error::DocumentEngine) => Some(Self::Engine),
+            _ => None,
+        }
+    }
+}
+
 /// One space (C-2.11).
 pub(crate) struct SpaceCell {
     pub id: SpaceId,
@@ -143,6 +159,10 @@ pub(crate) struct SpaceCell {
     pub recovered_mounts: RefCell<BTreeMap<crate::NodeId, (crate::NodeId, SpaceId)>>,
     /// The sole in-flight outbox append. A pull can overtake its reply.
     pub append: Cell<Option<crate::outbox::Appending>>,
+    // Replay and reapplying a local edit make progress independently. An
+    // empty successful pull says nothing about an edit waiting to be signed.
+    replay_stop: Cell<Option<DocumentStop>>,
+    signing_stop: Cell<Option<(u64, DocumentStop)>>,
     /// Last committed record (mutated only under `state`).
     pub rec: RefCell<SpaceRecord>,
     /// Last committed keyring view.
@@ -178,6 +198,8 @@ impl SpaceCell {
             initial_log_covered: Cell::new(false),
             recovered_mounts: RefCell::new(BTreeMap::new()),
             append: Cell::new(None),
+            replay_stop: Cell::new(None),
+            signing_stop: Cell::new(None),
             rec: RefCell::new(rec),
             view: RefCell::new(None),
             status: RefCell::new(status),
@@ -485,9 +507,47 @@ impl Inner {
     }
 
     pub(crate) fn document_wait(&self, cell: &SpaceCell, cause: Option<&Error>) {
-        let active = cell.rec.borrow().followed && !cell.is_faulted();
-        let memory = active && matches!(cause, Some(Error::DocumentMemory));
-        let engine = active && matches!(cause, Some(Error::DocumentEngine));
+        cell.replay_stop.set(DocumentStop::from_error(cause));
+        self.refresh_document_status(cell);
+    }
+
+    pub(crate) fn signing_wait(&self, cell: &SpaceCell, id: u64, cause: Option<&Error>) {
+        if let Some(stop) = DocumentStop::from_error(cause) {
+            cell.signing_stop.set(Some((id, stop)));
+        } else if cause.is_none()
+            && cell
+                .signing_stop
+                .get()
+                .is_some_and(|(pending, _)| pending == id)
+        {
+            cell.signing_stop.set(None);
+        } else {
+            return;
+        }
+        self.refresh_document_status(cell);
+    }
+
+    pub(crate) fn reconcile_signing_stop(&self, cell: &SpaceCell, active: &[crate::store::Intent]) {
+        if let Some((id, _)) = cell.signing_stop.get()
+            && !active
+                .iter()
+                .any(|i| i.id == id && i.state != crate::store::IntentState::Blocked)
+        {
+            self.signing_wait(cell, id, None);
+        }
+    }
+
+    fn refresh_document_status(&self, cell: &SpaceCell) {
+        if !cell.rec.borrow().followed || cell.is_faulted() {
+            cell.replay_stop.set(None);
+            cell.signing_stop.set(None);
+        }
+        let stop = cell
+            .replay_stop
+            .get()
+            .or_else(|| cell.signing_stop.get().map(|(_, cause)| cause));
+        let memory = stop == Some(DocumentStop::Memory);
+        let engine = stop == Some(DocumentStop::Engine);
         {
             let status = self.status.borrow();
             if status.waiting_for_memory.contains(&cell.id) == memory
@@ -508,6 +568,9 @@ impl Inner {
     }
 
     pub(crate) fn refresh_engine_status(&self, cell: &SpaceCell) {
+        if !cell.rec.borrow().followed {
+            self.document_wait(cell, None);
+        }
         let required = cell.needs_update();
         if self.status.borrow().update_required.contains(&cell.id) != required {
             self.update_status(|s| {
