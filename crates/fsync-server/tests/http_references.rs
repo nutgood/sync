@@ -579,6 +579,29 @@ async fn index_queries_enforce_declarations_and_both_endpoints() {
 }
 
 #[tokio::test]
+async fn a_clock_step_back_cannot_end_the_recovery_window() {
+    use std::sync::atomic::Ordering;
+    let mut g = Graph::start(TestOptions::default()).await;
+    let tombstone = g.commit(Action::Trash(g.life(1))).await.record;
+    let clock = g.h.srv.clock.offset_handle();
+    clock.fetch_sub(600_000, Ordering::SeqCst);
+    g.reject(Action::Purge(g.life(1)), "invalid_request").await;
+    g.revision = g
+        .commit(Action::Restore(Restore {
+            tombstone,
+            revision: rev(2),
+        }))
+        .await
+        .record;
+    // The full interval still applies from the recorded deletion.
+    g.commit(Action::Trash(g.life(2))).await;
+    clock.fetch_add(59_000, Ordering::SeqCst);
+    g.reject(Action::Purge(g.life(2)), "invalid_request").await;
+    clock.fetch_add(2_000, Ordering::SeqCst);
+    g.commit(Action::Purge(g.life(2))).await;
+}
+
+#[tokio::test]
 async fn a_contributor_must_sign_with_the_chain_their_membership_names() {
     let mut g = Graph::start(TestOptions::default()).await;
     // Grow the contributor's chain before the owner adds them.

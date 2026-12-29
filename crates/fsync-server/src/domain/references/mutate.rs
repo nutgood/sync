@@ -85,6 +85,13 @@ fn association(event: u64, hash: Hash32) -> Association {
     }
 }
 
+// Replicas' clocks can disagree, and a clock can be stepped back. A deletion
+// that appears to lie in the future has not aged at all: its owner can still
+// restore it, and nothing may purge it yet.
+fn trashed_for(now: Ms, at: Ms) -> u64 {
+    now.saturating_sub(at).max(0) as u64
+}
+
 impl Request<'_> {
     pub(super) fn collection_rights(
         &self,
@@ -432,7 +439,7 @@ impl Request<'_> {
                 if obj.purged
                     || obj.generation.checked_add(1) != Some(ep.incarnation)
                     || tombstone != r.tombstone
-                    || self.now.saturating_sub(at) as u64 >= lib.retention
+                    || trashed_for(self.now, at) >= lib.retention
                 {
                     return Err(gone());
                 }
@@ -446,7 +453,7 @@ impl Request<'_> {
                     return Err(gone());
                 }
                 check_version(&obj, t.revision)?;
-                if (self.now.saturating_sub(at) as u64) < lib.retention {
+                if trashed_for(self.now, at) < lib.retention {
                     return Err(ApiError::invalid("object is within the recovery interval"));
                 }
                 obj.purged = true;
