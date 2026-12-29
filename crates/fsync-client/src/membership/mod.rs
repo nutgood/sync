@@ -707,7 +707,7 @@ fn writer_here(inner: &Inner, cell: &SpaceCell) -> bool {
 /// stage once none of the rewrap intents remain in the outbox (C-5.3 item 5: a checkpoint
 /// ignoring the cadence; its verified entry deletes the duty). Run at open, after syncs
 /// and periodically.
-pub(crate) async fn run_duties(inner: &Inner) -> Result<(), Error> {
+pub(crate) async fn run_duties(inner: &Inner, mode: crate::checkpoint::Mode) -> Result<(), Error> {
     let rows = inner
         .db
         .scan(table::BREAK_DUTY, &[], None, usize::MAX)
@@ -718,46 +718,53 @@ pub(crate) async fn run_duties(inner: &Inner) -> Result<(), Error> {
         .collect();
     spaces.dedup();
     for s in spaces {
-        let Some(cell) = inner.space_cell(&s) else {
+        run_space_duties(inner, &s, mode).await?;
+    }
+    Ok(())
+}
+
+/// [`run_duties`] of one space.
+pub(crate) async fn run_space_duties(
+    inner: &Inner,
+    s: &SpaceId,
+    mode: crate::checkpoint::Mode,
+) -> Result<(), Error> {
+    let Some(cell) = inner.space_cell(s) else {
+        return Ok(());
+    };
+    {
+        let mut st = cell.state.lock().await;
+        run_duties_for(inner, &cell, &mut st).await?;
+    }
+    for (k, v) in inner.db.scan_prefix(table::BREAK_DUTY, &s.0).await? {
+        let duty: BreakDuty = fsync_proto::from_slice(&v)
+            .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("duty: {e}"))))?;
+        if duty.state != "checkpoint" {
             continue;
-        };
-        {
-            let mut st = cell.state.lock().await;
-            run_duties_for(inner, &cell, &mut st).await?;
         }
-        for (k, v) in inner.db.scan_prefix(table::BREAK_DUTY, &s.0).await? {
-            let duty: BreakDuty = fsync_proto::from_slice(&v).map_err(|e| {
-                Error::Store(crate::host::StoreError::Corrupt(format!("duty: {e}")))
-            })?;
-            if duty.state != "checkpoint" {
-                continue;
+        let mut pending = false;
+        for i in &duty.intents {
+            if inner
+                .db
+                .get(table::OUTBOX, &crate::store::outbox_key(s, *i))
+                .await?
+                .is_some()
+            {
+                pending = true;
             }
-            let mut pending = false;
-            for i in &duty.intents {
-                if inner
-                    .db
-                    .get(table::OUTBOX, &crate::store::outbox_key(&s, *i))
-                    .await?
-                    .is_some()
-                {
-                    pending = true;
-                }
-            }
-            if pending {
-                continue;
-            }
-            if !crate::checkpoint::may_checkpoint(inner, &cell) {
-                // No checkpoint role any more: dropped and logged.
-                let mut b = WriteBatch::default();
-                b.delete(table::BREAK_DUTY, k);
-                inner.db.commit(b).await?;
-                continue;
-            }
-            match crate::checkpoint::write(inner, &cell, None).await {
-                Ok(_) => {}
-                Err(Error::Store(e)) => return Err(Error::Store(e)),
-                Err(_) => {}
-            }
+        }
+        if pending {
+            continue;
+        }
+        if !crate::checkpoint::may_checkpoint(inner, &cell) {
+            // No checkpoint role any more: dropped and logged.
+            let mut b = WriteBatch::default();
+            b.delete(table::BREAK_DUTY, k);
+            inner.db.commit(b).await?;
+            continue;
+        }
+        if let Err(Error::Store(e)) = crate::checkpoint::write_duty(inner, &cell, &k, mode).await {
+            return Err(Error::Store(e));
         }
     }
     Ok(())

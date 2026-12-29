@@ -1390,19 +1390,70 @@ pub(crate) async fn write(
     cell: &SpaceCell,
     fake_state_hash: Option<[u8; 32]>,
 ) -> Result<crate::CheckpointInfo, Error> {
-    write_when_ready(inner, cell, fake_state_hash, false)
-        .await?
-        .ok_or_else(|| Error::Protocol("foreground checkpoint was deferred".into()))
+    write_when_ready(
+        inner,
+        cell,
+        Reason::Requested(fake_state_hash),
+        Mode::Foreground,
+    )
+    .await?
+    .ok_or_else(|| Error::Protocol("foreground checkpoint was deferred".into()))
 }
 
-/// A background checkpoint can defer to the outbox without waiting on a
-/// large file upload. Foreground callers still settle synchronously.
+/// The checkpoint owed by the history-break duty at `key`, if it still is.
+pub(crate) async fn write_duty(
+    inner: &Inner,
+    cell: &SpaceCell,
+    key: &[u8],
+    mode: Mode,
+) -> Result<(), Error> {
+    write_when_ready(inner, cell, Reason::Duty(key), mode)
+        .await
+        .map(|_| ())
+}
+
+/// Whether a checkpoint may wait for the outbox.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Settle document edits and snapshots first.
+    Foreground,
+    /// The sync loop also services remote changes and shutdown, and the
+    /// outbox worker cannot wait for itself. Leave a snapshot to the worker,
+    /// which tries again as soon as it lands.
+    Background,
+}
+
+enum Reason<'a> {
+    Requested(Option<[u8; 32]>),
+    Cadence,
+    Duty(&'a [u8]),
+}
+
+impl Reason<'_> {
+    /// Another attempt or member may have written the checkpoint meanwhile.
+    async fn holds(&self, inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
+        Ok(match self {
+            Reason::Requested(_) => true,
+            Reason::Cadence => due(inner, &cell.rec()),
+            Reason::Duty(key) => inner
+                .db
+                .get(crate::store::table::BREAK_DUTY, key)
+                .await?
+                .is_some(),
+        })
+    }
+}
+
+/// `None` when the checkpoint was deferred or is no longer needed. The
+/// verified tree alone decides whether it is safe: local drafts, blocked
+/// writes and running uploads are not part of it.
 async fn write_when_ready(
     inner: &Inner,
     cell: &SpaceCell,
-    fake_state_hash: Option<[u8; 32]>,
-    background: bool,
+    reason: Reason<'_>,
+    mode: Mode,
 ) -> Result<Option<crate::CheckpointInfo>, Error> {
+    let background = mode == Mode::Background;
     let s = cell.id;
     let id = inner.ready_identity()?;
     if !may_checkpoint(inner, cell) {
@@ -1411,31 +1462,36 @@ async fn write_when_ready(
         ));
     }
     use crate::document::snapshot::{self, Progress};
-    if background {
-        // A periodic tick also services remote changes and shutdown. Let
-        // the dedicated sender finish queued document edits on its own.
-        if cell.outbox.try_lock().is_none()
-            || !crate::outbox::active_intents(inner, &s).await?.is_empty()
-        {
+    let _attempt = if background {
+        let Some(attempt) = cell.checkpoint.try_lock() else {
             return Ok(None);
-        }
+        };
+        attempt
     } else {
+        let attempt = cell.checkpoint.lock().await;
         snapshot::settle_pending(inner, cell).await?;
-    }
+        attempt
+    };
+    let fake_state_hash = match reason {
+        Reason::Requested(fake) => fake,
+        _ => None,
+    };
     let mut previous = None;
     let mut conflicts = 0u32;
     let mut lease: Option<String> = None;
     loop {
         cell.check_not_faulted()?;
         let mut st = cell.state.lock().await;
-        let progress = snapshot::stage(inner, cell, &mut st, previous).await?;
+        if !reason.holds(inner, cell).await? {
+            return Ok(None);
+        }
+        let progress = snapshot::stage(inner, cell, &mut st, previous, background).await?;
         if !matches!(progress, Progress::Safe) {
             // Sending and then verifying the signed snapshot requires this
             // same space lock. Recheck the tree after concurrent edits.
             drop(st);
             if background {
-                // Staging woke the sender. Keep the due time so a later
-                // tick can finish the checkpoint once the snapshot lands.
+                // Staging woke the outbox worker. Keep the due time.
                 return Ok(None);
             }
             crate::outbox::settle(inner, cell).await?;
@@ -1508,6 +1564,7 @@ async fn write_when_ready(
         process(inner, cell, &mut st).await?;
         drop(st);
         inner.ckpt_due.borrow_mut().remove(&s);
+        cell.snapshots.borrow_mut().clear();
         return Ok(Some(crate::CheckpointInfo {
             keyring_n: n,
             seq: p.seq,
@@ -1532,7 +1589,7 @@ pub(crate) fn due(inner: &Inner, rec: &crate::store::SpaceRecord) -> bool {
 
 /// C-12.1 evaluation for one space (after each verified commit and every 60 s): when the
 /// condition first holds, wait `CHECKPOINT_JITTER` and re-check, then checkpoint.
-pub(crate) async fn tick(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+pub(crate) async fn tick(inner: &Inner, cell: &SpaceCell, mode: Mode) -> Result<(), Error> {
     let s = cell.id;
     if cell.is_faulted()
         || !matches!(*cell.status.borrow(), SpaceStatus::Ok)
@@ -1547,7 +1604,7 @@ pub(crate) async fn tick(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
         let j = fsync_crypto::rng::u32().map(u64::from).unwrap_or(0);
         now + j * crate::config::CHECKPOINT_JITTER_MS / (u64::from(u32::MAX) + 1)
     });
-    if now < at || cell.outbox.try_lock().is_none() {
+    if now < at || mode == Mode::Background && cell.checkpoint.try_lock().is_none() {
         return Ok(());
     }
     // Re-check after the jitter: another member may have checkpointed.
@@ -1556,7 +1613,7 @@ pub(crate) async fn tick(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
         inner.ckpt_due.borrow_mut().remove(&s);
         return Ok(());
     }
-    match write_when_ready(inner, cell, None, true).await {
+    match write_when_ready(inner, cell, Reason::Cadence, mode).await {
         Ok(_) => Ok(()),
         Err(Error::InvalidArgument(_)) => {
             inner.ckpt_due.borrow_mut().remove(&s);

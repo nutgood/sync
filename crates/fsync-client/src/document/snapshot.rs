@@ -247,6 +247,23 @@ pub(crate) async fn settle_pending(inner: &Inner, cell: &SpaceCell) -> Result<()
     Ok(())
 }
 
+/// A document snapshot handed to the outbox.
+#[derive(Clone, Copy)]
+pub(crate) struct Submitted {
+    state: Hash32,
+    at_seq: u64,
+    at_ms: u64,
+}
+
+/// A signed snapshot can fail to fit a nearly full node record.
+/// A retry with the identical head cannot help and would loop forever.
+fn not_accepted() -> Error {
+    Error::InvalidArgument(
+        "The document snapshot was not accepted. Check the document metadata size before retrying."
+            .into(),
+    )
+}
+
 pub(crate) enum Progress {
     Safe,
     Settle,
@@ -255,11 +272,14 @@ pub(crate) enum Progress {
 
 /// Snapshot up to 16 documents per signed batch to bound staging space.
 /// The caller settles this intent outside the space mutex and checks again.
+/// A background caller cannot settle. It never stages behind a queued edit,
+/// nor the same document again and again while other devices edit it.
 pub(crate) async fn stage(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut SpaceState,
     previous: Option<(NodeId, Hash32)>,
+    background: bool,
 ) -> Result<Progress, Error> {
     if !crate::log::ensure_tree(inner, cell, st).await? {
         return Err(Error::KeyUnavailable);
@@ -292,7 +312,8 @@ pub(crate) async fn stage(
     if crate::outbox::active_intents(inner, &cell.id)
         .await?
         .iter()
-        .any(|i| i.ops.iter().any(super::is_snapshot))
+        .flat_map(|i| &i.ops)
+        .any(|op| super::is_snapshot(op) || background && op.kind == "doc")
     {
         return Ok(Progress::Settle);
     }
@@ -307,21 +328,39 @@ pub(crate) async fn stage(
             "A writer must snapshot pending document changes before checkpointing.".into(),
         ));
     }
+    let now = inner.now_ms();
+    let mut nodes = Vec::new();
+    for node in pending {
+        let last = cell.snapshots.borrow().get(&node).copied();
+        if background && let Some(last) = last {
+            let doc = tree.record(node).await.map_err(terr)?.and_then(|r| r.doc);
+            if doc.is_some_and(|d| d.state == last.state.0 && d.last.seq <= last.at_seq) {
+                return Err(not_accepted());
+            }
+            if now.abs_diff(last.at_ms) < crate::config::SNAPSHOT_RETRY_MS {
+                continue;
+            }
+        }
+        nodes.push(node);
+        if nodes.len() == 16 {
+            break;
+        }
+    }
+    if nodes.is_empty() {
+        return Ok(Progress::Settle);
+    }
     let seq = cell.rec.borrow().seq;
     let prov = crate::tree::prov_locked(inner, cell, st).await?;
     let mut stage = Stage::new(inner, cell, &prov)?;
     let tree = &st.tree.as_ref().ok_or(Error::KeyUnavailable)?.state;
     let max = inner.api.instance()?.limits.max_batch_bytes;
     let mut progress = Progress::Settle;
-    for node in pending.into_iter().take(16) {
+    let mut submitted = Vec::new();
+    for node in nodes {
         let replica = load(inner, cell, tree, node).await?;
         let state = Hash32(replica.state_hash());
-        // A signed snapshot can fail to fit a nearly full node record.
-        // A retry with the identical head cannot help and would loop forever.
         if previous == Some((node, state)) {
-            return Err(Error::InvalidArgument(
-                "The document snapshot was not accepted. Check the document metadata size before retrying.".into(),
-            ));
+            return Err(not_accepted());
         }
         let sealed = seal(cell, &replica)?;
         let id = sealed.manifest_id;
@@ -353,6 +392,14 @@ pub(crate) async fn stage(
             .blob_put(BlobKind::Pending, &id.0, &sealed.object)
             .await?;
         stage.pending_bytes += size;
+        submitted.push((
+            node,
+            Submitted {
+                state,
+                at_seq: seq,
+                at_ms: now,
+            },
+        ));
         stage.uploads.push(UploadJob {
             edges: vec![],
             chunks: vec![JobChunk(ChunkId(id.0), size)],
@@ -367,5 +414,6 @@ pub(crate) async fn stage(
     stage
         .commit(inner, cell, "Save document snapshots".into())
         .await?;
+    cell.snapshots.borrow_mut().extend(submitted);
     Ok(progress)
 }

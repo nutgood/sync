@@ -26,6 +26,13 @@ Rebasing onto an accepted checkpoint persists only the replayed suffix.
 ## Publishing a checkpoint
 
 1. Settle pending local document edits and prior snapshot uploads.
+   A scheduled or history-break checkpoint of the sync loop never waits for
+   the outbox. It ignores unrelated queued writes and proceeds if the verified
+   tree is already safe. Otherwise it stages snapshots once no document edit
+   is queued and returns. The outbox worker resumes the attempt when they
+   land, before it sends the next edit. In the background a document gets
+   at most one snapshot per 30 seconds, and none for a state that was
+   already submitted without being accepted.
 2. Find documents with no snapshot covering their latest verified change.
    Seal each full replica into an independent container under a fresh file
    key using the manifest root key derivation. The object has no child edges.

@@ -2,6 +2,8 @@
 //! long-poll modes, notifications and periodic work.
 
 #[cfg(test)]
+mod checkpoint_tests;
+#[cfg(test)]
 mod consistency;
 #[cfg(test)]
 mod poll_tests;
@@ -22,6 +24,7 @@ use futures::future::{Either, LocalBoxFuture, select};
 use futures::stream::FuturesUnordered;
 
 use crate::api::realtime::{RtConn, realtime_url};
+use crate::checkpoint::Mode;
 use crate::config::{
     LOG_PAGE_LIMIT, LONG_POLL_WAIT_S, QUOTA_RETRY_MS, RT_DEAD_AFTER_MS, RT_PING_INTERVAL_MS,
     SPACE_LIST_REFRESH_MS, SPACE_PAGE_LIMIT, SUBSCRIBE_PER_CONNECTION, SUBSCRIBE_PER_MESSAGE,
@@ -352,11 +355,12 @@ async fn complete_invites(inner: &Inner) -> Result<(), Error> {
 
 /// After records arrived by push or long poll: a history-break duty of this space whose
 /// rewraps are now verified writes its checkpoint immediately (C-14.1 "When a space's
-/// rewraps are verified it immediately writes a checkpoint"), not at the next tick. Only
-/// store errors are returned.
-async fn after_push(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
+/// rewraps are verified it immediately writes a checkpoint"), not at the next tick. The
+/// outbox worker does the same once a document snapshot landed. Never waits for the
+/// outbox. Only store errors are returned.
+pub(crate) async fn after_push(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
     if let Some(c) = inner.space_cell(s)
-        && let Err(Error::Store(e)) = crate::checkpoint::tick(inner, &c).await
+        && let Err(Error::Store(e)) = crate::checkpoint::tick(inner, &c, Mode::Background).await
     {
         return Err(Error::Store(e));
     }
@@ -368,21 +372,44 @@ async fn after_push(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
     {
         return Ok(());
     }
-    match crate::membership::run_duties(inner).await {
+    match crate::membership::run_space_duties(inner, s, Mode::Background).await {
         Err(Error::Store(e)) => Err(Error::Store(e)),
         _ => Ok(()),
     }
 }
 
 /// C-12.1 "evaluated after each verified commit": the cadence check of every followed
-/// space. Only store errors are returned.
+/// space by an explicit flush. Only store errors are returned.
 async fn checkpoint_ticks(inner: &Inner) -> Result<(), Error> {
     for c in followed(inner) {
-        if let Err(Error::Store(e)) = crate::checkpoint::tick(inner, &c).await {
+        if let Err(Error::Store(e)) = crate::checkpoint::tick(inner, &c, Mode::Foreground).await {
             return Err(Error::Store(e));
         }
     }
     Ok(())
+}
+
+/// Whether a checkpoint left a snapshot which the outbox can still send.
+async fn unsent_snapshots(inner: &Inner) -> Result<bool, Error> {
+    {
+        let st = inner.status.borrow();
+        if st.pending_batches <= st.blocked.len() as u64 {
+            return Ok(false);
+        }
+    }
+    for c in followed(inner) {
+        let rows = crate::outbox::active_intents(inner, &c.id).await?;
+        if rows
+            .first()
+            .is_some_and(|i| i.state != crate::store::IntentState::Blocked)
+            && rows
+                .iter()
+                .any(|i| i.ops.iter().any(crate::document::is_snapshot))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Periodic work of `run()` (C-15.6), every `TICK_MS`: checkpoint cadence (C-12.1),
@@ -400,9 +427,9 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
         return Ok(());
     }
     for c in followed(inner) {
-        keep(crate::checkpoint::tick(inner, &c).await)?;
+        keep(crate::checkpoint::tick(inner, &c, Mode::Background).await)?;
     }
-    keep(crate::membership::run_duties(inner).await)?;
+    keep(crate::membership::run_duties(inner, Mode::Background).await)?;
     keep(crate::membership::resume_revocation(inner).await)?;
     keep(crate::membership::run_rotations(inner).await)?;
     keep(crate::machine::maintain(inner).await.map(|_| ()))?;
@@ -727,7 +754,7 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
         {
             return Err(Error::Store(e));
         }
-        if let Err(Error::Store(e)) = crate::membership::run_duties(inner).await {
+        if let Err(Error::Store(e)) = crate::membership::run_duties(inner, Mode::Foreground).await {
             return Err(Error::Store(e));
         }
         let pass = flush_all_settled(inner, &mut retries).await?;
@@ -744,11 +771,18 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
             catch_up_all(inner).await?;
             // A history-break checkpoint must follow the final committed rewrap
             // batch. A foreground-only caller may have no periodic tick to do it.
-            if let Err(Error::Store(e)) = crate::membership::run_duties(inner).await {
+            if let Err(Error::Store(e)) =
+                crate::membership::run_duties(inner, Mode::Foreground).await
+            {
                 return Err(Error::Store(e));
             }
             // C-12.1: the checkpoint condition is evaluated after verified commits.
             checkpoint_ticks(inner).await?;
+            // An interrupted checkpoint is no failure of this flush, but its
+            // snapshot is a queued write like any other.
+            if pass.stopped.is_none() && unsent_snapshots(inner).await? {
+                continue;
+            }
             // C-14.4: an interrupted revocation, then due epoch rotations after another
             // member's `account-key` (step 5).
             crate::membership::resume_revocation(inner).await?;

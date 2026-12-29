@@ -2013,7 +2013,9 @@ each verified commit and every 60 s.
 1. Settle pending document work. Stage encrypted snapshots for documents
    changed since their last covering snapshot. Release the mutex during
    upload, verify the signed batches and check again for concurrent edits.
-   Stop if the same unresolved state persists. Under the space mutex,
+   Stop if the same unresolved state persists. The sync loop never waits
+   for the outbox here. Its attempts leave the snapshots to the worker,
+   which resumes them once verified. `flush()` settles. Under the space mutex,
    require an empty `TreeState::unsafe_documents()` before signing and take
    `c = space.seq`, `h = space.head`. See [document checkpoints](../document-checkpoints.md).
 2. `pages = TreeState::checkpoint(&mut chunking_cache, &dk_newest)` (prolly-tree.md PT-9.2;

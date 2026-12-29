@@ -128,6 +128,13 @@ pub(crate) struct SpaceCell {
     /// and `Sync::flush` may both drive it; without this lock two workers could interleave
     /// on the same intent (e2e fix).
     pub outbox: Mutex<()>,
+    /// At most one scheduled checkpoint attempt at a time (C-12.1). A
+    /// foreground one may hold this while it waits for the outbox, so the
+    /// outbox worker and the sync loop must only ever try to acquire it.
+    pub checkpoint: Mutex<()>,
+    /// Snapshots staged since the last checkpoint. Background attempts are
+    /// separate calls, so they cannot remember these on their own.
+    pub snapshots: RefCell<BTreeMap<crate::NodeId, crate::document::snapshot::Submitted>>,
     /// Reopened roots and mounted children can both have unseen batches
     /// from this device. Check the log before choosing our first sequence.
     pub initial_log_covered: Cell<bool>,
@@ -166,6 +173,8 @@ impl SpaceCell {
             }),
             retained_base: Cell::new(None),
             outbox: Mutex::new(()),
+            checkpoint: Mutex::new(()),
+            snapshots: RefCell::new(BTreeMap::new()),
             initial_log_covered: Cell::new(false),
             recovered_mounts: RefCell::new(BTreeMap::new()),
             append: Cell::new(None),

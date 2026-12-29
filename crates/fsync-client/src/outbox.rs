@@ -1126,6 +1126,14 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
     }
     let mut b = WriteBatch::default();
     b.delete(table::OUTBOX, outbox_key(&s, id));
+    for op in &intent.ops {
+        // Never sent, so a checkpoint may stage the same snapshot again.
+        if crate::document::is_snapshot(op)
+            && let Some(node) = op.node_id
+        {
+            cell.snapshots.borrow_mut().remove(&node);
+        }
+    }
     if recovery_only(&intent) {
         forget_recovery(&mut b, &s, id);
     }
@@ -1472,6 +1480,7 @@ async fn flush_locked(
         let Some(signed) = first.signed.clone() else {
             return Err(Error::Protocol("sent intent without a signed batch".into()));
         };
+        let snapshot = first.ops.iter().any(crate::document::is_snapshot);
         let append = AppendGuard::start(cell, first.id, signed.device_seq);
         let r = if signed.commit_after.is_some() {
             compact::send(inner, cell, &first, &signed).await
@@ -1500,6 +1509,12 @@ async fn flush_locked(
                 backoff.reset();
                 if !reconciled(inner, cell, first.id, &signed).await? {
                     return Ok(Flushed::Waiting);
+                }
+                if snapshot {
+                    // A checkpoint waited for this. The next queued edit
+                    // would make its document unsafe again. Never settles,
+                    // since this worker holds the outbox lock.
+                    Box::pin(crate::sync_loop::after_push(inner, &s)).await?;
                 }
             }
             Err(e) => {

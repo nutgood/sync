@@ -38,6 +38,8 @@ pub const INVITE_TTL_MS: u64 = 7 * 86_400_000;
 pub const NEW_ACCOUNT_WARNING_MS: u64 = 30 * 86_400_000;
 /// Checkpoint jitter upper bound (C-12.1).
 pub const CHECKPOINT_JITTER_MS: u64 = 30_000;
+/// Least time between two background snapshots of one document (C-12.2 step 1).
+pub const SNAPSHOT_RETRY_MS: u64 = 30_000;
 /// Space list refresh period (C-15.1).
 pub const SPACE_LIST_REFRESH_MS: u64 = 5 * 60_000;
 /// Discovery document refetch age (C-3.1).

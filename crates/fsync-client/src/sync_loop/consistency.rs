@@ -807,35 +807,3 @@ fn cancelled_enqueue(background: bool) {
     block_on(sync.flush()).unwrap();
     assert_eq!(sync.status().pending_batches, 0);
 }
-
-#[test]
-fn due_checkpoint_yields_to_an_active_uploader() {
-    let (srv, sync, space) = setup("checkpoint-busy@example.org");
-    let doc = block_on(space.doc("/plan")).unwrap();
-    block_on(sync.flush()).unwrap();
-    block_on(doc.edit(&[crate::document::Edit::Splice {
-        at: 0,
-        delete: 0,
-        insert: "draft".into(),
-    }]))
-    .unwrap();
-    srv.clock.advance(86_400_001);
-    let cell = sync.inner.space_cell(&space.id()).unwrap();
-    assert!(crate::checkpoint::due(&sync.inner, &cell.rec()));
-    sync.inner.ckpt_due.borrow_mut().insert(space.id(), 0);
-    block_on(async {
-        let _upload = cell.outbox.lock().await;
-        let mut tick = Box::pin(crate::checkpoint::tick(&sync.inner, &cell));
-        assert!(matches!(
-            futures::poll!(&mut tick),
-            std::task::Poll::Ready(Ok(()))
-        ));
-    });
-    assert!(sync.inner.ckpt_due.borrow().contains_key(&space.id()));
-    block_on(sync.flush()).unwrap();
-    for _ in 0..3 {
-        block_on(crate::checkpoint::tick(&sync.inner, &cell)).unwrap();
-        block_on(sync.flush()).unwrap();
-    }
-    assert!(!crate::checkpoint::due(&sync.inner, &cell.rec()));
-}

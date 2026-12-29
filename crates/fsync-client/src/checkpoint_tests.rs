@@ -2,6 +2,7 @@
 
 use pollster::block_on;
 
+use crate::checkpoint::Mode;
 use crate::error::Error;
 use crate::events::Event;
 use crate::objects::tests::{data, setup};
@@ -145,14 +146,14 @@ fn cadence() {
     }
     .advance(86_400_000 + 1);
     assert!(crate::checkpoint::due(&inner, &c.rec()));
-    block_on(crate::checkpoint::tick(&inner, &c)).unwrap();
+    block_on(crate::checkpoint::tick(&inner, &c, Mode::Background)).unwrap();
     // The jitter (< 30 s) is pending, then the checkpoint is written.
     _srv.clock.advance(31_000);
-    block_on(crate::checkpoint::tick(&inner, &c)).unwrap();
+    block_on(crate::checkpoint::tick(&inner, &c, Mode::Background)).unwrap();
     assert!(c.rec().tree_base.is_some());
     assert!(!crate::checkpoint::due(&inner, &c.rec()));
     // Nothing new: ticking again does nothing.
-    block_on(crate::checkpoint::tick(&inner, &c)).unwrap();
+    block_on(crate::checkpoint::tick(&inner, &c, Mode::Background)).unwrap();
     assert!(inner.ckpt_due.borrow().is_empty());
     let _ = Error::Offline;
 }
