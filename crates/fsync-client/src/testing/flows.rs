@@ -1,13 +1,13 @@
 //! End-to-end flows of the client core against the in-memory fake server (client.md
 //! C-18.1–C-18.5, C-15, C-16, C-7).
 
-use futures::future::{Either, select};
+use futures::future::{Either, FutureExt, select};
 use pollster::block_on;
 
 use crate::account::{AccountStatus, EnrollmentOutcome, KeyChoice, SignUpOutcome, master_groups};
 use crate::error::{Error, TamperCheck};
 use crate::events::Event;
-use crate::host::Host;
+use crate::host::{Host, HttpResponse};
 use crate::inner::SpaceStatus;
 use crate::meta::MetaValue;
 use crate::store::memory::MemoryStore;
@@ -747,6 +747,53 @@ fn signin_required_retries_with_fresh_token() {
     block_on(a.me()).unwrap();
     assert!(!once.get());
     assert_eq!(tokens.fresh_calls.get(), 1);
+}
+
+/// C-7.1: `unavailable` when opening a session (e.g. the identity provider does not answer)
+/// says nothing about the device. The loop backs off and opens a session later.
+#[test]
+fn an_unavailable_session_does_not_question_the_device() {
+    let srv = server();
+    let a = open(&srv, &MemoryStore::new(), "uma@example.org", "laptop");
+    signed_up(&a);
+    let mut events = a.events();
+    let refusals = std::rc::Rc::new(core::cell::Cell::new(3));
+    let left = refusals.clone();
+    srv.set_intercept(move |req| {
+        if !req.url.ends_with("/v1/sessions") || left.get() == 0 {
+            return None;
+        }
+        left.set(left.get() - 1);
+        let p = fsync_proto::Problem::new(fsync_proto::ErrorCode::Unavailable, "no keys");
+        Some(HttpResponse {
+            status: 503,
+            headers: vec![],
+            body: serde_json::to_vec(&p).unwrap(),
+        })
+    });
+    srv.drop_sessions();
+    let driver = async {
+        for _ in 0..10_000 {
+            if refusals.get() == 0 && a.me().await.is_ok() {
+                break;
+            }
+            yield_now().await;
+        }
+        a.shutdown();
+    };
+    block_on(async {
+        match select(a.run(), Box::pin(driver)).await {
+            Either::Left((r, _)) => r,
+            Either::Right((_, run)) => run.await,
+        }
+    })
+    .unwrap();
+    assert_eq!(refusals.get(), 0);
+    assert!(matches!(a.account_status(), AccountStatus::Ready { .. }));
+    while let Some(Some(event)) = events.next().now_or_never() {
+        assert_ne!(event, Event::DeviceVerificationRequired);
+        assert_ne!(event, Event::DeviceRemoved);
+    }
 }
 
 /// C-7.1: `unauthorized` when opening a session → the own chain is re-read; a removed

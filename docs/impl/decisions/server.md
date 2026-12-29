@@ -1743,7 +1743,8 @@ device_id || client_nonce || server_nonce)` (S-18 C-5).
 
 Create (`POST /v1/sessions`):
 1. Account exists (`not_found`), `status == active` (`unauthorized`).
-2. Person: if `id_token` present: verify (S-13.3) else `unauthorized`; `identity[iss,sub]`
+2. Person: if `id_token` present: verify (S-13.3), else `unauthorized`, or `unavailable`
+   while its issuer does not answer or Drive cannot read its account; `identity[iss,sub]`
    must map to this account else `unauthorized`; set `account.email/email_verified`
    and `device_signin[account, device] = now`. If absent: `device_signin[account, device]`
    must be `>= now - id_token_max_age` (default 30 days) else `signin_required` (SI-13).

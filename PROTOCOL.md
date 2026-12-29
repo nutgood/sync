@@ -2715,5 +2715,7 @@ interface Problem {
 | `missing_chunk` | 422 | An edge names a chunk the server does not hold | Upload it |
 | `suite_rejected` | 422 | Structure uses a suite below the space’s minimum | Upgrade |
 | `rate_limited` | 429 | Too many requests | Retry after `Retry-After` |
+| `internal` | 500 | The server failed. The outcome is unknown | Back off, then repeat the same request |
+| `unavailable` | 503 | Temporarily unavailable, for example at capacity or while the identity provider does not answer. Says nothing about the credentials | Repeat the same request after `Retry-After` |
 
 Over the realtime channel, a `REJECT` message carries the same `code` and the same extra members.

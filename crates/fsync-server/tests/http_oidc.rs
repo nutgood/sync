@@ -391,3 +391,132 @@ async fn configured_issuer_verification() {
         .await
         .expect(401, "unauthorized");
 }
+
+/// server.md S-13.3 / S-7.10: while an issuer does not answer, every call that takes an ID
+/// token is `unavailable` with `Retry-After`. Nothing runs or is stored for its key, so the
+/// same request succeeds later. An invalid token is still `unauthorized`.
+#[tokio::test]
+async fn an_issuer_outage_is_not_an_unauthorized_token() {
+    use axum::{Json, Router, http::StatusCode, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    };
+
+    // An issuer that can stop answering, signing with the keys of `idp`.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}/oidc", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key.der");
+    let idp = fsync_server::oidc_dev::DevIssuer::load_or_create(
+        &key,
+        issuer.clone(),
+        Arc::new(fsync_server::SystemClock),
+    )
+    .unwrap();
+    let up = Arc::new(AtomicBool::new(false));
+    let (disc, jwks, answers) = (
+        json!({"issuer": issuer, "jwks_uri": format!("{issuer}/jwks")}),
+        idp.jwks_json(),
+        up.clone(),
+    );
+    let app = Router::new()
+        .route(
+            "/oidc/.well-known/openid-configuration",
+            get(move || async move {
+                if answers.load(SeqCst) {
+                    Ok(Json(disc))
+                } else {
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        )
+        .route("/oidc/jwks", get(move || async move { Json(jwks) }));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let mut cfg = Config::default();
+    cfg.oidc.issuers = vec![OidcIssuer {
+        issuer,
+        audiences: None,
+    }];
+    let h = H::start_with(TestOptions {
+        config: Some(cfg),
+        ..TestOptions::default()
+    })
+    .await;
+    let a = h.create_person("a@x.org").await;
+
+    let dev = Dev::new();
+    let e0 = entry0(
+        &dev,
+        &KemKeyPair::generate().unwrap(),
+        Some(&SigKeyPair::generate().unwrap()),
+        None,
+    );
+    let calls = |token: &str| {
+        let keys = |k: &[u8]| b64_encode(k);
+        [
+            (
+                "/v1/accounts",
+                json!({"id_token": token, "entry": b64_encode(&e0), "master_blob": b64_encode(b"m")}),
+            ),
+            (
+                "/v1/sessions",
+                json!({"id_token": token, "account_id": a.hex(), "device_id": hex::encode(a.dev.id),
+                       "client_nonce": b64_encode(&[7; 32])}),
+            ),
+            (
+                "/v1/enrollments",
+                json!({"id_token": token, "device_id": hex::encode(dev.id),
+                       "dkem_public": keys(dev.kem.public_key().as_bytes()),
+                       "dsig_public": keys(dev.sig.public_key().as_bytes()),
+                       "client_id": "app", "namespace": "org.example.app",
+                       "requested_key": "own"}),
+            ),
+            ("/v1/recovery/master-blob", json!({"id_token": token})),
+            ("/v1/me/reset", json!({"id_token": token})),
+        ]
+    };
+    let valid = idp.mint("b@x.org", "app", true, 3600, None).unwrap();
+    let chain = format!("/v1/accounts/{}/chain", a.hex());
+    for (token, status, code) in [
+        (valid.as_str(), 503, "unavailable"),
+        ("not-a-token", 401, "unauthorized"),
+    ] {
+        for key in [None, Some("k")] {
+            for (path, body) in calls(token) {
+                let mut rb = h.http.post(h.url(path)).json(&body);
+                if let Some(key) = key {
+                    rb = rb.header("idempotency-key", key);
+                }
+                let r = h.send(rb).await;
+                r.expect(status, code);
+                assert_eq!(r.header("retry-after").is_some(), status == 503, "{path}");
+                // The cause can name internal addresses. It is only logged.
+                assert!(!String::from_utf8_lossy(&r.body).contains("127.0.0.1"));
+            }
+        }
+        let rb = h.http.get(h.url(&chain)).header("fsync-id-token", token);
+        h.send(rb).await.expect(status, code);
+    }
+
+    // The issuer answers again. The first attempt left nothing behind for its key.
+    up.store(true, SeqCst);
+    let (path, body) = calls(&valid)[0].clone();
+    let retry = || {
+        h.http
+            .post(h.url(path))
+            .header("idempotency-key", "k")
+            .json(&body)
+    };
+    let started = std::time::Instant::now();
+    let first = loop {
+        let r = h.send(retry()).await;
+        if r.status != 503 {
+            break r;
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    first.ok();
+    assert_eq!(h.send(retry()).await.body, first.body);
+}
