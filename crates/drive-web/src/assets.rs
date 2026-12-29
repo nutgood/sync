@@ -24,9 +24,16 @@ fn configure(html: &Bytes, key: &str, value: &str) -> Result<Bytes, Failure> {
 
 #[derive(Clone, Copy)]
 pub enum Site<'a> {
-    Combined,
-    Admin { drive: Option<&'a str> },
-    Drive { api: &'a str },
+    /// Set the Drive origin when the admin console has its own hostname.
+    Combined {
+        drive: Option<&'a str>,
+    },
+    Admin {
+        drive: Option<&'a str>,
+    },
+    Drive {
+        api: &'a str,
+    },
 }
 
 pub fn assets(
@@ -62,7 +69,9 @@ pub fn assets(
         .clone();
     let html = match site {
         Site::Drive { api } => configure(&html, "sync-api", api)?,
-        Site::Admin { drive: Some(drive) } => configure(&html, "drive-origin", drive)?,
+        Site::Admin { drive: Some(drive) } | Site::Combined { drive: Some(drive) } => {
+            configure(&html, "drive-origin", drive)?
+        }
         _ => html,
     };
     let index =

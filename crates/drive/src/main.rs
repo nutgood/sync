@@ -353,21 +353,6 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     let lock = fs::File::create(cli.data.join("drive.lock"))?;
     lock.try_lock()
         .map_err(|_| "Another Drive process holds this data directory")?;
-    let mut web = if cli.api_only {
-        // No implicit reads of a local checkout in API-only mode.
-        match cli.web.as_deref() {
-            Some(path) => assets(
-                Some(path),
-                &[],
-                Site::Admin {
-                    drive: cli.url.as_deref(),
-                },
-            )?,
-            None => axum::Router::new(),
-        }
-    } else {
-        assets(cli.web.as_deref(), EMBEDDED, Site::Combined)?
-    };
     let key = cli
         .admin_token_file
         .as_deref()
@@ -383,6 +368,22 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
     configure_storage(&cli, &mut cfg)?;
     let sites = Sites::load(&cli, &cfg.public_url)?;
     let origin = sites.drive.clone();
+    let mut web = if cli.api_only {
+        // No implicit reads of a local checkout in API-only mode.
+        match cli.web.as_deref() {
+            Some(path) => assets(
+                Some(path),
+                &[],
+                Site::Admin {
+                    drive: cli.url.as_deref(),
+                },
+            )?,
+            None => axum::Router::new(),
+        }
+    } else {
+        let drive = (sites.admin != origin).then_some(origin.as_str());
+        assets(cli.web.as_deref(), EMBEDDED, Site::Combined { drive })?
+    };
     let login = oidc::Settings::from_env(&cfg, &sites)?;
     login.configure_sync(&mut cfg);
     let (id, deps) = local_services(&cfg, Arc::new(SystemClock), login).await?;
@@ -527,7 +528,7 @@ mod http_tests {
         let app = drive_router(
             &server,
             id,
-            assets(Some(&web), &[], Site::Combined).unwrap(),
+            assets(Some(&web), &[], Site::Combined { drive: None }).unwrap(),
             sites,
         );
         let (stop, end) = tokio::sync::oneshot::channel();
@@ -608,6 +609,74 @@ mod http_tests {
         assert_eq!(res.headers()["cache-control"], "no-store");
         assert!(res.json::<serde_json::Value>().await.unwrap()["token"].is_string());
         assert_eq!(req().send().await.unwrap().status(), 403);
+        stop.send(()).unwrap();
+        t.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_private_admin_hostname_opens_the_console_and_links_to_drive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let web = tmp.path().join("web");
+        fs::create_dir_all(web.join("assets")).unwrap();
+        fs::write(
+            web.join("index.html"),
+            r#"<meta name="drive-origin" content="">"#,
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cli = Cli::parse_from(["drive"]);
+        cli.url = None; // Ignore operator environment in a local test.
+        let admin = format!("http://localhost:{port}");
+        cli.admin_url = Some(admin.clone());
+        cli.data = tmp.path().join("data");
+        fs::create_dir_all(&cli.data).unwrap();
+        let cfg = config(&cli, listener.local_addr().unwrap()).unwrap();
+        let base = cfg.public_url.clone();
+        let (id, deps) = local_services(&cfg, Arc::new(SystemClock), Default::default())
+            .await
+            .unwrap();
+        let server = Server::new(cfg, deps).await.unwrap();
+        let sites = Sites::load(&cli, &base).unwrap();
+        let ui = assets(Some(&web), &[], Site::Combined { drive: Some(&base) }).unwrap();
+        let app = drive_router(&server, id, ui, sites);
+        let (stop, end) = tokio::sync::oneshot::channel();
+        let t = tokio::spawn(server.serve_router(app, listener, async {
+            let _ = end.await;
+        }));
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        // Address both names through one socket, like a reverse proxy.
+        let get = |host: &str, path: &str| {
+            client
+                .get(format!("{base}{path}"))
+                .header("host", host.split_once("://").unwrap().1)
+        };
+        let root = get(&admin, "/").send().await.unwrap();
+        assert_eq!(root.status(), 307);
+        assert_eq!(root.headers()["location"], "/admin/");
+        assert_eq!(root.headers()["cache-control"], "no-store");
+        let console = get(&admin, "/admin/").send().await.unwrap();
+        assert_eq!(console.status(), 200);
+        assert_eq!(
+            console.text().await.unwrap(),
+            format!(r#"<meta name="drive-origin" content="{base}">"#)
+        );
+        assert_eq!(get(&base, "/").send().await.unwrap().status(), 200);
+        for (host, path) in [
+            (admin.as_str(), "/link/abc"),
+            (&admin, "/drive/oidc/callback"),
+            (&admin, "/drive/config"),
+            (&base, "/admin/"),
+            ("http://other.invalid", "/"),
+        ] {
+            let res = get(host, path).send().await.unwrap();
+            assert_eq!(res.status(), 403, "{host}{path}");
+        }
+        let foreign = get(&admin, "/").header("origin", "https://other.invalid");
+        assert_eq!(foreign.send().await.unwrap().status(), 403);
         stop.send(()).unwrap();
         t.await.unwrap().unwrap();
     }

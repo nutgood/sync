@@ -42,9 +42,9 @@
   let revision = 0;
   const api = new AdminApi(() => logout("Your administrator session expired. Sign in again."));
   const host = location.host;
-  const driveURL = import.meta.env.MODE === "admin"
-    ? document.querySelector<HTMLMetaElement>('meta[name="drive-origin"]')?.content
-    : "/";
+  // Set for a separate API image and for a private admin hostname.
+  const driveURL = document.querySelector<HTMLMetaElement>('meta[name="drive-origin"]')?.content ||
+    (import.meta.env.MODE === "admin" ? undefined : "/");
   const controls = $derived({api,summary:summary!,inform,refresh});
   function navigate() {
     route=location.hash.slice(1);

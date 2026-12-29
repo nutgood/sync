@@ -5,9 +5,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use drive_web::{WebPolicy, origin};
 use serde::Deserialize;
@@ -101,6 +101,22 @@ fn denied() -> Response {
         .into_response()
 }
 
+/// The bare private admin address opens the console, whether the Drive UI or
+/// the protocol router serves `/` on this installation.
+fn console(sites: &Sites, method: &Method, path: &str, headers: &HeaderMap) -> Option<Response> {
+    if method != Method::GET
+        || path != "/"
+        || sites.policy.valid_host(headers)
+        || !sites.admin_policy.valid_host(headers)
+        || !sites.admin_policy.same_origin(headers)
+    {
+        return None;
+    }
+    let mut response = Redirect::temporary("/admin/").into_response();
+    sites.admin_policy.protect(response.headers_mut());
+    Some(response)
+}
+
 /// This layer is only installed on UI assets and the administrator API.
 pub async fn private_site(State(sites): State<Arc<Sites>>, req: Request, next: Next) -> Response {
     // Nested Axum routes can strip a matched prefix from the request URI.
@@ -109,6 +125,9 @@ pub async fn private_site(State(sites): State<Arc<Sites>>, req: Request, next: N
         .extensions()
         .get::<axum::extract::OriginalUri>()
         .map_or(req.uri().path(), |uri| uri.path());
+    if let Some(redirect) = console(&sites, req.method(), path, req.headers()) {
+        return redirect;
+    }
     let admin = sites.api_only
         || path == "/admin"
         || path.starts_with("/admin/")
@@ -138,16 +157,7 @@ pub async fn private_site(State(sites): State<Arc<Sites>>, req: Request, next: N
 pub async fn protocol(State(sites): State<Arc<Sites>>, mut req: Request, next: Next) -> Response {
     let headers = req.headers();
     if !sites.policy.valid_host(headers) {
-        if req.method() == axum::http::Method::GET
-            && req.uri().path() == "/"
-            && sites.admin_policy.valid_host(headers)
-            && sites.admin_policy.same_origin(headers)
-        {
-            let mut res = axum::response::Redirect::temporary("/admin/").into_response();
-            sites.admin_policy.protect(res.headers_mut());
-            return res;
-        }
-        return denied();
+        return console(&sites, req.method(), req.uri().path(), headers).unwrap_or_else(denied);
     }
     let cross_origin = if sites.policy.same_origin(headers) {
         None

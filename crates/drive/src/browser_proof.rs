@@ -57,7 +57,7 @@ async fn checkpoint_host() {
     // The image pipeline embeds the same assets as the combined image.
     // Local proof-web runs from drive/ with the freshly built dist.
     let web_dir = EMBEDDED.is_empty().then_some(std::path::Path::new("dist"));
-    let web = assets(web_dir, EMBEDDED, Site::Combined).unwrap();
+    let web = assets(web_dir, EMBEDDED, Site::Combined { drive: None }).unwrap();
     // Browser automation cannot see every fetch from a SharedWorker.
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
+import { loopbackPorts } from "./ports";
 import { credentials, diagnose, expect, Instance, register, test } from "./fixtures";
 import { action, add, button, bytes, field, heading, newFolder, reloadDocument, screenshot, sync } from "./actions";
 import type { Detail, StorageSample, Summary, UserPage } from "../src/admin/api";
@@ -39,6 +40,31 @@ test("admin is opt-in and the public probes expose no account data",async ({driv
   expect((await request.post(drive.origin+"/admin/api/login")).status()).toBe(404);
   expect((await request.get(drive.origin+"/admin/api/summary")).status()).toBe(404);
   expect((await request.get(drive.origin+"/admin/api/storage")).status()).toBe(404);
+});
+
+test("a combined server opens the console at its private hostname and links back to Drive",async({page,request})=>{
+  const {drive,key}=instance();
+  try {
+    const [port]=await loopbackPorts(1);
+    drive.origin="http://127.0.0.1:"+port;
+    const host="http://localhost:"+port;
+    drive.environment.FSYNC_ADMIN_PUBLIC_URL=host;
+    await drive.start(true);
+    expect((await request.get(drive.origin+"/admin/")).status()).toBe(403);
+    expect((await request.get(host+"/link/test")).status()).toBe(403);
+    await page.goto(host);
+    await expect(page).toHaveURL(host+"/admin/");
+    const link=page.getByRole("link",{name:"Open Drive"});
+    await expect(link).toHaveAttribute("href",drive.origin);
+    await field(page,"Administrator key").fill(key);
+    await button(page,"Sign in to admin").click();
+    await expect(heading(page,"Overview")).toBeVisible();
+    await expect(link).toHaveAttribute("href",drive.origin);
+    await button(page,"Sign out").click();
+    await link.click();
+    await expect(heading(page,"Sign in to Drive")).toBeVisible();
+    await expect(page).toHaveURL(drive.origin+"/");
+  } finally { await drive.cleanup(); }
 });
 
 test("a fresh visit in the same tab leaves admin locked",async({page})=>{
