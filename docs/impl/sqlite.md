@@ -136,11 +136,13 @@ to the old row no longer contribute to the visible value. The same applies
 to an explicit delete and reinsert in one transaction, including when a
 cascade and its triggers delete the row or put it back.
 
-One case remains ambiguous. A `BEFORE UPDATE` trigger can make room by
-moving the row at the new key, and a trigger on a table that references it
-can then refill that key, only for `REPLACE` to remove the refill. The
-moved rows can then be taken for new ones or for each other. Avoid
-combining such triggers with `ON UPDATE CASCADE` on the same key.
+Some trigger combinations remain ambiguous, mainly with `REPLACE`. They
+need an `ON UPDATE CASCADE`, a trigger on the table it refers to, and a
+trigger on the referencing table that writes to the same key again. For
+example, `UPDATE OR REPLACE` removes the row at the new key and the second
+trigger then moves the arriving row on. The two rows can be taken for each
+other or for new ones. In such a schema, delete the row at the new key in
+an earlier statement instead of using `REPLACE`.
 
 For a setting that other devices should keep editing, use `UPDATE` or a
 SQLite UPSERT. The `DO UPDATE` branch preserves the existing identity.

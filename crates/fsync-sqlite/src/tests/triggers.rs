@@ -182,7 +182,22 @@ fn skipped_and_nested_updates_of_a_referenced_key_keep_each_identity() {
     // Make room at the new position before the update takes place.
     let shift = "CREATE TRIGGER room BEFORE UPDATE OF pos ON slot
          BEGIN UPDATE slot SET pos=pos+100 WHERE pos=NEW.pos AND pos<>OLD.pos; END;";
+    // The cascade of an update moves its row on, or another one away.
+    let hop = "CREATE TRIGGER audit AFTER UPDATE ON slot BEGIN SELECT 1; END;
+         CREATE TRIGGER hop AFTER UPDATE OF pos ON item WHEN NEW.pos<100
+         BEGIN UPDATE slot SET pos=pos+100 WHERE pos=NEW.pos; END;";
     for (trigger, edit, expected) in [
+        (
+            hop,
+            "UPDATE slot SET pos=7 WHERE pos=1",
+            [[2, 22], [107, 11]],
+        ),
+        (
+            hop,
+            "DELETE FROM item WHERE id=2; UPDATE slot SET pos=9 WHERE pos=2;
+             UPDATE slot SET pos=2 WHERE pos=1",
+            [[9, 22], [102, 11]],
+        ),
         (
             "",
             "UPDATE OR IGNORE slot SET pos=1 WHERE pos=2; UPDATE slot SET pos=3 WHERE pos=2",
@@ -212,6 +227,41 @@ fn skipped_and_nested_updates_of_a_referenced_key_keep_each_identity() {
             "UPDATE slot SET n=n+pos",
             "SELECT pos,n FROM slot ORDER BY pos",
             &expected.map(|row| row.map(Value::Integer).to_vec()),
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn moving_a_row_of_a_tree_never_swaps_its_identity_with_its_parent() {
+    let table = "CREATE TABLE node(k INTEGER PRIMARY KEY, n INTEGER,
+         up INTEGER REFERENCES node ON UPDATE CASCADE ON DELETE SET NULL);";
+    for (room, expected) in [
+        (
+            "UPDATE node SET k=k+100 WHERE k=NEW.k",
+            vec![[1, 11], [2, 33], [102, 22]],
+        ),
+        ("DELETE FROM node WHERE k=NEW.k", vec![[1, 11], [2, 33]]),
+    ] {
+        let schema = Schema::new(format!(
+            "{table} CREATE TRIGGER room BEFORE UPDATE OF k ON node WHEN OLD.k<>NEW.k
+             BEGIN {room}; END;"
+        ))
+        .column("node", "n", Merge::Counter);
+        let (l, m) = initial(
+            schema,
+            "INSERT INTO node VALUES(1,10,NULL),(2,20,1),(3,30,2)",
+        );
+        both_orders(
+            &l,
+            &m,
+            "UPDATE node SET k=2 WHERE k=3",
+            "UPDATE node SET n=n+k",
+            "SELECT k,n FROM node ORDER BY k",
+            &expected
+                .into_iter()
+                .map(|row| row.map(Value::Integer).to_vec())
+                .collect::<Vec<_>>(),
         );
     }
 }
