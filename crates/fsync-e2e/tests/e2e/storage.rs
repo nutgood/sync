@@ -1531,7 +1531,8 @@ async fn native_scan(env: &TestEnv, space: &fsync_client::Space) -> fsync_client
     // TestServer starts the listener asynchronously. Direct worker calls
     // must wait for PostgreSQL admission, especially with a warm SDK cache.
     let _ = space.storage_status().await.unwrap();
-    env.advance(std::time::Duration::from_secs(11));
+    // The longest default pause of an idle or failing tree.
+    env.advance(std::time::Duration::from_secs(61));
     let workers = Workers::new(env.server.server().state().clone());
     // Another space (for instance the encrypted vault) may also be due.
     let count = workers
@@ -1786,6 +1787,133 @@ fn native_disk_roundtrip() {
         }
         device.flush().await;
         assert_eq!(n.read_all().await.unwrap(), b"changed during restart");
+    });
+}
+
+/// Regression: a server queued an import and lost its lease before sending it. After
+/// another server imported newer files, the first one committed its old queue on top.
+#[cfg(target_os = "linux")]
+#[test]
+fn native_failover_ignores_a_stale_queue() {
+    use fsync_client::{Clock, Host, SyncConfig, Transport, TransportError};
+    use std::fs;
+
+    struct Cut;
+    impl Transport for Cut {
+        type Realtime = NoSocket;
+        async fn http(
+            &self,
+            _: fsync_client::HttpRequest,
+        ) -> Result<fsync_client::HttpResponse, TransportError> {
+            Err(TransportError::Unavailable("cut".into()))
+        }
+        async fn connect_realtime(&self, _: &str) -> Result<NoSocket, TransportError> {
+            Err(TransportError::Unsupported)
+        }
+    }
+    struct NoSocket;
+    impl fsync_client::RealtimeConnection for NoSocket {
+        async fn send(&self, _: Vec<u8>) -> Result<(), TransportError> {
+            Err(TransportError::Unsupported)
+        }
+        async fn recv(&self) -> Result<Option<Vec<u8>>, TransportError> {
+            Ok(None)
+        }
+        async fn close(&self) {}
+    }
+    struct Fixed(u64);
+    impl Clock for Fixed {
+        fn now_unix_ms(&self) -> u64 {
+            self.0
+        }
+        async fn sleep_ms(&self, _: u64) {}
+    }
+
+    run_local(async {
+        let temp = tempfile::tempdir().unwrap();
+        let env = TestEnv::start(native_options(&temp)).await;
+        let person = env.person("failover@example.org");
+        let device = env.device(&person, "Web", DeviceOpts::http_only()).await;
+        device.sync.sign_in_plaintext().await.unwrap();
+        let space = device
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let id = space.id();
+        let root = temp
+            .path()
+            .join("private/spaces")
+            .join(id.to_hex())
+            .join("files");
+        let writer = space.enable_native().await.unwrap().writer.unwrap();
+        published(&env, &space).await;
+        fs::write(root.join("edited.txt"), b"first").unwrap();
+        published(&env, &space).await;
+
+        // Server A reads two changes, queues them and loses its connection.
+        let state = env.server.server().state().clone();
+        let first = state.cfg.data_dir.join("native-replicas").join(id.to_hex());
+        {
+            let mut cfg = SyncConfig::new(
+                state.cfg.public_url.trim_end_matches('/'),
+                DeviceOpts::default().namespace,
+                "org.fsync.native.v1",
+                "Native files",
+            );
+            cfg.allow_http = true;
+            let store = fsync_client_native::FileStore::open(first.join(writer.to_hex())).unwrap();
+            let clock = Fixed(state.now_ms() as u64);
+            let sync = fsync_client::Sync::open(cfg, Host::new(Cut, store, clock))
+                .await
+                .unwrap();
+            let replica = sync.space_by_id(id).await.unwrap();
+            let bytes = |b: &[u8]| PutSource::Bytes(b.to_vec());
+            replica
+                .put("/new.txt", bytes(b"stale new file"), Default::default())
+                .await
+                .unwrap();
+            replica
+                .put("/edited.txt", bytes(b"stale edit"), Default::default())
+                .await
+                .unwrap();
+            assert!(!sync.pending_writes().await.unwrap().is_empty());
+        }
+
+        // Server B takes over with its own data directory and a newer tree.
+        let parked = first.with_file_name("server-a");
+        fs::rename(&first, &parked).unwrap();
+        fs::write(root.join("new.txt"), b"current new file").unwrap();
+        fs::write(root.join("edited.txt"), b"current edit").unwrap();
+        let state = published(&env, &space).await;
+
+        // The lease returns to A with its old queue.
+        fs::remove_dir_all(&first).unwrap();
+        fs::rename(&parked, &first).unwrap();
+        fs::write(root.join("later.txt"), b"found by A").unwrap();
+        let back = published(&env, &space).await;
+        assert!(back.head > state.head);
+        device.flush().await;
+        let mut names: Vec<_> = space
+            .list("/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["edited.txt", "later.txt", "new.txt"]);
+        for (name, text) in [
+            ("new.txt", "current new file"),
+            ("edited.txt", "current edit"),
+            ("later.txt", "found by A"),
+        ] {
+            let node = space.node(&format!("/{name}")).await.unwrap().unwrap();
+            assert_eq!(node.read_all().await.unwrap(), text.as_bytes());
+            assert!(node.conflicts().await.unwrap().len() <= 1, "{name}");
+            assert_eq!(fs::read(root.join(name)).unwrap(), text.as_bytes());
+        }
+        assert_eq!(fs::read_dir(first).unwrap().count(), 1, "leftover replica");
     });
 }
 
@@ -2425,7 +2553,7 @@ fn native_batch() {
         let workers = fsync_server::Workers::new(env.server.server().state().clone());
         let start = Instant::now();
         for _ in 0..10 {
-            env.advance(std::time::Duration::from_secs(11));
+            env.advance(std::time::Duration::from_secs(61));
             let run = workers
                 .run(fsync_server::Worker::NativeFiles)
                 .await

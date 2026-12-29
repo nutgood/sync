@@ -11,6 +11,8 @@ use fsync_client::{
     Host, HttpRequest, HttpResponse, LocalStore, MemoryStore, RealtimeConnection, Sync, SyncConfig,
     Transport, TransportError, store::table,
 };
+use fsync_client_native::FileStore;
+
 struct LocalClock(AppState);
 
 impl fsync_client::Clock for LocalClock {
@@ -187,20 +189,48 @@ pub(super) async fn generate(
     .map_err(|_| ApiError::internal("native preparation stopped"))?
 }
 
+/// Open this host's replica without the changes an earlier pass left unsent.
+/// Another server can have imported newer files since, and a late commit
+/// would compete with them. The tree and the receipts still describe every
+/// unsent change, so the current pass finds it again.
+async fn local(base: &std::path::Path) -> Result<FileStore, StoreError> {
+    use fsync_client::StoreError as Local;
+    let failed = |e: Local| invalid(format!("native replica: {e}"));
+    let moved = |e: std::io::Error| invalid(format!("native replica: {}", e.kind()));
+    let old = base.with_extension("discarded");
+    if old.exists() {
+        std::fs::remove_dir_all(&old).map_err(moved)?;
+    }
+    let store = FileStore::open(base).map_err(failed)?;
+    if store
+        .scan(table::OUTBOX, &[], None, 1)
+        .await
+        .map_err(failed)?
+        .is_empty()
+    {
+        return Ok(store);
+    }
+    // Rename first. An interrupted removal never leaves half a replica.
+    drop(store);
+    std::fs::rename(base, &old).map_err(moved)?;
+    std::fs::remove_dir_all(&old).map_err(moved)?;
+    FileStore::open(base).map_err(failed)
+}
+
 pub(super) async fn resume(lease: &work::Lease) -> tree::Checked<fsync_client::Space> {
     use fsync_client::{TableId, WriteBatch, store::meta_key};
     use tree::Failure;
     let id = lease.space;
     let writer = lease.writer.ok_or(Failure::Identity)?;
     let st = &lease.st;
-    let store = fsync_client_native::FileStore::open(
-        st.cfg
+    let store = local(
+        &st.cfg
             .data_dir
             .join("native-replicas")
             .join(hex::encode(id))
             .join(hex::encode(writer.0)),
     )
-    .map_err(|_| Failure::Unavailable)?;
+    .await?;
     if store
         .get(table::META, meta_key::IDENTITY)
         .await
