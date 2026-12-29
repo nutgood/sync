@@ -3,6 +3,9 @@ image:
   repository: registry.example.org/apps/sync
   tag: "0.1.0"
 publicUrl: https://drive.example.org
+# All anonymous clients of the controller share one request budget. If it overwrites
+# X-Forwarded-For and nothing else can reach Drive, set trustProxy to true.
+trustProxy: false
 ingress:
   enabled: true
   className: public

@@ -34,7 +34,7 @@ SYNC_QUOTA=100GiB
 FSYNC_DATABASE_POOL_SIZE=12
 ```
 
-The proxy must preserve Host. Set `DRIVE_TRUST_PROXY=true` only if it overwrites the forwarded client IP header and is the only route to Drive. Restrict `/admin` and `/admin/*` at the proxy. Do not log authorization headers, request bodies or OIDC callback queries.
+The proxy must preserve Host. By default all anonymous requests through a proxy share one budget of 10 requests per second with a burst of 50, so a busy sign-in period can return 429 to unrelated users. Set `DRIVE_TRUST_PROXY=true` to count each client separately, but only if the outermost proxy **overwrites** `X-Forwarded-For` and is the only route to Drive. The [cluster gateway](#run-multiple-apis-on-one-host) passes this header on unchanged. Restrict `/admin` and `/admin/*` at the proxy. Do not log authorization headers, request bodies or OIDC callback queries.
 
 Use the [image guide](../images/README.md#pin-verified-images) to generate a verified env file for the published combined or split containers. For local builds the default application image is `sync-host:local`. Pin an approved PostgreSQL 19 image with `SYNC_POSTGRES_IMAGE` if needed. For a routine source upgrade, [check migration requirements](#upgrade-an-existing-deployment), back up first, update the checkout, run `docker compose up --build -d --wait` again and check **Instance** in the console. Use `docker compose down` to stop. **Do not run `down -v` on data you want to keep.**
 

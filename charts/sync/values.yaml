@@ -40,6 +40,9 @@ web:
       memory: 256Mi
 # Additional trusted apps, each with a unique origin and clientId.
 browserApps: []
+# While false, every anonymous request through a gateway counts against the
+# gateway's own address, so all clients share one sign-in and request budget.
+# Set true only if the gateway overwrites X-Forwarded-For and is the only way in.
 trustProxy: false
 # Pause all requests. File storage retains a maintenance pod for offline
 # backups and restores. Object storage scales the API to zero.

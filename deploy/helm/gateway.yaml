@@ -12,6 +12,9 @@ httpRoute:
       namespace: gateways
       sectionName: https
 
+# All anonymous clients of the gateway share one request budget. If it overwrites
+# X-Forwarded-For, set trustProxy to true to count each client separately.
+trustProxy: false
 networkPolicy:
   enabled: true
   ingressFrom:
