@@ -506,6 +506,14 @@ fn reference_and_guide_match_the_observed_route_table() {
         .0;
     let guide = include_str!("../../../docs/impl/api-coverage.md");
     let templates = calls::ALL.map(|call| call.to_string());
-    assert_eq!(routes(section), templates);
     assert_eq!(routes(guide), templates);
+    // The demo covers the 40 draft calls. The protocol also lists the
+    // negotiated small-write extension next to the regular log append.
+    let mut protocol = templates.to_vec();
+    let append = calls::ALL
+        .iter()
+        .position(|&c| c == calls::LOG_APPEND)
+        .unwrap();
+    protocol.insert(append + 1, calls::COMMIT.to_string());
+    assert_eq!(routes(section), protocol);
 }
