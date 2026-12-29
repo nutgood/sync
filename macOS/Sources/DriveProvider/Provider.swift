@@ -1,3 +1,4 @@
+import CryptoKit
 import FileProvider
 import FinderKit
 import Foundation
@@ -14,6 +15,13 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
     public required init(domain: NSFileProviderDomain) {
         link = ProviderLink(domain.identifier.rawValue)
         manager = NSFileProviderManager(for: domain)
+        super.init()
+    }
+
+    /// Tests answer requests themselves and register no domain.
+    init(link: ProviderLink) {
+        self.link = link
+        manager = nil
         super.init()
     }
 
@@ -68,7 +76,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
             do {
                 let query = try ProviderFiles.creation(of: template, hasContents: url != nil)
                 let item = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
-                completionHandler(item, [], false, nil)
+                completionHandler(item, [], item.refetch, nil)
             } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
         }
     }
@@ -100,10 +108,12 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                     query.name = item.filename
                     query.parent = try FinderWire.node(item.parentItemIdentifier)
                     query.metadata = meta
+                    query.version = ProviderFiles.held(baseVersion)
                     result = try await ProviderFiles.save(query, from: nil, link: link, progress: progress)
                 } else {
-                    let value = try await link.request(FinderQuery("item", node: id))
-                    result = ProviderItem(try value.requireItem())
+                    var query = FinderQuery("item", node: id)
+                    query.version = ProviderFiles.held(baseVersion)
+                    result = try await ProviderFiles.save(query, from: nil, link: link, progress: progress)
                 }
                 completionHandler(result, remaining, result.refetch, nil)
             } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
@@ -171,6 +181,14 @@ enum ProviderFiles {
         guard let value = String(data: data, encoding: .utf8), !value.isEmpty else {
             throw NSFileProviderError(.versionNoLongerAvailable)
         }
+        return value
+    }
+
+    /// The contents this Mac has for an item. The system takes them for the
+    /// version Drive answers with, so Drive has to know if they are older.
+    static func held(_ base: NSFileProviderItemVersion) -> String? {
+        guard let value = String(data: base.contentVersion, encoding: .utf8),
+              value.utf8.count == 64, value.allSatisfy(\.isHexDigit) else { return nil }
         return value
     }
 
@@ -256,19 +274,37 @@ extension ProviderFiles {
             if failOnConflict { throw NSFileProviderError(.localVersionConflictingWithServer) }
             // Preserve this edit under a distinct name before refreshing the
             // original. A pending rename/reparent is returned to the system.
-            let current = try await link.request(FinderQuery("item", node: query.node)).requireItem()
+            // Until that refresh, the original holds this edit and not the
+            // current version, which Drive has to know for the next save.
+            var item = FinderQuery("item", node: query.node)
+            item.version = query.version
+            let current = try await link.request(item).requireItem()
             var copy = FinderQuery("create")
             copy.folder = false
             copy.parent = current.parent
             let filename = requestedName as NSString
             let suffix = filename.pathExtension
             let base = filename.deletingPathExtension.prefix(38)
-            let tag = UUID().uuidString.prefix(8)
+            let tag = try conflictTag(query, contents: url)
             copy.name = "\(base) (Mac conflict \(tag))" + (suffix.isEmpty ? "" : "." + suffix.prefix(12))
             _ = try await save(copy, from: url, link: link, progress: progress)
             let original = ProviderItem(current)
             original.refetch = true
             return original
         }
+    }
+
+    /// The same edit of the same version always gets the same name. If a reply
+    /// is lost, the next attempt finds its copy instead of adding another.
+    static func conflictTag(_ query: FinderQuery, contents url: URL) throws -> String {
+        var hash = SHA256()
+        hash.update(data: Data("\(query.node ?? "") \(query.version ?? "") ".utf8))
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        while let data = try file.read(upToCount: 1024 * 1024), !data.isEmpty {
+            try Task.checkCancellation()
+            hash.update(data: data)
+        }
+        return hash.finalize().prefix(4).map { String(format: "%02X", $0) }.joined()
     }
 }

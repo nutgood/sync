@@ -182,14 +182,30 @@ private final class NewItem: NSObject, NSFileProviderItem {
 
 private final class ScriptedSession: ProviderSession {
     var replies: [String]
-    var operations: [String] = []
+    var queries: [FinderQuery] = []
+    var operations: [String] { queries.map(\.op) }
     init(_ replies: String...) { self.replies = replies }
     func send(_ query: FinderQuery, file: FileHandle?, progress: Progress?) async throws -> FinderReply {
-        operations.append(query.op)
+        queries.append(query)
         let reply = try JSONDecoder().decode(FinderReply.self, from: Data(replies.removeFirst().utf8))
         try reply.validate()
         return reply
     }
+}
+
+/// Answers every request alike and keeps what was asked.
+private final class ScriptedHost: NSObject, DriveFinderHost, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked: [FinderQuery] = []
+    private let answer: Data
+    var queries: [FinderQuery] { lock.withLock { asked } }
+    init(_ answer: String) { self.answer = Data(answer.utf8) }
+    func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void) {
+        if let query = try? JSONDecoder().decode(FinderQuery.self, from: request) { lock.withLock { asked.append(query) } }
+        reply(answer)
+    }
+    func cancel(_ ticket: String) {}
+    func materializedItemsChanged() {}
 }
 
 private final class PausedHost: NSObject, DriveFinderHost {
@@ -250,6 +266,97 @@ extension ProviderTests {
         let current = ScriptedSession("{}")
         try await delete(current)
         XCTAssertEqual(current.operations, ["delete"])
+    }
+
+    /// Without the download, macOS would take the contents on this Mac for the
+    /// newer version, and the next save would replace someone else's edit.
+    func testEveryReplyPassesOnThatADownloadIsNeeded() async throws {
+        let record = String(decoding: try JSONEncoder().encode(sampleRecord()), as: UTF8.self)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Draft".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let version = String(repeating: "0f", count: 32)
+        let base = NSFileProviderItemVersion(contentVersion: Data(version.utf8), metadataVersion: Data("meta".utf8))
+        let item = ProviderItem(try sampleRecord())
+        for refetch in [true, false] {
+            let link = ProviderLink("scripted")
+            let host = ScriptedHost("{\"item\":\(record),\"refetch\":\(refetch)}")
+            let connection = NSXPCConnection(listenerEndpoint: try link.makeListenerEndpoint())
+            defer { connection.invalidate(); link.invalidate() }
+            connection.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
+            connection.remoteObjectInterface = NSXPCInterface(with: DriveFinderHandshake.self)
+            connection.exportedObject = host
+            connection.resume()
+            let handshake = try XCTUnwrap(connection.remoteObjectProxy as? DriveFinderHandshake)
+            let ready: Bool = await withCheckedContinuation { c in handshake.attach("scripted") { c.resume(returning: $0) } }
+            XCTAssertTrue(ready)
+            let provider = DriveFileProvider(link: link)
+            let created: Bool = await withCheckedContinuation { c in
+                _ = provider.createItem(basedOn: NewItem("Plan.md", .plainText), fields: .contents, contents: url,
+                                        options: [], request: NSFileProviderRequest()) { item, _, download, error in
+                    XCTAssertNotNil(item)
+                    XCTAssertNil(error)
+                    c.resume(returning: download)
+                }
+            }
+            XCTAssertEqual(created, refetch)
+            for fields: NSFileProviderItemFields in [.contents, .filename, .tagData] {
+                let changed: Bool = await withCheckedContinuation { c in
+                    _ = provider.modifyItem(item, baseVersion: base, changedFields: fields,
+                                            contents: fields == .contents ? url : nil, options: [],
+                                            request: NSFileProviderRequest()) { item, _, download, error in
+                        XCTAssertNotNil(item)
+                        XCTAssertNil(error)
+                        c.resume(returning: download)
+                    }
+                }
+                XCTAssertEqual(changed, refetch)
+            }
+            XCTAssertEqual(host.queries.map(\.op), ["create", "write", "move", "item"])
+            XCTAssertEqual(host.queries.dropFirst().map(\.version), [version, version, version])
+        }
+    }
+
+    func testAFolderHasNoContentsToCompare() throws {
+        XCTAssertNil(ProviderFiles.held(NSFileProviderItemVersion(contentVersion: Data("folder".utf8), metadataVersion: Data())))
+        XCTAssertNil(ProviderFiles.held(NSFileProviderItemVersion(contentVersion: Data([0xFF]), metadataVersion: Data())))
+    }
+
+    func testARepeatedConflictUsesTheSameCopy() async throws {
+        let record = String(decoding: try JSONEncoder().encode(sampleRecord()), as: UTF8.self)
+        let current = "{\"item\":\(record)}"
+        let stale = #"{"fault":"stale"}"#
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        func save(_ text: String, _ version: String, _ session: ScriptedSession) async throws -> ProviderItem {
+            try Data(text.utf8).write(to: url)
+            var query = FinderQuery("write", node: id)
+            query.version = version
+            return try await ProviderFiles.saveEdit(query, from: url, requestedName: "Plan.md", failOnConflict: false,
+                                                    link: session, progress: Progress(totalUnitCount: 1))
+        }
+        func name(_ text: String, _ version: String) async throws -> String {
+            let session = ScriptedSession(stale, current, current)
+            let original = try await save(text, version, session)
+            XCTAssertTrue(original.refetch)
+            XCTAssertEqual(session.operations, ["write", "item", "create"])
+            XCTAssertEqual(session.queries[1].version, version)
+            return try XCTUnwrap(session.queries[2].name)
+        }
+        // The copy arrives in Drive, its reply doesn't.
+        let lost = ScriptedSession(stale, current, #"{"fault":"unavailable"}"#)
+        do {
+            _ = try await save("My edit", "v1", lost)
+            XCTFail("A lost reply was taken for success")
+        } catch { XCTAssertEqual((error as? NSFileProviderError)?.code, .serverUnreachable) }
+        let first = try XCTUnwrap(lost.queries.last?.name)
+        XCTAssertNotNil(first.wholeMatch(of: #/Plan \(Mac conflict [0-9A-F]{8}\)\.md/#), first)
+        let again = try await name("My edit", "v1")
+        XCTAssertEqual(again, first)
+        // Another edit, or the same one of another version, is a new conflict.
+        let longer = try await name("My edit, longer", "v1")
+        let later = try await name("My edit", "v2")
+        XCTAssertEqual(Set([first, longer, later]).count, 3)
     }
 
     func testPausingDriveIsNotReportedAsASystemCancellation() async throws {
