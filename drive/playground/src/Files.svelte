@@ -37,6 +37,7 @@
   let upload:HTMLInputElement=$state()!;
   let manifest=$derived(lab.current!.tables.version.rows.find(r=>r.fields?.version_id===item?.version&&item?.version)?.fields?.manifest_id);
   let canWrite=$derived(space&&["Owner","Admin","Writer","Editor"].includes(space.role));
+  let owns=$derived(space?.role==="Owner");
   let base=$derived({device,space:space?.id});
   function reset(id=""){
     directory=id;selected="";files="";versions=undefined;result=undefined;
@@ -124,7 +125,8 @@
           <button class="btn" onclick={()=>confirm=false}>Cancel</button>
           <button class="btn danger" onclick={()=>relocate("Empty trash",{op:"empty-trash"})}>Discard permanently</button>
         {:else}
-          <button class="btn danger" disabled={!list.length||!canWrite} onclick={()=>confirm=true}>Empty trash</button>
+          {#if !owns}<span class="hint" id="trash-owner">Only the owner of this space can empty the trash.</span>{/if}
+          <button class="btn danger" disabled={!list.length||!owns} aria-describedby={owns?undefined:"trash-owner"} onclick={()=>confirm=true}>Empty trash</button>
         {/if}
       {/if}
     </div>

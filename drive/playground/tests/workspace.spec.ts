@@ -71,3 +71,25 @@ test("change a quota while the laptop cannot reach the server", async ({ page })
   await expect(page.getByText(/of 1\.0 MiB/)).toBeVisible();
   await expect(status).toHaveCount(0);
 });
+
+test("let only the owner of a shared space empty its trash", async ({ page }) => {
+  await page.goto(offline + "#playground/sharing");
+  for (const name of ["Invite Sam", "Inspect invitation", "Accept as Sam", "Approve access", "Open as Sam"]) {
+    await button(page, name).click();
+  }
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: /plan\.txt/ }).click();
+  await dialog.getByRole("button", { name: "Move to trash" }).click();
+  await dialog.getByRole("button", { name: "Trash", exact: true }).click();
+  await dialog.getByRole("button", { name: /plan\.txt/ }).click();
+  await expect(dialog.getByRole("button", { name: "Restore from trash" })).toBeEnabled();
+  const empty = dialog.getByRole("button", { name: "Empty trash" });
+  await expect(empty).toBeDisabled();
+  await expect(empty).toHaveAccessibleDescription("Only the owner of this space can empty the trash.");
+  await dialog.getByRole("button", { name: "Laptop", exact: true }).click();
+  await expect(empty).toBeEnabled();
+  await expect(empty).toHaveAccessibleDescription("");
+  await empty.click();
+  await dialog.getByRole("button", { name: "Discard permanently" }).click();
+  await expect(dialog.getByText("Trash is empty.")).toBeVisible();
+});
