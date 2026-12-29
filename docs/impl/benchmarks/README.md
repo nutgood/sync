@@ -385,7 +385,7 @@ the acknowledged records. The test checks one active maintenance leader
 and 16 file transfers per trial. A separate FoundationDB drill restores a
 native backup and matching object data into an isolated installation,
 checks version progression and verifies file contents. All nine trials
-verified every acknowledged write, 46,668 in total. The workloads ran
+verified every acknowledged write, 46,768 in total. The workloads ran
 for different durations. All tests ran on one physical host and did not
 exercise rack, region or storage-system loss.
 

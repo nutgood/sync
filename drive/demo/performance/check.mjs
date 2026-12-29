@@ -699,6 +699,9 @@ try {
   const drills = rawRuns(await samples("recovery"));
   assert.equal(drills.length, 9);
   assert.ok(drills.every((r) => r.verified === r.acknowledged && Number(r.verified) > 0));
+  const guide = await readFile(new URL("../../../docs/impl/benchmarks/README.md", import.meta.url), "utf8");
+  const acknowledged = drills.reduce((total, r) => total + Number(r.verified), 0);
+  assert.ok(guide.includes("verified every acknowledged write, " + acknowledged.toLocaleString("en-US") + " in total."));
   for (const label of ["Median", "Worst trial"]) {
     await click(label);
     const expected = [
