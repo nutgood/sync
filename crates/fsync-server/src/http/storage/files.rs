@@ -168,7 +168,11 @@ pub(super) async fn store(
                 .skip(i)
                 .filter_map(|(v, written)| written.then_some(*v))
                 .collect::<Vec<_>>();
-            clean_unpublished(st, &unpublished).await?;
+            // The cleanup records are still queued if this fails. Never let
+            // that hide the original failure or the chunks already staged.
+            if let Err(error) = clean_unpublished(st, &unpublished).await {
+                tracing::warn!("upload cleanup deferred: {error}");
+            }
             return Ok(Some((items[i].chunk_id, e)));
         }
         rest = &rest[items.len()..];

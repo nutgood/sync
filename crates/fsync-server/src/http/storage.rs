@@ -443,10 +443,19 @@ async fn store_and_stage(
     }
     .await;
     spool.close().await;
-    if finished {
-        return Ok((staged, failure?));
+    // Staged chunks are always a prefix. A later page can also fail before
+    // it reaches a particular chunk. Report the first one left out.
+    let failure = failure.or_else(|error| match verified.get(staged.len()) {
+        Some(next) if !staged.is_empty() => Ok(Some((next.chunk_id, error))),
+        _ => Err(error),
+    });
+    if !finished && let Err(error) = release(&st, &sctx).await {
+        if matches!(failure, Ok(None)) {
+            return Err(error);
+        }
+        // Keep the known result. The reservation expires on its own.
+        tracing::warn!("upload reservation release deferred: {error}");
     }
-    release(&st, &sctx).await?;
     Ok((staged, failure?))
 }
 

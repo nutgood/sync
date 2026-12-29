@@ -259,7 +259,7 @@ pub(crate) async fn upload(
         // Keep pending intents and published generations intact on ambiguity.
         let rest = plan[*index..].to_vec();
         let now = st.now_ms();
-        run_write(st.meta.clone(), move |tx| {
+        let cleanup = run_write(st.meta.clone(), move |tx| {
             for item in &rest {
                 if let Some(intent) = item.intent {
                     intent.abandon(tx, &item.id, now)?;
@@ -267,7 +267,12 @@ pub(crate) async fn upload(
             }
             Ok::<_, StoreError>(())
         })
-        .await?;
+        .await;
+        // The caller must still learn which prefix was staged. The pending
+        // intents remain queued for the reaper.
+        if let Err(error) = cleanup {
+            tracing::warn!("upload cleanup deferred: {error}");
+        }
     }
     Ok(failure)
 }
