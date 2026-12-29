@@ -507,7 +507,7 @@ impl TamperHandle {
         {
             self.0.heads.learn_log(s, &resp.body);
         }
-        if Self::template(method, &req.url) == Some(calls::LOG_APPEND.template)
+        if Matcher::append().matches(method, Self::template(method, &req.url))
             && let Some(s) = space_of(&req.url)
             && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&resp.body)
             && let (Some(seq), Some(head)) = (v["seq"].as_u64(), v["head"].as_str())
@@ -774,7 +774,11 @@ pub fn describe_frame(frame: &[u8]) -> String {
     match from_slice::<fsync_proto::realtime::Message>(frame) {
         Ok(m) => {
             let mut s = format!("{:?}", m.frame);
-            s.truncate(400);
+            let mut end = s.len().min(400);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
             format!("#{} {s}", m.id)
         }
         Err(e) => format!("undecodable ({e})"),
@@ -1055,6 +1059,21 @@ pub fn non_minimal_uint(item: &[u8], key: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracing_truncates_only_at_a_character_boundary() {
+        use fsync_proto::realtime::{Frame, Message, Notify};
+        for pad in 0..4 {
+            let frame = Frame::Notify(Notify {
+                r#ref: "x".repeat(pad),
+                kind: "🛶".repeat(180),
+            });
+            let bytes = Message::new(0, frame).to_cbor();
+            let description = describe_frame(&bytes);
+            assert!(description.starts_with("#0 Notify"), "{description}");
+            assert!((400..=403).contains(&description.len()));
+        }
+    }
 
     #[test]
     fn query_and_space() {

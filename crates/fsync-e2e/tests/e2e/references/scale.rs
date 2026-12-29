@@ -4,7 +4,7 @@ use super::*;
 use fsync_client::references::Access;
 use fsync_e2e::{Action, Matcher};
 use fsync_server::{
-    domain::references::cleanup_page,
+    domain::references::{cleanup_page, measurement},
     run_read, run_write,
     store::{Dir, KeyRange, Table},
 };
@@ -106,7 +106,7 @@ async fn backlog(env: &TestEnv) -> usize {
         let mut end = Vec::new();
         tx.scan(
             Table::Reference,
-            KeyRange::prefix(&[23], &mut end),
+            KeyRange::prefix(&measurement::PATHS, &mut end),
             10_000,
             Dir::Asc,
         )
@@ -377,7 +377,7 @@ async fn shared(
         Ok::<_, fsync_server::StoreError>(
             !tx.scan(
                 Table::Reference,
-                KeyRange::prefix(&[14], &mut end),
+                KeyRange::prefix(&measurement::CLEANUP, &mut end),
                 1,
                 Dir::Asc,
             )?

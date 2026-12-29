@@ -51,6 +51,7 @@ fn separate_file_receipts_share_one_verified_commit() {
             };
             assert_eq!(*seq.get_or_insert(confirmed), confirmed);
         }
+        assert!(d.net.heads().get(&space.id(), seq.unwrap()).is_some());
         peer.flush().await;
         let copy = peer.sync.space_by_id(space.id()).await.unwrap();
         assert_eq!(read(&copy, "/a").await.unwrap(), b"an encrypted small file");

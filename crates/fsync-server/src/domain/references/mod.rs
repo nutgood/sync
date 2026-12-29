@@ -18,6 +18,16 @@ pub use feed::{acknowledge, attest, compact, expire_cursors, follow};
 pub(crate) use query::cursor_key;
 pub use query::query;
 
+/// Prefixes read by the external reference benchmark. Keep the storage
+/// layout private to this module in production builds.
+#[cfg(feature = "testing")]
+pub mod measurement {
+    /// Index rows left for path maintenance.
+    pub const PATHS: [u8; 1] = [super::db::PATHS];
+    /// Pending cleanup jobs.
+    pub const CLEANUP: [u8; 1] = [super::db::CLEANUP];
+}
+
 use self::db::*;
 use super::state::{Need, SpaceAuth, authorize_space};
 use crate::{
