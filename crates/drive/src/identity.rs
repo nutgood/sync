@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::host::{self, Db, INVITES, LoginToken, Registration, TEXT, TOKENS};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
@@ -26,6 +27,7 @@ use crate::{Failure, oidc};
 
 pub const TOKEN_MS: Ms = 15 * 60 * 1000;
 const INVITE_MS: Ms = 24 * 60 * 60 * 1000;
+const HASH_WAIT: Duration = Duration::from_secs(3);
 use crate::sites::{BrowserClient, DRIVE_ID as CLIENT_ID};
 
 pub struct Identity {
@@ -274,7 +276,11 @@ async fn authenticate_as(
             .map_err(|_| INTERNAL)?
     };
     // Keep expensive password work off both the executor and database connections.
-    let slot = id.hashes.clone().try_acquire_owned().map_err(|_| LIMITED)?;
+    // A brief queue absorbs simultaneous sign-ins by unrelated users.
+    let slot = tokio::time::timeout(HASH_WAIT, id.hashes.clone().acquire_owned())
+        .await
+        .map_err(|_| LIMITED)?
+        .map_err(|_| INTERNAL)?;
     let phc = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let argon = Argon2::default();
@@ -415,6 +421,23 @@ mod tests {
         .await
         .unwrap();
         assert!(restart.verify(&token, 8).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_password_checks_wait_briefly_for_their_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = open(dir.path()).await;
+        let code = id.invite(false, 1).await.unwrap().unwrap();
+        authenticate(&id, login_req(Some(code)), 2).await.unwrap();
+        let slots = id.hashes.clone().acquire_many_owned(4).await.unwrap();
+        let (result, ()) = tokio::join!(authenticate(&id, login_req(None), 3), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(slots);
+        });
+        result.unwrap();
+        // The queue is bounded even when nobody finishes.
+        let _slots = id.hashes.clone().acquire_many_owned(4).await.unwrap();
+        assert_eq!(authenticate(&id, login_req(None), 4).await, Err(LIMITED));
     }
 
     #[tokio::test]
