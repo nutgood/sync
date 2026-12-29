@@ -171,6 +171,11 @@ package struct Approval: Decodable {
 package struct ConnectedDevice: Decodable, Identifiable {
     package let id, label, clientId: String
     package let current: Bool
+    package let recoveryUnavailable: Bool?
+    package var removalWarning: String? {
+        guard recoveryUnavailable == true else { return nil }
+        return "This device may be the only one that can open some app data. Your recovery key could not open it. Save a copy before you remove this device."
+    }
     package var title: String { label.isEmpty ? (clientId.isEmpty ? "Device" : clientId) : label }
     package var subtitle: String {
         let shortID = String(id.prefix(12))
@@ -339,7 +344,11 @@ package struct Reply: Decodable {
     package let snapshot: String?
     package let deletion: TrashDeletion?
     package let devices: DeviceList?
-    package let unrotated, incomplete: Int?
+    package let unrotated, incomplete, unrecoverable: Int?
+    package var recoveryWarning: String? {
+        guard (unrecoverable ?? 0) > 0 else { return nil }
+        return "Device removed. Your recovery key could not open some app data. Keep any device that can still open it."
+    }
     package let bytes: UInt64?
 }
 

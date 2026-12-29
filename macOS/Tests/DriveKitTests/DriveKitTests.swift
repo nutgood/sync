@@ -3,6 +3,17 @@ import Foundation
 import XCTest
 
 final class DriveKitTests: XCTestCase {
+    func testDeviceRemovalWarningsAlsoDecodeOlderWorkers() throws {
+        let decoder = JSONDecoder()
+        let legacy = #"{"id":"abc","label":"Phone","clientId":"drive","current":false}"#
+        let warned = #"{"id":"abc","label":"Phone","clientId":"drive","current":false,"recoveryUnavailable":true}"#
+        XCTAssertNil(try decoder.decode(ConnectedDevice.self, from: Data(legacy.utf8)).removalWarning)
+        XCTAssertNotNil(try decoder.decode(ConnectedDevice.self, from: Data(warned.utf8)).removalWarning)
+        XCTAssertNil(try decoder.decode(Reply.self, from: Data("{}".utf8)).recoveryWarning)
+        let reply = try decoder.decode(Reply.self, from: Data(#"{"unrecoverable":1}"#.utf8))
+        XCTAssertNotNil(reply.recoveryWarning)
+    }
+
     func testExternalStorageApprovalBindsTheReviewedSpaceAndSource() throws {
         let payload = #"{"publication":{"space_id":"abc","confidentiality":"plaintext","layout":"native","state":"awaiting_approval","import":"Studio","can_activate":true,"head":2},"plan":{"space_id":"abc","name":"Studio","files":3,"folders":1,"bytes":40000000000,"ticket":"snapshot"}}"#
         let decoder = JSONDecoder()

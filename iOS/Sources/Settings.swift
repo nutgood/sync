@@ -138,7 +138,9 @@ struct DevicesView: View {
                 Button("Remove device", role: .destructive) {
                     Task {
                         if let reply = await drive.run("removeDevice", ["device": removal.id]) {
-                            if (reply.unrotated ?? 0) > 0 || (reply.incomplete ?? 0) > 0 {
+                            if let warning = reply.recoveryWarning {
+                                drive.error = warning
+                            } else if (reply.unrotated ?? 0) > 0 || (reply.incomplete ?? 0) > 0 {
                                 drive.error = "Device removed. Some spaces still need key rotation. Review them on the web."
                             }
                             await load()
@@ -146,6 +148,8 @@ struct DevicesView: View {
                     }
                 }
             }
+        } message: {
+            Text(removal?.removalWarning ?? "This device will lose access to future updates. It may keep local copies.")
         }
     }
 

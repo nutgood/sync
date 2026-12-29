@@ -72,7 +72,9 @@ struct DevicesView: View {
     private func remove(_ device: ConnectedDevice) {
         Task {
             if let result = await model.run("removeDevice", ["device": device.id]) {
-                if let unrotated = result.unrotated, unrotated > 0 {
+                if let warning = result.recoveryWarning {
+                    notice = warning
+                } else if let unrotated = result.unrotated, unrotated > 0 {
                     notice = "Device removed. Another key holder needs to update \(Format.count(unrotated, singular: "account key"))."
                 } else if result.incomplete == 0 {
                     notice = "Device removed."
@@ -148,7 +150,8 @@ struct DevicesView: View {
             Button("Cancel", role: .cancel) {}
             Button("Remove device", role: .destructive) { remove(device) }.disabled(busy)
         } message: { device in
-            Text("“\(device.title)” (\(device.id.prefix(12))) will lose access to future updates. Copies already on the device may remain there.")
+            let explanation = "“\(device.title)” (\(device.id.prefix(12))) will lose access to future updates. Copies already on the device may remain there."
+            Text(device.removalWarning.map { explanation + "\n\n" + $0 } ?? explanation)
         }
         .task(id: model.status?.enrollmentRevision) { await reload() }
         .onChange(of: inactive) { if !inactive { Task { await reload() } } }
