@@ -539,7 +539,24 @@ fn load_history(updates: &[u8]) -> Result<LoroDoc> {
     Ok(d)
 }
 
+// A failed export is the engine failing to encode our own state. It must
+// never count as a rejection of a signed update or a queued local edit.
+fn export_local(doc: &LoroDoc, mode: ExportMode<'_>) -> Result<Vec<u8>> {
+    doc.export(mode).map_err(|_| Error::Engine)
+}
+
 impl Replica {
+    // These bytes have already passed verification. Only restore() judges
+    // bytes supplied from outside this instance.
+    fn reload(&self) -> Result<LoroDoc> {
+        let d = load_history(&self.updates)
+            .map_err(|e| if e.is_local() { e } else { Error::Engine })?;
+        if vector(&d) != self.content.frontier {
+            return Err(Error::Engine);
+        }
+        Ok(d)
+    }
+
     /// Current visible state.
     pub fn content(&self) -> &Content {
         &self.content
@@ -719,10 +736,10 @@ impl Replica {
             if self.cost.max(other.cost) > max_cost() {
                 return Err(Error::Limit);
             }
-            let d = load_history(&self.updates)?;
+            let d = self.reload()?;
             let imported = d
                 .import(&other.updates)
-                .map_err(|e| failure(&e, Error::Invalid))?;
+                .map_err(|e| failure(&e, Error::Engine))?;
             if imported.pending.is_some()
                 || vector(&d) != expected
                 || d.try_state_vv().map_err(|e| failure(&e, Error::Invalid))? != d.oplog_vv()
@@ -740,9 +757,7 @@ impl Replica {
     ) -> Result<Self> {
         let content = read_content(d)?;
         let hash = content.digest(&owners, max_visible)?;
-        let updates = d
-            .export(ExportMode::all_updates())
-            .map_err(|_| Error::Engine)?;
+        let updates = export_local(d, ExportMode::all_updates())?;
         // The engine wrote these bytes itself. If they cannot be read, that says
         // nothing about the update.
         let (updates, cost) = cost::canonical(updates, max_stored_cost()).map_err(|e| match e {
@@ -798,7 +813,7 @@ impl Replica {
             let mut expected = self.content.frontier.clone();
             expected.insert(p, end);
             check_vector(&expected)?;
-            let d = load_history(&self.updates)?;
+            let d = self.reload()?;
             let result = d.import(update).map_err(|e| failure(&e, Error::Invalid))?;
             if result.pending.is_some()
                 || vector(&d) != expected
@@ -869,9 +884,7 @@ impl Replica {
                 return Ok(None);
             }
             let next = *after.get(&peer).ok_or(Error::History)?;
-            let update = d
-                .export(ExportMode::updates(&before))
-                .map_err(|_| Error::Invalid)?;
+            let update = export_local(&d, ExportMode::updates(&before))?;
             let replica = self.apply_within(author, &update, margin)?;
             Ok(Some(Change {
                 update,
@@ -898,7 +911,7 @@ impl Replica {
 
     fn at(&self, base: &Frontier) -> Result<LoroDoc> {
         check_vector(base)?;
-        let d = load_history(&self.updates)?;
+        let d = self.reload()?;
         if *base == self.content.frontier {
             return Ok(d);
         }

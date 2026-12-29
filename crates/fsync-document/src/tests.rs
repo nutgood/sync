@@ -910,3 +910,40 @@ fn an_engine_panic_is_not_a_verdict() {
     assert_eq!(error, Error::Engine);
     assert!(error.is_local());
 }
+
+// The signed change and the editor input are both valid. A device unable to
+// reopen its own verified state must not reject either one.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_local_reload_failure_does_not_reject_a_new_update() {
+    let base = make().replica;
+    let add = |doc: &Replica| doc.edit(B, peer(12), None, &[insert(0, "More ")]);
+    let other = add(&Replica::default()).unwrap().unwrap();
+    let next = add(&base).unwrap().unwrap();
+    let d = base.reload().unwrap();
+    let missing = ExportMode::shallow_snapshot_since(ID::new(77, 0));
+    assert_eq!(export_local(&d, missing).err(), Some(Error::Engine));
+    assert!(export_local(&d, ExportMode::all_updates()).is_ok());
+    let mut unreadable = base.clone();
+    unreadable.updates.truncate(1);
+    assert_eq!(add(&unreadable).err(), Some(Error::Engine));
+    assert_eq!(unreadable.apply(B, &next.update).err(), Some(Error::Engine));
+    assert_eq!(
+        unreadable.join_independent(&other.replica).err(),
+        Some(Error::Engine)
+    );
+    assert_eq!(
+        base.apply(B, &next.update).unwrap().state_hash(),
+        next.replica.state_hash()
+    );
+    assert!(base.join_independent(&other.replica).is_ok());
+    assert_eq!(
+        add(&base).unwrap().unwrap().replica.state_hash(),
+        next.replica.state_hash()
+    );
+    // In restore the input itself is under review.
+    assert_eq!(
+        Replica::restore(&unreadable.snapshot(), base.state_hash()).err(),
+        Some(Error::Invalid)
+    );
+}
