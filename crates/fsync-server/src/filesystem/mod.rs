@@ -325,15 +325,8 @@ async fn background(weak: Weak<Mutex<Slot>>, info: Arc<Mapping>) {
             match res {
                 Ok((children, files)) => {
                     queue.extend(children);
-                    for (node, size) in files {
-                        if !pass.admits(size) {
-                            continue;
-                        }
-                        let Some(catalog) = weak.upgrade() else {
-                            return;
-                        };
-                        let result = capture_version(catalog, node, None).await;
-                        pass.settle(&info.id, node, size, result);
+                    if !pass.run(&weak, &info.id, files).await {
+                        return;
                     }
                 }
                 Err(error::Fault::Missing | error::Fault::Conflict) => {}

@@ -59,6 +59,20 @@ impl Catalog {
         self.require_free(required.saturating_add(self.working()?))
     }
 
+    /// The largest copy that [`Self::reserve_copy`] accepts now.
+    pub(super) fn history_room(&self) -> Result<u64> {
+        let copying = self.copying()?;
+        let budget = self.info.max_history_bytes.unwrap_or(MAX_SIZE);
+        let disk = self
+            .available()?
+            .saturating_sub(self.info.min_free_bytes)
+            .saturating_sub(self.working()?);
+        Ok(budget
+            .saturating_sub(self.history_bytes()?)
+            .min(disk)
+            .saturating_sub(copying))
+    }
+
     pub(super) fn reserve_upload(&self, user: &Principal, size: u64, prior: u64) -> Result<()> {
         // Bound outstanding work across devices as well as across the
         // entire library. Receipts do not hold storage reservations.

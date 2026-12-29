@@ -4,10 +4,13 @@
 //! leak storage. A temporary table protects the background worker's current
 //! reservation while it releases the catalog to copy a large file.
 use std::fs::File;
+use std::sync::{Arc, Weak};
 
 use fsync_proto::filesystem::{History, Kind};
 use rusqlite::params;
+use tokio::sync::Mutex;
 
+use super::Slot;
 use super::catalog::{Catalog, Item};
 use super::error::{Fault, Result, token};
 use super::paths::{self, Stamp};
@@ -51,8 +54,9 @@ impl Capture {
 
 /// Admission for one background pass. A full library has the same answer
 /// for every remaining file, so do not lock the catalog and log for each.
-/// Halve the size on every refusal to keep saving smaller files without
-/// trying more than a few dozen of them.
+/// Skip only the files which exceed the room that is left. The disk can
+/// also refuse a file that should fit, for example under a quota. Halve
+/// the size then, to try no more than a few dozen of them.
 #[derive(Default)]
 pub(super) struct Pass {
     limit: Option<u64>,
@@ -65,15 +69,40 @@ impl Pass {
         self.deferred += u64::from(!fits);
         fits
     }
-    pub fn settle(&mut self, id: &str, node: u64, size: u64, result: Result<()>) {
+    /// `room` is the space for history after a refusal.
+    pub fn settle(&mut self, id: &str, node: u64, size: u64, room: u64, result: Result<()>) {
         match result {
             Err(e) if e.full() => {
-                self.limit = Some(size / 2);
+                self.limit = Some(if room < size { room } else { size / 2 });
                 self.refused += 1;
                 self.deferred += 1;
             }
             other => report(id, node, other),
         }
+    }
+    /// Save the given files in turn. Returns false once the library is gone.
+    pub async fn run(
+        &mut self,
+        library: &Weak<Mutex<Slot>>,
+        id: &str,
+        files: Vec<(u64, u64)>,
+    ) -> bool {
+        for (node, size) in files {
+            if !self.admits(size) {
+                continue;
+            }
+            let Some(catalog) = library.upgrade() else {
+                return false;
+            };
+            let result = super::capture_version(catalog.clone(), node, None).await;
+            let room = if result.as_ref().is_err_and(Fault::full) {
+                room(catalog).await.unwrap_or(size)
+            } else {
+                0
+            };
+            self.settle(id, node, size, room, result);
+        }
+        true
     }
     pub fn finish(self, id: &str) {
         if self.deferred > 0 {
@@ -84,6 +113,13 @@ impl Pass {
             );
         }
     }
+}
+
+async fn room(catalog: Arc<Mutex<Slot>>) -> Result<u64> {
+    let mut slot = catalog.lock_owned().await;
+    tokio::task::spawn_blocking(move || slot.get()?.history_room())
+        .await
+        .map_err(|_| Fault::Offline)?
 }
 
 impl Catalog {

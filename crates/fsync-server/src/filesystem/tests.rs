@@ -2785,6 +2785,54 @@ fn uncaptured_items_move_to_trash_without_room_for_a_copy() {
     assert!(db.named(0, "small").unwrap().unwrap().entry.recoverable);
 }
 
+#[tokio::test]
+async fn a_refused_file_does_not_hold_back_others_that_fit_the_budget() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(
+        d,
+        &format!("{cfg}max_history_bytes=900000\n"),
+        ManualClock::new(10),
+    )
+    .unwrap();
+    for (name, size) in [
+        ("a", 1_500_000),
+        ("b", 800_000),
+        ("c", 700_000),
+        ("d", 90_000),
+    ] {
+        fs::write(d.join("photos").join(name), vec![b'x'; size]).unwrap();
+    }
+    db.reconcile(0).unwrap();
+    let files = db.capture_queue(0, false).unwrap();
+    assert_eq!(files.len(), 4);
+    let slot = Arc::new(tokio::sync::Mutex::new(super::Slot {
+        index: d.join("index"),
+        info: db.info.clone(),
+        clock: db.clock.clone(),
+        current: Some(db),
+    }));
+    let weak = Arc::downgrade(&slot);
+    // The second pass starts with less room, and tries one file only.
+    for expected in [(2, 2), (1, 2)] {
+        let files = {
+            let mut lock = slot.lock().await;
+            lock.get().unwrap().capture_queue(0, false).unwrap()
+        };
+        let mut pass = super::capture::Pass::default();
+        assert!(pass.run(&weak, "photos", files).await);
+        assert_eq!((pass.refused, pass.deferred), expected);
+        let mut lock = slot.lock().await;
+        let db = lock.get().unwrap();
+        for (name, saved) in [("a", false), ("b", true), ("c", false), ("d", true)] {
+            let entry = db.named(0, name).unwrap().unwrap().entry;
+            assert_eq!(entry.recoverable, saved, "{name}");
+        }
+        assert_eq!(db.usage().unwrap().history_bytes, 890_000);
+        assert_eq!(db.history_room().unwrap(), 10_000);
+    }
+}
+
 #[test]
 fn a_full_library_ends_the_capture_pass_without_starving_small_files() {
     let mut pass = super::capture::Pass::default();
@@ -2793,7 +2841,8 @@ fn a_full_library_ends_the_capture_pass_without_starving_small_files() {
     for node in 0..100_000 {
         if pass.admits(4096) {
             tried.push(4096);
-            pass.settle("photos", node, 4096, Err(Fault::Full));
+            // The disk refused it even though the budget has room.
+            pass.settle("photos", node, 4096, 1 << 30, Err(Fault::Full));
         }
     }
     assert_eq!(tried, [4096]);
@@ -2801,15 +2850,18 @@ fn a_full_library_ends_the_capture_pass_without_starving_small_files() {
         if pass.admits(size) {
             tried.push(size);
             let result = if size > 100 { Err(Fault::Full) } else { Ok(()) };
-            pass.settle("photos", 0, size, result);
+            pass.settle("photos", 0, size, 1 << 30, result);
         }
     }
     assert_eq!(tried, [4096, 2048, 1000, 500, 100, 90]);
     assert_eq!(pass.refused, 4);
     assert_eq!(pass.deferred, 100_005);
     // Other failures concern one file only.
-    pass.settle("photos", 1, 50, Err(Fault::Conflict));
+    pass.settle("photos", 1, 50, 0, Err(Fault::Conflict));
     assert!(pass.admits(90));
+    // A known budget admits everything that fits, without halving.
+    pass.settle("photos", 1, 1500, 900, Err(Fault::Full));
+    assert!(pass.admits(800) && !pass.admits(901));
 }
 
 #[test]
