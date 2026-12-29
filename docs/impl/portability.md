@@ -66,15 +66,29 @@ conversions keep the behavior of their SQLite version.
 | --- | --- | --- |
 | `substr(x'',1)` | Empty BLOB | `NULL` |
 | `CAST('Inf' AS REAL)`, also in arithmetic | Infinity | `0.0` |
-| `round` just below a half | Can differ | Can differ |
+| `round(0.49999999999999994)` | `0.0` | `1.0` |
+| `printf('%.2g',26500.0)` | `2.7e+04` | `2.6e+04` |
+| `date('2023-02-31','start of day')` | `2023-03-03` | `2023-02-31` |
+| `date('2024-01-31','+1 month','weekday 0','floor')` | `2024-03-03` | `2024-03-01` |
+| `datetime('2024-01-01','+24:00')` | `2024-01-02 00:00:00` | `2024-01-01 00:00:00` |
+| `strftime('%Y','-0100-01-01')` | `-0100` | `-100` |
+
+These come from comparing the two sources and are not a complete list.
+The `printf` row stands for `%e` and `%g` when the first digit they drop is a
+five. Fixed notation such as `%.2f` gave equal results in a comparison of
+over 80,000 amounts, most of them at or next to a half.
 
 In a constraint or generated column, such a difference can hide a row on
 one platform only. Test for an empty BLOB with `length`, and reject text
-such as `'Inf'` before converting it. Replicated values do not differ.
-Every device loads the same numbers, including infinity.
+such as `'Inf'` before converting it. Accept a date only if
+`date(d) IS d`, before applying modifiers to it. Replicated values do not
+differ. Every device loads the same numbers, including infinity.
 
 Run the [function tests](../../crates/fsync-sqlite/src/functions.rs)
-on both targets when updating `rusqlite`.
+on both targets when updating `rusqlite` or `sqlite-wasm-rs`. Setting
+`SQLITE_WASM_RS_SOURCE_DIR` to the native 3.55.0 source does not link with
+`sqlite-wasm-rs` 0.7.0, whose C library lacks `__signbitl`. Prefer a release
+that bundles the same SQLite version as `libsqlite3-sys`.
 
 ## Repeat the native and web checks
 

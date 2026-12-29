@@ -363,6 +363,7 @@ mod tests {
     fn documented_differences_between_the_two_sqlite_versions() {
         let db = Engine::new("").unwrap();
         let browser = cfg!(target_arch = "wasm32");
+        let text = |s: &str| Value::Text(s.into());
         for (sql, native, web) in [
             ("substr(x'',1)", Value::Blob(vec![]), Value::Null),
             (
@@ -370,6 +371,28 @@ mod tests {
                 Value::Real(f64::INFINITY),
                 Value::Real(0.0),
             ),
+            (
+                "round(0.49999999999999994)",
+                Value::Real(0.0),
+                Value::Real(1.0),
+            ),
+            ("printf('%.2g',26500.0)", text("2.7e+04"), text("2.6e+04")),
+            (
+                "date('2023-02-31','start of day')",
+                text("2023-03-03"),
+                text("2023-02-31"),
+            ),
+            (
+                "date('2024-01-31','+1 month','weekday 0','floor')",
+                text("2024-03-03"),
+                text("2024-03-01"),
+            ),
+            (
+                "datetime('2024-01-01','+24:00')",
+                text("2024-01-02 00:00:00"),
+                text("2024-01-01 00:00:00"),
+            ),
+            ("strftime('%Y','-0100-01-01')", text("-0100"), text("-100")),
         ] {
             let expected = if browser { web } else { native };
             assert_eq!(eval(&db, sql), expected, "{sql}");
