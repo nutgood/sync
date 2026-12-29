@@ -226,14 +226,19 @@ builds of `6be4edf` and `bf92164` and the same test source in both. Both
 processes were restricted to the same eight logical CPUs. The host also
 ran other work. The order of builds alternated and both builds used the
 same rotating order of album counts, giving every count the first position
-twice per build. Results include all 1,280 samples across the two builds.
+twice per build. With four counts this left one order unbalanced. In pairs
+that started with 1 or 100 albums the earlier build always ran first, and
+in pairs that started with 10 or 1,000 the later build did. Results include all 1,280 samples across the two builds.
 The later large-index test used Cargo's test profile with the changes
 through `2c6b0f3`.
 
 The cursor comparison uses the same test source, host and CPU set as
 the first study and twelve additional pairs for the independent small
 library check. Each comparison alternates which build goes first and
-rotates the order of sizes within the pair. Compare builds within each
+rotates the order of sizes within the pair. The eight-pair cursor study has
+the same imbalance as the first one. The twelve pairs with three sizes
+are balanced. The current runner also swaps the builds after each full
+rotation of an even number of sizes. Compare builds within each
 study. CPU and disk load may differ between studies.
 
 For a smoke run from the repository root, use a fresh output directory.

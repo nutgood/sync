@@ -201,16 +201,23 @@ def export_index(path, target):
         w.writerows(rows)
 
 
+def baseline_first(trial, sizes):
+    """Alternate the builds. With an even number of sizes, also swap them after
+    each full rotation, or a size would always start with the same build."""
+    turn = trial - 1
+    return (turn + (0 if sizes % 2 else turn // sizes)) % 2 == 0
+
+
 def collect(out, binary, baseline, trials, albums, delay):
     current, previous = [], []
     for trial in range(1, trials + 1):
         jobs = [("trial", binary, current)]
         if baseline:
             jobs.append(("baseline", baseline, previous))
-            if trial % 2:
+            if baseline_first(trial, len(albums)):
                 jobs.reverse()
-        # The process warms up during its first size. Give each size
-        # that position once per four pairs and both builds the same order.
+        # The process warms up during its first size. Rotate the sizes and
+        # give both builds of a pair the same order.
         offset = (trial - 1) % len(albums)
         sizes = albums[offset:] + albums[:offset]
         for name, executable, series in jobs:
@@ -231,7 +238,7 @@ def main():
     source.add_argument("--from-jsonl", nargs="+", type=Path)
     parser.add_argument("--binary", type=Path, help="Use an already built e2e test executable")
     parser.add_argument("--baseline-binary", type=Path,
-                        help="Interleave a second build, reversing the order each trial")
+                        help="Interleave a second build, balancing which one goes first for each size")
     index = parser.add_mutually_exclusive_group()
     index.add_argument("--index", action="store_true",
                        help="Also run the 2.1 million link index study (allow 20 GB of temporary disk)")
@@ -243,8 +250,9 @@ def main():
         parser.error("Use a positive trial count and a nonnegative delay")
     if args.from_jsonl and (args.binary or args.baseline_binary):
         parser.error("Choose either saved trials or live measurements")
-    if args.baseline_binary and args.trials % 2:
-        parser.error("Use an even number of paired trials to balance the order")
+    if args.baseline_binary and args.trials % (2 * len(args.albums)):
+        parser.error(f"Use a multiple of {2 * len(args.albums)} paired trials to balance "
+                     f"{len(args.albums)} sizes and both builds")
     for binary in (args.binary, args.baseline_binary):
         if binary and (not binary.is_file() or not os.access(binary, os.X_OK)):
             parser.error(f"Not an executable file: {binary}")

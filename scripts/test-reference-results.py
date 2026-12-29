@@ -130,6 +130,38 @@ class ReferenceResults(unittest.TestCase):
         self.assertEqual([p.name for p in paths], ["trial-1.jsonl", "trial-2.jsonl"])
         self.assertEqual([p.name for p in baseline], ["baseline-1.jsonl", "baseline-2.jsonl"])
 
+    def test_every_size_starts_equally_often_with_each_build(self):
+        collect = bench["collect"]
+        for albums in ([1], [1, 10], [1, 10, 100], [1, 10, 100, 1000]):
+            trials, starts = [], {}
+
+            def record(binary, path, sizes, delay):
+                trials.append((binary, sizes))
+
+            with (self.subTest(albums=albums), patch.dict(collect.__globals__, {"measure": record}),
+                  redirect_stdout(StringIO())):
+                collect(Path("runs"), "new", "old", 2 * len(albums), albums, 150)
+                for (first, sizes), (second, same) in zip(trials[::2], trials[1::2]):
+                    self.assertEqual(({first, second}, sizes), ({"new", "old"}, same))
+                    key = first, sizes[0]
+                    starts[key] = starts.get(key, 0) + 1
+                self.assertEqual(starts, {(build, n): 1 for build in ("new", "old") for n in albums})
+
+    def test_unbalanced_trial_count_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            builds = [Path(tmp) / name for name in ("old", "new")]
+            for build in builds:
+                build.touch(mode=0o700)
+            out = Path(tmp) / "out"
+            args = ["benchmark-references.py", str(out), "--trials", "4",
+                    "--baseline-binary", str(builds[0]), "--binary", str(builds[1])]
+            errors = StringIO()
+            with (patch.object(sys, "argv", args), patch.object(sys, "stderr", errors),
+                  self.assertRaises(SystemExit)):
+                bench["main"]()
+            self.assertIn("multiple of 8 paired trials", errors.getvalue())
+            self.assertFalse(out.exists())
+
     def test_recorded_index(self):
         data = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks/reference-index.csv"
         rows = []
