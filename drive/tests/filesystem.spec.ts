@@ -573,6 +573,54 @@ test("native Office uses the actual server folder for all three editors and pres
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("a native save whose reply was lost is confirmed before the next one",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  let lose=false,finished=0,cancels=0;
+  try{
+    await inspectWorker(page);
+    drive.environment.DRIVE_OFFICE="ask";
+    const root=await configure(page,drive,base);
+    await context.route("**/v1/filesystem/field",async route=>{
+      const op=route.request().postDataJSON()?.op;
+      if(op==="cancel")cancels++;
+      if(op!=="finish" || !lose)return route.continue();
+      expect((await route.fetch()).ok()).toBe(true);
+      finished++;
+      return route.abort("failed");
+    });
+    const name="Lock log.odt";
+    await createNativeOffice(page,"Document",name);
+    await expect(button(page,"Save")).toBeEnabled();
+    lose=true;
+    await field(page,"Paragraph 1").fill("First reading");
+    await button(page,"Save").click();
+    const alert=dialog(page).getByRole("alert");
+    await expect(alert).toContainText("Couldn’t confirm the save");
+    // The server has the file, but this tab can't know that yet.
+    expect(nativeXml(await readFile(join(root,name)))).toContain("First reading");
+    expect(finished).toBeGreaterThanOrEqual(3);
+    lose=false;
+    await field(page,"Paragraph 1").fill("Second reading");
+    await button(page,"Save").click();
+    await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+    await expect(alert).toHaveCount(0);
+    expect(nativeXml(await readFile(join(root,name)))).toContain("Second reading");
+    expect(cancels).toBe(0);
+    // A change by someone else after a lost reply is still a conflict.
+    lose=true;
+    await field(page,"Paragraph 1").fill("Third reading");
+    await button(page,"Save").click();
+    await expect(alert).toContainText("Couldn’t confirm");
+    const outside=Buffer.from(await blank("odt").arrayBuffer());
+    await writeFile(join(root,name),outside);
+    lose=false;
+    await field(page,"Paragraph 1").fill("Fourth reading");
+    await button(page,"Save").click();
+    await expect(alert).toContainText("changed on the server");
+    expect((await readFile(join(root,name))).equals(outside)).toBe(true);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("native documents move from Quick edit into full Writer and back to the same file",async({page,drive,context,browserName})=>{
   const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
   test.skip(!mirror||browserName!=="chromium","Uses the verified Office mirror with worker WebGL");

@@ -1,4 +1,4 @@
-import { conflict,copyName,display,reason,type LibraryClient } from "./client";
+import { conflict,copyName,display,reason,Unconfirmed,type LibraryClient } from "./client";
 import type { NativeEntry } from "./types";
 import type { Browser } from "./browser.svelte";
 import type { Item,Folder } from "../types";
@@ -9,6 +9,9 @@ export class ServerDocuments {
   readonly folder:Folder;
   readonly api:LibraryClient;
   private entries=new Map<string,NativeEntry>();
+  // Saves whose reply was lost, then the entry each turned out to publish.
+  // Without them the next save would conflict with this tab's own change.
+  private lost=new Map<string,string|NativeEntry>();
   constructor(private browser:Browser,private versions:(file:NativeEntry)=>void) {
     this.api=browser.api;
     const {id,name}=this.api.library;
@@ -33,13 +36,22 @@ export class ServerDocuments {
   read(file:Item,signal:AbortSignal,start=0,end=file.size??0){
     return this.api.read(this.resolve(file),start,end,signal);
   }
-  private async write(name:string,data:Blob,prior?:NativeEntry){
+  private async write(key:string,name:string,data:Blob,prior?:NativeEntry){
     if(!this.writable)throw Error("This library is not writable right now.");
-    const parent=prior?.parent??Number(this.folder.node);
     try{
-      const file=await this.api.write(parent,name,data,prior,new AbortController().signal,()=>{},"edit");
+      let last=this.lost.get(key);
+      if(typeof last==="string"){
+        last=await this.api.confirm(last);
+        if(last)this.lost.set(key,last);
+        else this.lost.delete(key);
+      }
+      const base=last??prior;
+      const parent=base?.parent??Number(this.folder.node);
+      const file=await this.api.write(parent,base?.name??name,data,base,new AbortController().signal,()=>{},"edit");
+      this.lost.delete(key);
       return this.item(file);
     }catch(e){
+      if(e instanceof Unconfirmed)this.lost.set(key,e.upload);
       if(conflict(e)){
         if(prior)throw new DocumentConflict();
         throw Error("That name is already used. Choose a different name.");
@@ -47,12 +59,12 @@ export class ServerDocuments {
       throw Error(reason(e));
     }
   }
-  create(name:string,data:Blob){return this.write(name,data);}
-  save(file:Item,data:Blob){return this.write(file.name,data,this.resolve(file));}
+  create(name:string,data:Blob){return this.write("create "+name,name,data);}
+  save(file:Item,data:Blob){return this.write("save "+file.id,file.name,data,this.resolve(file));}
   async copy(file:Item,data:Blob){
     const parent=this.resolve(file).parent;
     const {entries}=await this.api.list(parent);
-    return this.create(copyName(file.name,entries),data);
+    return this.write("copy "+file.id,copyName(file.name,entries),data);
   }
 }
 

@@ -51,6 +51,12 @@ export function display(e:NativeEntry):Item{
     mount:null,moved:false,conflict:false,starred:false};
 }
 
+// The server may have published this upload without its reply arriving.
+// Finishing it again returns the receipt or publishes it exactly once.
+export class Unconfirmed extends Error {
+  constructor(readonly upload:string,text:string){super(text);}
+}
+
 type Progress=(done:number,total:number)=>void;
 async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal){
   for(let i=0;;i++){
@@ -180,6 +186,18 @@ export class LibraryClient {
     return this.continueWrite(upload,name,data,through,signal,progress,resolve,"resume");
   }
 
+  // Settle an earlier edit. Returns its entry if it was published and
+  // nothing if it never can be, such as after someone else's change.
+  async confirm(upload:string):Promise<NativeEntry|undefined>{
+    try{
+      return (await retry(()=>this.request({op:"finish",upload},"entry"))).entry;
+    }catch(e){
+      if(e instanceof OfflineError || /unavailable|internal|rate_limited/.test(message(e)))
+        throw new Unconfirmed(upload,"Couldn’t confirm the last save. Check your connection and save again.");
+      await this.request({op:"cancel",upload},"done").catch(()=>{});
+    }
+  }
+
   private async continueWrite(upload:string,name:string,data:Blob,from:number,signal:AbortSignal,progress:Progress,
     resolve:((name:string)=>Promise<string|undefined>)|undefined,purpose:"resume"|"upload"|"edit"){
     try{
@@ -209,7 +227,8 @@ export class LibraryClient {
           return result.entry;
         }catch(e){
           if(e instanceof OfflineError || /unavailable|internal/.test(message(e)))
-            throw Error("Couldn’t confirm the save. Refresh the folder before trying again.");
+            throw new Unconfirmed(upload,purpose==="edit"?"Couldn’t confirm the save. Check your connection and save again."
+              :"Couldn’t confirm the save. Refresh the folder before trying again.");
           if(!resolve || !conflict(e))throw e;
           signal.throwIfAborted();
           copyAs=await resolve(copyAs??name);
@@ -218,6 +237,7 @@ export class LibraryClient {
         }
       }
     }catch(e){
+      if(e instanceof Unconfirmed)throw e;
       // A failed connection must leave durable progress available on
       // this device. A rejected resume must not erase another tab's work.
       if(purpose==="edit" || (purpose==="upload" && (e as Error)?.name==="AbortError")){
