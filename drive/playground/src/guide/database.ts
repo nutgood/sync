@@ -39,11 +39,11 @@ export const database:Lesson={
     {
       label:"Commit",title:"Save a storage limit",prompt:"The database can save a group of edits as one unit. This unit is a transaction. Set a limit on the account and let the transaction finish.",
       choices:["4 MiB","8 MiB"],button:"Save the limit",
-      commands:({input})=>({op:"admin-quota",bytes:parseInt(input)*mb}),
+      commands:({input})=>[{op:"admin-quota",bytes:parseInt(input)*mb},{op:"usage"}],
       explain:({run,values})=>{
         const commit=run.events.find(e=>e.kind==="tx"&&e.write&&e.ok&&e.ops?.some(o=>o.table==="account"&&o.op==="put"));
         expect(commit,"The database did not save the limit.");
-        const a=(values[0].usage as {account:{quota:number;used:number}}).account;
+        const a=(values[1] as {account:{quota:number;used:number}}).account;
         return {
           title:"The new limit is in effect",
           text:"When the database saves all the edits in a transaction, it commits them. The server checked the limit again after this commit. This setting belongs to the account, so the folder log stayed the same.",
@@ -55,10 +55,10 @@ export const database:Lesson={
     {
       label:"Roll back",title:"Stop the next change",prompt:"Try to lower the limit to 2 MiB. This time the server will stop after it writes the row, before it commits. Which limit will you see?",
       choices:["2 MiB","The previous limit"],button:"Stop before commit",
-      commands:()=>({op:"admin-rollback",bytes:2*mb}),
+      commands:()=>[{op:"admin-rollback",bytes:2*mb},{op:"usage"}],
       explain:({run,values,past,input})=>{
         const abort=run.events.find(e=>e.kind==="tx"&&!e.ok&&e.ops?.some(o=>o.table==="account"&&o.op==="put"));
-        const quota=(values[0].usage as {account:{quota:number}}).account.quota;
+        const quota=(values[1] as {account:{quota:number}}).account.quota;
         expect(abort&&values[0].rolledBack&&quota===parseInt(past[1].input)*mb,"The database did not keep the previous limit.");
         return {
           title:input==="2 MiB"?"The old limit still applies":"You got it. The old limit stayed.",

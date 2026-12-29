@@ -39,3 +39,35 @@ test("keep each live request with its reply on a slow connection", async ({ page
   await button(page, "Stop realtime").click();
   await expect(button(page, "Start realtime")).toBeEnabled();
 });
+
+test("change a quota while the laptop cannot reach the server", async ({ page }) => {
+  await page.goto(offline + "#playground/spaces");
+  await button(page, "Quotas").click();
+  const limit = page.getByLabel("Limit in MiB");
+  const status = page.locator(".experiment").getByRole("status");
+  const saved = () => page.evaluate(() => window.audit.quotas);
+  for (const name of ["Laptop online", "Sync server online"]) {
+    const connection = page.getByRole("switch", { name });
+    await connection.click();
+    await expect(connection).toHaveAttribute("aria-checked", "false");
+    await limit.fill("1");
+    await button(page, "Commit").click();
+    await expect(status).toContainText("Saved the new limit of 1.0 MiB. Could not read the usage");
+    expect(await saved()).toContain(1048576);
+    await limit.fill("2");
+    await button(page, "Try rollback").click();
+    await expect(status).toContainText("Rolled back the attempted 2.0 MiB limit. The saved limit did not change.");
+    await expect(button(page, /Inspect rollback/)).toBeVisible();
+    expect(await saved()).toContain(1048576);
+    await button(page, "Use plan default").click();
+    await expect(status).toContainText("Restored the limit from the plan. Could not read the usage");
+    expect(await saved()).not.toContain(1048576);
+    await expect(page.locator(".feedback.error")).toHaveCount(0);
+    await connection.click();
+    await expect(connection).toHaveAttribute("aria-checked", "true");
+  }
+  await limit.fill("1");
+  await button(page, "Commit").click();
+  await expect(page.getByText(/of 1\.0 MiB/)).toBeVisible();
+  await expect(status).toHaveCount(0);
+});

@@ -56,7 +56,9 @@ impl Playground {
                     Err(StoreError::Aborted) if rollback => {}
                     other => other?,
                 };
-                Ok(json!({"rolledBack":rollback,"usage":owner.usage().await?,"id":id}))
+                // The operator needs no network. Clients can ask for the
+                // usage in a separate command, which can fail on its own.
+                Ok(json!({"rolledBack":rollback,"id":id}))
             }
             "admin-retention" => {
                 let versions = match c["keep"].as_str() {

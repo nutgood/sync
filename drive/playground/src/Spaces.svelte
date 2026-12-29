@@ -77,20 +77,31 @@
     lab.reveal("space",id);
   }
   async function inspectUsage(op:string,title:string){
-    const out=await lab.run(title,[
-      {op:op==="reset"?"admin-quota":op,bytes:op==="reset"?undefined:Math.round(quota*1048576)},
-      {op:"space-usage",space:target}
-    ]);
-    if(!out)return;
-    usage=(out[0].usage??out[0]) as typeof usage;
-    writers=out[1].writers as typeof writers;
-    writerSpace=target;
+    const limit=Math.round(quota*1048576);
+    const space=target;
+    const reading=op==="usage";
     note="";
     failure=0;
+    // The operator changes the database directly. A client then asks for the
+    // usage over the network. That can fail after the change is in place.
+    const out=await lab.run(title,[
+      ...reading?[]:[{op:op==="reset"?"admin-quota":op,bytes:op==="reset"?undefined:limit}],
+      {op:"usage",optional:!reading},
+      {op:"space-usage",space,optional:!reading}
+    ]);
+    if(!out)return;
+    const [report,detail]=out.slice(-2);
+    const problem=report.error??detail.error;
+    usage=report.error?undefined:report as typeof usage;
+    writers=detail.error?[]:detail.writers as typeof writers;
+    writerSpace=space;
     if(op==="admin-rollback"){
       failure=lab.activeRun.events.find(e=>e.kind==="tx"&&!e.ok)?.id??0;
-      note="Rolled back the attempted "+bytes(quota*1048576)+" limit. The server still reports "+bytes(usage!.account.quota)+".";
+      note="Rolled back the attempted "+bytes(limit)+" limit. "+(usage?"The server still reports "+bytes(usage.account.quota)+".":"The saved limit did not change.");
+    }else if(problem){
+      note=op==="reset"?"Restored the limit from the plan.":"Saved the new limit of "+bytes(limit)+".";
     }
+    if(problem)note+=" Could not read the usage ("+problem+"). Check the connection, then choose Read usage.";
     lab.reveal(op==="usage"?"ns_used":"account",laptop.account);
   }
 </script>
@@ -189,7 +200,7 @@
           <p class="hint">Commit a low quota to try a transfer over the limit. Restore the plan default to resume uploads.</p>
         </div>
       </div>
-      {#if note}<div class="tip warn row">{note}
+      {#if note}<div class="tip warn row" role="status">{note}
         {#if aborted>=0}<button class="text-btn" onclick={()=>{lab.show(aborted);lab.locate(failure);lab.go("traffic")}}>Inspect rollback #{failure} <ArrowUpRight size={13}/></button>{/if}
       </div>{/if}
       <TableLinks {lab} tables={[["account",laptop.account],["ns_used",laptop.account],["writer_used",target],"reservation","acct_reserved"]}/>
