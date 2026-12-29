@@ -375,3 +375,148 @@ fn released_base_preserves_verified_tail() {
         assert_eq!(block_on(file.read_all()).unwrap(), path.as_bytes());
     }
 }
+
+/// A device that starts from a checkpoint lists a folder and builds the native inventory
+/// without one request per file. The result is the same as looking up each entry, also
+/// after an interrupted listing.
+#[test]
+fn cold_listings_read_records_together() {
+    use fsync_tree::ROOT;
+    use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+    const FOLDERS: usize = 4;
+    const FILES: usize = 300;
+    let email = "cold-listing@example.org";
+    let (srv, a, s) = setup(email);
+    for d in 0..FOLDERS {
+        let mut tx = s.tx();
+        for i in 0..FILES {
+            block_on(tx.put(
+                &format!("/d{d}/f{i:03}"),
+                PutSource::Bytes(vec![d as u8, i as u8]),
+                PutOptions::default(),
+            ))
+            .unwrap();
+        }
+        block_on(tx.commit()).unwrap();
+    }
+    block_on(a.flush()).unwrap();
+    let cp = block_on(s.checkpoint_now()).unwrap();
+    srv.truncate(&s.id(), cp.seq + 1);
+    let folder = block_on(s.node("/d1")).unwrap().unwrap().id();
+    let device = || {
+        let b = crate::testing::flows::second_device(&srv, &a, email);
+        let space = block_on(b.space("files")).unwrap();
+        (b, space)
+    };
+    let reads = || {
+        let state = srv.state.borrow();
+        let paths = state.log.iter().map(|(_, path)| path);
+        paths.filter(|p| p.ends_with("/chunks/read")).count()
+    };
+
+    // One lookup at a time.
+    let (_b, space) = device();
+    let dir = block_on(space.directory()).unwrap();
+    let start = reads();
+    let names = block_on(crate::tree::all_children(
+        &block_on(crate::tree::prov(&space.inner, &space.cell().unwrap()))
+            .unwrap()
+            .state,
+        folder,
+    ))
+    .unwrap();
+    let want: Vec<_> = names
+        .iter()
+        .map(|(_, id)| block_on(dir.entry(*id)).unwrap())
+        .collect();
+    let single = reads() - start;
+    assert_eq!(want.len(), FILES);
+
+    let (_c, space) = device();
+    let dir = block_on(space.directory()).unwrap();
+    let start = reads();
+    assert_eq!(block_on(dir.children(folder, None, 512)).unwrap(), want);
+    let batched = reads() - start;
+    assert!(batched * 4 < single, "{batched} of {single}");
+    // Pages continue after the last entry, in the same order.
+    let mut paged = Vec::new();
+    while let page = block_on(
+        dir.children(
+            folder,
+            paged
+                .last()
+                .map(|n: &crate::NodeInfo| (n.name.as_str(), n.id)),
+            70,
+        ),
+    )
+    .unwrap()
+        && !page.is_empty()
+    {
+        paged.extend(page);
+    }
+    assert_eq!(paged, want);
+    assert_eq!(reads() - start, batched, "warm");
+
+    // Every request fails once. Each retry keeps the pages it already has.
+    let (_d, space) = device();
+    let dir = block_on(space.directory()).unwrap();
+    let start = reads();
+    let seen = RefCell::new(BTreeSet::new());
+    srv.set_intercept(move |req| {
+        (req.url.ends_with("/chunks/read") && seen.borrow_mut().insert(req.body.clone())).then(
+            || crate::HttpResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+        )
+    });
+    let got = (0..100).find_map(|_| block_on(dir.children(folder, None, 512)).ok());
+    assert_eq!(got.as_ref(), Some(&want));
+    assert!(reads() - start <= 2 * batched);
+
+    // The inventory of every live file in the space.
+    let pages = Rc::new(RefCell::new(Vec::new()));
+    let sent = pages.clone();
+    srv.set_intercept(move |req| {
+        req.url.ends_with("/storage/inventory").then(|| {
+            let page: fsync_proto::native::Inventory = serde_json::from_slice(&req.body).unwrap();
+            sent.borrow_mut().push(page);
+            crate::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"true".to_vec(),
+            }
+        })
+    });
+    let (e, space) = device();
+    let cell = space.cell().unwrap();
+    let start = reads();
+    block_on(crate::native::inventory(&e.inner, &cell, cell.rec().seq)).unwrap();
+    let inventory = reads() - start;
+    // One lookup at a time takes about 80.
+    assert!(inventory <= 30, "{inventory}");
+    let pages = pages.borrow();
+    assert!(pages.last().unwrap().complete);
+    let files: Vec<_> = pages.iter().flat_map(|p| &p.files).collect();
+    assert!(files.windows(2).all(|w| w[0].tag < w[1].tag));
+    let mut versions = BTreeSet::new();
+    for (_, id) in block_on(crate::tree::all_children(
+        &block_on(crate::tree::prov(&a.inner, &s.cell().unwrap()))
+            .unwrap()
+            .state,
+        ROOT,
+    ))
+    .unwrap()
+    {
+        let dir = block_on(s.directory()).unwrap();
+        for file in block_on(dir.children(id, None, usize::MAX)).unwrap() {
+            versions.insert(file.version.unwrap());
+        }
+    }
+    assert_eq!(files.len(), FOLDERS * FILES);
+    assert_eq!(
+        files.iter().map(|f| f.version).collect::<BTreeSet<_>>(),
+        versions
+    );
+}

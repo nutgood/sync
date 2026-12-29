@@ -268,12 +268,10 @@ pub(crate) async fn inventory(
                 .await
                 .map_err(terr)?;
             let done = rows.len() < PAGE;
-            for (name, id) in rows {
-                let item = tree
-                    .record(id)
-                    .await
-                    .map_err(terr)?
-                    .ok_or(Error::NotFound)?;
+            let ids: Vec<_> = rows.iter().map(|(_, id)| *id).collect();
+            let records = tree.records_by_id(&ids).await.map_err(terr)?;
+            for ((name, id), item) in rows.into_iter().zip(records) {
+                let item = item.ok_or(Error::NotFound)?;
                 if item.parent != Some(parent)
                     || item.deleted
                     || item.moved_to.is_some()
