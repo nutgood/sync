@@ -1985,6 +1985,12 @@ The client implements `fsync_prolly::{PageStore, PageSink}` (prolly-tree.md PT-4
   Deleted nodes are invisible to path resolution but reachable by `node_by_id`.
 - Creating a folder or file never checks for a concurrent duplicate on the server: two
   devices creating `/a` produce two nodes, and paths resolve to the lower `node_id`.
+- For a listing, keep one provisional tree for the whole call. Read up to 512
+  names at a time and fetch their node records together with `records_by_id`.
+  The overlay takes precedence over the checkpoint. Keep the order of the
+  names and check that each record is live and matches its parent and name.
+  Continue after the last (name, ID) pair. Sharing walks use the same reads
+  and stop at mounts. The batch size does not limit the length of the list.
 
 ### C-11.4 Space names
 

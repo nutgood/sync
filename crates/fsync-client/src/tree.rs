@@ -569,24 +569,53 @@ pub(crate) async fn child_of_kind(
     }
 }
 
-/// Every listed child of `parent` in key order (paged, C-11.3).
-pub(crate) async fn all_children(
+/// Read a page of names and their records together. The provisional tree is
+/// immutable for the walk, so every name must point to the same live child.
+pub(crate) async fn visit_children(
     state: &TreeState<ClientPages>,
     parent: NodeId,
-) -> Result<Vec<(String, NodeId)>, Error> {
-    let mut out: Vec<(String, NodeId)> = Vec::new();
-    loop {
-        let after = out.last().map(|(n, id)| (n.as_str(), *id));
-        let page = state
-            .children(parent, after, 1000)
+    after: Option<(&str, NodeId)>,
+    mut remaining: usize,
+    mut visit: impl FnMut(String, NodeId, fsync_tree::NodeRecord),
+) -> Result<(), Error> {
+    const PAGE: usize = 512;
+    let mut cursor = after.map(|(name, id)| (name.to_owned(), id));
+    while remaining > 0 {
+        let count = remaining.min(PAGE);
+        let rows = state
+            .children(
+                parent,
+                cursor.as_ref().map(|(n, id)| (n.as_str(), *id)),
+                count,
+            )
             .await
             .map_err(tree_err)?;
-        let done = page.len() < 1000;
-        out.extend(page);
+        if rows.is_empty() {
+            break;
+        }
+        remaining -= rows.len();
+        let done = rows.len() < count || remaining == 0;
+        if !done {
+            cursor = rows.last().cloned();
+        }
+        let ids: Vec<_> = rows.iter().map(|(_, id)| *id).collect();
+        let records = state.records_by_id(&ids).await.map_err(tree_err)?;
+        for ((name, id), record) in rows.into_iter().zip(records) {
+            let record = record.ok_or(Error::NotFound)?;
+            if record.parent != Some(parent)
+                || record.name.as_deref() != Some(name.as_str())
+                || record.deleted
+                || record.moved_to.is_some()
+            {
+                return Err(Error::Protocol("directory and node record disagree".into()));
+            }
+            visit(name, id, record);
+        }
         if done {
-            return Ok(out);
+            break;
         }
     }
+    Ok(())
 }
 
 /// Every live node below (and excluding) `root`, parents before children.
@@ -596,15 +625,16 @@ pub(crate) async fn live_descendants(
 ) -> Result<Vec<(NodeId, fsync_tree::NodeRecord)>, Error> {
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::from([root]);
-    while let Some(p) = queue.pop_front() {
-        for (_, id) in all_children(state, p).await? {
-            if let Some(r) = state.record(id).await.map_err(tree_err)? {
-                if r.kind != fsync_tree::kind::MOUNT {
-                    queue.push_back(id);
-                }
-                out.push((id, r));
+    while let Some(parent) = queue.pop_front() {
+        visit_children(state, parent, None, usize::MAX, |_, id, record| {
+            // Only a mount stops traversal. The reducer can list children
+            // under opaque kinds and even under files (PT-7.2).
+            if record.kind != fsync_tree::kind::MOUNT {
+                queue.push_back(id);
             }
-        }
+            out.push((id, record));
+        })
+        .await?;
     }
     Ok(out)
 }

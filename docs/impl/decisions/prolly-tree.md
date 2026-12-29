@@ -351,9 +351,17 @@ page read, so incremental updates (PT-3.11) never build on a non-canonical page.
 
 - `get(key)`: descend from the root, at each branch page take the first entry with
   `entry.key >= key`; if none, the key is absent. Reads `height` pages.
+- `get_many(keys)` returns a value or `None` for each key in caller order.
+  Keys can repeat. The reader sorts their positions, walks the tree one level
+  at a time and groups up to 32 children of one parent per read. Up to four
+  reads can run at once. A failed read reports the first error in key
+  order. Earlier verified pages stay in the cache for a retry.
 - `range(lo, hi)` cursor: descend to `lo`, then walk leaves left to right; when it needs the
   next child pages of a branch page it fetches them in one `get_pages` call (siblings share a
   parent, so one `chunks/read` request, PT-4.3), up to 32 at a time.
+  `with_read_hint(n)` limits how far ahead the reader fetches without
+  limiting the result. If the caller reads past the hint, the reader
+  uses the number of entries read so far as its next estimate.
 - `count(lo, hi)`: uses branch `count`s; reads `O(height)` pages at each end of the range
   (used for "folder has N items", PT-7.9).
 
@@ -1177,6 +1185,7 @@ impl<S: PageStore> Reader<S> {
     pub fn empty(store: S, keys: TreeKeys, params: Params, cache: PageCache) -> Self;
     pub fn root(&self) -> &Root;
     pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, ProllyError>;
+    pub async fn get_many<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Vec<u8>>>, ProllyError>;
     pub fn range<'a>(&'a self, lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> Cursor<'a, S>;
     pub async fn count(&self, lo: Bound<&[u8]>, hi: Bound<&[u8]>) -> Result<u64, ProllyError>;
     pub async fn prefetch_all(&self, sink: &impl PageSink) -> Result<u64, ProllyError>;
@@ -1184,6 +1193,7 @@ impl<S: PageStore> Reader<S> {
 }
 pub struct Cursor<'a, S: PageStore> { /* stack of (page, index) */ }
 impl<S: PageStore> Cursor<'_, S> {
+    pub fn with_read_hint(self, entries: usize) -> Self;
     pub async fn next(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>, ProllyError>;
 }
 
@@ -1337,6 +1347,7 @@ impl<S: PageStore> TreeState<S> {
     pub fn from_parts(reader: Reader<S>, overlay: Overlay, last: Option<OpPos>) -> Self;     // reload
     pub async fn apply(&mut self, pos: OpPos, input: Input) -> Result<Outcome, TreeError>;  // pos strictly increasing
     pub async fn record(&self, id: NodeId) -> Result<Option<NodeRecord>, TreeError>;
+    pub async fn records_by_id(&self, ids: &[NodeId]) -> Result<Vec<Option<NodeRecord>>, TreeError>;
     pub async fn children(&self, parent: NodeId, after: Option<(&str, NodeId)>, limit: usize)
         -> Result<Vec<(String, NodeId)>, TreeError>;
     pub async fn count_children(&self, parent: NodeId) -> Result<u64, TreeError>;

@@ -1797,18 +1797,21 @@ impl Space {
         let c = self.cell()?;
         let prov = tree::prov(&self.inner, &c).await?;
         let mut out = Vec::new();
-        for (name, nid) in tree::all_children(&prov.state, id).await? {
-            let r = prov.state.record(nid).await.map_err(tree::terr)?;
-            let (kind, deleted) = r
-                .map(|r| (tree::node_kind(r.kind), r.deleted))
-                .unwrap_or((NodeKind::Other(u64::MAX), false));
-            out.push(DirEntry {
-                node_id: nid,
-                name,
-                kind,
-                deleted,
-            });
-        }
+        tree::visit_children(
+            &prov.state,
+            id,
+            None,
+            usize::MAX,
+            |name, node_id, record| {
+                out.push(DirEntry {
+                    node_id,
+                    name,
+                    kind: tree::node_kind(record.kind),
+                    deleted: record.deleted,
+                });
+            },
+        )
+        .await?;
         Ok(out)
     }
 

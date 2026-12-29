@@ -380,6 +380,32 @@ fn released_base_preserves_verified_tail() {
 /// without one request per file. The result is the same as looking up each entry, also
 /// after an interrupted listing.
 #[test]
+fn an_unlimited_listing_keeps_the_cursor_across_record_batches() {
+    let (_srv, _device, s) = setup("listing@example.org");
+    let mut tx = s.tx();
+    for i in (0..515).rev() {
+        block_on(tx.mkdir(&format!("/data/item-{i:03}"))).unwrap();
+    }
+    block_on(tx.commit()).unwrap();
+    let folder = block_on(s.node("/data")).unwrap().unwrap().id();
+    let dir = block_on(s.directory()).unwrap();
+    assert!(block_on(dir.children(folder, None, 0)).unwrap().is_empty());
+    let all = block_on(dir.children(folder, None, usize::MAX)).unwrap();
+    assert_eq!(all.len(), 515);
+    let after = Some((all[0].name.as_str(), all[0].id));
+    assert_eq!(
+        block_on(dir.children(folder, after, 513)).unwrap(),
+        all[1..514]
+    );
+    let entries = block_on(s.list("/data")).unwrap();
+    assert_eq!(entries.len(), all.len());
+    for (i, (entry, info)) in entries.iter().zip(all).enumerate() {
+        assert_eq!(entry.name, format!("item-{i:03}"));
+        assert_eq!(entry.node_id, info.id);
+    }
+}
+
+#[test]
 fn cold_listings_read_records_together() {
     use fsync_tree::ROOT;
     use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
@@ -418,12 +444,12 @@ fn cold_listings_read_records_together() {
     let (_b, space) = device();
     let dir = block_on(space.directory()).unwrap();
     let start = reads();
-    let names = block_on(crate::tree::all_children(
-        &block_on(crate::tree::prov(&space.inner, &space.cell().unwrap()))
+    let names = block_on(
+        block_on(crate::tree::prov(&space.inner, &space.cell().unwrap()))
             .unwrap()
-            .state,
-        folder,
-    ))
+            .state
+            .children(folder, None, usize::MAX),
+    )
     .unwrap();
     let want: Vec<_> = names
         .iter()
@@ -456,6 +482,40 @@ fn cold_listings_read_records_together() {
     }
     assert_eq!(paged, want);
     assert_eq!(reads() - start, batched, "warm");
+
+    // The path API and the subtree used for sharing start on other, cold
+    // devices. Neither should need a separate network trip for each ID.
+    let (_path_device, path_space) = device();
+    let start = reads();
+    let listed = block_on(path_space.list("/d1")).unwrap();
+    let by_path = reads() - start;
+    assert_eq!(listed.len(), want.len());
+    for (entry, info) in listed.iter().zip(&want) {
+        assert_eq!(entry.node_id, info.id);
+        assert_eq!(entry.name, info.name);
+        assert_eq!(entry.kind, info.kind);
+        assert!(!entry.deleted);
+    }
+
+    let (_share_device, share_space) = device();
+    let snapshot = block_on(crate::tree::prov(
+        &share_space.inner,
+        &share_space.cell().unwrap(),
+    ))
+    .unwrap();
+    let start = reads();
+    let subtree = block_on(crate::tree::live_descendants(&snapshot.state, folder)).unwrap();
+    let by_subtree = reads() - start;
+    assert!(
+        subtree
+            .iter()
+            .map(|(id, _)| *id)
+            .eq(want.iter().map(|i| i.id))
+    );
+    assert!(
+        by_path * 4 < single && by_subtree * 4 < single,
+        "single {single}, directory {batched}, path {by_path}, subtree {by_subtree}"
+    );
 
     // Every request fails once. Each retry keeps the pages it already has.
     let (_d, space) = device();
@@ -501,12 +561,12 @@ fn cold_listings_read_records_together() {
     let files: Vec<_> = pages.iter().flat_map(|p| &p.files).collect();
     assert!(files.windows(2).all(|w| w[0].tag < w[1].tag));
     let mut versions = BTreeSet::new();
-    for (_, id) in block_on(crate::tree::all_children(
-        &block_on(crate::tree::prov(&a.inner, &s.cell().unwrap()))
+    for (_, id) in block_on(
+        block_on(crate::tree::prov(&a.inner, &s.cell().unwrap()))
             .unwrap()
-            .state,
-        ROOT,
-    ))
+            .state
+            .children(ROOT, None, usize::MAX),
+    )
     .unwrap()
     {
         let dir = block_on(s.directory()).unwrap();

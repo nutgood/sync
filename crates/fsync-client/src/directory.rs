@@ -11,9 +11,6 @@ use crate::{
     SPACE_NAME_FIELD, Space, SpaceId, VersionId, check_name, objects, tree,
 };
 
-/// Records of listed nodes read together.
-const RECORDS: usize = 512;
-
 /// Metadata for browsing and building local views. Never includes key material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeInfo {
@@ -132,22 +129,10 @@ impl Directory {
             return Err(Error::InvalidArgument("not a live folder".into()));
         }
         let mut out = Vec::new();
-        let rows = state.children(parent, after, limit).await.map_err(terr)?;
-        for batch in rows.chunks(RECORDS) {
-            let ids: Vec<_> = batch.iter().map(|(_, id)| *id).collect();
-            let records = state.records_by_id(&ids).await.map_err(terr)?;
-            for ((name, id), record) in batch.iter().zip(records) {
-                let info = NodeInfo::new(*id, record.ok_or(Error::NotFound)?);
-                if info.parent != Some(parent)
-                    || info.name != *name
-                    || info.deleted
-                    || info.moved_out
-                {
-                    return Err(Error::Protocol("directory and node record disagree".into()));
-                }
-                out.push(info);
-            }
-        }
+        tree::visit_children(state, parent, after, limit, |_, id, record| {
+            out.push(NodeInfo::new(id, record));
+        })
+        .await?;
         Ok(out)
     }
 
