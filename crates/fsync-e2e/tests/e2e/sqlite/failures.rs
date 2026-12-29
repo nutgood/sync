@@ -251,9 +251,9 @@ async fn detached(
     (sync, d)
 }
 
-/// `rows` selects the write path. The client may or may not list the saved
-/// write by the time of the next one.
-async fn write_after_cancellation(rows: usize, listed: bool) {
+/// A durable write remains visible after the caller loses its callback,
+/// even when no other operation forces a refresh of the cached outbox.
+async fn write_after_cancellation(rows: usize, unrelated_refresh: bool) {
     let env = TestEnv::default_env().await;
     let d = env
         .account(
@@ -305,31 +305,24 @@ async fn write_after_cancellation(rows: usize, listed: bool) {
         .execute("UPDATE n SET b=5 WHERE id=2", [])
         .await
         .unwrap();
-    if listed {
+    if unrelated_refresh {
         space.cancel_pending(unrelated[0]).await.unwrap();
     }
     db.execute("UPDATE n SET body='zero '||body,a=a+1,b=7 WHERE id=1", [])
         .await
         .unwrap();
-    if listed {
-        assert_eq!(first(&db), row("zero one two", 2, 7));
-        assert_eq!(db.status().pending, 3);
-    } else {
-        assert_eq!(first(&db), row("zero one", 1, 7));
-        assert_eq!(db.status().pending, 2);
-    }
+    assert_eq!(first(&db), row("zero one two", 2, 7));
+    assert_eq!(db.status().pending, 3);
     assert_eq!(second(&db), [[Value::Integer(0)]]);
 
     // A refresh settles a cancelled write just as well.
     abandon!(armed, db.execute("UPDATE n SET a=a+10 WHERE id=1", []));
-    if listed {
+    if unrelated_refresh {
         space.cancel_pending(unrelated[1]).await.unwrap();
     }
     db.refresh().await.unwrap();
     assert_eq!(second(&db), [[Value::Integer(5)]]);
-    if listed {
-        assert_eq!(first(&db), row("zero one two", 12, 7));
-    }
+    assert_eq!(first(&db), row("zero one two", 12, 7));
     db.execute("UPDATE n SET a=a+100,b=8 WHERE id=1", [])
         .await
         .unwrap();

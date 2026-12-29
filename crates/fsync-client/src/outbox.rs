@@ -568,6 +568,36 @@ pub(crate) async fn active_intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Int
     Ok(rows)
 }
 
+/// Dropping a store future need not cancel the underlying transaction.
+/// Invalidate on ordinary return and cancellation alike. A later read is
+/// ordered after the write by the store, so it sees the actual outcome.
+async fn commit_enqueue(inner: &Inner, s: SpaceId, batch: WriteBatch) -> Result<(), Error> {
+    struct Invalidate<'a> {
+        inner: &'a Inner,
+        space: SpaceId,
+        returned: bool,
+    }
+    impl Drop for Invalidate<'_> {
+        fn drop(&mut self) {
+            if let Some(cell) = self.inner.space_cell(&self.space) {
+                crate::tree::invalidate(&cell);
+            }
+            if !self.returned {
+                // The caller can't notify the sender after cancellation.
+                self.inner.wake(Wake::Outbox(self.space));
+            }
+        }
+    }
+    let mut guard = Invalidate {
+        inner,
+        space: s,
+        returned: false,
+    };
+    let result = inner.db.commit(batch).await;
+    guard.returned = true;
+    result.map_err(Error::from)
+}
+
 /// Enqueues one intent (one future batch, spec 13.2) together with the `extra` writes
 /// (built from the new intent's ID) in one commit (C-10.1 step 6). Returns its ID.
 pub(crate) async fn enqueue(
@@ -633,12 +663,9 @@ pub(crate) async fn enqueue_guarded(
     put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
     b.extend(extra(id));
     inner.transfers.committing()?;
-    inner.db.commit(b).await?;
+    commit_enqueue(inner, *s, b).await?;
     drop(allocation);
     inner.transfers.queued(*s, id, pending_bytes);
-    if let Some(c) = inner.space_cell(s) {
-        crate::tree::invalidate(&c);
-    }
     // A new intent is never blocked: the counts grow by it, with no outbox scan per write.
     inner.update_status(|st| {
         st.pending_batches += 1;
@@ -689,11 +716,8 @@ pub(crate) async fn enqueue_many(
         ids.push(id);
     }
     b.extend(extra(ids.clone()));
-    inner.db.commit(b).await?;
+    commit_enqueue(inner, *s, b).await?;
     drop(allocation);
-    if let Some(c) = inner.space_cell(s) {
-        crate::tree::invalidate(&c);
-    }
     refresh_counts(inner).await?;
     inner.wake(Wake::Outbox(*s));
     Ok(ids)
