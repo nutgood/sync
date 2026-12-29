@@ -5,6 +5,8 @@ struct DriveApp: App {
     @Environment(\.scenePhase) private var phase
     @State private var drive = DriveStore()
 
+    init() { PrivacyCover.shared.start() }
+
     var body: some Scene {
         WindowGroup {
             ZStack {
@@ -12,10 +14,6 @@ struct DriveApp: App {
                     DriveBrowser()
                 } else {
                     SignIn()
-                }
-                if phase == .background {
-                    Color(uiColor: .systemBackground).ignoresSafeArea()
-                    Image("Mark").resizable().scaledToFit().frame(width: 68)
                 }
             }
             .driveErrors()
