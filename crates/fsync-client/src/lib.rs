@@ -1330,7 +1330,7 @@ impl Devices {
     pub async fn list(&self) -> Result<Vec<DeviceInfo>, Error> {
         let id = self.inner.identity()?;
         let chain = account::onboard::own_chain(&self.inner).await?;
-        Ok(account::devices_of(&chain, Some(&id.device_id())))
+        Ok(account::devices_of(&chain, &id))
     }
 
     /// `GET /v1/enrollments` with locally computed fingerprints.
@@ -1382,7 +1382,9 @@ impl Devices {
 
 impl Recovery {
     /// Removes devices, rotates keys and issues a new master key (C-18.4 step 7, spec 4.6).
-    /// An empty `remove` removes every other device.
+    /// An empty `remove` removes every other device. Check [`Recovery::unrecoverable`]
+    /// first. Removing a device with [`DeviceInfo::recovery_unavailable`] can
+    /// leave the account without any device able to open that app's data.
     pub async fn complete(
         self,
         sync: &Sync,

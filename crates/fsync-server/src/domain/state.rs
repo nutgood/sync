@@ -244,6 +244,8 @@ impl KeyringCache {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Need {
     Read,
+    /// Includes read-only members, but requires an actual holder grant.
+    Member,
     Write,
     Admin,
     Owner,
@@ -318,6 +320,16 @@ fn membership(
     Ok(None)
 }
 
+fn reads_via_primary(chain: &AccountState, device: &[u8; 16], member: &MemberRow) -> bool {
+    member.kind == "person"
+        && member.key_id.is_some_and(|key| {
+            chain.reads_via_primary(
+                &fsync_proto::ids::DeviceId(*device),
+                &fsync_proto::ids::KeyId(key),
+            )
+        })
+}
+
 fn holds_membership(chain: &AccountState, device: &[u8; 16], member: &MemberRow) -> bool {
     let device = fsync_proto::ids::DeviceId(*device);
     if member.kind == "server" {
@@ -332,7 +344,8 @@ fn holds_membership(chain: &AccountState, device: &[u8; 16], member: &MemberRow)
 /// 1. space missing or deleted → `not_found`;
 /// 2. link: must be this space's link member, `Need::Read` only (else `not_found`);
 /// 3. session: member row missing → `not_member`; machine member expired → `not_member`;
-/// 4. the session device must hold the membership's `key_id` at its current generation
+/// 4. for reads only, a primary holder may read recoverable app spaces.
+///    Otherwise the device must hold the membership key at its current generation
 ///    → else `key_not_held`;
 /// 5. `Write`: writer/admin/owner else `not_writer`; `Admin`: admin/owner else
 ///    `not_admin`; `Owner`: the genesis owner else `not_admin`.
@@ -398,7 +411,23 @@ pub fn authorize_space(
             .filter(|m| m.kind != "server" || session.kind == tables::AccountKind::Person)
             .ok_or_else(|| ApiError::new(ErrorCode::NotMember))?;
             if !holds_membership(&chain, &session.device_id, &member) {
-                return Err(ApiError::new(ErrorCode::KeyNotHeld));
+                if need != Need::Read || !reads_via_primary(&chain, &session.device_id, &member) {
+                    return Err(ApiError::new(ErrorCode::KeyNotHeld));
+                }
+                // The account may own the space, but this device can only
+                // read it through its primary key. Never grant owner rights.
+                return Ok(SpaceAuth {
+                    space_id,
+                    space,
+                    head,
+                    role: "reader".into(),
+                    checkpointer: false,
+                    member: Some(MemberRow {
+                        role: "reader".into(),
+                        checkpointer: false,
+                        ..member
+                    }),
+                });
             }
             let role = if space.owner == session.account_id {
                 "owner".to_string()
@@ -407,7 +436,7 @@ pub fn authorize_space(
             };
             let rank = role_rank(&role);
             match need {
-                Need::Read => {}
+                Need::Read | Need::Member => {}
                 Need::Write if rank < 2 => return Err(ApiError::new(ErrorCode::NotWriter)),
                 Need::Admin if rank < 3 => return Err(ApiError::new(ErrorCode::NotAdmin)),
                 Need::Owner if space.owner != session.account_id => {
@@ -448,7 +477,7 @@ pub fn space_visible_to_device(
     };
     let member = membership(chain, tx, &space, account, device, space_id, now)?;
     Ok(member
-        .filter(|m| holds_membership(chain, device, m))
+        .filter(|m| holds_membership(chain, device, m) || reads_via_primary(chain, device, m))
         .map(|_| space))
 }
 

@@ -884,7 +884,8 @@ impl Drive {
                     .list()
                     .await?
                     .iter()
-                    .map(|d| json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device}))
+                    .map(|d| json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device,
+                    "recoveryUnavailable":d.recovery_unavailable}))
                     .collect();
                 let pending = devices.pending().await?;
                 return Ok(json!({"known":known,"pending":pending,
@@ -905,6 +906,7 @@ impl Drive {
             Revoke { device } => {
                 let result = self.device()?.devices().revoke(device).await?;
                 return Ok(json!({"unrotated":result.unrotated.len(),
+                    "unrecoverable":result.unrecoverable.len(),
                     "incomplete":result.incomplete_spaces.len()}));
             }
             Home => {

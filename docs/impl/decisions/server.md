@@ -897,7 +897,7 @@ entry that changes them; they exist for listing and indexes only.
 
 ```rust
 fn authorize_space(tx, p: &Principal, space: [u8;16], need: Need) -> Result<SpaceAuth, ApiError>
-enum Need { Read, Write, Admin, Owner }
+enum Need { Read, Member, Write, Admin, Owner }
 ```
 
 1. `space` row missing or `status = deleted` → `not_found`.
@@ -906,7 +906,10 @@ enum Need { Read, Write, Admin, Owner }
    `expiry_ms <= now` → `not_member` (spec 7.9 "MUST reject the machine account's batches
    and reads after it").
 4. The session device MUST hold the membership's `key_id` at its current generation in
-   the account chain → else `key_not_held` (spec 14.2 Authorization).
+   the account chain or the server returns `key_not_held` (spec 14.2). For `Read`
+   alone a primary holder may read a person's recoverable app spaces as a reader,
+   even when the account owns the space. This exception does not permit checkpoints,
+   sending live updates or acting as a `Member` to change a keyring.
 5. `Need::Write`: role ∈ {writer, admin, owner} else `not_writer`. `Need::Admin`: role ∈
    {admin, owner} else `not_admin`. `Need::Owner`: account = owner else `not_admin`.
 

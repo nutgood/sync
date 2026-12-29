@@ -45,9 +45,13 @@
   async function remove() {
     if (!revoke) return;
     try {
-      const {unrotated, incomplete} = await bridge.call("revoke", {device:revoke.id});
-      if (unrotated) task.error = "Device removed. Another key holder must update " + unrotated + " account key(s).";
-      else if (!incomplete) success("Device removed");
+      const {unrotated, incomplete, unrecoverable} = await bridge.call("revoke", {device:revoke.id});
+      const warnings: string[] = [];
+      if (unrecoverable) warnings.push("Your recovery key could not open some app data. Keep any device that can still open it.");
+      if (unrotated) warnings.push("Use another device that has the affected keys to update them.");
+      if (incomplete) warnings.push("Some spaces still need to update. Drive will try again on the next sync.");
+      if (warnings.length) task.error = "Device removed. " + warnings.join(" ");
+      else success("Device removed");
     } finally {
       revoke = undefined;
       changed();
@@ -60,6 +64,9 @@
   {#if task.error}<div role="alert" class="notice error">{task.error}</div>{/if}
   {#if revoke}
     <p>Remove <strong><bdi>{revoke.label}</bdi></strong> from your account? This device loses access to future updates. It may keep local copies and will need approval to rejoin.</p>
+    {#if revoke.recoveryUnavailable}
+      <p role="alert" class="notice error">This device may be the only one that can open some app data. Your recovery key could not open it. Save a copy of that data before you remove this device.</p>
+    {/if}
     <div class="modal-actions">
       <Button disabled={task.busy} onclick={() => revoke = undefined}>Cancel</Button>
       <Button class="danger" disabled={task.busy} onclick={() => task.run(remove)}>Remove device</Button>

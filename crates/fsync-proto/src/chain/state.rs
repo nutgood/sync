@@ -881,6 +881,18 @@ impl AccountState {
                 .is_some_and(|x| x.current().holders.contains_key(d))
     }
 
+    /// A primary holder may read a recoverable app key (section 4.2).
+    /// This is *not* a holder grant. In particular it cannot authorize a
+    /// signature, checkpoint, device grant or key rotation.
+    pub fn reads_via_primary(&self, device: &DeviceId, key: &KeyId) -> bool {
+        self.key(key).is_some_and(|k| {
+            !k.primary
+                && k.recoverable
+                && self.is_primary_holder(device)
+                && !k.current().holders.contains_key(device)
+        })
+    }
+
     /// Whether `d` was ever granted generation `min_gen` or a later generation of `k`, in
     /// this (append-only) chain. The time-tolerant form of [`holds_key`](Self::holds_key)
     /// that verifiers use with the keyring's `key_gen` (spec 4.2 "Authority": a device

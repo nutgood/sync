@@ -380,6 +380,109 @@ fn self_enroll_own_key() {
     });
 }
 
+/// Recoverable app keys (4.2, 4.6) are readable from existing primary
+/// devices. Only a direct grant lets a device write or rotate that key.
+#[test]
+fn recoverable_app_key_survives_losing_the_app_and_primary_devices() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("recoverable@example.org");
+        let first = env.device(&alice, "primary", DeviceOpts::default()).await;
+        first.sync.sign_up().await.unwrap();
+        let old = first.sync.master_key_ceremony().unwrap();
+        first
+            .sync
+            .confirm_master_key(&ceremony_answers(&old))
+            .await
+            .unwrap();
+        let private = write_hello(&first, "primary", b"personal").await;
+
+        let app = env.device(&alice, "notes", DeviceOpts::default()).await;
+        let pairing = app.sync.request_enrollment(KeyChoice::Own).await.unwrap();
+        first
+            .sync
+            .devices()
+            .approve(&pairing.enrollment_id, KeyChoice::Own)
+            .await
+            .unwrap();
+        app.sync.await_enrollment().await.unwrap();
+        let notes = write_hello(&app, "notebook", b"before loss").await;
+        assert!(
+            app.sync
+                .spaces()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.space_id != private.id())
+        );
+
+        let listed = first.sync.spaces().await.unwrap();
+        let entry = listed
+            .iter()
+            .find(|s| s.space_id == notes.id())
+            .expect("app space visible to primary");
+        assert_eq!(entry.role, fsync_client::Role::Reader);
+        assert!(!entry.checkpointer);
+        let via_primary = first.sync.space_by_id(notes.id()).await.unwrap();
+        assert_eq!(
+            via_primary.verified_info().unwrap().role,
+            fsync_client::Role::Reader
+        );
+        assert_eq!(
+            crate::util::read(&via_primary, "/hello.txt").await.unwrap(),
+            b"before loss"
+        );
+        assert!(via_primary.mkdir("/no-write-grant").await.is_err());
+
+        let restored = env.device(&alice, "restored", DeviceOpts::default()).await;
+        let recovery = restored.sync.recover(&old.text).await.unwrap();
+        let new = recovery.complete(&restored.sync, Vec::new()).await.unwrap();
+        restored
+            .sync
+            .confirm_master_key(&ceremony_answers(&new))
+            .await
+            .unwrap();
+        let restored_notes = restored.sync.space_by_id(notes.id()).await.unwrap();
+        assert_eq!(
+            crate::util::read(&restored_notes, "/hello.txt")
+                .await
+                .unwrap(),
+            b"before loss"
+        );
+        crate::util::put(&restored_notes, "/after.txt", b"after loss").await;
+        restored.flush().await;
+        assert!(restored_notes.pending().await.unwrap().is_empty());
+
+        let again = env.device(&alice, "again", DeviceOpts::default()).await;
+        let checkpoint = again.sync.recover(&new.text).await.unwrap();
+        assert!(checkpoint.unrecoverable.is_empty());
+        again.flush().await;
+        let newest = again.sync.space_by_id(notes.id()).await.unwrap();
+        assert_eq!(
+            newest
+                .node("/after.txt")
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("restored file missing, {:?}", newest.status()))
+                .read_all()
+                .await
+                .unwrap(),
+            b"after loss"
+        );
+        assert_eq!(
+            newest
+                .node("/hello.txt")
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            b"before loss"
+        );
+    });
+}
+
 /// C-20.3 E-06 `recovery_with_master_key`: spec 4.6 (recovery MUSTs: remove devices,
 /// rotate keys, new master key), C-18.4.
 #[test]

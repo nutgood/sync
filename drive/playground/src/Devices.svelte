@@ -43,6 +43,7 @@
     }
     if(op==="revoke"){
       result="Tablet revoked. "+value.incomplete+" incomplete spaces · "+value.unrotated+" unrotated keys.";
+      if (value.unrecoverable) result+=" Your recovery key could not open some app data. Keep a device that can open it.";
       enrolled=false;
     }
     if(op==="request"||op==="decline")lab.reveal("enrollment");

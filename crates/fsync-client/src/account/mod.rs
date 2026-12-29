@@ -12,9 +12,9 @@ use std::rc::Rc;
 use fsync_crypto::device::DeviceKeys;
 use fsync_crypto::kem::KemKeyPair;
 use fsync_crypto::secret::KeySeed;
-use fsync_crypto::wrap::kem_unwrap;
+use fsync_crypto::wrap::{KemWrapAd, kem_unwrap};
 use fsync_crypto::{ctx, hash, rng};
-use fsync_proto::chain::state::AccountState;
+use fsync_proto::chain::state::{AccountState, KeyInfo};
 use fsync_proto::codec::{Encode, from_slice};
 use fsync_proto::ids::{AccountId, DeviceId, KeyId};
 use zeroize::Zeroizing;
@@ -147,6 +147,9 @@ pub struct DeviceInfo {
     pub keys: Vec<KeyId>,
     /// Whether this is the calling device.
     pub this_device: bool,
+    /// The device holds an app key whose recovery copy this primary holder
+    /// could not open. Warn before removing a possible last copy.
+    pub recovery_unavailable: bool,
 }
 
 /// An enrollment request seen by an existing device (C-3.3).
@@ -176,6 +179,8 @@ pub struct EnrollmentRequest {
 pub struct RevokeOutcome {
     /// Keys the device held that this device does not hold.
     pub unrotated: Vec<KeyId>,
+    /// App keys with no usable recovery copy. A direct holder may still repair them.
+    pub unrecoverable: Vec<KeyId>,
     /// Spaces that failed to update. The next sync retries these changes.
     pub incomplete_spaces: Vec<fsync_proto::ids::SpaceId>,
 }
@@ -185,6 +190,8 @@ pub struct RevokeOutcome {
 pub struct Recovery {
     /// Devices other than the recovering one.
     pub other_devices: Vec<DeviceInfo>,
+    /// App keys that the master key could not recover. Keep their devices.
+    pub unrecoverable: Vec<KeyId>,
 }
 
 // ------------------------------------------------------------------ C-6.5 pairing
@@ -424,6 +431,37 @@ pub(crate) async fn wipe_identity(inner: &Inner) -> Result<(), Error> {
     Ok(())
 }
 
+/// Recover just one current app key. An unusable copy must not prevent
+/// recovery or rotation of unrelated keys. Never accept an unverified seed.
+pub(crate) fn app_key(
+    chain: &AccountState,
+    key: &KeyInfo,
+    primary: &KemKeyPair,
+) -> Option<KemKeyPair> {
+    if key.primary || !key.recoverable {
+        return None;
+    }
+    let generation = key.current();
+    let (wrap, primary_generation) = generation.wrapped_to_primary.as_ref()?;
+    let current = chain.current_generation(&chain.primary_key_id())?;
+    if *primary_generation != current.generation || primary.public_key() != &current.public {
+        return None;
+    }
+    let seed = kem_unwrap(
+        primary,
+        wrap,
+        &KemWrapAd::AccountKeyToPrimary {
+            account_id: chain.account_id().0,
+            key_id: key.key_id.0,
+            generation: generation.generation,
+            primary_generation: *primary_generation,
+        },
+    )
+    .ok()?;
+    let kp = KemKeyPair::from_seed(&KeySeed::from_slice(&seed[..]).ok()?);
+    (kp.public_key() == &generation.public).then_some(kp)
+}
+
 /// C-6.3: unwraps every grant addressed to this device that it does not hold yet, checks
 /// the unwrapped seed against the chain's public key, and stores it.
 pub(crate) async fn refresh_holdings(
@@ -456,6 +494,32 @@ pub(crate) async fn refresh_holdings(
             seed.to_vec(),
         );
         added.push(((key_id, generation), Rc::new(kp)));
+    }
+    // A master recovery or a fresh enrollment can have the primary key
+    // in this same batch. Reuse it without making an extra storage commit.
+    let primary_id = chain.primary_key_id();
+    if chain.is_primary_holder(&id.device_id())
+        && let Some(current) = chain.current_generation(&primary_id)
+        && let Some(primary) = id.akey(&primary_id, current.generation).or_else(|| {
+            added
+                .iter()
+                .find(|(k, _)| *k == (primary_id, current.generation))
+                .map(|(_, p)| p.clone())
+        })
+    {
+        for key in chain
+            .keys()
+            .filter(|k| chain.reads_via_primary(&id.device_id(), &k.key_id))
+        {
+            let generation = key.current().generation;
+            if id.akey(&key.key_id, generation).is_some() {
+                continue;
+            }
+            if let Some(kp) = app_key(chain, key, &primary) {
+                put_akey(&mut b, &key.key_id, generation, &kp);
+                added.push(((key.key_id, generation), Rc::new(kp)));
+            }
+        }
     }
     if added.is_empty() {
         return Ok(());
@@ -536,7 +600,7 @@ pub(crate) fn status(inner: &Inner) -> AccountStatus {
 }
 
 /// The devices of a chain, for [`crate::Devices::list`] and recovery.
-pub(crate) fn devices_of(chain: &AccountState, this: Option<&DeviceId>) -> Vec<DeviceInfo> {
+pub(crate) fn devices_of(chain: &AccountState, this: &Identity) -> Vec<DeviceInfo> {
     chain
         .devices()
         .filter(|d| d.removed_n.is_none())
@@ -550,7 +614,12 @@ pub(crate) fn devices_of(chain: &AccountState, this: Option<&DeviceId>) -> Vec<D
                 .filter(|k| k.current().holders.contains_key(&d.device_id))
                 .map(|k| k.key_id)
                 .collect(),
-            this_device: this == Some(&d.device_id),
+            this_device: this.device_id() == d.device_id,
+            recovery_unavailable: chain.keys().any(|k| {
+                k.current().holders.contains_key(&d.device_id)
+                    && chain.reads_via_primary(&this.device_id(), &k.key_id)
+                    && this.akey(&k.key_id, k.current().generation).is_none()
+            }),
         })
         .collect()
 }

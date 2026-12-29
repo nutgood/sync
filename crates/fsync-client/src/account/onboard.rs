@@ -916,7 +916,13 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
         &account_id,
         Auth::IdTokenHeader(tok),
         &EntrySigner::Master(&msig),
-        |_| {
+        |current| {
+            if !current
+                .current_generation(&pk)
+                .is_some_and(|p| p.generation == pgen && p.public == *primary.public_key())
+            {
+                return Err(Error::Protocol("primary changed during recovery".into()));
+            }
             let g = key_grant(
                 &account_id,
                 &pk,
@@ -925,7 +931,23 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
                 &device_id,
                 &dkem,
             )?;
-            Ok(enroll_body(cd.clone(), vec![g], &client_id))
+            // A primary wrap alone permits reading. The master can also
+            // give the replacement device an explicit holder grant, so
+            // it can rotate these keys after losing the original devices.
+            let mut grants = vec![g];
+            for key in current.keys() {
+                if let Some(kp) = super::app_key(current, key, &primary) {
+                    grants.push(key_grant(
+                        &account_id,
+                        &key.key_id,
+                        key.current().generation,
+                        kp.seed().expose_secret(),
+                        &device_id,
+                        &dkem,
+                    )?);
+                }
+            }
+            Ok(enroll_body(cd.clone(), grants, &client_id))
         },
     )
     .await?;
@@ -939,7 +961,12 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
     finish_session(inner).await?;
     inner.wake(Wake::Refresh);
     Ok(Recovery {
-        other_devices: devices_of(&chain, None)
+        unrecoverable: chain
+            .keys()
+            .filter(|k| k.recoverable && !k.primary && !chain.holds_key(&device_id, &k.key_id))
+            .map(|k| k.key_id)
+            .collect(),
+        other_devices: devices_of(&chain, &id)
             .into_iter()
             .filter(|d| d.device_id != device_id)
             .collect(),

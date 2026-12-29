@@ -1,6 +1,7 @@
 //! Shared client state (client.md C-2.11): `Inner`, the per-space cells and caches.
 
 use core::cell::{Cell, RefCell};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -59,10 +60,24 @@ impl KeyringView {
         &self,
         inner: &Inner,
         me: &crate::MemberId,
-    ) -> Option<&fsync_proto::keyring::MemberRecord> {
+    ) -> Option<Cow<'_, fsync_proto::keyring::MemberRecord>> {
         let k = self.state.len();
         if let Some(record) = self.state.member_at(k, me) {
-            return Some(record);
+            // A key recovered through the primary permits reading the
+            // signed membership. Only a holder may act in its signed role.
+            if let Ok(id) = inner.identity()
+                && me.0 == id.account_id().0
+                && inner
+                    .chain(&id.account_id())
+                    .is_some_and(|c| c.reads_via_primary(&id.device_id(), &record.key_id))
+            {
+                return Some(Cow::Owned(fsync_proto::keyring::MemberRecord {
+                    role: crate::Role::Reader,
+                    checkpointer: false,
+                    ..record.clone()
+                }));
+            }
+            return Some(Cow::Borrowed(record));
         }
         let group = self.state.server_access_at(k)?;
         let id = inner.ready_identity().ok()?;
@@ -70,7 +85,9 @@ impl KeyringView {
             return None;
         }
         let chain = inner.chain(&id.account_id())?;
-        chain.server_share_holder(&id.device_id()).then_some(group)
+        chain
+            .server_share_holder(&id.device_id())
+            .then_some(Cow::Borrowed(group))
     }
 }
 

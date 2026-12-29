@@ -853,7 +853,7 @@ impl Conn {
             move |tx| {
                 let now = st.now_ms();
                 caller.ctx()?.require_current(&st, tx, now)?;
-                authorize_space(&st.chains, tx, &caller.principal, space, Need::Read, now)?;
+                authorize_space(&st.chains, tx, &caller.principal, space, Need::Member, now)?;
                 st.coordination.send_live(tx, space, from, &frame)?;
                 Ok::<_, ApiError>(())
             },

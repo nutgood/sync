@@ -1095,7 +1095,7 @@ fn pre_steps(
 }
 
 /// Spec 14.2 / server.md S-8 for a keyring entry of an existing space (AUTHZ-1): the
-/// session device reaches the space (`authorize_space(Read)`: member, machine expiry,
+/// session device reaches the space (`authorize_space(Member)`: member, machine expiry,
 /// membership key held). An `account-key` entry moves the membership to another key, so
 /// a device holding that new key is accepted too.
 fn authorize_entry_space(
@@ -1107,7 +1107,14 @@ fn authorize_entry_space(
     e: &KeyringEntry,
     now: Ms,
 ) -> ApiResult<()> {
-    match authorize_space(&state.chains, tx, &caller.principal, space, Need::Read, now) {
+    match authorize_space(
+        &state.chains,
+        tx,
+        &caller.principal,
+        space,
+        Need::Member,
+        now,
+    ) {
         Ok(_) => Ok(()),
         Err(err) if *err.code() == ErrorCode::KeyNotHeld => match &e.body {
             KeyringBody::AccountKey(b)

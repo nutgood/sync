@@ -15,7 +15,8 @@ impl Worker {
     pub(super) async fn list_devices(&self) -> Result<Value> {
         let devices = self.devices()?;
         let known: Vec<_> = devices.list().await?.iter().map(|d| {
-            json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device})
+            json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device,
+                    "recoveryUnavailable":d.recovery_unavailable})
         }).collect();
         let requests = devices.pending().await?;
         Ok(json!({"devices":{"known":known,"requests":requests,
@@ -51,6 +52,7 @@ impl Worker {
         }
         let result = devices.revoke(device).await?;
         self.schedule(Duration::ZERO);
-        Ok(json!({"unrotated":result.unrotated.len(),"incomplete":result.incomplete_spaces.len()}))
+        Ok(json!({"unrotated":result.unrotated.len(),
+                    "unrecoverable":result.unrecoverable.len(),"incomplete":result.incomplete_spaces.len()}))
     }
 }

@@ -977,3 +977,114 @@ fn unverified_removal_requests_a_lock_without_wiping_a_valid_device() {
     assert!(!block_on(reopened.devices().removed()).unwrap());
     assert_eq!(reopened.account_status(), id);
 }
+
+// Exercise the signed add-key API with a recovery copy made for a different
+// app. A direct grant for this key is still valid on the original device.
+fn add_app_with_wrong_copy(holder: &Sync) -> fsync_proto::ids::KeyId {
+    use crate::account::build::{EntrySigner, add_own_key_body, append_entry};
+    use fsync_crypto::kem::KemKeyPair;
+    use fsync_proto::chain::ChainBody;
+    let id = holder.inner.ready_identity().unwrap();
+    let key = KemKeyPair::generate().unwrap();
+    let other = KemKeyPair::generate().unwrap();
+    let me = id.device_id();
+    block_on(append_entry(
+        &holder.inner,
+        &id.account_id(),
+        crate::api::Auth::Session,
+        &EntrySigner::Device(me, &id.creds.keys.sig),
+        |chain| {
+            let make = |k| add_own_key_body(chain, k, "app", &me, id.creds.keys.kem.public_key());
+            let ChainBody::AddKey(mut entry) = make(&key)? else {
+                unreachable!()
+            };
+            let ChainBody::AddKey(copy) = make(&other)? else {
+                unreachable!()
+            };
+            entry.wrapped_to_primary = copy.wrapped_to_primary;
+            Ok(ChainBody::AddKey(entry))
+        },
+    ))
+    .unwrap();
+    fsync_proto::ids::key_id(key.public_key().as_bytes())
+}
+
+#[test]
+fn app_copy_error_is_reported_without_blocking_revocation_or_recovery() {
+    let email = "app-copy@example.org";
+    let (srv, owner, space) = setup(email);
+    let master = block_on(owner.recovery().replace_master_key()).unwrap();
+    let groups = crate::account::master_groups(&master.text);
+    let answers: Vec<_> = master
+        .ask_groups
+        .iter()
+        .map(|i| (*i, groups[usize::from(*i) - 1].to_string()))
+        .collect();
+    block_on(owner.confirm_master_key(&answers)).unwrap();
+    let phone = crate::testing::flows::second_device(&srv, &owner, email);
+    let tablet = crate::testing::flows::second_device(&srv, &owner, email);
+    let key = add_app_with_wrong_copy(&tablet);
+    let list = block_on(owner.devices().list()).unwrap();
+    let warned: Vec<_> = list
+        .iter()
+        .filter(|d| d.recovery_unavailable)
+        .map(|d| d.device_id)
+        .collect();
+    assert_eq!(warned, [device_of(&tablet)]);
+    let cell = owner.inner.space_cell(&space.id()).unwrap();
+    let before = cell.view().unwrap().state.current_epoch().unwrap();
+    let outcome = block_on(owner.devices().revoke(device_of(&phone))).unwrap();
+    assert_eq!(outcome.unrecoverable, [key]);
+    assert!(outcome.incomplete_spaces.is_empty());
+    let chain = block_on(crate::account::onboard::own_chain(&owner.inner)).unwrap();
+    assert!(!chain.device_current(&device_of(&phone)));
+    assert_eq!(
+        chain
+            .current_generation(&chain.primary_key_id())
+            .unwrap()
+            .generation,
+        1
+    );
+    assert_eq!(cell.view().unwrap().state.current_epoch(), Some(before + 1));
+    let replacement = open(&srv, &MemoryStore::new(), email, "replacement");
+    let recovered = block_on(replacement.recover(&master.text)).unwrap();
+    assert_eq!(recovered.unrecoverable, [key]);
+    assert!(
+        recovered
+            .other_devices
+            .iter()
+            .any(|d| d.device_id == device_of(&tablet) && d.recovery_unavailable)
+    );
+    assert!(
+        replacement
+            .inner
+            .identity()
+            .unwrap()
+            .akey(&key, 0)
+            .is_none()
+    );
+    // Keep the holder of the missing key, remove the old primary.
+    block_on(recovered.complete(&replacement, vec![device_of(&owner)])).unwrap();
+    let chain = block_on(crate::account::onboard::own_chain(&replacement.inner)).unwrap();
+    assert!(chain.holds_key(&device_of(&tablet), &key));
+}
+
+#[test]
+fn app_copy_is_repaired_when_a_direct_grant_is_available() {
+    let email = "repair-copy@example.org";
+    let (srv, owner, _) = setup(email);
+    let phone = crate::testing::flows::second_device(&srv, &owner, email);
+    let tablet = crate::testing::flows::second_device(&srv, &owner, email);
+    let key = add_app_with_wrong_copy(&owner);
+    block_on(tablet.devices().list()).unwrap();
+    assert!(tablet.inner.identity().unwrap().akey(&key, 0).is_none());
+    let out = block_on(owner.devices().revoke(device_of(&phone))).unwrap();
+    assert!(out.unrecoverable.is_empty());
+    let devices = block_on(tablet.devices().list()).unwrap();
+    assert!(!devices.iter().any(|d| d.recovery_unavailable));
+    assert!(tablet.inner.identity().unwrap().akey(&key, 0).is_some());
+    // Reading a copy does not confer permission to rotate as a direct holder.
+    let revoked = block_on(tablet.devices().revoke(device_of(&owner))).unwrap();
+    assert_eq!(revoked.unrotated, [key]);
+    assert!(revoked.unrecoverable.is_empty());
+}

@@ -554,7 +554,7 @@ pub struct MasterKeyCeremony {
 pub enum KeyChoice { Primary, Own }
 pub struct PendingEnrollment { pub enrollment_id: String, pub code: String, pub fingerprint: String, pub expires_at_ms: u64 }
 pub enum EnrollmentOutcome { Approved { key: KeyChoice }, Declined, Expired }
-pub struct Recovery { pub other_devices: Vec<DeviceInfo> }
+pub struct Recovery { pub other_devices: Vec<DeviceInfo>, pub unrecoverable: Vec<KeyId> }
 impl Recovery {
     /// Removes the chosen devices (default: all others), rotates every key they held,
     /// issues a new master key (spec 4.6 MUSTs) and returns the new ceremony.
@@ -576,7 +576,9 @@ impl Devices {
     pub async fn revoke(&self, device: DeviceId) -> Result<RevokeOutcome, Error>;
 }
 pub struct RevokeOutcome {
-    pub unrotated: Vec<KeyId>,                       // keys D held that this device does not hold
+    pub unrotated: Vec<KeyId>,                       // held by D but not by this device
+    pub unrecoverable: Vec<KeyId>,                   // app keys without a usable recovery copy
+    pub incomplete_spaces: Vec<SpaceId>,             // pending keyring updates
 }
 pub struct EnrollmentRequest {
     pub enrollment_id: String, pub code: String,
@@ -586,7 +588,8 @@ pub struct EnrollmentRequest {
     pub device_label: Option<String>, pub client_id: String, pub namespace: String,
 }
 pub struct DeviceInfo { pub device_id: DeviceId, pub label: String, pub client_id: String,
-    pub enrolled_at_n: u32, pub keys: Vec<KeyId>, pub this_device: bool }
+    pub enrolled_at_n: u32, pub keys: Vec<KeyId>, pub this_device: bool,
+    pub recovery_unavailable: bool }
 ```
 
 ### C-3.4 Recovery, master key, reset
@@ -1127,9 +1130,12 @@ From proto's `chain::AccountState` (encoding.md E-21, C-23.2): devices (`device_
 {dkem_public, dsig_public, label, client_id, enrolled_n, removed_n}`), account keys
 (`key_id → generations [{generation, public, holders, wrapped_to_primary}]`, recoverable
 flag, label; `key_id` stable across generations, E-4), which key is primary, current
-`master_public` and `master_kem_public`, machine accounts. The client adds: which key
-generations this device can decrypt (grants addressed to its `device_id`, unwrapped with
-DKem and stored).
+`master_public` and `master_kem_public`, machine accounts. The client opens grants
+addressed to its `device_id` with DKem. A current primary holder can also open the
+current `wrapped_to_primary` of a recoverable app key. In each case it checks the
+derived public key against the verified chain before it stores the key. An app copy
+gives the primary holder read access only. Signatures, checkpoints, key rotation and
+changes to the space require a holder grant. A key kept apart has no recovery copy.
 
 ### C-6.4 Building chain entries
 
@@ -2349,12 +2355,12 @@ member of its parent can still rotate `S'` alone: its `parent_wrap` targets the 
    wrapped: kem_wrap(new_primary_public, seed_R, AccountKeyToPrimary{account_id, key_id: R,
    generation: gen_R, primary_generation: new_pg})}`. Any non-primary recoverable key
    rotated afterwards in the same revocation wraps its new seed to the new primary
-   (`primary_generation = new_pg`). A missing or unopenable wrap cannot occur in a chain
-   that passed `AccountState::apply` (E-5.2 keeps one wrap per recoverable key at the
-   current generations); if it does, the revocation fails with `Error::Protocol` and
-   nothing is sent. Without `rewraps`
-   the server rejects the rotation with `invalid_request` on any account with an own-key
-   device (E-25).
+   (`primary_generation = new_pg`). E-5.2 requires one wrap per recoverable key.
+   Only the recipient can check what it contains. If a copy fails to open or does
+   not match the current public key, use a verified local copy of that generation
+   to repair it. If none exists, carry the old bytes forward as an unusable copy
+   and report the key in `unrecoverable`. Other keys still rotate. A remaining
+   holder can repair the missing copy by rotating the app key.
 3. If the primary key rotated: `PUT /v1/me/master-blob` with a new blob for the new
    primary seed (crypto.md C-18.4): `0x01 || 0x01 || account_id || key_id ||
    u32_be(generation) || kem_wrap(master_kem_public, primary_seed,
@@ -2734,9 +2740,12 @@ New device N again:
    seed with the master KEM pair (`AccountKeyToMaster{account_id, key_id, generation}`),
    derive `KemKeyPair::from_seed(seed)` and require its public key to equal the chain's
    public key for `(key_id, generation)` (crypto.md C-18.4).
-5. Generate device keys; `enroll-device` {…, grants: [(primary, gen, wrap → new DKem)]},
-   `signer = "master"`, signed with the master signing key; `POST .../chain` (ID token).
-6. Open a session. Return `Recovery { other_devices }`.
+5. Generate device keys and sign `enroll-device` with the master signing key.
+   Grant the new device the primary key and each recoverable app key that passed
+   the check in C-6.3. Send the entry to `POST .../chain` with the ID token.
+6. Open a session. Return `Recovery { other_devices, unrecoverable }`. Warn the
+   user before removing any device marked `recovery_unavailable`. It may hold
+   the last usable copy of an app key.
 7. `Recovery::complete(remove)` (MUST, spec 4.6): for each removed device C-14.4 steps 1–2;
    primary rotated → new primary, with `RotateKeyBody.rewraps` built exactly as in C-14.4
    step 2 (one `RecoveryWrap` per non-removed recoverable key, unwrapped with the recovered

@@ -82,7 +82,7 @@ export interface PairRequest {
 }
 export interface Devices {
   revoking: boolean;
-  known: { id: Id; label: string; clientId: string; current: boolean }[];
+  known: { id: Id; label: string; clientId: string; current: boolean; recoveryUnavailable?: boolean }[];
   pending: PairRequest[];
 }
 export interface Version {
@@ -225,7 +225,7 @@ export type CallMap = {
   devices: [None, Devices];
   approve: [{ request: PairRequest; key: PairKey }, void];
   decline: [{ request: string }, void];
-  revoke: [{ device: Id }, { unrotated: number; incomplete: number }];
+  revoke: [{ device: Id }, { unrotated: number; incomplete: number; unrecoverable?: number }];
   home: [None, Id];
   spaces: [None, Snapshot];
   sync: [None, {offline:true} | null];

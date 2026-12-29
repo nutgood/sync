@@ -7,12 +7,12 @@ use std::rc::Rc;
 
 use fsync_crypto::kem::KemKeyPair;
 use fsync_crypto::master::{MasterBlobHeader, seal_blob};
-use fsync_crypto::secret::{KeySeed, LinkSecret};
-use fsync_crypto::wrap::{KemWrapAd, kem_unwrap, kem_wrap};
+use fsync_crypto::secret::LinkSecret;
+use fsync_crypto::wrap::{KemWrapAd, kem_wrap};
 use fsync_proto::ErrorCode;
 use fsync_proto::chain::{ChainBody, HolderGrant, RecoveryWrap, RotateKeyBody};
 use fsync_proto::codec::Bytes;
-use fsync_proto::ids::{self, AccountId, DeviceId, Hash32, KeyId, MemberId, SpaceId, VersionId};
+use fsync_proto::ids::{self, DeviceId, Hash32, KeyId, MemberId, SpaceId, VersionId};
 use fsync_proto::keyring::{
     AccountKeyBody, KeyringBody, LinkKeys, MemberAdd, MemberBody, MemberKind, MemberRecord, Role,
     WrapType,
@@ -988,6 +988,10 @@ async fn run_revoke(
         let cur = chain
             .current_generation(&k)
             .ok_or_else(|| Error::Protocol("unknown account key".into()))?;
+        if !chain.holds_key(&me, &k) {
+            unrotated.push(k);
+            continue;
+        }
         let Some(old) = id.akey(&k, cur.generation) else {
             unrotated.push(k);
             continue;
@@ -999,11 +1003,12 @@ async fn run_revoke(
             &account,
             Auth::Session,
             &EntrySigner::Device(me, &id.creds.keys.sig),
-            |c| rotate_body(c, &account, &k, &old, &nk, &devices),
+            |c| rotate_body(c, id, &k, &old, &nk, &devices),
         )
         .await?;
         let g = chain
             .current_generation(&k)
+            .filter(|g| g.public == *new_kp.public_key())
             .map(|g| g.generation)
             .ok_or_else(|| Error::Protocol("rotation not in the chain".into()))?;
         let mut b = WriteBatch::default();
@@ -1041,8 +1046,17 @@ async fn run_revoke(
         save_revoke_duty(inner, None).await?;
     }
     unrotated.sort();
+    let unrecoverable = chain
+        .keys()
+        .filter(|k| {
+            chain.reads_via_primary(&me, &k.key_id)
+                && id.akey(&k.key_id, k.current().generation).is_none()
+        })
+        .map(|k| k.key_id)
+        .collect();
     Ok(RevokeOutcome {
         unrotated,
+        unrecoverable,
         incomplete_spaces,
     })
 }
@@ -1148,6 +1162,10 @@ async fn reconcile_space(
     if !rotated && !removed_valid {
         return Ok(());
     }
+    if chain.reads_via_primary(&id.device_id(), &r.key_id) {
+        // A primary reader cannot sign a membership update for this app.
+        return Ok(());
+    }
     if id.akey(&r.key_id, cur.generation).is_none() {
         return Err(Error::KeyUnavailable);
     }
@@ -1166,16 +1184,22 @@ async fn reconcile_space(
 /// primary the `rewraps` of every recoverable key (encoding.md E-5.2).
 fn rotate_body(
     c: &fsync_proto::chain::state::AccountState,
-    account: &AccountId,
+    id: &Identity,
     k: &KeyId,
     old: &KemKeyPair,
     new: &KemKeyPair,
     removed: &[DeviceId],
 ) -> Result<ChainBody, Error> {
+    let account = id.account_id();
     let info = c
         .key(k)
         .ok_or_else(|| Error::Protocol("unknown account key".into()))?;
     let cur = info.current();
+    if old.public_key() != &cur.public {
+        return Err(Error::Protocol(
+            "account key changed during rotation".into(),
+        ));
+    }
     let generation = cur.generation + 1;
     let seed = new.seed().expose_secret();
     let mut grants = Vec::new();
@@ -1203,45 +1227,38 @@ fn rotate_body(
     grants.sort_by_key(|g| g.device_id);
     let primary_id = c.primary_key_id();
     let (rewraps, wrapped_to_primary) = if *k == primary_id {
-        let old_pg = cur.generation;
+        // The signed chain requires exactly one entry per recoverable key.
+        // Repair broken recovery copies from a verified local grant if
+        // available. Otherwise preserve the opaque copy and report the
+        // missing key, without blocking revocation of every other device.
         let mut rw = Vec::new();
         for r in c.keys().filter(|x| x.recoverable && !x.primary) {
             let rc = r.current();
-            let (w, pg) = rc.wrapped_to_primary.as_ref().ok_or_else(|| {
-                Error::Protocol("recoverable key without a wrap to the primary".into())
-            })?;
-            if *pg != old_pg {
-                return Err(Error::Protocol(
-                    "recoverable key wrapped to another primary generation".into(),
-                ));
-            }
-            let seed_r = kem_unwrap(
-                old,
-                w,
-                &KemWrapAd::AccountKeyToPrimary {
-                    account_id: account.0,
-                    key_id: r.key_id.0,
-                    generation: rc.generation,
-                    primary_generation: old_pg,
-                },
-            )
-            .map_err(|_| Error::Protocol("a recovery wrap does not open".into()))?;
-            let kp = KemKeyPair::from_seed(&KeySeed::from_slice(&seed_r[..])?);
-            if kp.public_key() != &rc.public {
-                return Err(Error::Protocol("a recovery wrap holds another key".into()));
-            }
-            rw.push(RecoveryWrap {
-                key_id: r.key_id,
-                wrapped: Bytes(kem_wrap(
+            let kp = id
+                .akey(&r.key_id, rc.generation)
+                .filter(|kp| kp.public_key() == &rc.public)
+                .or_else(|| crate::account::app_key(c, r, old).map(Rc::new));
+            let wrapped = if let Some(pair) = kp {
+                Bytes(kem_wrap(
                     new.public_key(),
-                    &seed_r,
+                    pair.seed().expose_secret(),
                     &KemWrapAd::AccountKeyToPrimary {
                         account_id: account.0,
                         key_id: r.key_id.0,
                         generation: rc.generation,
                         primary_generation: generation,
                     },
-                )?),
+                )?)
+            } else {
+                rc.wrapped_to_primary
+                    .as_ref()
+                    .ok_or_else(|| Error::Protocol("missing recovery copy".into()))?
+                    .0
+                    .clone()
+            };
+            rw.push(RecoveryWrap {
+                key_id: r.key_id,
+                wrapped,
                 generation: rc.generation,
             });
         }
