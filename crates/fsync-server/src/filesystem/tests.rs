@@ -1602,7 +1602,8 @@ fn expiry_is_opt_in_and_independent_for_nested_deletions() {
         for name in ["a", "b"] {
             fs::write(d.join("photos/d").join(name), "1234").unwrap();
         }
-        db.scan(dir.node).unwrap();
+        // Only the deletion of a single file takes a snapshot here.
+        db.reconcile(dir.node).unwrap();
         let file = db.named(dir.node, "a").unwrap().unwrap().entry;
         db.delete(file.target()).unwrap();
         clock.set(DAY);
