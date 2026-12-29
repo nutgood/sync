@@ -339,6 +339,36 @@ impl<S: PageStore> TreeState<S> {
         }
     }
 
+    /// [`record`](Self::record) for many nodes, in the order of `ids`. Cold records are
+    /// read together ([`Reader::get_many`]). The result holds every record, so callers
+    /// split long lists.
+    pub async fn records_by_id(
+        &self,
+        ids: &[NodeId],
+    ) -> Result<Vec<Option<NodeRecord>>, TreeError> {
+        let keys: Vec<_> = ids.iter().map(|id| keys::node_key(*id)).collect();
+        let base: Vec<_> = keys
+            .iter()
+            .filter(|k| !self.overlay.0.contains_key(k.as_slice()))
+            .collect();
+        let mut base = self.base.get_many(&base).await?.into_iter();
+        ids.iter()
+            .zip(&keys)
+            .map(|(id, key)| {
+                let value = match self.overlay.0.get(key.as_slice()) {
+                    Some(v) => v.clone(),
+                    None => base.next().flatten(),
+                };
+                let Some(value) = value else {
+                    return Ok(None);
+                };
+                let record = NodeRecord::decode(&value)?;
+                record.check_for(*id)?;
+                Ok(Some(record))
+            })
+            .collect()
+    }
+
     /// A page of the node map in ID order (spec 7.1), including ROOT, deleted and
     /// moved-out records. Used for local views such as trash where the listing map
     /// intentionally has no entry. The cursor excludes the last returned ID.

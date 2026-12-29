@@ -138,7 +138,8 @@ fn entry(t: &mut T, stream: &crate::journal::Stream, tag: u8, parts: u32) {
 }
 
 /// An entry of many large rows is read in sibling batches, not one page per request.
-#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn cold_multipart_streams_read_ahead() {
     let stream = crate::journal::Stream::sealed(&[7; 32]);
     let mut t = T::new();
@@ -193,6 +194,70 @@ fn cold_scans_skip_deleted_rows_in_batches() {
         assert_eq!(block(s.children(nid(1), None, 1)).unwrap().len(), 1);
         assert!(store.stats().pages <= 4, "{:?}", store.stats());
     }
+}
+
+/// Node IDs are random, so the records of one folder are spread over the whole node map.
+/// Reading them together shares requests and returns what single lookups return,
+/// including changes since the checkpoint.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn records_by_id_batches_cold_lookups() {
+    let mut t = T::new();
+    let random = |n: u32| {
+        let h = u128::from(n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835);
+        NodeId((h ^ (h >> 64)).to_be_bytes())
+    };
+    for f in 0..40 {
+        t.create(nid(f), ROOT, &format!("folder{f:03}"), kind::FOLDER);
+        for i in 0..500 {
+            let name = format!("file{i:04}");
+            t.create(random(f * 500 + i), nid(f), &name, kind::FILE);
+        }
+    }
+    let cp = t.checkpoint(1);
+    let mut s = from_root(&t, &cp.root, PARAMS_V1);
+    for (i, op) in [
+        TreeOp::Delete { node: random(3) },
+        TreeOp::Create {
+            node: id(9),
+            parent: nid(0),
+            name: "new".into(),
+            kind: kind::FILE,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pos = OpPos {
+            seq: t.seq + 1 + i as u64,
+            idx: 0,
+        };
+        block(s.apply(pos, Input::Tree(op))).unwrap();
+    }
+    let rows = block(s.children(nid(0), None, usize::MAX)).unwrap();
+    assert_eq!(rows.len(), 500);
+    let mut ids: Vec<_> = rows.into_iter().map(|(_, id)| id).collect();
+    // Trashed, absent and repeated nodes.
+    ids.extend([random(3), id(0xee), ids[0]]);
+
+    s.reader().clear_cache();
+    t.store.reset();
+    let single: Vec<_> = ids.iter().map(|id| block(s.record(*id)).unwrap()).collect();
+    let before = t.store.stats();
+    s.reader().clear_cache();
+    t.store.reset();
+    assert_eq!(block(s.records_by_id(&ids)).unwrap(), single);
+    let after = t.store.stats();
+    assert!(after.pages <= before.pages);
+    assert!(after.calls * 5 < before.calls, "{before:?} {after:?}");
+    assert!(single[500].as_ref().unwrap().deleted && single[501].is_none());
+
+    // Changes in the overlay need no page at all.
+    s.reader().clear_cache();
+    t.store.reset();
+    assert!(block(s.records_by_id(&[id(9)])).unwrap()[0].is_some());
+    assert!(block(s.records_by_id(&[])).unwrap().is_empty());
+    assert_eq!(t.store.stats().calls, 0);
 }
 
 /// PT-7.9: children pagination with `after`, merged over base and overlay.
