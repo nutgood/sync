@@ -473,7 +473,7 @@ or **Conflicts → Export change** recovers the original plaintext payload
 (normally CBOR). Treat it as untrusted data and never execute it as SQL.
 Transport, storage and verification failures surface as SDK errors.
 
-Running out of memory while reading a text column is a local failure.
+Running out of memory while replaying a change is a local failure.
 The reader keeps its last verified rows and position. The transaction
 stays in the log and does not appear in `rejected()`. Free memory and call
 `refresh()` again to retry the same change.

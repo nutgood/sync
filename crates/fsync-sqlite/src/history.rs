@@ -106,9 +106,14 @@ impl Replay {
         // A publication only retires the exact visible copy that was
         // published. A conflicting or incomplete payload, even if valid
         // in the new generation, cannot substitute for the earlier rows.
-        let matches = Projection::build(layout, old)
-            .and_then(|v| baseline::publication(layout, source, generation, &v.visible))
-            .is_ok_and(|bytes| bytes == data);
+        // If this device cannot rebuild the copy now, that is no mismatch.
+        let copy = Projection::build(layout, old)
+            .and_then(|v| baseline::publication(layout, source, generation, &v.visible));
+        let matches = match copy {
+            Ok(bytes) => bytes == data,
+            Err(e) if e.is_local() => return Err(e),
+            Err(_) => false,
+        };
         if matches {
             if source == self.generation {
                 (self.generation, self.model) = self
@@ -395,6 +400,37 @@ mod tests {
             data,
             through: 0,
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn a_publication_waits_for_enough_memory_to_compare_the_private_copy() {
+        let layout = Layout::compile(&Schema::new("CREATE TABLE t(id TEXT PRIMARY KEY)")).unwrap();
+        let db = Engine::new(&layout.schema.ddl).unwrap();
+        db.batch("INSERT INTO t VALUES('a')").unwrap();
+        let rows = db.read_all(&layout).unwrap();
+        let mut replay = Replay::default();
+        let private = baseline::encode(&layout, 0, &rows, &Default::default()).unwrap();
+        replay.apply(&layout, 0, &entry(1, private)).unwrap();
+        // The new period already has a copy, so only the comparison fails.
+        let shared = baseline::encode(&layout, 2, &rows, &Default::default()).unwrap();
+        replay.apply(&layout, 2, &entry(2, shared)).unwrap();
+        let next = entry(3, baseline::publication(&layout, 0, 2, &rows).unwrap());
+        // Its rows are known, so receiving it again only compares.
+        let shared = replay.newer.get_mut(&2).unwrap();
+        let known = shared
+            .clone()
+            .apply_event(&layout, next.device, 2, &next.data)
+            .unwrap();
+        shared.seen.insert(known);
+        crate::projection::NO_MEMORY.set(true);
+        let result = replay.apply(&layout, 2, &next);
+        crate::projection::NO_MEMORY.set(false);
+        let err = RejectedChange::from_error(&next, result.unwrap_err()).unwrap_err();
+        assert!(matches!(err, Error::Sql(_)), "{err:?}");
+        assert_eq!(replay.generation, 0);
+        replay.apply(&layout, 2, &next).unwrap();
+        assert_eq!(replay.generation, 2);
     }
 
     /// Replace the placeholder BLOB so that the event has the largest valid

@@ -111,6 +111,12 @@ fn export(row: &model::Row) -> Result<Vec<Value>> {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Let the next rebuilds on this thread run out of memory.
+    pub(crate) static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Replicated data already includes the effects of triggers and cascades.
 /// Defer references until both sides of a possible cycle have been loaded.
 fn scratch(layout: &Layout) -> Result<Engine> {
@@ -167,6 +173,11 @@ impl Projection {
     }
 
     pub fn build(layout: &Layout, model: &Model) -> Result<Self> {
+        #[cfg(test)]
+        if NO_MEMORY.get() {
+            use rusqlite::ffi::{Error as Code, SQLITE_NOMEM};
+            return Err(rusqlite::Error::SqliteFailure(Code::new(SQLITE_NOMEM), None).into());
+        }
         let db = scratch(layout)?;
         let tx = db.conn.unchecked_transaction()?;
         let mut loader = Loader::new(&db, layout);
