@@ -94,18 +94,46 @@ test("let only the owner of a shared space empty its trash", async ({ page }) =>
   await expect(dialog.getByText("Trash is empty.")).toBeVisible();
 });
 
-test("upload to the device that was open when the reader chose the file", async ({ page }) => {
+async function delayFileRead(page: Page) {
   await page.addInitScript(() => {
     const read = Blob.prototype.arrayBuffer;
     Blob.prototype.arrayBuffer = async function () {
       if (this instanceof File) {
         await new Promise<void>(resolve => window.addEventListener("read-file", () => resolve(), { once: true }));
-        if (this.name === "broken.txt") throw new Error("The disk is gone.");
+        if (this.name.startsWith("broken.")) throw new Error("The disk is gone.");
       }
       return read.call(this);
     };
   });
-  const read = () => page.evaluate(() => window.dispatchEvent(new Event("read-file")));
+  return () => page.evaluate(() => window.dispatchEvent(new Event("read-file")));
+}
+
+for (const scene of ["SQLite sync", "Object references"]) {
+  test(scene + " keeps a slow local read busy and explains a failed read", async ({ page }) => {
+    const read = await delayFileRead(page);
+    await page.goto(offline + "#playground");
+    await button(page, scene).click();
+    const sql = scene === "SQLite sync";
+    if (sql) await button(page, "Schema & merge rules").click();
+    const action = button(page, sql ? "Open on both devices" : "Create albums");
+    await expect(action).toBeEnabled();
+    await page.getByLabel(sql ? /Optional SQLite image/ : "Local photo").setInputFiles({
+      name: sql ? "broken.sqlite" : "broken.png",
+      mimeType: sql ? "application/vnd.sqlite3" : "image/png",
+      buffer: Buffer.from("sample"),
+    });
+    if (sql) await action.click();
+    await expect(action).toBeDisabled();
+    await expect(button(page, "Sync now")).toBeDisabled();
+    await read();
+    await expect(page.getByRole("alert")).toContainText("Could not read the file. The disk is gone.");
+    await expect(action).toBeEnabled();
+    await expect(button(page, "Sync now")).toBeEnabled();
+  });
+}
+
+test("upload to the device that was open when the reader chose the file", async ({ page }) => {
+  const read = await delayFileRead(page);
   await page.goto(offline + "#playground");
   await network(page, dialog => dialog.getByRole("checkbox").uncheck());
   const dialog = page.getByRole("dialog");
@@ -148,6 +176,21 @@ test("keep the API tour until the reader confirms a reset", async ({ page }) => 
   await expect(button(page, "Send & sync")).toBeVisible();
   await expect(button(page, "Back to workspace")).toHaveCount(0);
   expect(await page.evaluate(() => window.audit.workers)).toBe(1);
+});
+
+test("a dialog opened while a tour starts stays closed on return", async ({ page }) => {
+  await page.goto(offline + "#playground");
+  await button(page, "API explorer").click();
+  await button(page, "Apps · 7").click();
+  // Trigger both in the same task, before the new worker can reply.
+  await button(page, "Run all 7").evaluate(start => {
+    (start as HTMLButtonElement).click();
+    document.querySelector<HTMLButtonElement>('button[aria-label="How it works"]')!.click();
+  });
+  await expect(button(page, "Back to workspace")).toBeVisible();
+  await button(page, "Back to workspace").click();
+  await expect(button(page, "Run all 7")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("cancel a tour that is still starting when the reader opens the guide", async ({ page }) => {

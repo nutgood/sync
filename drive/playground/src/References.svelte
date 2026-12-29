@@ -43,8 +43,8 @@
     const row=lab.current!.tables.reference.rows.find(r=>r.fields?.entity_id===id&&r.fields?.record===kind);
     if(row)lab.reveal("reference",row.key,true);
   }
-  async function change(op:string,label:string,body?:string,type=mime){
-    const v=await lab.one(label,{op:"ref-"+op,index:choice,title:title.trim(),text:op==="caption"?caption:title.trim(),base64:body,mime:type});
+  async function change(op:string,label:string,body?:string,type=mime,index=choice,name=title.trim()){
+    const v=await lab.one(label,{op:"ref-"+op,index,title:name,text:op==="caption"?caption:name,base64:body,mime:type});
     if(!v)return;
     const previous=op==="open"?undefined:data;
     oldManifest=previous?.manifest??"";
@@ -52,7 +52,7 @@
     if(body){media=body;mime=type;}
     initial=false;
     if(data.title)title=data.title;
-    select(previous?choice:0);
+    select(previous?index:0);
     const album=data.albums[choice];
     lab.reveal("reference",["link","caption","unlink"].includes(op)?"08"+data.library+album.link:"05"+data.library+data.id);
   }
@@ -75,9 +75,11 @@
     if(!["image/jpeg","image/png","image/webp"].includes(photo.type)||photo.size>4*1024*1024){
       lab.error="Choose a PNG, JPEG or WebP image up to 4 MiB.";return;
     }
-    const raw=await encode(photo);
-    if(initial){media=raw;mime=photo.type;title=photo.name}
-    else await change("replace","Upload a new edition",raw,photo.type);
+    const first=initial,index=choice,name=title.trim();
+    const raw=await lab.prepare("Read "+photo.name,()=>encode(photo));
+    if(raw===undefined)return;
+    if(first){media=raw;mime=photo.type;title=photo.name}
+    else await change("replace","Upload a new edition",raw,photo.type,index,name);
   }
   async function read(index:number,full:boolean){
     const path=index===2?"direct grant":data!.albums[index].name;

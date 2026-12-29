@@ -57,10 +57,13 @@
   async function setup(){
     if(!name.trim()){lab.error="Name your database.";return}
     if(image&&image.size>8*1024*1024){lab.error="Pick a SQLite file up to 8 MiB.";return}
-    const schema={version:1,ddl,rules};
-    const base64=image?await encode(image):undefined;
-    const v=await lab.run("Open "+name+" on both devices",[
-      {op:"sql-open",name,schema,seed,base64},...lab.reconcile(),{op:"sql-open",name,schema,device:1},...fresh()
+    const db={name,schema:{version:1,ddl,rules:rules.map(rule=>({...rule}))}};
+    const file=image,initial=seed,refresh=fresh();
+    const label="Open "+db.name+" on both devices";
+    const base64=file?await lab.prepare(label,()=>encode(file)):undefined;
+    if(file&&base64===undefined)return;
+    const v=await lab.run(label,[
+      {op:"sql-open",...db,seed:initial,base64},...lab.reconcile(),{op:"sql-open",...db,device:1},...refresh
     ]);
     if(v){show(v);previous=[];schemaOpen=false}
   }

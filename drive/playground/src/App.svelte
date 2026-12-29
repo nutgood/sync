@@ -91,6 +91,9 @@
     if(!run.ready){primary.error=run.failure;return}
     run.tourSet=set;
     run.apiSet=set;
+    // A dialog may have opened in the workspace while the tour loaded.
+    // The dialog's close event now belongs to the tour.
+    primary.modal=null;
     guided=run;
     window.scrollTo({top:0});
     await guide(run);
