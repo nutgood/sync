@@ -110,7 +110,13 @@ export async function browse(bridge: Bridge, spaces: Map<Id, Space>, home: Id, l
   switch (loc.view) {
     case "recent": return all.filter(e => (e.kind === "file" || e.kind === "document") && !e.deleted);
     case "starred": return all.filter(e => e.starred);
-    case "shared": return all.filter(e => e.mount || e.id === ROOT);
+    case "shared": return all.filter(e => {
+      // Mounts also manage hidden shares. An owned top-level space, on the
+      // other hand, is private until its keyring grants other people access.
+      if (e.mount) return true;
+      const space = spaces.get(e.space);
+      return e.id === ROOT && !!space && (!space.owned || space.shared);
+    });
     default: return all;
   }
 }

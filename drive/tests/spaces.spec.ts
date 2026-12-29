@@ -531,6 +531,8 @@ test("an admin offers a mount and the owner shares it with current and future us
       const shared=other.getByTitle("Team files · Everyone on this server",{exact:true});
       await expect(personal).toBeVisible();
       await expect(shared).toBeVisible();
+      await button(other,"Shared").click();
+      await expect(open(other,"Team files")).toHaveCount(1);
       await expect(open(other,"Reports")).toHaveCount(0);
       if (mac) {
         await expect.poll(()=>mac.items.find(i=>i.id===serverRootId)?.path,{timeout:25_000}).toBe("Team files (space)");
@@ -571,6 +573,9 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(open(waiting,"Team files")).toHaveCount(0);
       await other.reload();
       await button(other,"Shared").click();
+      // The old share and the viewer's own private space have the same name.
+      // Wait for the final list instead of matching the loading spinner.
+      await expect(heading(other,"Nothing shared yet")).toBeVisible();
       await expect(open(other,"Team files")).toHaveCount(0);
       await expect(shared).toHaveCount(0);
       await expect(personal).toBeVisible();

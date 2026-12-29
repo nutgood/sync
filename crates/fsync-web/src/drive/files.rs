@@ -53,13 +53,18 @@ impl Drive {
                 for s in sync.followed_spaces()? {
                     // One inaccessible share must not hide other local roots.
                     // Never present an unreadable directory as an empty folder.
+                    let mut shared = false;
                     let (root, unavailable) = if s.fault.is_some() {
                         (
                             None,
                             Some("Verification failed for this space. Keep this browser’s data."),
                         )
                     } else {
-                        let entry = async { self.directory(s.space_id).await?.entry(ROOT).await };
+                        let entry = async {
+                            let space = sync.space_by_id(s.space_id).await?;
+                            shared = s.owner != account_id || space.shared_with_people()?;
+                            space.directory().await?.entry(ROOT).await
+                        };
                         match entry.await {
                             Ok(e) => (Some(self.entry_in(s.space_id, &e)), None),
                             Err(Error::KeyUnavailable) => {
@@ -81,7 +86,7 @@ impl Drive {
                     };
                     spaces.push(json!({"id":s.space_id, "root":root, "role":s.role, "confidentiality":s.confidentiality,
                         "unavailable":unavailable,
-                        "owned":s.owner == account_id, "viaServer":s.via_server, "parent":s.parent, "fault":s.fault.is_some(),
+                        "owned":s.owner == account_id, "shared":shared, "viaServer":s.via_server, "parent":s.parent, "fault":s.fault.is_some(),
                         "seq":s.seq,"keyring":s.keyring_n}));
                 }
                 Ok(

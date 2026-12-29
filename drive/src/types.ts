@@ -59,6 +59,7 @@ export interface Space {
   role: Role;
   owned: boolean;
   viaServer?: boolean;
+  shared?: boolean;
   parent: Id | null;
   fault: boolean;
   seq: number;

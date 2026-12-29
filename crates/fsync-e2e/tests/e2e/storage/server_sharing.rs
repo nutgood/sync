@@ -271,6 +271,7 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         );
     }
     assert_eq!(private.access, Off);
+    assert!(!archive.shared_with_people().unwrap());
     assert!(private.can_manage);
     assert!(!listed(&guest.sync, id).await);
     if named {
@@ -291,6 +292,8 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
     assert!(shared.verified_info().unwrap().via_server);
     assert!(!archive.verified_info().unwrap().via_server);
+    assert!(archive.shared_with_people().unwrap());
+    assert!(shared.shared_with_people().unwrap());
     assert!(shared.node("/.sync-staging").await.unwrap().is_none());
     assert_eq!(
         read(&shared, "/Reports/May.txt").await.as_deref(),
@@ -428,6 +431,8 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     );
     // Revocation rotates the space keys, without changing the NAS.
     archive.set_server_access(Off).await.unwrap();
+    // A direct reader still has access.
+    assert!(archive.shared_with_people().unwrap());
     assert!(listed(&reader.sync, id).await);
     reader.flush().await;
     assert_eq!(read(&direct, "/Phone.txt").await.unwrap(), b"second device");

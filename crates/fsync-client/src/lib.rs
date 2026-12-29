@@ -1821,6 +1821,22 @@ impl Space {
         invites::share(&self.inner, self.id, path, opts).await
     }
 
+    /// Whether the locally verified keyring grants access to other people,
+    /// including links and the server-wide audience. For display only.
+    /// Service accounts such as a native folder's publisher are separate.
+    /// A pending invitation does not grant access.
+    pub fn shared_with_people(&self) -> Result<bool, Error> {
+        let cell = self.cell()?;
+        let view = cell.view().ok_or(Error::KeyUnavailable)?;
+        let owner = MemberId::from(view.state.owner());
+        let now = self.inner.now_ms() / 1000;
+        Ok(view.state.members_at(view.state.len()).any(|m| {
+            m.kind != MemberKind::Machine
+                && m.member != owner
+                && m.expires.is_none_or(|expires| expires > now)
+        }))
+    }
+
     /// Members as of the verified keyring.
     pub async fn members(&self) -> Result<Vec<Member>, Error> {
         let me = self.inner.identity()?.account_id();
