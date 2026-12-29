@@ -91,6 +91,49 @@ impl Mutation {
     }
 }
 
+impl Mutation {
+    /// Express every key and register the way SQLite will store it.
+    pub(super) fn canonical(&mut self, table: &Table) {
+        let address = |key: &mut Key| {
+            let raw = Key {
+                table: key.table,
+                values: std::mem::take(&mut key.values),
+            };
+            *key = raw.canonical(table);
+        };
+        let register = |i: usize, edit: &mut ColumnEdit| {
+            if let ColumnEdit::Set { value, .. } = edit {
+                *value = table.canonical(i, std::mem::replace(value, Atom::Null));
+            }
+        };
+        match self {
+            Self::Create { key, cells, .. } => {
+                address(key);
+                for (i, edit) in cells.iter_mut().enumerate() {
+                    register(i, edit);
+                }
+            }
+            Self::Modify {
+                key,
+                cells,
+                movement,
+                ..
+            } => {
+                address(key);
+                for (i, edit) in cells {
+                    register(*i, edit);
+                }
+                if let Some(movement) = movement {
+                    address(&mut movement.to);
+                }
+            }
+            Self::Select { key, .. } | Self::Combine { key, .. } | Self::Delete { key, .. } => {
+                address(key);
+            }
+        }
+    }
+}
+
 impl Model {
     pub(super) fn movement(&self, birth: Revision, to: Key) -> Move {
         let seen = self
@@ -154,6 +197,14 @@ impl Model {
 }
 
 impl Key {
+    /// The address of this row in SQL. Older or unusual writers can send a
+    /// REAL that SQLite turns into an integer. Derive identities beforehand.
+    pub(super) fn canonical(mut self, table: &Table) -> Self {
+        for (i, value) in table.key_indices().into_iter().zip(&mut self.values) {
+            *value = table.canonical(i, std::mem::replace(value, Atom::Null));
+        }
+        self
+    }
     pub(super) fn validate(&self, table: &Table) -> Result<()> {
         if self.values.len() != table.key_indices().len()
             || self.values.contains(&Atom::Null)
@@ -182,6 +233,84 @@ impl Key {
 mod tests {
     use super::*;
     use crate::{Projection, Schema};
+
+    // A register or key that another SQLite version left as a REAL.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn events_with_a_real_in_an_integer_column_are_visible_and_editable() {
+        let l = Layout::compile(&Schema::new(
+            "CREATE TABLE t(k NUMERIC PRIMARY KEY, i INTEGER, r REAL)",
+        ))
+        .unwrap();
+        let low = Atom::Real((i64::MIN as f64).to_bits());
+        let zero = Atom::Real(0);
+        let a = DeviceId([1; 16]);
+        let key = |k: &Atom| Key {
+            table: 0,
+            values: vec![k.clone()],
+        };
+        let row = |k: &Atom, i: &Atom| {
+            create(key(k), &l.tables[0], a, &[k.clone(), i.clone(), i.clone()]).unwrap()
+        };
+        let rows = vec![row(&zero, &low), row(&low, &zero)];
+        let raw = |v, ops| {
+            let mut d = Delta::make(&l, ops).unwrap();
+            d.v = v;
+            d.encode().unwrap()
+        };
+        let start = Rows::from([
+            (key(&zero), vec![zero.clone(), low.clone(), low.clone()]),
+            (key(&low), vec![low.clone(), zero.clone(), zero.clone()]),
+        ]);
+        let start = baseline::encode(&l, 0, &start, &Default::default()).unwrap();
+        for first in [raw(2, rows), start] {
+            let mut m = Model::default();
+            m.apply_event(&l, a, 0, &first).unwrap();
+            let p = Projection::build(&l, &m).unwrap();
+            assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+            let sql = "SELECT k,i,r FROM t ORDER BY k";
+            let (int, real) = (Value::Integer, Value::Real);
+            assert_eq!(
+                p.db.one(sql, [], true).unwrap().rows,
+                [
+                    [int(i64::MIN), int(0), real(0.0)],
+                    [int(0), int(i64::MIN), real(i64::MIN as f64)]
+                ]
+            );
+            let (_, edit) = crate::stage(&l, &m, &p, a, |tx| {
+                tx.batch("DELETE FROM t WHERE k<0; UPDATE t SET k=3,i=4")
+            })
+            .unwrap();
+            m.apply(&l, a, &edit.unwrap().encode().unwrap()).unwrap();
+            let p = Projection::build(&l, &m).unwrap();
+            assert_eq!(
+                p.db.one(sql, [], true).unwrap().rows,
+                [[int(3), int(4), real(i64::MIN as f64)]]
+            );
+        }
+        // Version 1 derives the identity of a row from its original key.
+        let mut m = Model::default();
+        let old = m.apply(&l, a, &raw(1, vec![row(&zero, &zero)])).unwrap();
+        let edit = Mutation::Modify {
+            key: key(&zero),
+            birth: old,
+            movement: None,
+            cells: vec![(
+                1,
+                ColumnEdit::Set {
+                    value: Atom::Integer(8),
+                    seen: vec![old],
+                },
+            )],
+        };
+        m.apply(&l, a, &raw(1, vec![edit])).unwrap();
+        let p = Projection::build(&l, &m).unwrap();
+        assert_eq!(p.visible[&key(&Atom::Integer(0))][1], Atom::Integer(8));
+        // A negative zero never had a valid encoding.
+        let negative = Atom::Real((-0.0f64).to_bits());
+        let bad = raw(2, vec![row(&Atom::Integer(9), &negative)]);
+        assert!(matches!(m.apply(&l, a, &bad), Err(Error::InvalidChange)));
+    }
 
     #[test]
     fn pre_move_batches_keep_their_register_dependencies_when_rows_are_rekeyed() {

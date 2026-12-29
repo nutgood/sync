@@ -168,6 +168,7 @@ impl Model {
         // baselines may violate a constraint together. Those rows must
         // remain available for normal conflict resolution.
         let mut next = Model::default();
+        let mut ids = BTreeMap::new();
         crate::sequence::merge(&mut next.sequences, layout, sequences)?;
         for (key, values) in rows {
             let t = layout.tables.get(key.table).ok_or(Error::InvalidChange)?;
@@ -192,13 +193,18 @@ impl Model {
                     u64::from_le_bytes(birth.digest[..8].try_into().unwrap()).min(u64::MAX - 1);
                 (birth, peer)
             };
-            let row = t
-                .columns
-                .iter()
-                .zip(values)
-                .map(|(c, v)| initial(c.merge, v, birth, peer_id))
+            // Identities cover the original bytes, unlike the address.
+            let id = birth.legacy(&key);
+            let key = key.canonical(t);
+            let row = values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| initial(t.columns[i].merge, t.canonical(i, v), birth, peer_id))
                 .collect::<Result<Row>>()?;
             crate::sequence::advance(&mut next.sequences, layout, &key);
+            if ids.insert(key.clone(), id).is_some() {
+                return Err(Error::InvalidChange);
+            }
             next.rows.insert(key, BTreeMap::from([(birth, row)]));
         }
         let view = Projection::build(layout, &next)?;
@@ -213,7 +219,7 @@ impl Model {
         for (key, versions) in next.rows {
             for (birth, row) in versions {
                 if version == 1 || self.seen.insert(birth) {
-                    let id = birth.legacy(&key);
+                    let id = ids[&key];
                     self.seen.insert(id);
                     self.rows.entry(key.clone()).or_default().insert(id, row);
                 }

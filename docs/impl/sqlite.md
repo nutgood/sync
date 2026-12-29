@@ -167,7 +167,9 @@ ON CONFLICT(name) DO UPDATE SET value = excluded.value;
 Policies apply to non-key columns. The adapter uses the values SQLite
 actually stored after applying affinity. A register can contain `NULL`,
 a signed 64-bit integer, a real, UTF-8 text or arbitrary BLOB bytes, subject
-to the table's constraints. Use BLOB for non-UTF-8 data. Bind typed
+to the table's constraints. Negative zero becomes zero. In a column with
+`INTEGER` or `NUMERIC` affinity, a real that equals a 64-bit integer becomes
+that integer. Infinity is kept. Use BLOB for non-UTF-8 data. Bind typed
 parameters instead of formatting values into SQL.
 
 | Policy | Stored value | Concurrent behavior |

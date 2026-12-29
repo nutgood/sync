@@ -421,6 +421,63 @@ fn a_statement_has_the_same_effect_at_every_database_size() {
     });
 }
 
+/// Small and large databases take different write paths. Neither may show a
+/// value that a restarted device would load differently.
+#[test]
+fn a_negative_zero_is_saved_as_the_value_every_device_stores() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let d = env
+            .account(
+                &env.person("zero@example.org"),
+                "Desk",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = d.sync.space("zero").await.unwrap();
+        d.flush().await;
+        d.net.set_offline(true);
+        let schema = Schema::new(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER, r REAL,
+             s AS (r||'/'||n) VIRTUAL)",
+        );
+        for rows in [127, 128] {
+            let name = format!("zero-{rows}");
+            let mut db = Database::open(&space, &name, schema.clone()).await.unwrap();
+            db.initialize(&format!(
+                "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<{rows})
+                 INSERT INTO t(id,n,r) SELECT n,0,0 FROM r"
+            ))
+            .await
+            .unwrap();
+            // The first does not change a value and the second does.
+            db.execute("UPDATE t SET n=n*-1.0, r=r*-1.0 WHERE id=1", [])
+                .await
+                .unwrap();
+            db.execute("UPDATE t SET n=5, r=5 WHERE id=2", [])
+                .await
+                .unwrap();
+            db.execute("UPDATE t SET n=n*-0.0, r=r*-0.0 WHERE id=2", [])
+                .await
+                .unwrap();
+            let cold = Database::open(&space, &name, schema.clone()).await.unwrap();
+            for db in [&db, &cold] {
+                assert!(db.conflicts().is_empty(), "{rows}: {:?}", db.conflicts());
+                assert_eq!(db.status().rows, rows);
+                assert_eq!(
+                    db.query("SELECT n,typeof(n),s FROM t WHERE id<3", [])
+                        .unwrap()
+                        .rows,
+                    [
+                        [Value::Integer(0), text("integer"), text("0.0/0")],
+                        [Value::Integer(0), text("integer"), text("0.0/0")]
+                    ]
+                );
+            }
+        }
+    });
+}
+
 /// A member's event can use up the size limit with an encoding that no
 /// client produces. Its canonical form is longer than the limit.
 #[test]

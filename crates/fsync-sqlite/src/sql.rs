@@ -260,7 +260,7 @@ impl Engine {
             let mut stmt = self.conn.prepare(&sql)?;
             let mut cursor = stmt.query([])?;
             while let Some(row) = cursor.next()? {
-                let cells = read_row(row, table.columns.len())?;
+                let (cells, _) = table.read(row)?;
                 let key = table.key(i, &cells)?;
                 if result.insert(key, cells).is_some() {
                     return Err(Error::Key("Two rows have the same sync key".into()));

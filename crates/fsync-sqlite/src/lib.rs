@@ -401,7 +401,7 @@ impl Database {
             self.log.device_id()?,
             key,
             index,
-            &Atom::from_value(&value)?,
+            &t.canonical(index, Atom::from_value(&value)?),
         )?;
         self.commit(delta).await
     }
@@ -573,7 +573,7 @@ fn stage<T>(
     }
     view.db.validate_foreign_keys()?;
     let after = view.db.read_all(layout)?;
-    let trace = journal.finish(&tx)?;
+    let trace = journal.finish(&tx, layout)?;
     let delta = model.diff_traced(layout, author, &view.visible, &after, &trace)?;
     let delta = Delta::with_sequences(layout, delta, sequence::changes(&tx, layout, reserved)?)?;
     // The working SQL transaction is disposable. The authoritative local commit

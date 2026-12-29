@@ -23,7 +23,8 @@ pub(crate) struct Journal(Vec<Log>);
 struct Log {
     table: usize,
     name: String,
-    width: usize,
+    /// Columns of the key, in key order.
+    keys: Vec<usize>,
     /// A trigger of the application may write before an update takes place.
     triggers: bool,
 }
@@ -192,28 +193,31 @@ impl Journal {
             logs.push(Log {
                 table: index,
                 name,
-                width: keys.len(),
+                keys,
                 triggers,
             });
         }
         Ok(Self(logs))
     }
-    pub fn finish(self, db: &Connection) -> Result<Trace> {
+    pub fn finish(self, db: &Connection, layout: &Layout) -> Result<Trace> {
         let mut trace = Trace::default();
         for Log {
             table,
             name,
-            width,
+            keys,
             triggers,
         } in self.0
         {
+            let columns = &layout.tables[table];
             let mut log = Vec::new();
             {
                 let mut stmt = db.prepare(&format!("SELECT * FROM temp.{name} ORDER BY rowid"))?;
                 let mut cursor = stmt.query([])?;
                 while let Some(row) = cursor.next()? {
-                    let values = (1..=width)
-                        .map(|i| Atom::read(row.get_ref(i)?))
+                    let values = keys
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &k)| Ok(columns.canonical(k, Atom::read(row.get_ref(i + 1)?)?)))
                         .collect::<Result<Vec<_>>>()?;
                     let key = Key { table, values };
                     trace.touched.insert(key.clone());
@@ -305,7 +309,7 @@ mod tests {
                 let ok = db.one(&sql, [], false).is_ok();
                 script.push((sql, ok));
             }
-            let trace = journal.finish(&tx).unwrap();
+            let trace = journal.finish(&tx, &layout).unwrap();
             for (key, tag) in tags(&db) {
                 let actual = trace.origin(&key).filter(|k| before.contains_key(*k));
                 let expected = before.iter().find(|(_, t)| **t == tag).map(|(k, _)| k);

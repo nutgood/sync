@@ -8,7 +8,7 @@ use crate::{
     Database, Error, Result, Transaction,
     model::{Atom, Key, Rows},
     schema::{Layout, ident},
-    sql::{Engine, read_row},
+    sql::Engine,
 };
 use rusqlite::params_from_iter;
 use std::collections::BTreeSet;
@@ -58,14 +58,16 @@ fn run<T>(
         return Err(Error::Constraint("Transaction was rolled back".into()));
     }
     db.validate_foreign_keys()?;
-    let trace = journal.finish(&tx)?;
+    let trace = journal.finish(&tx, layout)?;
     tx.commit()?;
     db.conn.pragma_update(None, "recursive_triggers", false)?;
     Ok((value, trace))
 }
 
-fn read_keys(layout: &Layout, db: &Engine, keys: &BTreeSet<Key>) -> Result<Rows> {
+/// Also tell whether the working copy differs from what a replay stores.
+fn read_keys(layout: &Layout, db: &Engine, keys: &BTreeSet<Key>) -> Result<(Rows, bool)> {
     let mut result = Rows::new();
+    let mut altered = false;
     for key in keys {
         let t = layout.tables.get(key.table).ok_or(Error::InvalidChange)?;
         let sql = format!(
@@ -77,14 +79,15 @@ fn read_keys(layout: &Layout, db: &Engine, keys: &BTreeSet<Key>) -> Result<Rows>
         let mut stmt = db.conn.prepare_cached(&sql)?;
         let mut cursor = stmt.query(params_from_iter(&key.values))?;
         if let Some(row) = cursor.next()? {
-            let atoms = read_row(row, t.columns.len())?;
+            let (atoms, changed) = t.read(row)?;
+            altered |= changed;
             result.insert(t.key(key.table, &atoms)?, atoms);
             if cursor.next()?.is_some() {
                 return Err(Error::InvalidChange);
             }
         }
     }
-    Ok(result)
+    Ok((result, altered))
 }
 
 impl Database {
@@ -128,7 +131,7 @@ impl Database {
             return Ok(value);
         }
         let mut before = Rows::new();
-        let after = read_keys(&self.layout, &db, &capture.touched)?;
+        let (after, altered) = read_keys(&self.layout, &db, &capture.touched)?;
         for key in capture.touched.iter().chain(after.keys()) {
             if let Some(row) = self.view.visible.get(key) {
                 before.insert(key.clone(), row.clone());
@@ -147,8 +150,8 @@ impl Database {
         delta.basis = Some(crate::basis::Basis::capture(self));
         let bytes = delta.encode()?;
         let patch = self.model.prepare_local(&self.layout, author, &bytes)?;
-        if !patch.matches(&after) {
-            // In particular, sets may need normalization.
+        if altered || !patch.matches(&after) {
+            // In particular, sets and negative zeros need normalization.
             self.commit(delta).await?;
             return Ok(value);
         }
@@ -214,7 +217,8 @@ mod tests {
             for k in &keys.touched {
                 rows.remove(k);
             }
-            let changes = read_keys(&layout, &db, &keys.touched).unwrap();
+            let (changes, altered) = read_keys(&layout, &db, &keys.touched).unwrap();
+            assert!(!altered);
             rows.extend(changes.clone());
             assert_eq!(rows, db.read_all(&layout).unwrap());
             if sql.starts_with("DELETE FROM places WHERE id=23") {

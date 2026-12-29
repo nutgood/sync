@@ -34,10 +34,11 @@ impl RowId {
         }
         Ok(Key {
             table,
-            values: self
-                .key
-                .iter()
-                .map(Atom::from_value)
+            values: t
+                .key_indices()
+                .into_iter()
+                .zip(&self.key)
+                .map(|(i, v)| Ok(t.canonical(i, Atom::from_value(v)?)))
                 .collect::<Result<_>>()?,
         })
     }
@@ -332,7 +333,8 @@ impl<'a> Loader<'a> {
         let mut stmt = self.db.conn.prepare_cached(&self.inserts[table])?;
         let mut run = || -> Result<Vec<Atom>> {
             let mut rows = stmt.query(params_from_iter(values))?;
-            let stored = read_row(rows.next()?.ok_or(Error::InvalidChange)?, values.len())?;
+            let (stored, _) =
+                self.layout.tables[table].read(rows.next()?.ok_or(Error::InvalidChange)?)?;
             if rows.next()?.is_some() {
                 return Err(Error::InvalidChange);
             }

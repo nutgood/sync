@@ -7,6 +7,8 @@ use super::*;
 type Tables = BTreeMap<usize, Vec<Operation>>;
 struct Operation {
     dot: Revision,
+    /// Identity of the row, if this operation creates one.
+    birth: Revision,
     replacement: Option<selection::Replacement>,
     mutation: Mutation,
 }
@@ -89,8 +91,21 @@ impl Model {
             if replacement.is_some() && (delta.v == 1 || table.implicit) {
                 return Err(Error::InvalidChange);
             }
-            tables.entry(key.table).or_default().push(Operation {
+            if let Mutation::Modify {
+                movement: Some(m), ..
+            } = &op
+            {
+                if m.to.table != key.table {
+                    return Err(Error::InvalidChange);
+                }
+                m.to.validate(table)?;
+            }
+            let birth = if delta.v == 1 { dot.legacy(key) } else { dot };
+            let index = key.table;
+            op.canonical(table);
+            tables.entry(index).or_default().push(Operation {
                 dot,
+                birth,
                 replacement,
                 mutation: op,
             });
@@ -101,7 +116,7 @@ impl Model {
         for (index, ops) in tables {
             let mut stage = TablePatch::load(self, index, &ops)?;
             for op in ops {
-                stage.apply(self, layout, op, delta.v == 1, local, &mut patch)?;
+                stage.apply(self, layout, op, local, &mut patch)?;
             }
             stage.finish(&layout.tables[index], &mut patch)?;
         }
@@ -133,9 +148,6 @@ impl TablePatch {
                 ..
             } = action
             {
-                if movement.to.table != index {
-                    return Err(Error::InvalidChange);
-                }
                 keys.insert(movement.to.clone());
             }
             for &birth in action.births() {
@@ -183,13 +195,13 @@ impl TablePatch {
         m: &Model,
         layout: &Layout,
         op: Operation,
-        legacy: bool,
         local: bool,
         patch: &mut Patch,
     ) -> Result<()> {
         let table = &layout.tables[self.index];
         let Operation {
             dot,
+            birth,
             replacement,
             mutation,
         } = op;
@@ -229,7 +241,6 @@ impl TablePatch {
                     return Err(Error::InvalidChange);
                 }
                 crate::sequence::advance(&mut patch.sequences, layout, &key);
-                let birth = if legacy { dot.legacy(&key) } else { dot };
                 if birth != dot {
                     patch.dots.insert(birth);
                 }
@@ -289,7 +300,6 @@ impl TablePatch {
                 }
                 let root = self.groups.target(birth);
                 if let Some(movement) = &movement {
-                    movement.to.validate(table)?;
                     if !movement.seen.windows(2).all(|w| w[0] < w[1]) {
                         return Err(Error::InvalidChange);
                     }

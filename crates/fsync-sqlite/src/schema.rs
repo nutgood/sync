@@ -2,7 +2,7 @@
 //! always come from SQLite's own catalogue, never directly from an event.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, types::ValueRef};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -106,6 +106,9 @@ pub struct Column {
     pub required: bool,
     /// Effective merge policy.
     pub merge: Merge,
+    /// SQLite converts a REAL to the integer it equals. See [Atom::integral].
+    #[serde(skip)]
+    pub(crate) integral: bool,
 }
 
 /// A synchronized base table. Views are queried normally through SQLite.
@@ -138,6 +141,28 @@ impl Table {
             .collect::<Vec<_>>();
         indices.sort_unstable();
         indices.into_iter().map(|(_, i)| i).collect()
+    }
+    pub(crate) fn canonical(&self, column: usize, value: Atom) -> Atom {
+        if self.columns.get(column).is_some_and(|c| c.integral) {
+            value.integral()
+        } else {
+            value
+        }
+    }
+    /// Read the replicated columns. The flag tells whether SQLite holds a
+    /// value that no replica could load again, such as a negative zero.
+    pub(crate) fn read(&self, row: &rusqlite::Row<'_>) -> Result<(Vec<Atom>, bool)> {
+        let mut altered = false;
+        let mut cells = Vec::with_capacity(self.columns.len());
+        for i in 0..self.columns.len() {
+            let raw = row.get_ref(i)?;
+            let cell = self.canonical(i, Atom::read(raw)?);
+            if let ValueRef::Real(x) = raw {
+                altered |= cell != Atom::Real(x.to_bits());
+            }
+            cells.push(cell);
+        }
+        Ok((cells, altered))
     }
     pub(crate) fn key(&self, index: usize, row: &[Atom]) -> Result<Key> {
         if self.columns.len() != row.len() {
@@ -257,6 +282,11 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
         let mut info = conn.prepare(
             "SELECT name,type,\"notnull\",pk,hidden FROM pragma_table_xinfo(?) ORDER BY cid",
         )?;
+        let strict: bool = conn.query_row(
+            "SELECT strict FROM pragma_table_list WHERE schema='main' AND name=?",
+            [&name],
+            |r| r.get(0),
+        )?;
         let mut columns = Vec::new();
         let mut used = BTreeSet::new();
         let mut rows = info.query([&name])?;
@@ -277,8 +307,12 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
                 )));
             }
             let datatype: String = row.get(1)?;
-            validate_affinity(&name, &field, &datatype, merge)?;
+            let affinity = affinity(&datatype);
+            validate_affinity(&name, &field, affinity, merge)?;
             columns.push(Column {
+                // A STRICT table stores any value in an ANY column as it is.
+                integral: matches!(affinity, Affinity::Integer | Affinity::Numeric)
+                    && !(strict && datatype.eq_ignore_ascii_case("ANY")),
                 name: field,
                 datatype,
                 key,
@@ -304,6 +338,7 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
                     key: 1,
                     required: true,
                     merge: Merge::Register,
+                    integral: true,
                 },
             );
         }
@@ -393,19 +428,39 @@ fn actions(conn: &Connection, tables: &[Table]) -> Result<(BTreeSet<usize>, bool
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Affinity {
+    Integer,
+    Text,
+    Blob,
+    Real,
+    Numeric,
+}
+
+/// SQLite looks for these parts of a declared type in the same order.
+fn affinity(datatype: &str) -> Affinity {
+    let ty = datatype.to_ascii_uppercase();
+    let has = |parts: &[&str]| parts.iter().any(|s| ty.contains(s));
+    if has(&["INT"]) {
+        Affinity::Integer
+    } else if has(&["CHAR", "CLOB", "TEXT"]) {
+        Affinity::Text
+    } else if ty.is_empty() || has(&["BLOB"]) {
+        Affinity::Blob
+    } else if has(&["REAL", "FLOA", "DOUB"]) {
+        Affinity::Real
+    } else {
+        Affinity::Numeric
+    }
+}
+
 /// A merge can change the shape of text ("a1" + "1b" -> "1"). Do not let
 /// SQLite's numeric coercion turn a valid collaborative value into another type.
-fn validate_affinity(table: &str, field: &str, datatype: &str, merge: Merge) -> Result<()> {
-    let ty = datatype.to_ascii_uppercase();
-    // SQLite checks INT before TEXT, then BLOB, then REAL, then NUMERIC.
-    let integer = ty.contains("INT");
-    let text = !integer && ["CHAR", "CLOB", "TEXT"].iter().any(|s| ty.contains(s));
-    let binary = !integer && !text && (ty.is_empty() || ty.contains("BLOB"));
-    let real =
-        !integer && !text && !binary && ["REAL", "FLOA", "DOUB"].iter().any(|s| ty.contains(s));
-    let required = match merge {
-        Merge::Text | Merge::Set if !text && !binary => "TEXT",
-        Merge::Counter if text || real => "INTEGER",
+fn validate_affinity(table: &str, field: &str, affinity: Affinity, merge: Merge) -> Result<()> {
+    let required = match (merge, affinity) {
+        (Merge::Text | Merge::Set, Affinity::Text | Affinity::Blob) => return Ok(()),
+        (Merge::Text | Merge::Set, _) => "TEXT",
+        (Merge::Counter, Affinity::Text | Affinity::Real) => "INTEGER",
         _ => return Ok(()),
     };
     Err(Error::Schema(format!(
@@ -416,6 +471,55 @@ fn validate_affinity(table: &str, field: &str, datatype: &str, merge: Merge) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn declared_types_convert_whole_reals_like_sqlite() {
+        let types = [
+            "",
+            "INTEGER",
+            "BIGINT",
+            "NUMERIC",
+            "DECIMAL(9,2)",
+            "DATE",
+            "BOOLEAN",
+            "ANY",
+            "STRING",
+            "BLOB",
+            "TEXT",
+            "VARCHAR(9)",
+            "CLOB",
+            "REAL",
+            "DOUBLE",
+            "FLOAT",
+            "CHARINT",
+            "FLOATING POINT",
+            "BLOBREAL",
+            "REALTEXT",
+            "REALBLOB",
+        ];
+        let strict = ["INT", "INTEGER", "REAL", "TEXT", "BLOB", "ANY"];
+        for (ty, options) in types
+            .map(|ty| (ty, ""))
+            .into_iter()
+            .chain(strict.map(|ty| (ty, "STRICT")))
+        {
+            let schema = Schema::new(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, x {ty}) {options}"
+            ));
+            let tables = schema.inspect().unwrap();
+            let db = Engine::new(&schema.ddl).unwrap();
+            // A STRICT table refuses a REAL in a BLOB column.
+            let stored = db
+                .one(
+                    "INSERT INTO t(x) VALUES(5.0) RETURNING typeof(x)",
+                    [],
+                    false,
+                )
+                .is_ok_and(|q| q.rows == [[rusqlite::types::Value::Text("integer".into())]]);
+            assert_eq!(tables[0].columns[1].integral, stored, "{ty} {options}");
+        }
+    }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]

@@ -1,6 +1,7 @@
 mod failures;
 mod moves;
 mod triggers;
+mod values;
 
 use super::*;
 use fsync_client::DeviceId;

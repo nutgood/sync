@@ -56,6 +56,20 @@ impl Atom {
             Self::Blob(b) => Value::Blob(b.clone()),
         }
     }
+    /// The form of a value in a column with INTEGER or NUMERIC affinity.
+    /// SQLite stores a REAL there as the integer it equals, except that some
+    /// versions keep a negative zero or -2^63. A register must not depend on
+    /// that. The bits differ for a negative zero, which is never valid here.
+    pub fn integral(self) -> Self {
+        if let Self::Real(bits) = self {
+            // Saturates, so that 2^63 looks like the largest integer.
+            let n = f64::from_bits(bits) as i64;
+            if n != i64::MAX && (n as f64).to_bits() == bits {
+                return Self::Integer(n);
+            }
+        }
+        self
+    }
     fn validate(&self) -> Result<()> {
         if let Self::Real(bits) = self
             && (f64::from_bits(*bits).is_nan() || *bits == (-0.0f64).to_bits())
@@ -677,7 +691,8 @@ impl Model {
             if !touched.insert(index) {
                 return Err(Error::Policy("Supply each repair column only once"));
             }
-            cells.push((index, row[index].change(author, &Atom::from_value(value)?)?));
+            let value = table.canonical(index, Atom::from_value(value)?);
+            cells.push((index, row[index].change(author, &value)?));
         }
         if cells.is_empty() {
             return Err(Error::Policy("Supply at least one replacement value"));
