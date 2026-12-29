@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { inspectWorker, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 
+declare global { interface Window { previewVersions:(string|undefined)[] } }
+
 test("retrying a nested upload merges folders, skips duplicates and never crosses a mount",async ({drive,page},info) => {
   await register(page,drive.setup,"taylor");
   const folder = info.outputPath("Drafts");
@@ -181,4 +183,28 @@ test("a worker failure locks the replica but the current draft can be rescued",a
   await button(page,"Return to sign in").click();
   await button(page,"Clear draft").click();
   await expect(button(page,"Sign in")).toBeVisible();
+});
+
+test("a text preview reads the version it was listed with",async ({drive,page}) => {
+  await page.addInitScript(() => {
+    window.previewVersions = [];
+    for (const proto of [Worker.prototype,MessagePort.prototype]) {
+      proto.postMessage = new Proxy(proto.postMessage,{apply(send,receiver,args) {
+        const [message] = args;
+        if (message?.request?.op === "read" && message.preview === "previews") window.previewVersions.push(message.request.version);
+        return Reflect.apply(send,receiver,args);
+      }});
+    }
+  });
+  await register(page,drive.setup,"quill");
+  await add(page,"Log.txt","Morning");
+  await open(page,"Log.txt").click();
+  await expect(dialog(page).locator("pre")).toHaveText("Morning");
+  await button(page,"Close").click();
+  await edit(page,"Log.txt","Evening");
+  await open(page,"Log.txt").click();
+  await expect(dialog(page).locator("pre")).toHaveText("Evening");
+  const versions = await page.evaluate(() => window.previewVersions);
+  expect(versions).not.toContain(undefined);
+  expect(new Set(versions).size).toBeGreaterThanOrEqual(2);
 });

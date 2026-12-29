@@ -3,7 +3,7 @@
   import { supported } from "./office/formats";
   import { onMount, untrack } from "svelte";
   import { fileType } from "./common";
-  import { csvTable } from "./csv";
+  import { csvTable, separator } from "./csv";
   import { preview } from "./preview.svelte";
   import FileIcon from "./ui/FileIcon.svelte";
   import type { Bridge } from "./bridge";
@@ -15,7 +15,7 @@
   const content = preview(() => bridge, () => item, true, () => visible);
   const data = $derived(content());
   const text = $derived(data.text?.body);
-  const rows = $derived(fileType(item) === "sheet" && text ? csvTable(text,7,4)?.rows : null);
+  const rows = $derived(fileType(item) === "sheet" && text ? csvTable(text,7,4,separator(item))?.rows : null);
   let image=$state("");
   const office=$derived(visible && supported(item) && !!item.version);
   const address=$derived(key(item));

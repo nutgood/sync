@@ -36,7 +36,7 @@ export class Bridge {
   private pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void; progress?:(n:number)=>void }>();
   private listeners = new Set<(event: DriveEvent) => void>();
 
-  constructor(options:{session?:string; viewer?:boolean}={}) {
+  constructor(private options:{session?:string; viewer?:boolean}={}) {
     // Links are isolated, including when opened by an authenticated user.
     if (!options.viewer && canShareTabs()) {
       const id = options.session ?? crypto.randomUUID();
@@ -149,6 +149,9 @@ export class Bridge {
   }
 
   preview(data: CallMap["read"][0], thumb: boolean, signal: AbortSignal): Promise<Blob> {
+    // A link can seek within a given version, but reads only the current
+    // one in full. It has no history and no editor that could save over it.
+    if (this.options.viewer && !data.range) data = {...data,version:undefined};
     return this.send({ request:{ ...data, op:"read" }, preview:thumb ? "thumbnails" : "previews" }, signal);
   }
 

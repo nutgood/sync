@@ -10,6 +10,7 @@ test("CSV records keep quoted line breaks and trailing cells within the preview 
   expect(csvTable("a,b\nc,d\n",2,2)?.clipped).toBe(false);
   expect(csvTable("a,b\nc,d\nx,y",2,2)?.clipped).toBe(true);
   expect(csvTable(",".repeat(200_000),2,3)).toEqual({rows:[["","",""]],columns:3,clipped:true});
+  expect(csvTable("a, b\tc\nd\te",7,4,"\t")?.rows).toEqual([["a, b","c"],["d","e"]]);
   for (const unsupported of ['', 'a,"oops', 'a,"b"c', 'a,b"c']) expect(csvTable(unsupported)).toBeNull();
   const clipped=parseSheet("a,b,c\n",",",1,2)!;
   expect(()=>editSheet(clipped,{kind:"appendColumn"})).toThrow();

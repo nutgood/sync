@@ -36,6 +36,7 @@ async function thumbnail(blob: Blob) {
 
 // Decode only passive media and UTF-8 text. Never embed a collaborator's markup.
 // Track identity and revision separately from a refreshed folder snapshot.
+// Read the listed revision so an editor can't base its save on newer text.
 export function preview(client: () => Pick<Bridge,"preview">, get: () => Item, thumb: boolean, enabled: () => boolean = () => true) {
   let data = $state.raw<Content>({});
   const space = $derived(target(get()).space);
@@ -69,7 +70,7 @@ export function preview(client: () => Pick<Bridge,"preview">, get: () => Item, t
       }).catch(err => { if (!signal.aborted) data = {error:message(err)}; });
       return () => controller.abort();
     }
-    void client().preview({space,node},thumb,signal).then(async blob => {
+    void client().preview({space,node,version:version ?? undefined},thumb,signal).then(async blob => {
       if (signal.aborted) return;
       if (asText) {
         const doc = await readText(blob);

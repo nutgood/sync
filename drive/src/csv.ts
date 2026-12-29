@@ -53,8 +53,8 @@ export function parseSheet(text:string,delimiter:Separator,maxRows=limits.rows,m
   return {rows,raw,columns,delimiter,clipped:clipped || i<text.length,newline:text.endsWith("\n")};
 }
 
-export function csvTable(text:string,maxRows=200,maxColumns=32) {
-  const sheet=parseSheet(text,",",maxRows,maxColumns);
+export function csvTable(text:string,maxRows=200,maxColumns=32,delimiter:Separator=",") {
+  const sheet=parseSheet(text,delimiter,maxRows,maxColumns);
   if (!sheet) return null;
   const {rows,columns,clipped}=sheet;
   return {rows,columns,clipped};
