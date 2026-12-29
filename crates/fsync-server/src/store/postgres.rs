@@ -384,6 +384,10 @@ fn check_schema(tx: &mut Transaction<'_>) -> Result<()> {
 impl PostgresStore {
     /// Open and migrate in one transaction. Must be called on a blocking thread.
     pub fn open(options: &DatabaseConfig) -> Result<Self> {
+        Self::open_with(options, pool::IO)
+    }
+
+    fn open_with(options: &DatabaseConfig, io: Duration) -> Result<Self> {
         let (config, tls) = options.connection()?;
         let target = (config.clone(), tls.clone());
         let epoch = tokio::sync::watch::channel(Admission::Standalone).0;
@@ -392,6 +396,7 @@ impl PostgresStore {
             config,
             tls,
             epoch: epoch.clone(),
+            io,
         };
         // Only a bootstrap connection can access or migrate an older schema.
         // No unchecked or pre-migration session can enter the ordinary pool.
@@ -514,6 +519,11 @@ impl PostgresStore {
         } else {
             self.get()?
         };
+        if !read {
+            // An interrupted commit may have freed this connection. Do not stall the
+            // replacement as well. This write has not started, so it can be repeated.
+            self.check_replication().map_err(|_| StoreError::PoolBusy)?;
+        }
         let mut transaction = conn.store_transaction(read)?;
         let locks = if read {
             None
@@ -1419,6 +1429,7 @@ mod tests {
         db.verify_primary().unwrap();
         let (config, tls) = db.target();
         let pool = Manager {
+            io: pool::IO,
             config,
             tls,
             partitions: 1,

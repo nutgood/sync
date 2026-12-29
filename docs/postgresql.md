@@ -26,7 +26,7 @@ Omit the CA setting for certificates issued by a public CA. In another terminal 
 | `FSYNC_DATABASE_PASSWORD_FILE` | Optional separate password. Supplying the password twice is an error. |
 | `FSYNC_DATABASE_CA_FILE` | PEM trust roots for a private CA. The hostname must match the certificate. |
 | `FSYNC_DATABASE_PARTITIONS` | Optional fixed count per metadata table. Default 1 on an empty database. See [sizing](#size-the-metadata-tables). |
-| `FSYNC_DATABASE_POOL_SIZE` | Pooled connections per API process, 1–128, default 12. Add one dedicated session per process and a second in cluster mode. Leave spare capacity for reconnects, maintenance and operators. |
+| `FSYNC_DATABASE_POOL_SIZE` | Pooled connections per API process, 1–128, default 12. Add one dedicated session per process and a second in cluster mode. After an interrupted write each process briefly opens one more to [check replication](#handle-a-missing-synchronous-standby). Leave spare capacity for reconnects, maintenance and operators. |
 
 The default requires TLS with server identity verification. The Rust connector also verifies both chain and host for `sslmode=require`. Use `sslmode=disable` only on a trusted isolated network or local socket. A CA file and disabled TLS are incompatible. Changing a connection secret requires a process restart.
 
@@ -124,7 +124,7 @@ Leave [`synchronous_commit`](https://www.postgresql.org/docs/19/runtime-config-w
 
 With [synchronous replication](https://www.postgresql.org/docs/19/warm-standby.html#SYNCHRONOUS-REPLICATION), a transaction can already be committed on the primary while the server is still waiting for a standby. Losing the application connection does not settle the outcome. PostgreSQL can keep that backend and its locks. A snapshot taken before the wait ends can miss an uploaded chunk.
 
-After an interrupted write, Sync checks for [IPC SyncRep waits](https://www.postgresql.org/docs/19/monitoring-stats.html) on this role and database. A wait on a Sync session older than one second pauses further application writes and fails the readiness check. The process tests again on demand, at most once a second while stalled. A pool without a free connection does not count as a stall, so queued writes keep their place. Liveness is independent. Requests that already started can still wait, including up to 65 seconds for a driver operation. Leave database connections available for diagnosis, recovery and in-flight work from terminated pods. The check relies on session statistics and direct connections.
+After an interrupted write, Sync checks for [IPC SyncRep waits](https://www.postgresql.org/docs/19/monitoring-stats.html) on this role and database. A wait on a Sync session older than one second pauses further application writes and fails the readiness check. The check uses its own short connection, because stalled commits can hold the whole pool. The process tests again on demand, at most once a second while stalled. If the server has no connection left and the pool has none free either, writes pause too. A database that cannot be reached does not count as a stall. Liveness is independent. Requests that already started can still wait, including up to 65 seconds for a driver operation. Leave database connections available for diagnosis, recovery and in-flight work from terminated pods. The check relies on session statistics and direct connections.
 
 ```sql
 SELECT pid, application_name, clock_timestamp() - query_start AS age

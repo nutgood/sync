@@ -16,18 +16,21 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
+use super::standby::Verdict;
 use super::{Admission, MakeRustlsConnect, PgConfig, Result, StoreError, db_error, failure};
 
 const CONNECT: Duration = Duration::from_secs(8);
-const PROBE: Duration = Duration::from_secs(3);
+pub(super) const PROBE: Duration = Duration::from_secs(3);
 // Leave time for the database's own 60s statement deadline to fire first.
-const IO: Duration = Duration::from_secs(65);
+pub(super) const IO: Duration = Duration::from_secs(65);
 
 pub(super) struct Manager {
     pub partitions: u16,
     pub config: PgConfig,
     pub tls: MakeRustlsConnect,
     pub epoch: watch::Sender<Admission>,
+    /// Deadline of each exchange, [`IO`] outside tests.
+    pub io: Duration,
 }
 
 pub(super) struct Connection {
@@ -37,6 +40,7 @@ pub(super) struct Connection {
 
 pub(super) struct Driver {
     runtime: Runtime,
+    io: Duration,
     epoch: watch::Receiver<Admission>,
     failed: bool,
     // An early return or panic can drop a transaction without driving
@@ -46,6 +50,20 @@ pub(super) struct Driver {
 }
 
 impl Driver {
+    fn new(epoch: watch::Receiver<Admission>, io: Duration) -> Result<Self> {
+        Ok(Self {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| failure("PostgreSQL driver unavailable"))?,
+            io,
+            epoch,
+            failed: false,
+            transaction_open: false,
+            statements: LruCache::new(NonZeroUsize::new(64).unwrap()),
+        })
+    }
+
     fn stale(&self) -> bool {
         self.failed || self.epoch.has_changed().unwrap_or(true)
     }
@@ -89,7 +107,7 @@ impl Driver {
         if let Some(statement) = self.statements.get(sql) {
             return Ok(statement.clone());
         }
-        let statement = self.wait(IO, client.prepare(sql))?;
+        let statement = self.wait(self.io, client.prepare(sql))?;
         self.statements.put(sql.to_owned(), statement.clone());
         Ok(statement)
     }
@@ -97,22 +115,42 @@ impl Driver {
 
 impl Manager {
     pub(super) fn bootstrap(&self) -> Result<Connection> {
-        let mut driver = Driver {
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| failure("PostgreSQL driver unavailable"))?,
-            epoch: self.epoch.subscribe(),
-            failed: false,
-            transaction_open: false,
-            statements: LruCache::new(NonZeroUsize::new(64).unwrap()),
-        };
+        let mut driver = Driver::new(self.epoch.subscribe(), self.io)?;
         let (client, wire) = driver.wait(CONNECT, self.config.connect(self.tls.clone()))?;
         driver.runtime.spawn(async move {
             let _ = wire.await;
         });
         Ok(Connection { driver, client })
     }
+}
+
+/// Ask for stalled commits on a connection outside the pool, since a stall can
+/// occupy the whole pool. `None` if the server has no connection to spare.
+pub(super) fn probe(
+    (config, tls): &(PgConfig, MakeRustlsConnect),
+    epoch: watch::Receiver<Admission>,
+) -> Result<Option<Verdict>> {
+    if *epoch.borrow() == Admission::Detached {
+        return Ok(Some(Verdict::Unknown));
+    }
+    let started = std::time::Instant::now();
+    let mut driver = Driver::new(epoch, PROBE)?;
+    let mut full = false;
+    let connected = driver.wait(PROBE, async {
+        let result = config.connect(tls.clone()).await;
+        full =
+            matches!(&result, Err(e) if e.code() == Some(&super::SqlState::TOO_MANY_CONNECTIONS));
+        result
+    });
+    let Ok((client, wire)) = connected else {
+        return Ok((!full).then_some(Verdict::Unknown));
+    };
+    driver.runtime.spawn(async move {
+        let _ = wire.await;
+    });
+    let mut conn = Connection { driver, client };
+    conn.replication(PROBE.saturating_sub(started.elapsed()))
+        .map(Some)
 }
 
 impl r2d2::ManageConnection for Manager {
@@ -181,26 +219,41 @@ pub(super) struct Transaction<'a> {
 impl Connection {
     // Inspect only this installation's sessions. A normal synchronous
     // commit can spend a few milliseconds in the same wait event.
-    pub(super) fn waiting_for_standby(&mut self) -> Result<bool> {
-        self.driver
-            .wait(
-                PROBE,
-                self.client.query_typed_one(
-                    "SELECT EXISTS (SELECT FROM pg_stat_activity
+    pub(super) fn replication(&mut self, limit: Duration) -> Result<Verdict> {
+        let token = match *self.driver.epoch.borrow() {
+            Admission::Standalone => None,
+            Admission::Detached => return Ok(Verdict::Unknown),
+            Admission::Bound(token) => Some(token),
+        };
+        let row = self.driver.wait(
+            limit,
+            self.client.query_typed_one(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
                 WHERE datname = current_database() AND usename = session_user
                   AND application_name = 'fsync-v5'
                   AND wait_event_type = 'IPC' AND wait_event = 'SyncRep'
-                  AND query_start < statement_timestamp() - interval '1 second')",
-                    &[],
-                ),
-            )?
-            .try_get(0)
-            .map_err(db_error)
+                  AND query_start < statement_timestamp() - interval '1 second'),
+                CASE WHEN $1::bigint IS NULL THEN true
+                     ELSE NOT pg_try_advisory_xact_lock_shared($1) END",
+                &[(&token, Type::INT8)],
+            ),
+        )?;
+        Ok(if !row.try_get::<_, bool>(1).map_err(db_error)? {
+            // Another primary than the one that admitted this server. It says
+            // nothing about the commits that were interrupted here.
+            Verdict::Unknown
+        } else if row.try_get(0).map_err(db_error)? {
+            Verdict::Stalled
+        } else {
+            Verdict::Clear
+        })
     }
 
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
         self.driver.transaction_open = true;
-        let transaction = self.driver.wait(IO, self.client.transaction())?;
+        let transaction = self
+            .driver
+            .wait(self.driver.io, self.client.transaction())?;
         Ok(Transaction {
             driver: &mut self.driver,
             transaction,
@@ -222,7 +275,7 @@ impl Connection {
             .deferrable(false)
             .start();
         self.driver.transaction_open = true;
-        let transaction = self.driver.wait(IO, start)?;
+        let transaction = self.driver.wait(self.driver.io, start)?;
         Ok(Transaction {
             driver: &mut self.driver,
             transaction,
@@ -320,13 +373,15 @@ impl Transaction<'_> {
     }
 
     pub fn commit(self) -> Result<()> {
-        self.driver.wait(IO, self.transaction.commit())?;
+        self.driver
+            .wait(self.driver.io, self.transaction.commit())?;
         self.driver.transaction_open = false;
         Ok(())
     }
 
     pub fn rollback(self) -> Result<()> {
-        self.driver.wait(IO, self.transaction.rollback())?;
+        self.driver
+            .wait(self.driver.io, self.transaction.rollback())?;
         self.driver.transaction_open = false;
         Ok(())
     }
@@ -339,19 +394,19 @@ pub(super) trait Query {
 
     fn batch_execute(&mut self, sql: &str) -> Result<()> {
         let (driver, client) = self.parts();
-        driver.wait(IO, client.batch_execute(sql))
+        driver.wait(driver.io, client.batch_execute(sql))
     }
 
     fn execute(&mut self, sql: &str, params: Params<'_>) -> Result<u64> {
         let (driver, client) = self.parts();
         let statement = driver.prepare(client, sql)?;
-        driver.wait(IO, client.execute(&statement, params))
+        driver.wait(driver.io, client.execute(&statement, params))
     }
 
     fn query_one(&mut self, sql: &str, params: Params<'_>) -> Result<Row> {
         let (driver, client) = self.parts();
         let statement = driver.prepare(client, sql)?;
-        driver.wait(IO, client.query_one(&statement, params))
+        driver.wait(driver.io, client.query_one(&statement, params))
     }
 
     fn query_typed_one(
@@ -360,19 +415,19 @@ pub(super) trait Query {
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<Row> {
         let (driver, client) = self.parts();
-        driver.wait(IO, client.query_typed_one(sql, params))
+        driver.wait(driver.io, client.query_typed_one(sql, params))
     }
 
     fn query_opt(&mut self, sql: &str, params: Params<'_>) -> Result<Option<Row>> {
         let (driver, client) = self.parts();
         let statement = driver.prepare(client, sql)?;
-        driver.wait(IO, client.query_opt(&statement, params))
+        driver.wait(driver.io, client.query_opt(&statement, params))
     }
 
     fn query(&mut self, sql: &str, params: Params<'_>) -> Result<Vec<Row>> {
         let (driver, client) = self.parts();
         let statement = driver.prepare(client, sql)?;
-        driver.wait(IO, client.query(&statement, params))
+        driver.wait(driver.io, client.query(&statement, params))
     }
 }
 

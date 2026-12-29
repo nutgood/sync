@@ -2,8 +2,11 @@
 //! commit. In synchronous mode its backend may still be waiting for a
 //! standby. Avoid feeding more writes to replacement connections throughout
 //! a long outage. Correctness must not depend on this overload protection.
+//!
+//! The stalled commits can hold the whole pool, and queued writes take its
+//! replacement connections before a probe would. So ask on a separate one.
 
-use super::{PostgresStore, Result, StoreError};
+use super::{PostgresStore, Result, StoreError, pool};
 use std::{
     sync::{
         Condvar, Mutex, MutexGuard,
@@ -14,8 +17,8 @@ use std::{
 
 /// Pause between probes that did not clear the suspicion.
 const BACKOFF: Duration = Duration::from_secs(1);
-/// How long the first probe may wait for a pool connection. A busy pool says
-/// nothing about replication.
+/// How long the first probe may wait for a pool connection, once the server
+/// refuses a separate one.
 const CHECKOUT: Duration = Duration::from_millis(250);
 /// Longer than a first probe, including its query deadline.
 const VERDICT: Duration = Duration::from_secs(4);
@@ -40,7 +43,7 @@ struct State {
 pub(super) enum Verdict {
     Clear,
     Stalled,
-    /// No connection was available to ask.
+    /// The database could not be reached to ask.
     Unknown,
 }
 
@@ -54,7 +57,7 @@ impl Standby {
     }
 
     /// Let a write proceed unless a probe found a stall. Only one caller probes at a
-    /// time. `probe` gets the longest time to wait for a connection, if limited.
+    /// time. `probe` gets the longest time to wait for the pool, if limited.
     fn check(&self, probe: impl FnOnce(Option<Duration>) -> Result<Verdict>) -> Result<()> {
         if !self.suspect() {
             return Ok(());
@@ -94,7 +97,7 @@ impl Standby {
                 match self.1 {
                     Verdict::Clear => state.stalled = false,
                     Verdict::Stalled => state.stalled = true,
-                    // A busy pool neither proves a stall nor the end of one.
+                    // This neither proves a stall nor the end of one.
                     Verdict::Unknown => {}
                 }
                 self.0.done.notify_all();
@@ -112,7 +115,8 @@ impl Standby {
         drop(finish);
         match verdict {
             Verdict::Stalled if !paused => tracing::warn!(
-                "pausing PostgreSQL writes while a commit waits for synchronous replication"
+                "pausing PostgreSQL writes while a commit waits for synchronous replication, \
+                 or while the server has no connection left to check for one"
             ),
             Verdict::Clear if paused => {
                 tracing::info!("PostgreSQL writes resumed after replication check");
@@ -132,16 +136,15 @@ impl PostgresStore {
     /// query on the healthy path. Use a blocking thread, like `stats`.
     pub fn check_replication(&self) -> Result<()> {
         self.standby.check(|budget| {
-            let mut conn = match self.checkout(budget) {
-                Ok(conn) => conn,
-                Err(StoreError::Conflict | StoreError::PoolBusy) => return Ok(Verdict::Unknown),
-                Err(e) => return Err(e),
-            };
-            Ok(if conn.waiting_for_standby()? {
-                Verdict::Stalled
-            } else {
-                Verdict::Clear
-            })
+            if let Some(verdict) = pool::probe(&self.target, self.epoch.subscribe())? {
+                return Ok(verdict);
+            }
+            // Abandoned commits can use up every connection of the server. But the limit
+            // may also just fit the pool, which is then idle while writes are paused.
+            match self.checkout(budget) {
+                Ok(mut conn) => conn.replication(pool::PROBE),
+                Err(_) => Ok(Verdict::Stalled),
+            }
         })
     }
 
@@ -157,7 +160,9 @@ impl PostgresStore {
 
 #[cfg(test)]
 mod tests {
+    use super::pool::Query;
     use super::*;
+    use crate::store::{DatabaseConfig, MetaStore, Table};
     use std::{
         sync::{Arc, mpsc},
         thread,
@@ -174,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_pool_does_not_pause_writes() {
+    fn an_unreachable_database_does_not_pause_writes() {
         let standby = suspicious();
         let mut probes = 0;
         for _ in 0..3 {
@@ -224,7 +229,7 @@ mod tests {
         assert!(standby.check(|_| Ok(Verdict::Stalled)).is_err());
         assert!(standby.check(|_| panic!("backing off")).is_err());
         expire_backoff(&standby);
-        // A full pool is likely during a real stall. It is not a recovery.
+        // Losing the database during a stall is not a recovery.
         assert!(standby.check(|_| Ok(Verdict::Unknown)).is_err());
         assert!(standby.check(|_| panic!("backing off")).is_err());
         expire_backoff(&standby);
@@ -252,21 +257,142 @@ mod tests {
         assert!(standby.check(|_| Ok(Verdict::Stalled)).is_err());
     }
 
-    #[test]
-    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
-    fn queued_writes_survive_a_suspicion_on_a_busy_pool() {
-        use crate::store::{DatabaseConfig, MetaStore, Table};
-        let db = PostgresStore::open(&DatabaseConfig {
+    fn open(pool_size: u32, io: Duration) -> PostgresStore {
+        let options = DatabaseConfig {
             url_file: Some(
                 std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE")
                     .expect("test database")
                     .into(),
             ),
             ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
-            pool_size: 1,
+            pool_size,
             ..Default::default()
-        })
-        .unwrap();
+        };
+        PostgresStore::open_with(&options, io).unwrap()
+    }
+
+    /// A connection of the test itself, outside the pool under test.
+    fn connect(db: &PostgresStore) -> pool::Connection {
+        let (config, tls) = db.target.clone();
+        let epoch = db.epoch.clone();
+        let manager = pool::Manager {
+            partitions: 1,
+            config,
+            tls,
+            epoch,
+            io: pool::IO,
+        };
+        manager.bootstrap().unwrap()
+    }
+
+    /// The first interrupted commits must pause writes, although commits that wait for the
+    /// missing standby and queued writes keep every pool connection busy.
+    #[test]
+    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE as superuser and --test-threads=1"]
+    fn a_missing_standby_pauses_writes_on_a_saturated_pool() {
+        const POOL: u32 = 2;
+        const WAITS: &str = "SELECT count(*) FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event = 'SyncRep'";
+        struct Restore(pool::Connection);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .batch_execute("ALTER SYSTEM RESET synchronous_standby_names");
+                let _ = self.0.batch_execute("SELECT pg_reload_conf()");
+            }
+        }
+        let db = open(POOL, Duration::from_secs(2));
+        let mut observer = connect(&db);
+        let mut waits = || -> i64 { observer.query_one(WAITS, &[]).unwrap().get(0) };
+        let restore = Restore(connect(&db));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let key = |i: u8| [b"standby-", &[i][..]].concat();
+        let write = |i| db.write(&mut |tx| tx.put(Table::Host, &key(i), b"stored"));
+        thread::scope(|scope| {
+            // Leave the writers' loops even if an assertion fails.
+            struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let mut restore = restore;
+            let stopping = Stop(&stop);
+            let admin = &mut restore.0;
+            admin
+                .batch_execute("ALTER SYSTEM SET synchronous_standby_names = 'missing'")
+                .unwrap();
+            admin.batch_execute("SELECT pg_reload_conf()").unwrap();
+            for i in 0..8 {
+                let (stop, write) = (&stop, &write);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        if write(i).is_err() {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                });
+            }
+            let started = Instant::now();
+            while !db.standby.lock().stalled {
+                assert!(started.elapsed() < Duration::from_secs(8), "never paused");
+                thread::sleep(Duration::from_millis(20));
+            }
+            // Longer than several driver deadlines, which used to add a group each.
+            let paused = Instant::now();
+            while paused.elapsed() < Duration::from_secs(8) {
+                assert!(waits() <= i64::from(2 * POOL), "stalled commits pile up");
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(waits() > 0 && db.check_replication().is_err());
+            drop(stopping);
+            drop(restore);
+        });
+        let started = Instant::now();
+        while db.check_replication().is_err() {
+            assert!(started.elapsed() < Duration::from_secs(8), "never resumed");
+            thread::sleep(Duration::from_millis(50));
+        }
+        db.write(&mut |tx| (0..8).try_for_each(|i| tx.delete(Table::Host, &key(i))))
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE as superuser"]
+    fn a_server_without_spare_connections_is_asked_through_the_pool() {
+        let mut db = open(1, pool::IO);
+        let mut admin = connect(&db);
+        let drop_role = "DROP ROLE IF EXISTS fsync_probe_test";
+        admin.batch_execute(drop_role).unwrap();
+        admin
+            .batch_execute(
+                "CREATE ROLE fsync_probe_test LOGIN PASSWORD 'probe-test' CONNECTION LIMIT 1",
+            )
+            .unwrap();
+        db.target.0.user("fsync_probe_test").password("probe-test");
+        let only = connect(&db);
+        let suspect = || db.standby.interrupted.store(1, Ordering::Release);
+
+        // Otherwise a limit that just fits the pool would pause writes for good.
+        suspect();
+        db.check_replication().unwrap();
+        assert!(!db.standby.suspect());
+
+        let busy = db.get().unwrap();
+        suspect();
+        assert!(db.check_replication().is_err());
+        drop((busy, only));
+        expire_backoff(&db.standby);
+        db.check_replication().unwrap();
+        assert!(!db.standby.suspect());
+        admin.batch_execute(drop_role).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+    fn queued_writes_survive_a_suspicion_on_a_busy_pool() {
+        let db = open(1, pool::IO);
         thread::scope(|scope| {
             let (holding, held) = mpsc::channel();
             let shared = &db;
