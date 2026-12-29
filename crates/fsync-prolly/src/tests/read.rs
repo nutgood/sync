@@ -312,7 +312,8 @@ impl PageStore for Flaky<'_> {
 /// A read hint only tunes prefetch. A scan returns the same rows for any hint and keeps
 /// its position when any of its fetches fails. A long scan with a small hint recovers its
 /// read-ahead, while a single read still fetches one path.
-#[test]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn read_hint_is_only_a_hint() {
     let (store, k, root, m) = setup(3000, 23);
     let all: Entries = m.into_iter().collect();
@@ -371,6 +372,177 @@ fn read_hint_is_only_a_hint() {
         }
         assert!(cs.stats().calls <= plain + 16, "{hint}: {:?}", cs.stats());
     }
+}
+
+/// Yields once per call, so that concurrent calls overlap.
+struct Slow<'a> {
+    inner: CountingStore<&'a MemPageStore>,
+    open: core::cell::Cell<usize>,
+    most: core::cell::Cell<usize>,
+    largest: core::cell::Cell<usize>,
+}
+
+impl PageStore for Slow<'_> {
+    async fn get_pages(&self, via: &ChunkId, ids: &[ChunkId]) -> Result<Vec<Vec<u8>>, StoreError> {
+        self.open.set(self.open.get() + 1);
+        self.most.set(self.most.get().max(self.open.get()));
+        self.largest.set(self.largest.get().max(ids.len()));
+        let mut waited = false;
+        core::future::poll_fn(|cx| {
+            if core::mem::replace(&mut waited, true) {
+                return core::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            core::task::Poll::Pending
+        })
+        .await;
+        self.open.set(self.open.get() - 1);
+        self.inner.get_pages(via, ids).await
+    }
+}
+
+/// A batched lookup agrees with `get` for unsorted, repeated and absent keys, reads each
+/// page once, and bounds both its request size and its concurrency.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn get_many_matches_get() {
+    let (store, k, root, m) = setup(3000, 24);
+    let mut rng = Rng(7);
+    let present: Vec<_> = m.keys().cloned().collect();
+    let mut keys: Vec<Vec<u8>> = (0..600)
+        .map(|_| present[rng.below(3000) as usize].clone())
+        .collect();
+    keys.extend((0..100).map(|_| rng.bytes(5)));
+    keys.extend([vec![], vec![0xff; 30], keys[0].clone()]);
+    let want: Vec<_> = keys.iter().map(|key| m.get(key).cloned()).collect();
+
+    let cs = CountingStore::new(&store);
+    let new = |cache| {
+        Reader::new(
+            &cs,
+            k.clone(),
+            TINY,
+            root.clone(),
+            root.page.as_ref().unwrap().id,
+            PageCache::new(cache),
+        )
+    };
+    let r = new(1 << 24);
+    let one_by_one: Vec<_> = keys.iter().map(|key| block(r.get(key)).unwrap()).collect();
+    assert_eq!(one_by_one, want);
+    let single = cs.stats();
+
+    let slow = Slow {
+        inner: CountingStore::new(&store),
+        open: Default::default(),
+        most: Default::default(),
+        largest: Default::default(),
+    };
+    // Works the same without room to cache the leaves.
+    for cache in [1 << 24, 0] {
+        slow.inner.reset();
+        let r = Reader::new(
+            &slow,
+            k.clone(),
+            TINY,
+            root.clone(),
+            root.page.as_ref().unwrap().id,
+            PageCache::new(cache),
+        );
+        assert_eq!(block(r.get_many(&keys)).unwrap(), want);
+        let many = slow.inner.stats();
+        assert_eq!(many.pages, single.pages);
+        assert!(many.calls * 3 < single.calls * 2, "{many:?} {single:?}");
+        assert!((2..=4).contains(&slow.most.get()));
+        assert!(slow.largest.get() <= FETCH_BATCH);
+        if cache > 0 {
+            slow.inner.reset();
+            assert_eq!(block(r.get_many(&keys)).unwrap(), want);
+            assert_eq!(slow.inner.stats().calls, 0);
+        }
+    }
+
+    // No keys, no reads. The empty tree and a tree of one leaf have no branch pages.
+    cs.reset();
+    assert!(block(new(0).get_many::<Vec<u8>>(&[])).unwrap().is_empty());
+    assert_eq!(cs.stats().calls, 0);
+    let e = Reader::empty(&store, k.clone(), TINY, PageCache::new(0));
+    assert_eq!(block(e.get_many(&keys[..2])).unwrap(), [None, None]);
+    let leaf = Map::from([(b"a".to_vec(), vec![1])]);
+    let leaf_root = build_into(&store, &k, TINY, &dk(1), &leaf);
+    let r = reader(&store, &k, TINY, &leaf_root);
+    assert_eq!(
+        block(r.get_many(&[&b"b"[..], b"a", b"a"])).unwrap(),
+        [None, Some(vec![1]), Some(vec![1])]
+    );
+}
+
+/// A failed batched lookup is an error for the first missing page in key order, never an
+/// absent key. A retry keeps what was already read and succeeds once the page is back.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn get_many_missing_page_and_retry() {
+    let (store, k, root, m) = setup(3000, 25);
+    let c = Collect::default();
+    block(reader(&store, &k, TINY, &root).prefetch_all(&c)).unwrap();
+    let leaves: Vec<_> =
+        c.0.into_inner()
+            .into_iter()
+            .filter(|p| p.level == 0)
+            .map(|p| p.r#ref.id)
+            .collect();
+    let first = leaves[leaves.len() / 2];
+    let second = leaves[leaves.len() * 3 / 4];
+    let gone = [first, second].map(|id| (id, store.remove(&id).unwrap()));
+    let cs = CountingStore::new(&store);
+    let r = Reader::new(
+        &cs,
+        k.clone(),
+        TINY,
+        root.clone(),
+        root.page.as_ref().unwrap().id,
+        PageCache::new(1 << 24),
+    );
+    let keys: Vec<_> = m.keys().rev().cloned().collect();
+    let want: Vec<_> = m.values().rev().cloned().map(Some).collect();
+    for (id, bytes) in gone {
+        match block(r.get_many(&keys)) {
+            Err(ProllyError::Store(StoreError::NotFound(got))) => assert_eq!(got, id),
+            other => panic!("{other:?}"),
+        }
+        store.insert(id, bytes);
+    }
+    let before = cs.stats().pages;
+    assert_eq!(block(r.get_many(&keys)).unwrap(), want);
+    assert!(cs.stats().pages - before < store.len() as u64 / 2);
+
+    // Each call can fail in turn without changing the result.
+    let flaky = Flaky {
+        inner: &store,
+        call: Default::default(),
+        fail: |n| n % 3 != 2,
+    };
+    let r = Reader::new(
+        &flaky,
+        k.clone(),
+        TINY,
+        root.clone(),
+        root.page.as_ref().unwrap().id,
+        PageCache::new(1 << 24),
+    );
+    let got = (0..1000).find_map(|_| block(r.get_many(&keys)).ok());
+    assert_eq!(got, Some(want));
+
+    // A damaged page fails verification.
+    let mut bytes = store.get(&first).unwrap();
+    let n = bytes.len();
+    bytes[n / 2] ^= 1;
+    store.insert(first, bytes);
+    let r = reader(&store, &k, TINY, &root);
+    assert!(matches!(
+        block(r.get_many(&keys)),
+        Err(ProllyError::Integrity(..))
+    ));
 }
 
 /// PT-4.1: a missing page is a store error, never "key absent".

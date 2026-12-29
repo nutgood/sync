@@ -1689,6 +1689,7 @@ dependencies = [
  "fsync-chunk",
  "fsync-crypto",
  "fsync-proto",
+ "futures",
  "getrandom 0.4.4",
  "hex",
  "lru",

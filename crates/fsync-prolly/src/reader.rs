@@ -6,6 +6,8 @@ use core::ops::{Bound, Range};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use futures::StreamExt;
+
 use crate::cache::PageCache;
 use crate::page::Page;
 use crate::params::{MAX_LEVEL, Params, Root, TreeKeys};
@@ -16,6 +18,10 @@ use crate::{ChunkId, ProllyError, StoreError, page, sealed_edges};
 
 /// Children fetched per `get_pages` call by cursors and prefetch (PT-3.10).
 pub const FETCH_BATCH: usize = 32;
+
+/// `get_pages` calls in flight for one [`Reader::get_many`]. Together with [`FETCH_BATCH`]
+/// this bounds the pages it holds that are not in the cache.
+const LOOKUP_CALLS: usize = 4;
 
 /// A verified page and where it sits: its exclusive lower bound and whether it is the
 /// rightmost page of its level (needed for its children's PT-3.9 checks).
@@ -255,9 +261,20 @@ impl<S: PageStore> Reader<S> {
                 "child index out of range",
             ));
         }
-        let mut got: Vec<Option<Rc<VerifiedPage>>> = vec![None; range.len()];
+        self.children_at(parent, &range.collect::<Vec<_>>(), use_cache)
+            .await
+    }
+
+    /// [`child_nodes`](Self::child_nodes) for any valid child indexes of `parent`.
+    async fn children_at(
+        &self,
+        parent: &Node,
+        idx: &[usize],
+        use_cache: bool,
+    ) -> Result<Vec<Node>, ProllyError> {
+        let mut got: Vec<Option<Rc<VerifiedPage>>> = vec![None; idx.len()];
         let mut miss = Vec::new();
-        for (slot, i) in range.clone().enumerate() {
+        for (slot, &i) in idx.iter().enumerate() {
             let r = parent.child_ref(i)?;
             let ex = parent.child_expect(i)?;
             let hit = if use_cache {
@@ -289,9 +306,9 @@ impl<S: PageStore> Reader<S> {
                 got[slot] = Some(vp);
             }
         }
-        range
+        idx.iter()
             .zip(got)
-            .map(|(i, p)| {
+            .map(|(&i, p)| {
                 let p = p.ok_or(ProllyError::Integrity(parent.page.id, "missing child"))?;
                 parent.child_node(i, p)
             })
@@ -327,6 +344,97 @@ impl<S: PageStore> Reader<S> {
             };
             node = self.child(&node, i).await?;
         }
+    }
+
+    /// [`get`](Self::get) for many keys: their values in the order of `keys`, which may
+    /// be unsorted and repeat. Reads each page on their paths once, level by level, with
+    /// one `get_pages` call for up to 32 children of a parent and a few calls at a time.
+    /// Like repeated `get`s, a failure reports the first unreadable page in key order and
+    /// keeps the verified pages before it in the cache for a retry.
+    pub async fn get_many<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+    ) -> Result<Vec<Option<Vec<u8>>>, ProllyError> {
+        let mut out = vec![None; keys.len()];
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let key = |at: usize| keys[at].as_ref();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
+        let order = &order[..];
+        // Values found in a leaf for the keys at `order[span]`.
+        let find = |node: &Node, span: Range<usize>| -> Vec<(usize, Vec<u8>)> {
+            let Page::Leaf(es) = &node.page.page else {
+                return Vec::new();
+            };
+            order[span]
+                .iter()
+                .filter_map(|&at| {
+                    let i = es
+                        .binary_search_by(|(k, _)| k.as_slice().cmp(key(at)))
+                        .ok()?;
+                    Some((at, es[i].1.clone()))
+                })
+                .collect()
+        };
+
+        let root = self.root_node().await?;
+        for (at, value) in find(&root, 0..order.len()) {
+            out[at] = Some(value);
+        }
+        // Branch pages of one level, each with the keys below it.
+        let mut level = Vec::new();
+        if root.page.level() > 0 {
+            level.push((root, 0..order.len()));
+        }
+        while !level.is_empty() {
+            let mut calls = Vec::new();
+            for (node, span) in level.drain(..) {
+                let es = node.branch()?;
+                let mut children: Vec<(usize, Range<usize>)> = Vec::new();
+                let mut start = span.start;
+                while start < span.end {
+                    let i = es.partition_point(|e| e.key.as_slice() < key(order[start]));
+                    let Some(e) = es.get(i) else {
+                        // Above the last key of the tree.
+                        break;
+                    };
+                    let below =
+                        order[start..span.end].partition_point(|&at| key(at) <= e.key.as_slice());
+                    children.push((i, start..start + below));
+                    start += below;
+                }
+                for group in children.chunks(FETCH_BATCH) {
+                    calls.push((node.clone(), group.to_vec()));
+                }
+            }
+            let mut calls = futures::stream::iter(calls)
+                .map(|(parent, group)| async move {
+                    let idx: Vec<usize> = group.iter().map(|(i, _)| *i).collect();
+                    let nodes = self.children_at(&parent, &idx, true).await?;
+                    // Keep only the values of a leaf, so a large lookup does not hold
+                    // every page it visits.
+                    let (mut values, mut branches) = (Vec::new(), Vec::new());
+                    for (node, (_, span)) in nodes.into_iter().zip(group) {
+                        if node.page.level() > 0 {
+                            branches.push((node, span));
+                        } else {
+                            values.extend(find(&node, span));
+                        }
+                    }
+                    Ok::<_, ProllyError>((values, branches))
+                })
+                .buffered(LOOKUP_CALLS);
+            while let Some(done) = calls.next().await {
+                let (values, branches) = done?;
+                for (at, value) in values {
+                    out[at] = Some(value);
+                }
+                level.extend(branches);
+            }
+        }
+        Ok(out)
     }
 
     /// A cursor over the entries in `(lo, hi)` in key order (PT-3.10).
