@@ -2312,6 +2312,19 @@ the C-8.2 account-key reference check of the record this device builds.
    uploaded, PT-3.7; `S'` entries are re-signed only if the checkpoint changed); after
    `HEAD_CONFLICT_RETRIES`, `POST /v1/spaces/{parent}/lease` and retry with `lease_id`
    within its 5 s.
+
+   Before the POST, save the exact signed request under `promotion\0 || parent`
+   in `meta` and the original parent sequence in `space.pending_promotion` in one
+   commit. Clear both on a definite rejection or in the commit that installs
+   the signed sequence numbers. An interrupted request can otherwise leave
+   the next write using the same device sequence number.
+
+   If the reply and the child lookup both fail, or the app stops, pull and
+   verify the parent through its current head before signing another batch.
+   A changed head settles the old request because the server checks `expect`
+   atomically with the promotion. If the head is unchanged, retry the saved
+   bytes and verify the outcome with a fresh pull. Only the promotion can
+   resume this way. Inviting a new member is a separate operation.
 7. Follow `S'`. Then `share` proceeds with C-13.1 on `S'`.
 
 ### C-14.3 Removing a member or link (spec 7.7)

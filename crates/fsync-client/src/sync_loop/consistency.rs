@@ -400,3 +400,140 @@ fn poll_verification_failures_honor_retry_after_and_keep_backing_off() {
     assert_eq!(poll_delay(Ok(true), &mut backoff).unwrap(), 0);
     assert!(poll_delay(Ok(false), &mut backoff).unwrap() < 500);
 }
+
+// A successful promotion can lose both the POST response and the GET which
+// probes the new child. The next compact write signs before the usual pull.
+#[test]
+fn lost_promotion_cannot_reuse_a_signed_sequence() {
+    uncertain_promotion(false, true);
+}
+
+#[test]
+fn restart_after_losing_promotion_and_probe_replies() {
+    uncertain_promotion(true, true);
+}
+
+#[test]
+fn restart_after_losing_the_promotion_request_replays_the_exact_body() {
+    uncertain_promotion(true, false);
+}
+
+fn uncertain_promotion(restart: bool, received: bool) {
+    use crate::store::memory::MemoryStore;
+    use crate::testing::flows::open;
+    let srv = server();
+    let store = MemoryStore::new();
+    let email = "promotion-reply@example.org";
+    let sync = open(&srv, &store, email, "laptop");
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    let dir = block_on(space.mkdir("/shared")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let parent = space.id();
+    let before = srv.log_len(&parent);
+    let posted = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sent = posted.clone();
+    srv.set_break_after(move |r| {
+        if r.method == Method::Post && r.url.ends_with("/v1/keyring") {
+            sent.borrow_mut().push(r.body.clone());
+            return true;
+        }
+        !sent.borrow().is_empty() && r.method == Method::Get && r.url.contains("/v1/spaces/")
+    });
+    if !received {
+        srv.set_intercept(|r| {
+            (r.method == Method::Post && r.url.ends_with("/v1/keyring")).then(|| {
+                let p = fsync_proto::Problem::new(ErrorCode::Unavailable, "retry");
+                crate::host::HttpResponse {
+                    status: p.status,
+                    headers: vec![],
+                    body: serde_json::to_vec(&p).unwrap(),
+                }
+            })
+        });
+    }
+    let res = block_on(crate::membership::promote::promote(
+        &sync.inner,
+        parent,
+        dir.id(),
+    ));
+    assert!(res.is_err());
+    assert!(!posted.borrow().is_empty());
+    assert_eq!(srv.log_len(&parent) > before, received);
+    srv.set_break_after(|_| false);
+    let replayed = Rc::new(Cell::new(false));
+    let seen = replayed.clone();
+    srv.set_intercept(move |r| {
+        if r.method == Method::Post && r.url.ends_with("/v1/keyring") {
+            assert_eq!(posted.borrow()[0], r.body);
+            seen.set(true);
+        }
+        None
+    });
+    drop(dir);
+    drop(space);
+    let sync = if restart {
+        drop(sync);
+        open(&srv, &store, email, "laptop")
+    } else {
+        sync
+    };
+    let cell = sync.inner.space_cell(&parent).unwrap();
+    let space = sync.handle(parent);
+    block_on(space.mkdir("/after")).unwrap();
+    let intent = block_on(crate::outbox::active_intents(&sync.inner, &parent))
+        .unwrap()
+        .remove(0);
+    block_on(crate::outbox::sign_intent(&sync.inner, &cell, intent.id)).unwrap();
+    block_on(catch_up(&sync.inner, &cell)).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(!cell.is_faulted());
+    assert_eq!(sync.status().pending_batches, 0);
+    assert!(block_on(space.node("/after")).unwrap().is_some());
+    assert_eq!(cell.rec().device_seq, srv.log_len(&parent) as u64);
+    assert_eq!(srv.state.borrow().spaces.len(), 2);
+    assert_eq!(replayed.get(), !received);
+    assert!(cell.rec().pending_promotion.is_none());
+    assert!(
+        block_on(sync.inner.db.scan_prefix(table::META, b"promotion\0"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn cancelled_promotion_keeps_its_sequence_reserved() {
+    let (srv, sync, space) = setup("promotion-cancel@example.org");
+    let dir = block_on(space.mkdir("/shared")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let cell = sync.inner.space_cell(&space.id()).unwrap();
+    let before = srv.log_len(&space.id());
+    block_on(async {
+        let mut pending = Box::pin(crate::membership::promote::promote(
+            &sync.inner,
+            space.id(),
+            dir.id(),
+        ));
+        for _ in 0..500 {
+            assert!(futures::poll!(&mut pending).is_pending());
+            if srv.log_len(&space.id()) > before {
+                break;
+            }
+            yield_now().await;
+        }
+        assert!(srv.log_len(&space.id()) > before);
+        drop(pending);
+        assert!(cell.rec().pending_promotion.is_some());
+        space.mkdir("/new").await.unwrap();
+        let mut backoff = Backoff::new();
+        crate::outbox::flush_space(&sync.inner, &cell, &mut backoff)
+            .await
+            .unwrap();
+        sync.flush().await.unwrap();
+        assert!(!cell.is_faulted());
+        assert!(cell.rec().pending_promotion.is_none());
+        assert_eq!(cell.rec().device_seq, srv.log_len(&space.id()) as u64);
+        assert!(space.node("/new").await.unwrap().is_some());
+        assert_eq!(sync.status().pending_batches, 0);
+    });
+}

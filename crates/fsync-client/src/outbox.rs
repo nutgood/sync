@@ -786,6 +786,20 @@ async fn sign(
     let s = cell.id;
     let mut st = cell.state.lock().await;
     cell.check_not_faulted()?;
+    if cell.rec.borrow().pending_promotion.is_some() {
+        // The compact path can sign before its first pull. Never assign a
+        // sequence that a committed promotion may have already consumed.
+        drop(st);
+        crate::sync_loop::catch_up_covered(inner, cell).await?;
+        st = cell.state.lock().await;
+        cell.check_not_faulted()?;
+        if cell.rec.borrow().pending_promotion.is_some() {
+            return Err(Error::server(fsync_proto::Problem::new(
+                ErrorCode::Unavailable,
+                "waiting for a previous promotion",
+            )));
+        }
+    }
     let Some(mut intent) = load_intent(inner, &s, id).await? else {
         return Ok(true);
     };

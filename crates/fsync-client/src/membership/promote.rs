@@ -42,6 +42,72 @@ struct Plan {
     owner: AccountId,
 }
 
+fn request_key(parent: SpaceId) -> Vec<u8> {
+    [b"promotion\0".as_slice(), &parent.0].concat()
+}
+
+/// Hold the state lock from signing until publication. Cancellation, a crash
+/// or a lost POST and probe reply leave a durable fence on the next signature.
+/// The original bytes bind the child, all batch IDs and the expected parent
+/// head. Reusing those bytes cannot create a second child.
+async fn prepare(inner: &Inner, cell: &SpaceCell, body: &[u8]) -> Result<(), Error> {
+    let mut rec = cell.rec();
+    rec.pending_promotion = Some(rec.seq);
+    let mut b = WriteBatch::default();
+    b.put(table::META, request_key(cell.id), body.to_vec());
+    put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    Ok(())
+}
+
+/// Called under the parent's state lock after a definitive rejection or
+/// after verifying the parent through the outcome of an ambiguous write.
+pub(crate) async fn clear(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    let mut rec = cell.rec();
+    let mut b = WriteBatch::default();
+    rec.pending_promotion = None;
+    b.delete(table::META, request_key(cell.id));
+    put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    Ok(())
+}
+
+/// A read of the original head cannot rule out an in-flight POST. If the
+/// verified head has not advanced, retry the same conditional request.
+/// A success must be visible in the next covering pull before we can sign.
+pub(crate) async fn replay(inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
+    let body = inner
+        .db
+        .get(table::META, &request_key(cell.id))
+        .await?
+        .ok_or_else(|| Error::Protocol("missing pending promotion".into()))?;
+    match inner.api.keyring_append(body).await {
+        Ok(_) => Ok(true),
+        Err(Error::Server { code, .. })
+            if matches!(
+                code,
+                ErrorCode::HeadConflict
+                    | ErrorCode::StaleKeyring
+                    | ErrorCode::InvalidRequest
+                    | ErrorCode::BatchTooLarge
+                    | ErrorCode::PolicyChanged
+                    | ErrorCode::NotFound
+                    | ErrorCode::KeyNotHeld
+                    | ErrorCode::NotMember
+                    | ErrorCode::NotWriter
+                    | ErrorCode::NotAdmin
+                    | ErrorCode::QuotaExceeded
+                    | ErrorCode::BadDeviceSeq
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// C-14.2 steps 1–7 for node `x` of `parent`; returns `S'`. Retries `head_conflict` after
 /// catching up, with a lease (admins) after `HEAD_CONFLICT_RETRIES`.
 pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result<SpaceId, Error> {
@@ -54,6 +120,12 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
     loop {
         crate::sync_loop::catch_up(inner, &pcell).await?;
         let mut st = pcell.state.lock().await;
+        if pcell.rec.borrow().pending_promotion.is_some() {
+            return Err(Error::server(fsync_proto::Problem::new(
+                ErrorCode::Unavailable,
+                "waiting for a previous promotion",
+            )));
+        }
         if !crate::outbox::active_intents(inner, &parent)
             .await?
             .is_empty()
@@ -63,11 +135,13 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
             ));
         }
         let plan = build(inner, &pcell, &mut st, x, &id, lease.take()).await?;
-        match inner.api.keyring_append(plan.body.clone()).await {
+        prepare(inner, &pcell, &plan.body).await?;
+        match inner.api.keyring_append(plan.body).await {
             Ok(_) => {}
             Err(Error::Server { code, .. })
                 if matches!(code, ErrorCode::HeadConflict | ErrorCode::StaleKeyring) =>
             {
+                clear(inner, &pcell).await?;
                 drop(st);
                 conflicts += 1;
                 if conflicts > crate::config::HEAD_CONFLICT_RETRIES + 1 {
@@ -82,16 +156,22 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
                 continue;
             }
             Err(e) if e.outcome_unknown() => {
-                // C-17.1: committed iff the child space exists now.
-                drop(st);
+                // Keep new signatures behind the probe. A failed probe
+                // leaves the request for the next verified pull.
                 if inner.api.space_get(&plan.child, None).await.is_err() {
                     return Err(e);
                 }
-                // The realtime echo may have advanced the parent while we
-                // were checking the outcome. Do not replay the increment.
-                st = pcell.state.lock().await;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // A malformed reply or a local error is not proof of rejection.
+                if matches!(
+                    e,
+                    Error::Server { .. } | Error::QuotaExceeded | Error::TxTooLarge
+                ) {
+                    clear(inner, &pcell).await?;
+                }
+                return Err(e);
+            }
         }
 
         // C-5.3 item 3. Use the sequence that was actually signed, and
@@ -100,6 +180,8 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
         prec.device_seq = prec.device_seq.max(plan.parent_device_seq);
         let installing = inner.install_lock.lock().await;
         let mut b = WriteBatch::default();
+        prec.pending_promotion = None;
+        b.delete(table::META, request_key(parent));
         put_rec(&mut b, table::SPACE, parent.0.to_vec(), &prec);
         let (ccell, added) = if let Some(cell) = inner.space_cell(&plan.child) {
             (cell, false)

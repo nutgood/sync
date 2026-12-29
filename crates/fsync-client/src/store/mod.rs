@@ -617,6 +617,9 @@ pub struct SpaceRecord {
     /// Documents with `doc` payloads since their last snapshot (PT-9.2 `StateParts`;
     /// client.md "Implementation note client-2").
     pub pending_docs: Vec<NodeId>,
+    /// Parent log position before an unresolved promotion. The exact
+    /// signed request lives in META, out of the hot space record.
+    pub pending_promotion: Option<u64>,
 }
 cbor_record!(SpaceRecord {
     api: "api",
@@ -636,6 +639,7 @@ cbor_record!(SpaceRecord {
     objections: "objections",
     keyring_hash: "keyring_hash",
     pending_docs: "pending_docs",
+    ; pending_promotion: "pending_promotion"
 });
 
 impl SpaceRecord {
@@ -659,6 +663,7 @@ impl SpaceRecord {
             objections: Vec::new(),
             keyring_hash: fsync_proto::ids::EntryHash::default(),
             pending_docs: Vec::new(),
+            pending_promotion: None,
         }
     }
 
