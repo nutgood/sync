@@ -14,6 +14,8 @@ from third_party import ROOT, render_notices, run, rust_packages, web_packages
 
 MACHINES = {"x86_64": 62, "aarch64": 183}
 BINARIES = ("drive", "fsync", "fsync-service")
+SAMPLE = "drive/tests/data/Music.sqlite"
+SOURCES = ("Cargo.toml", "Cargo.lock", "Dockerfile.drive", "LICENSE.md", "drive.sh", "crates", "drive", "scripts")
 
 
 def inventory(arch, clients):
@@ -57,17 +59,42 @@ def archive(dest, name, files):
     print(sha(final.read_bytes()), final)
 
 
-def main():
+def changes():
+    """List edits to the files that end up in the executables or the archive."""
+    # The archive takes its sample from Git, so a local copy may be open.
+    return run("git", "status", "--porcelain", "--", *SOURCES, f":(exclude){SAMPLE}")
+
+
+def build_info(directory):
+    """Read the compiler and revision that Dockerfile.drive exports with a build."""
+    path = directory / "BUILD-INFO.txt"
+    if not path.is_file():
+        raise ValueError(f"missing {path}, export the build again from Dockerfile.drive")
+    info = dict(line.split(" ", 1) for line in path.read_text().splitlines())
+    head = run("git", "rev-parse", "HEAD")
+    if info["revision"] != head:
+        raise ValueError(f"executables come from revision {info['revision']}, this checkout is {head}")
+    if edits := changes():
+        raise ValueError(f"commit or remove local changes and build again\n{edits}")
+    return info
+
+
+def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("arch", choices=MACHINES)
     cli.add_argument("executable", type=Path)
     cli.add_argument("--out", type=Path, default=ROOT / "target")
     cli.add_argument("--include-clients", action="store_true",
                      help="also package fsync and fsync-service from the same directory")
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     interpreter = (
         b"/lib64/ld-linux-x86-64.so.2" if args.arch == "x86_64" else b"/lib/ld-linux-aarch64.so.1"
     )
+    try:
+        info = build_info(args.executable.parent)
+    except ValueError as error:
+        cli.error(str(error))
+    version = info["revision"]
     programs = {}
     for name in BINARIES if args.include_clients else ("drive",):
         path = args.executable if name == "drive" else args.executable.with_name(name)
@@ -79,8 +106,6 @@ def main():
         if b"/nix/store/" in exe or interpreter not in exe:
             cli.error(f"use the Debian standalone {name} binary from Dockerfile.drive")
         programs[name] = exe
-    version = run("git", "rev-parse", "HEAD")
-    rust = Path(run("rustc", "--print", "sysroot"))
     readme = Path(__file__).with_name("drive-quickstart.txt").read_text()
     if args.include_clients:
         readme += "\n" + Path(__file__).with_name("sync-clients.txt").read_text()
@@ -89,12 +114,12 @@ def main():
         "LICENSE.md": (ROOT / "LICENSE.md").read_bytes(),
         # A user may have opened and edited the working copy in a SQLite app.
         # Ship only the synthetic sample from the recorded source revision.
-        "Music.sqlite": subprocess.check_output(
-            ["git", "show", f"{version}:drive/tests/data/Music.sqlite"], cwd=ROOT
-        ),
+        "Music.sqlite": subprocess.check_output(["git", "show", f"{version}:{SAMPLE}"], cwd=ROOT),
         "THIRD-PARTY.txt": inventory(args.arch, args.include_clients),
-        "RUST-LIBRARY.html": (rust / "share/doc/rust/COPYRIGHT-library.html").read_bytes(),
-        "README.txt": readme.replace("@ARCH@", args.arch).replace("@REVISION@", version).encode(),
+        # The library terms from the compiler that built these executables.
+        "RUST-LIBRARY.html": args.executable.with_name("RUST-LIBRARY.html").read_bytes(),
+        "README.txt": readme.replace("@ARCH@", args.arch).replace("@REVISION@", version)
+        .replace("@RUSTC@", info["rustc"]).encode(),
     }
     files["SHA256SUMS"] = "".join(
         f"{sha(data)}  {name}\n" for name, data in sorted(files.items())

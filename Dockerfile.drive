@@ -27,9 +27,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       -p drive --bin drive -- -C strip=symbols \
     && cp target/release/drive /src/drive-bin
 
+# Record what the packager needs to match the executables to their sources.
+# The revision comes last so a new commit keeps the compiled layers.
+FROM build AS build-info
+ARG REVISION=unknown
+RUN mkdir /build-info \
+    && printf 'revision %s\nrustc %s\n' "$REVISION" "$(rustc -V)" > /build-info/BUILD-INFO.txt \
+    && cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /build-info/RUST-LIBRARY.html
+
 # Export this stage with --target binary --output type=local,dest=... .
 FROM scratch AS binary
 COPY --from=build --chmod=0755 /src/drive-bin /drive
+COPY --from=build-info --chmod=u=rwX,go=rX /build-info/ /
 
 # Optional Linux arm64 export from an amd64 builder. Reuse the same Svelte
 # and WebAssembly assets. These tools never enter the runtime image.
@@ -49,6 +58,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 FROM scratch AS arm64-binary
 COPY --from=arm64-build --chmod=0755 /src/drive-arm64 /drive
+COPY --from=build-info --chmod=u=rwX,go=rX /build-info/ /
 
 # Optional operator downloads. The self-hosted image never needs access
 # to the command-line clients or their private replicas.

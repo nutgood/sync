@@ -131,14 +131,21 @@ executable with the Docker builder's CPU architecture and Debian Bookworm
 runtime requirements, export the binary stage to a new output directory.
 
 ```sh
-docker build -f Dockerfile.drive --target binary --output type=local,dest=./target/drive-linux .
+docker build -f Dockerfile.drive --target binary \
+  --build-arg REVISION="$(git describe --always --abbrev=40 --dirty --exclude='*')" \
+  --output type=local,dest=./target/drive-linux .
 ```
+
+Each export also contains `BUILD-INFO.txt` with the source revision and
+compiler, and the license terms for the Rust standard library.
 
 On an x86-64 builder, use the optional cross-compilation stage for an ARM64
 Linux server. The server uses the same web assets as the native build.
 
 ```sh
-docker build -f Dockerfile.drive --target arm64-binary --output type=local,dest=./target/drive-arm64 .
+docker build -f Dockerfile.drive --target arm64-binary \
+  --build-arg REVISION="$(git describe --always --abbrev=40 --dirty --exclude='*')" \
+  --output type=local,dest=./target/drive-arm64 .
 ```
 
 ### Include the Rust clients
@@ -146,8 +153,12 @@ docker build -f Dockerfile.drive --target arm64-binary --output type=local,dest=
 The optional `sync-binaries` target exports three Linux programs together. It builds the same bundled `drive` server, the `fsync` command-line app with browser OIDC sign-in and the independent `fsync-service` automation client. These clients run on the device that holds their keys. Keep their data directories separate from the server volume.
 
 ```sh
-docker build -f Dockerfile.drive --target sync-binaries --output type=local,dest=./target/sync-linux .
-docker build -f Dockerfile.drive --target arm64-sync-binaries --output type=local,dest=./target/sync-arm64 .
+docker build -f Dockerfile.drive --target sync-binaries \
+  --build-arg REVISION="$(git describe --always --abbrev=40 --dirty --exclude='*')" \
+  --output type=local,dest=./target/sync-linux .
+docker build -f Dockerfile.drive --target arm64-sync-binaries \
+  --build-arg REVISION="$(git describe --always --abbrev=40 --dirty --exclude='*')" \
+  --output type=local,dest=./target/sync-arm64 .
 ```
 
 Use the first command for the builder’s architecture. The second cross-compiles the suite for ARM64 on x86-64. For application sign-in, [pair the native CLI](../docs/oidc.md#pair-a-rust-client-with-drive). For unattended transfers, [connect a service](../docs/impl/machines.md#connect-an-automation-client).
@@ -162,8 +173,9 @@ A browser on a second device still needs HTTPS. See the proxy instructions below
 To put a Debian build in a tar archive with a quick start, a
 [sample music database](../docs/impl/sqlite-example.md), SHA-256 checksums
 and third-party notices, run the following from the **same source revision** that
-produced the executables. Use Python 3.10 or later and the matching Rust
-toolchain with its `rust-docs` component. The packager reads the Cargo dependency
+produced the executables. The packager compares it with `BUILD-INFO.txt` and
+stops if the revision differs or the sources have local changes. Use Python 3.10
+or later and Rust. The packager reads the Cargo dependency
 trees and the locally installed browser packages. It may download missing
 crates. It takes only the named executables from each output directory and reads the
 sample from Git, so local edits to the database stay out of the archive.

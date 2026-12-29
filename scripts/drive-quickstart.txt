@@ -1,5 +1,5 @@
 Drive    Self-hosted proof of concept
-Linux @ARCH@    Packaged from revision @REVISION@
+Linux @ARCH@    Built from revision @REVISION@ with @RUSTC@
 
 Use a private terminal and an ordinary user account. The server includes
 the Svelte interface and the WebAssembly client. It needs glibc 2.34 or
