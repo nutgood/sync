@@ -19,9 +19,9 @@ import tempfile
 import time
 from pathlib import Path
 
+from drill_inventory import ignored, select
 from fdb_support import Cluster, reserved_addresses, stop
 from drill_support import (
-    ROOT,
     await_client,
     containers,
     provision_s3,
@@ -188,49 +188,13 @@ def restore(root, source, binary, env, cleanup):
 
 
 def build_checks(release):
-    suites = {
-        "fsync_server": [],
-        "store_foundation": [],
-        "storage_shared": ["replicas_race_duplicate_groups_and_preserve_one_mapping"],
-        "realtime": [
-            "resume_maximum_message_across_replicas",
-            "reconnect::subscribe_while_appending_across_replicas",
-            "live_cluster_realtime_across_replicas",
-            "membership_refresh_queues_without_losing_subscribers",
-        ],
-    }
-    cmd = ["cargo", "test", "--locked", "-p", "fsync-server", "--features", "foundationdb"]
-    if release:
-        cmd.append("--release")
-    for suite in suites:
-        cmd.extend(["--lib"] if suite == "fsync_server" else ["--test", suite])
-    built = subprocess.check_output(
-        [*cmd, "--no-run", "--message-format=json-render-diagnostics"], text=True, cwd=ROOT,
-    )
-    binaries = {
-        obj["target"]["name"]: obj["executable"] for obj in map(json.loads, built.splitlines())
-        if obj.get("executable")
-    }
-    checks = []
-    for suite, names in suites.items():
-        binary = binaries[suite]
-        available = subprocess.check_output([binary, "--ignored", "--list"], text=True)
-        cases = [line.removesuffix(": test") for line in available.splitlines() if line.endswith(": test")]
-        if suite == "fsync_server":
-            # Skip other databases and the explicitly sized benchmark.
-            cases = [
-                case for case in cases
-                if case == "blob::s3::tests::live_foundationdb_and_s3" or (
-                    case.startswith(("cluster::foundation::tests::", "store::foundation::engine::"))
-                    and "::footprint::" not in case
-                )
-            ]
-        if not cases or not set(names).issubset(cases):
-            raise RuntimeError(f"missing conformance tests in {suite}")
-        # The store suite creates a unique subspace in each test. Each API
-        # case below needs its own independent metadata and object prefixes.
-        checks.append((binary, names or cases))
-    return checks
+    tests = ignored(foundationdb=True, release=release)
+    names = select(tests, foundationdb=True)["foundationdb"]
+    checks = {}
+    for name in names:
+        binary, case = tests[name]
+        checks.setdefault(binary, []).append(case)
+    return list(checks.items())
 
 
 def conformance(checks, env, root):

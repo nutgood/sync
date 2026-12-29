@@ -4,14 +4,12 @@
 Requires Docker, boto3 and the Rust test toolchain. The containers are
 temporary and bound to loopback. No existing endpoint is accepted.
 
-Every ignored test in the default workspace build needs an entry below.
-The command stops before starting storage if one is missing. The
-FoundationDB drill selects its own feature-specific tests.
+The shared test inventory covers both the default and FoundationDB
+builds. Missing entries stop the run before storage starts.
 """
 
 import argparse
 import contextlib
-from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -20,111 +18,8 @@ import subprocess
 import tempfile
 import time
 
-from drill_support import ROOT, containers, docker, provision_s3, wait_for
-
-# Names start with the test target. Database cases need only PostgreSQL.
-DATABASE = (
-    "drive::admin::directory::tests::live_postgres_*",
-    "drive::oidc::shared::tests::live_postgres_*",
-    "fsync_server::cluster::tests::live_postgres_*",
-    "fsync_server::domain::objects::tests::postgres_*",
-    "fsync_server::store::deadlines::tests::*",
-    "fsync_server::store::postgres::*",
-    "http_spaces::postgres_*",
-    "isolation::busy_owner_manifest_lifecycle",
-    "maintenance::postgres_*",
-    "store_postgres::*",
-)
-# These start several API replicas on one database and object prefix.
-CLUSTER = (
-    "fsync_server::blob::s3::tests::live_postgres_and_s3",
-    "fsync_server::cluster::tests::live_cluster_*",
-    "http_idempotency::live_cluster_*",
-    "realtime::live_cluster_*",
-    "realtime::reconnect::subscribe_while_appending_across_replicas",
-    "realtime::resume_maximum_message_across_replicas",
-    "storage_admission::admission_is_local_across_replicas",
-    "storage_e2e::compact_cluster_*",
-    "storage_shared::replicas_*",
-)
-# An entry here takes priority, for example for a benchmark in a live suite.
-ELSEWHERE = {
-    "drive::admin::directory::tests::benchmark_*": "benchmark",
-    "drive::browser_proof::checkpoint_host": "drive.sh proof-host",
-    "drive_desktop::auth::interop::native_*": "macOS/test.sh and iOS/test.sh",
-    "drive_desktop::auth::interop::storage::native_desktop_s3": "scripts/demo-space-storage.py",
-    "e2e::references::scale::*": "scripts/benchmark-references.py",
-    "e2e::storage::*_external": "scripts/test-storage.py",
-    "e2e::storage::legacy_reader": "scripts/test-storage-compat.sh",
-    "e2e::storage::native_batch": "benchmark",
-    "failover::*": "scripts/test-postgres-failover.py",
-    "fsync_bench::storage::tests::replay_million_node_reports": "benchmark",
-    "fsync_client_native::store::tests::crash_child_writer": "started by another test",
-    "fsync_server::domain::references::workload::*": "benchmark",
-    "fsync_server::filesystem::tests::a_new_spelling_keeps_the_item_on_storage_that_ignores_case":
-        "needs a directory that ignores case",
-    "fsync_server::filesystem::tests::native_nfs_round_trip": "needs an NFS mount",
-    "fsync_server::hub::tests::hub_idle_memory": "benchmark",
-    "garbage_collection::retired_chunks_under_load": "benchmark",
-    "http_references::promotion_*": "scripts/test-postgres-failover.py --references",
-    "http_spaces::mounted_tree_isolation": "benchmark",
-    "isolation::concurrent_manifest_reuse": "benchmark",
-    "isolation::tenant_isolation": "benchmark",
-    "maintenance::*_at_scale": "benchmark",
-    "object_deletion::delete_retired_objects": "benchmark",
-    "partition_locks::many_concurrent_partition_scans": "benchmark",
-    "realtime::backpressure::*": "benchmark",
-    "realtime::limits::*": "benchmark",
-    "realtime::reconnect::list_spaces_across_replicas": "scripts/benchmark-reconnect.py",
-    "realtime::reconnect::subscribe_across_replicas": "scripts/benchmark-reconnect.py",
-    "scale::*": "benchmark",
-}
-
-
-def ignored():
-    """Map each ignored test to its executable in the workspace test build."""
-    built = subprocess.check_output(
-        ["cargo", "test", "--locked", "--workspace", "--no-run",
-         "--message-format=json-render-diagnostics"],
-        cwd=ROOT, text=True,
-    )
-    tests = {}
-    for item in map(json.loads, built.splitlines()):
-        if not item.get("executable") or not item["profile"]["test"]:
-            continue
-        target = item["target"]["name"].replace("-", "_")
-        listed = subprocess.check_output(
-            [item["executable"], "--ignored", "--list", "--format=terse"], text=True
-        )
-        for line in listed.splitlines():
-            if line.endswith(": test"):
-                case = line.removesuffix(": test")
-                tests[f"{target}::{case}"] = item["executable"], case
-    return tests
-
-
-def select(names):
-    """Split the names into database and cluster cases, and reject any gap."""
-    groups = {"database": [], "cluster": []}
-    unused = {*ELSEWHERE, *DATABASE, *CLUSTER}
-    missing = []
-    for name in sorted(names):
-        for patterns, group in ((ELSEWHERE, None), (DATABASE, "database"), (CLUSTER, "cluster")):
-            found = {pattern for pattern in patterns if fnmatchcase(name, pattern)}
-            unused -= found
-            if found:
-                if group:
-                    groups[group].append(name)
-                break
-        else:
-            missing.append(name)
-    if missing or unused:
-        raise SystemExit(
-            f"Update the lists in {Path(__file__).name}.\n"
-            f"Ignored tests with no entry: {missing}\nEntries with no test: {sorted(unused)}"
-        )
-    return groups
-
+from drill_inventory import ignored, select
+from drill_support import containers, docker, provision_s3, wait_for
 
 def start_database(tmp, container):
     """Start PostgreSQL and return a function that creates a new database."""
