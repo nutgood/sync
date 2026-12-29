@@ -31,7 +31,7 @@ struct DriveApp: App {
                 #endif
             }
             .onChange(of: phase) { _, phase in
-                if phase == .active { drive.resume() }
+                if phase == .active { drive.resume() } else { drive.drafts.store() }
             }
         }
     }

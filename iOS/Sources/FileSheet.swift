@@ -61,13 +61,12 @@ struct FileSheet: View {
             // The sign-in screen is behind this sheet.
             if !signedIn { Button("Keep for now") { dismiss() } }
             Button("Discard", role: .destructive) {
-                drive.draft = nil
+                drive.drafts.discard()
                 dismiss()
             }
         }
         .onDisappear {
-            // Unchanged text is only a copy of the file. Don't hold on to it.
-            if case .edit = panel, drive.draft?.edited != true { drive.draft = nil }
+            if case .edit = panel { drive.drafts.close() }
         }
         .driveErrors()
     }

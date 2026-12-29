@@ -44,7 +44,8 @@ final class DriveStore {
     var area: Area = .files
     var presentation: FilePresentation?
     /// Outlives the editor's view, so a session that ends can't discard it.
-    var draft: TextDraft?
+    let drafts = Drafts()
+    var draft: TextDraft? { drafts.current }
     var trails: [Area: [BrowserRoute]] = [:]
     #if DRIVE_TEST && targetEnvironment(simulator)
     var simulateCompact = false
@@ -74,6 +75,7 @@ final class DriveStore {
                 try Profile.open()
             }.value
             self.profile = profile
+            drafts.use(DraftVault(file: DraftVault.file(in: profile), profileKey: key))
             let session = try Worker(directory: profile.directory)
             worker = session
             session.receive = { [weak self] in self?.receive($0) }
@@ -100,6 +102,7 @@ final class DriveStore {
             if value.phase == "login" || value.phase == "removed" || (previous?.ready == true && !value.ready) {
                 endSession()
             }
+            if value.phase != previous?.phase { restoreDraft(value) }
             if value.ready && previous?.ready != true {
                 reviewDraft()
                 Task { await self.refresh() }
@@ -120,7 +123,12 @@ final class DriveStore {
     }
 
     func resume() {
-        if status?.ready == true { Task { await refresh() } }
+        guard let status, status.ready else { return }
+        if drafts.waiting {
+            restoreDraft(status)
+            reviewDraft()
+        }
+        Task { await refresh() }
     }
 
     func refresh() async {
@@ -163,14 +171,14 @@ final class DriveStore {
 
     /// Drop everything that belongs to the account, except text the user
     /// typed and hasn't saved. The same account must sign in to continue, and
-    /// disconnecting discards the text.
+    /// disconnecting discards the text along with its sealed copy.
     private func endSession() {
         library = Library()
         activity = []
         searches = [:]
         trails = [:]
         area = .files
-        draft = TextDraft.surviving(draft)
+        drafts.endSession()
         if draft == nil { presentation = nil }
     }
 
@@ -178,6 +186,11 @@ final class DriveStore {
         endSession()
         status = nil
         profile = nil
+    }
+
+    private func restoreDraft(_ status: Status) {
+        do { try drafts.restore(status) }
+        catch { self.error = error.localizedDescription }
     }
 
     /// Bring back unsaved text, whether or not anyone is signed in.
@@ -188,9 +201,11 @@ final class DriveStore {
 
     func saveDraft() async -> Bool {
         guard let draft, let token = draft.token else { return false }
+        // The app can stop before the reply arrives.
+        drafts.store()
         let input = ["node": draft.item.id, "token": token, "text": draft.text]
         guard await run("saveText", input) != nil else { return false }
-        self.draft?.saved()
+        drafts.saved()
         return true
     }
 
@@ -206,16 +221,18 @@ final class DriveStore {
         }
         disconnecting = true
         defer { disconnecting = false }
+        drafts.withdraw()
         do {
             try await worker.call("disconnect")
+            drafts.signedOut()
             await worker.waitForExit()
             self.worker = nil
-            draft = nil
             clear()
             try await Task.detached { try profile.remove() }.value
             disconnecting = false
             await start()
         } catch {
+            drafts.putBack()
             if self.worker == nil { startError = error.localizedDescription }
             else { self.error = error.localizedDescription }
         }

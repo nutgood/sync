@@ -20,7 +20,7 @@ struct DocumentEditor: View {
 
     /// Open the text again when any of these change and the draft needs it.
     private struct Source: Equatable {
-        let ready: Bool
+        let ready, online: Bool
         let version: String?
         let attempt: Int
     }
@@ -39,10 +39,10 @@ struct DocumentEditor: View {
         if !signedIn {
             return drive.status?.phase == "removed"
                 ? "This device no longer has access. Share a copy of your text to keep it."
-                : "Sign in again to save. Until then your text stays here while Drive is open. You can also share a copy."
+                : "Sign in again to save. Until then this device keeps your text. You can also share a copy."
         }
         if draft.replaced {
-            return "This file changed while you were signed out. Share a copy of your text before reopening it."
+            return "This file changed after you started editing. Share a copy of your text before reopening it."
         }
         if !draft.attached {
             return failure ?? "Checking the current version. If this file is no longer in Drive, share a copy of your text."
@@ -67,7 +67,12 @@ struct DocumentEditor: View {
                             }
                         }.font(.footnote).padding()
                     }
-                    TextEditor(text: Binding(get: { self.draft?.text ?? "" }, set: { drive.draft?.text = $0 }))
+                    if drive.drafts.exposed {
+                        Label("Drive can’t keep a copy of this text on this device. Save it or share a copy before you leave the app.",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange).font(.footnote).padding()
+                    }
+                    TextEditor(text: Binding(get: { self.draft?.text ?? "" }, set: { drive.drafts.edit($0) }))
                         .font(item.document ? .body : .body.monospaced())
                         .padding(.horizontal, 14)
                         .disabled(saving)
@@ -106,7 +111,7 @@ struct DocumentEditor: View {
         }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: Source(ready: signedIn, version: current?.version, attempt: attempt)) { await open() }
+        .task(id: Source(ready: signedIn, online: drive.status?.online == true, version: current?.version, attempt: attempt)) { await open() }
     }
 
     private func open() async {
@@ -122,9 +127,9 @@ struct DocumentEditor: View {
             guard !Task.isCancelled, signedIn else { return }
             guard let token = reply.token, let contents = reply.text else { throw DriveError.protocolError }
             if draft != nil {
-                drive.draft?.attach(token: token, contents: contents, version: version)
+                drive.drafts.attach(token: token, contents: contents, version: version)
             } else {
-                drive.draft = TextDraft(item: item, version: version, token: token, text: contents)
+                drive.drafts.open(item, version: version, token: token, text: contents, for: drive.status)
             }
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }

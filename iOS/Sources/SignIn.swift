@@ -61,6 +61,9 @@ struct SignIn: View {
                             Button("Review unsaved text", systemImage: "doc.text") { drive.reviewDraft() }
                                 .buttonStyle(.bordered)
                         }
+                    } else if drive.drafts.waiting && phase == "login" {
+                        Text("Drive kept the text you hadn’t saved. Sign in again to open it.")
+                            .font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
                 .multilineTextAlignment(.center)
@@ -257,7 +260,7 @@ private struct DisconnectDialog: ViewModifier {
             Button("Disconnect", role: .destructive) { Task { await drive.disconnect() } }
         } message: {
             Text("Drive will remove the account, its keys and its offline copies from this device. Your files stay on the server."
-                 + (drive.draft?.edited == true ? " Your unsaved text will be lost." : ""))
+                 + (drive.drafts.unsaved ? " Your unsaved text will be lost." : ""))
         }
     }
 }
