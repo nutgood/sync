@@ -59,9 +59,21 @@ An exported file keeps its schema text. Another SQLite tool needs the same
 functions to write to it.
 
 The SDK replaces `log` with two arguments on every target, because SQLite
-3.55 changed it. The base must be above one. Other built-in functions keep
-the behavior of their SQLite version. `round`, for example, can differ for
-values just below a half. Run the [function tests](../../crates/fsync-sqlite/src/functions.rs)
+3.55 changed it. The base must be above one. Other built-in functions and
+conversions keep the behavior of their SQLite version.
+
+| Expression | Native 3.55.0 | Browser 3.54.1 |
+| --- | --- | --- |
+| `substr(x'',1)` | Empty BLOB | `NULL` |
+| `CAST('Inf' AS REAL)`, also in arithmetic | Infinity | `0.0` |
+| `round` just below a half | Can differ | Can differ |
+
+In a constraint or generated column, such a difference can hide a row on
+one platform only. Test for an empty BLOB with `length`, and reject text
+such as `'Inf'` before converting it. Replicated values do not differ.
+Every device loads the same numbers, including infinity.
+
+Run the [function tests](../../crates/fsync-sqlite/src/functions.rs)
 on both targets when updating `rusqlite`.
 
 ## Repeat the native and web checks

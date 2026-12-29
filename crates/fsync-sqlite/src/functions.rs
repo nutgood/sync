@@ -196,19 +196,26 @@ mod math {
 // Also compiled for native tests, to compare it with the C original.
 #[cfg(any(target_arch = "wasm32", test))]
 mod soundex {
-    #[cfg(target_arch = "wasm32")]
     use super::*;
 
     #[cfg(target_arch = "wasm32")]
     pub(super) fn register(db: &Connection) -> Result<()> {
         db.create_scalar_function("soundex", 1, flags(), |ctx| {
-            Ok(encode(match ctx.get_raw(0) {
-                ValueRef::Text(s) | ValueRef::Blob(s) => s,
-                // A number has no letters, except in an exponent.
-                _ => b"",
-            }))
+            Ok(encode(letters(ctx.get_raw(0))))
         })?;
         Ok(())
+    }
+
+    /// The part of a value's text form that matters. The only letters in a
+    /// number are those of an exponent or of infinity. SQLite writes up to
+    /// 17 digits before it uses an exponent.
+    pub(super) fn letters(value: ValueRef<'_>) -> &[u8] {
+        match value {
+            ValueRef::Text(s) | ValueRef::Blob(s) => s,
+            ValueRef::Real(x) if x.is_infinite() => b"Inf",
+            ValueRef::Real(x) if x != 0.0 && !(1e-4..1e17).contains(&x.abs()) => b"e",
+            _ => b"",
+        }
     }
 
     /// Follows soundexFunc in SQLite, including its reset at each vowel.
@@ -316,7 +323,55 @@ mod tests {
             ("soundex('  robert')", Value::Text("R163".into())),
             ("soundex(12)", Value::Text("?000".into())),
             ("soundex(NULL)", Value::Text("?000".into())),
+            ("soundex(1e20)", Value::Text("E000".into())),
+            ("soundex(-1e-5)", Value::Text("E000".into())),
+            ("soundex(1e16)", Value::Text("?000".into())),
+            ("soundex(-9e999)", Value::Text("I510".into())),
+            ("soundex(x'6162')", Value::Text("A100".into())),
         ] {
+            assert_eq!(eval(&db, sql), expected, "{sql}");
+        }
+        for x in REALS {
+            for x in [*x, -x] {
+                let result = db.one("SELECT soundex(?1)=soundex(CAST(?1 AS TEXT))", [x], true);
+                assert_eq!(result.unwrap().rows, [[Value::Integer(1)]], "{x:e}");
+            }
+        }
+    }
+
+    // Both sides of each boundary between plain digits and an exponent.
+    const REALS: &[f64] = &[
+        0.0,
+        f64::from_bits(1),
+        9.999_999_999_999_999e-5,
+        1e-4,
+        1.5,
+        1e15,
+        1e16,
+        99_999_999_999_999_984.0,
+        1e17,
+        9_223_372_036_854_775_808.0,
+        1e300,
+        f64::MAX,
+        f64::INFINITY,
+    ];
+
+    /// Listed in docs/impl/portability.md. Once a dependency update removes
+    /// one of these differences, also remove it there.
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn documented_differences_between_the_two_sqlite_versions() {
+        let db = Engine::new("").unwrap();
+        let browser = cfg!(target_arch = "wasm32");
+        for (sql, native, web) in [
+            ("substr(x'',1)", Value::Blob(vec![]), Value::Null),
+            (
+                "CAST('Inf' AS REAL)",
+                Value::Real(f64::INFINITY),
+                Value::Real(0.0),
+            ),
+        ] {
+            let expected = if browser { web } else { native };
             assert_eq!(eval(&db, sql), expected, "{sql}");
         }
     }
@@ -347,6 +402,15 @@ mod tests {
                 Value::Text(soundex::encode(word.as_bytes())),
                 "{word}"
             );
+        }
+        for x in REALS {
+            for x in [*x, -x] {
+                assert_eq!(
+                    db.one("SELECT soundex(?)", [x], true).unwrap().rows[0][0],
+                    Value::Text(soundex::encode(soundex::letters(ValueRef::Real(x)))),
+                    "{x:e}"
+                );
+            }
         }
     }
 }
