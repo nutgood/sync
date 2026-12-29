@@ -449,3 +449,100 @@ fn index_queries_page_candidates_and_bind_the_cursor_to_the_filter() {
         owner.net.remove(rule);
     })
 }
+
+/// A photo can belong to two albums, or reach a second group by direct
+/// grant. Other readers keep their verified pages across both deletions.
+#[test]
+fn trashing_photos_only_restarts_readers_in_their_audiences() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let alice = device(&env, "alice").await;
+        let bob = device(&env, "bob").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let family = space(&owner, "Family", &[&alice]).await;
+        let colleagues = space(&owner, "Colleagues", &[&bob]).await;
+        let friends = space(&owner, "Friends", &[]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Summer").await.unwrap();
+        let office = lib.collection(colleagues, b"Office").await.unwrap();
+        let shared = lib.collection(friends, b"Shared").await.unwrap();
+        for i in 0..3 {
+            let photo = lib.create(&[i]).await.unwrap();
+            lib.link(policy, &album, &photo, b"Sun", vec![])
+                .await
+                .unwrap();
+        }
+        let first = lib.create(b"First").await.unwrap();
+        let second = lib.create(b"Second").await.unwrap();
+        for p in [&first, &second] {
+            lib.link(policy, &office, p, b"Work", vec![]).await.unwrap();
+        }
+        lib.link(policy, &shared, &first, b"One", vec![])
+            .await
+            .unwrap();
+        lib.grant(&second, friends).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        let a = alice.sync.reference_library(lib.scope()).unwrap();
+        let b = bob.sync.reference_library(lib.scope()).unwrap();
+        let mut outside = a.subscribe(None, [family]).await.unwrap();
+        let mut inside = b.subscribe(None, [colleagues]).await.unwrap();
+        follow(&a, &mut outside, 65536).await;
+        follow(&b, &mut inside, 65536).await;
+        assert_eq!(
+            inside.links_in(&b, &office, policy).count().await.unwrap(),
+            2
+        );
+
+        let page = outside.links_in(&a, &album, policy).page_size(1);
+        let count = between_pages(&alice, page.count(), async {
+            lib.trash(&first).await.unwrap();
+            lib.trash(&second).await.unwrap();
+        })
+        .await;
+        assert_eq!(count.unwrap(), 3);
+        assert!(inside.links_in(&b, &office, policy).count().await.is_err());
+        lib.checkpoint().await.unwrap();
+        let (items, paths, _) = follow(&a, &mut outside, 65536).await;
+        assert_eq!((items, paths), (0, 0));
+        assert_eq!(outside.catalog().unwrap().objects.len(), 3);
+        follow(&b, &mut inside, 65536).await;
+        assert!(inside.catalog().unwrap().objects.is_empty());
+        assert_eq!(
+            inside.links_in(&b, &office, policy).count().await.unwrap(),
+            0
+        );
+
+        // A later removal can never hide an intervening membership change,
+        // even when the last affected groups are unrelated to the reader.
+        let third = lib.create(b"Third").await.unwrap();
+        lib.link(policy, &office, &third, b"Work", vec![])
+            .await
+            .unwrap();
+        lib.grant(&third, friends).await.unwrap();
+        owner
+            .sync
+            .space_by_id(colleagues)
+            .await
+            .unwrap()
+            .remove_member(bob.account())
+            .await
+            .unwrap();
+        owner.flush().await;
+        lib.refresh().await.unwrap();
+        lib.trash(&third).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        let stale = outside
+            .links_in(&a, &album, policy)
+            .count()
+            .await
+            .unwrap_err();
+        assert_eq!(stale.code(), Some(&ErrorCode::PolicyChanged));
+        let (items, paths, _) = follow(&a, &mut outside, 65536).await;
+        assert_eq!((items, paths), (3, 3));
+    });
+}

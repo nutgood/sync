@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const CURSOR_PREFIX: &[u8] = b"references/1/";
 const TTL: Ms = 86_400_000;
 const CURSORS: Table = Table::Transient;
-const CHANGE_LIMIT: usize = 64;
+pub(super) const CHANGE_LIMIT: usize = 64;
 const SCAN_LIMIT: usize = 128;
 const PAGE_LIMIT: usize = 1_048_576;
 const COMPLETE: u8 = 3;
@@ -105,12 +105,14 @@ fn touch(
 // Store one latest control position per affected space. A zero space is
 // a global invalidation (membership, source or policy changes). A moved
 // position remains ahead of every cursor that hasn't checked that change.
+// Return the previous sequence at this key so a multi-space deletion can
+// prove continuity with its predecessor.
 pub(super) fn control(
     tx: &mut (impl WriteTx + ?Sized),
     id: LibraryId,
     lib: &mut Library,
     space: Option<SpaceId>,
-) -> DbResult<()> {
+) -> DbResult<Option<u64>> {
     // Queries use journal cuts. The feed's policy sequence below omits
     // content edits and cannot be compared directly to a journal cut.
     let cut = lib.cut.checked_add(1).ok_or(StoreError::TooLarge)?;
@@ -121,55 +123,14 @@ pub(super) fn control(
     }
     let space = space.unwrap_or_default();
     let pointer = key(LAST_CONTROL, id).id(&space.0);
-    if let Some(old) = cbor::<u64>(tx, pointer.clone())? {
+    let prior = cbor::<u64>(tx, pointer.clone())?;
+    if let Some(old) = prior {
         tx.delete(T, key(CONTROL_CHANGE, id).u64(old).as_slice())?;
     }
     let next = lib.sequence.checked_add(1).ok_or(StoreError::TooLarge)?;
     put_cbor(tx, key(CONTROL_CHANGE, id).u64(next), &space)?;
-    put_cbor(tx, pointer, &next)
-}
-
-// The one audience whose readers could observe this object's removal. More than
-// one, or too many paths to inspect here, needs the library-wide barrier.
-// Include indexed links: they grant nothing, but do bound the owner's queries.
-// Rows still awaiting cleanup can only widen the result.
-fn sole_audience(
-    tx: &mut dyn WriteTx,
-    id: LibraryId,
-    lib: &Library,
-    object: &Endpoint,
-) -> DbResult<Option<SpaceId>> {
-    let mut found = None;
-    for kind in [BY_OBJECT, DIRECT_OBJECT] {
-        let prefix = endpoint(kind, id, object);
-        let mut end = Vec::new();
-        let range = KeyRange::prefix(prefix.as_slice(), &mut end);
-        let rows = tx.scan(T, range, CHANGE_LIMIT + 1, Dir::Asc)?;
-        if rows.len() > CHANGE_LIMIT {
-            return Ok(None);
-        }
-        for (k, _) in rows {
-            let tail = &k[prefix.as_slice().len()..];
-            let space = if kind == DIRECT_OBJECT {
-                SpaceId(tail.try_into().map_err(|_| bad())?)
-            } else {
-                // The policy precedes the collection.
-                let album = tail
-                    .get(16..32)
-                    .and_then(|b| b.try_into().ok())
-                    .ok_or_else(bad)?;
-                load::<Album>(tx, alias(ALBUM, id, RefId(album)))?
-                    .ok_or_else(bad)?
-                    .audience
-            };
-            if found.is_some_and(|other| other != space) {
-                return Ok(None);
-            }
-            found = Some(space);
-        }
-    }
-    // Nobody reaches an unshared object. Its source still sees the change.
-    Ok(Some(found.unwrap_or(lib.source)))
+    put_cbor(tx, pointer, &next)?;
+    Ok(prior)
 }
 
 pub(super) fn record_change(
@@ -193,7 +154,7 @@ pub(super) fn record_change(
                 let row = load::<Association>(tx, alias(DIRECT, id, r.id))?.ok_or_else(bad)?;
                 Some(grant(tx, id, row.event)?.audience.space)
             }
-            Action::Trash(t) => sole_audience(tx, id, lib, &t.object)?,
+            Action::Trash(t) => return removals::record(tx, id, lib, &t.object),
             // A new policy or a restored incarnation has no associations, and
             // only an already hidden object can be purged.
             Action::Declare(_) | Action::Restore(_) | Action::Purge(_) => Some(lib.source),
@@ -963,9 +924,8 @@ fn follow_inner(
 }
 
 impl Cursor {
-    // A non-member cannot gain or lose a path through these album-only
-    // changes. Membership itself, policy withdrawals and tombstones always
-    // set a global barrier. Check that barrier before the bounded scan.
+    // Check membership, policy and source barriers before advancing. A reader
+    // outside every affected audience can continue a verified snapshot.
     fn check_access(
         &mut self,
         tx: &mut dyn WriteTx,
@@ -976,9 +936,21 @@ impl Cursor {
             return Ok(true);
         }
         let barrier = key(LAST_CONTROL, self.library).id(&SpaceId::default().0);
-        if cbor::<u64>(tx, barrier)?.is_none_or(|cut| cut > self.checked) {
+        let Some(barrier) = cbor::<u64>(tx, barrier)? else {
             return Ok(false);
-        }
+        };
+        let mut affected = if barrier > self.checked {
+            let position = removals::Position {
+                sequence: barrier,
+                cut: lib.query_floor,
+            };
+            let Some(affected) = removals::since(tx, self.library, position, self.checked)? else {
+                return Ok(false);
+            };
+            affected
+        } else {
+            BTreeSet::new()
+        };
         let prefix = key(CONTROL_CHANGE, self.library);
         let start = prefix.clone().u64(self.checked);
         let mut end = Vec::new();
@@ -988,24 +960,39 @@ impl Cursor {
         if rows.is_empty() {
             return Ok(false);
         }
+        let mut through = self.checked;
         for (k, v) in rows {
             let sequence =
                 u64::from_be_bytes(k.get(17..).ok_or_else(bad)?.try_into().map_err(|_| bad())?);
-            if sequence <= self.checked || sequence > lib.sequence {
+            if sequence <= through || sequence > lib.sequence {
                 return Err(bad().into());
             }
             let space = decode::<SpaceId>(&v)?;
-            if space.is_zero() {
+            if !space.is_zero() {
+                affected.insert(space);
+            } else if sequence != barrier {
+                // Only the exact global barrier checked above may be crossed.
                 return Ok(false);
             }
+            through = sequence;
+        }
+        // Up to 64 changed spaces and 64 removal targets. Fetch their
+        // small rows together, then authorize in this same transaction.
+        let account = req.account()?;
+        tx.prefetch(
+            &mut affected
+                .iter()
+                .flat_map(|space| super::super::state::space_keys(&space.0, &account.0)),
+        )?;
+        for space in affected {
             match req.auth(tx, space, Need::Read) {
                 Ok(_) => return Ok(false),
                 Err(e) => {
                     hidden(e)?;
                 }
             }
-            self.checked = sequence;
         }
+        self.checked = through;
         Ok(true)
     }
 

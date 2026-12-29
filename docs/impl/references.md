@@ -303,10 +303,23 @@ pinned state. A disconnected client cannot learn about a newer head that
 the operator withholds. Coverage does not establish global freshness.
 The shared policy head serializes access changes. Adding or removing a link
 in one of a reader's audiences restarts a snapshot that is still loading.
-So does any membership change in the library, and deleting an object shared
-with several audiences. Steady sharing can delay the first complete view of
-a very large library. An object with many
-different paths can require a new distribution for each surviving path
+So does any membership change in the library. Steady sharing can delay the
+first complete view of a very large library.
+
+When an owner trashes a photo, the server checks up to 64 album links and
+64 direct grants. It remembers the last affected position for up to 64
+groups. Readers outside those groups can keep their place in a download or
+a query. If a photo exceeds these limits or a cursor predates the retained
+positions, the server asks for a fresh snapshot or query. Rows awaiting
+cleanup can cause an extra restart.
+
+Each deletion that affects several groups still writes a global change
+record that older servers can read. One optional row per library records
+which groups it covers. The server uses that row only when the positions
+match the current change. If an older writer moves the global record, or
+the row is absent, readers start over. This requires no client upgrade.
+
+An object with many different paths can require a new distribution for each surviving path
 after a membership change. Membership changes, full snapshots, the first
 local query index and recovery should be measured on the target workload.
 

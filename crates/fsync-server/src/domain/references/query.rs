@@ -131,7 +131,10 @@ pub fn query(
         return Err(changed());
     }
     if q.cut < lib.cut {
-        if lib.query_floor == 0 || q.cut < lib.query_floor {
+        if lib.query_floor == 0
+            || (q.cut < lib.query_floor
+                && !removals::unchanged(tx, id, lib.query_floor, q.cut, album.audience)?)
+        {
             return Err(changed());
         }
         let bounds = [

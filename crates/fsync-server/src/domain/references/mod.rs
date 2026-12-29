@@ -7,6 +7,7 @@ mod delivery;
 mod feed;
 mod mutate;
 mod query;
+mod removals;
 #[cfg(test)]
 mod workload;
 pub use archive::archive;

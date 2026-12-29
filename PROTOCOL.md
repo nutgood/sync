@@ -2533,12 +2533,13 @@ A `catch_up` page requires the closing delta.
 A cursor lasts 24 hours, or until a membership it relies on expires. While
 a completed reader keeps polling, the service can authorize every audience
 again and extend this limit by sending a delta, possibly without rows.
-A control change that cannot affect any of the reader's audiences leaves
-the subscription in place. That includes the deletion of an object shared
-with a single other audience. Membership changes, a policy withdrawal and
-the deletion of an object shared with several audiences apply to everyone.
-Expect a delta to advance the policy head in these cases, and keep the
-previous complete view until it is done.
+When the server can rule out a change to the reader's audiences, it can
+advance the policy head with a delta. For example, deleting a photo shared
+with two groups need not restart a snapshot for a reader in neither group.
+Keep the previous complete view until the delta finishes. Membership
+changes and policy withdrawals still apply to everyone. If the server
+cannot establish which groups a deletion affects, it requires a new
+snapshot.
 Expose a replacement only at `done`. After an access invalidation suspend
 the affected projection. A missing row is never an instruction to delete a
 source object. Checkpoint verification requires an expected audience set,
