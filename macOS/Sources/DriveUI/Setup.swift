@@ -103,8 +103,13 @@ struct SetupView: View {
                                 if status.phase == "opening" { Button("Try again") { model.send("retry") } }
                             }
                             if status.hasProfile && ["login", "storage", "device", "pairing", "removed", "restricted", "folder", "opening"].contains(status.phase) {
-                                Button("Disconnect this account") { model.disconnectPrompt = true }
-                                    .buttonStyle(.link).foregroundStyle(.secondary).disabled(model.authorizing || model.blocked)
+                                Button("Disconnect this account") {
+                                    Task {
+                                        await model.checkUnsentChanges()
+                                        model.disconnectPrompt = true
+                                    }
+                                }
+                                .buttonStyle(.link).foregroundStyle(.secondary).disabled(model.authorizing || model.blocked)
                             }
                         } else {
                             ProgressView("Opening Drive…").frame(maxWidth: .infinity)

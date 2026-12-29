@@ -26,17 +26,21 @@ package struct FinderSystem {
     package var add: @MainActor (NSFileProviderDomain) async throws -> Void
     package var remove: @MainActor (NSFileProviderDomain) async throws -> URL?
     package var open: @MainActor (NSFileProviderDomain) async throws -> Channel
+    /// Whether the system lists changes it hasn't handed to Drive yet.
+    package var unsent: @MainActor (NSFileProviderDomain) async throws -> Bool
     package var pause: @MainActor (Duration) async throws -> Void
 
     package init(registration: @escaping @MainActor (NSFileProviderDomainIdentifier) async throws -> Registration?,
                  add: @escaping @MainActor (NSFileProviderDomain) async throws -> Void,
                  remove: @escaping @MainActor (NSFileProviderDomain) async throws -> URL?,
                  open: @escaping @MainActor (NSFileProviderDomain) async throws -> Channel,
+                unsent: @escaping @MainActor (NSFileProviderDomain) async throws -> Bool = { _ in false },
                  pause: @escaping @MainActor (Duration) async throws -> Void) {
         self.registration = registration
         self.add = add
         self.remove = remove
         self.open = open
+        self.unsent = unsent
         self.pause = pause
     }
 
@@ -54,6 +58,12 @@ package struct FinderSystem {
                     throw NSFileProviderError(.serverUnreachable)
                 }
                 return Channel(manager: manager, connection: try await service.fileProviderConnection())
+            },
+            unsent: { domain in
+                guard let manager = NSFileProviderManager(for: domain) else {
+                    throw NSFileProviderError(.serverUnreachable)
+                }
+                return try await FinderPending.unsent(manager.enumeratorForPendingItems())
             },
             pause: { try await Task.sleep(for: $0) }
         )

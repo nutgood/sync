@@ -111,7 +111,12 @@ struct Preferences: View {
                     HStack {
                         Button("Open Drive on the web") { model.openWeb() }
                         Spacer()
-                        Button("Disconnect…", role: .destructive) { disconnect = true }
+                        Button("Disconnect…", role: .destructive) {
+                            Task {
+                                await model.checkUnsentChanges()
+                                disconnect = true
+                            }
+                        }
                     }
                 }
             }
@@ -143,7 +148,7 @@ extension View {
             Button("Cancel", role: .cancel) {}
             Button("Disconnect", role: .destructive) { Task { await model.disconnect() } }
         } message: {
-            Text("Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder.")
+            Text(model.disconnectMessage)
         }
     }
 }

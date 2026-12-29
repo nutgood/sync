@@ -74,6 +74,24 @@ package struct FinderDownloads {
     }
 }
 
+/// Changes the system still has to hand over. It also lists items waiting for
+/// a download, which are safe on the server.
+package enum FinderPending {
+    package static func unsent(_ enumerator: NSFileProviderEnumerator) async throws -> Bool {
+        defer { enumerator.invalidate() }
+        var page: NSFileProviderPage? = NSFileProviderPage(Data())
+        while let token = page {
+            try Task.checkCancellation()
+            let batch = try await MaterializedPage.read(within: .seconds(3)) { observer in
+                enumerator.enumerateItems(for: observer, startingAt: token)
+            }
+            if batch.unsent { return true }
+            page = batch.page
+        }
+        return false
+    }
+}
+
 private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserver, NSFileProviderChangeObserver, @unchecked Sendable {
     struct Batch {
         var added = Set<String>()
@@ -81,15 +99,16 @@ private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserve
         var page: NSFileProviderPage?
         var anchor: NSFileProviderSyncAnchor?
         var more = false
+        var unsent = false
     }
     private let lock = NSLock()
     private var result = Batch()
     private var pending: CheckedContinuation<Batch, Error>?
 
-    static func read(_ begin: (MaterializedPage) -> Void) async throws -> Batch {
+    static func read(within limit: Duration = .seconds(20), _ begin: (MaterializedPage) -> Void) async throws -> Batch {
         let observer = MaterializedPage()
         let deadline = Task {
-            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            do { try await Task.sleep(for: limit) } catch { return }
             observer.finishEnumeratingWithError(URLError(.timedOut))
         }
         defer { deadline.cancel() }
@@ -111,6 +130,7 @@ private final class MaterializedPage: NSObject, NSFileProviderEnumerationObserve
     func didUpdate(_ items: [NSFileProviderItem]) {
         lock.withLock {
             for item in items {
+                if item.itemIdentifier != .rootContainer, item.isUploaded != true { result.unsent = true }
                 guard let id = try? FinderWire.node(item.itemIdentifier), id != FinderWire.root else { continue }
                 result.removed.remove(id)
                 result.added.insert(id)

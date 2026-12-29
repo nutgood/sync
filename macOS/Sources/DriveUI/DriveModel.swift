@@ -85,6 +85,7 @@ package final class DriveModel: ObservableObject {
     @Published var importing: String?
     @Published var saving: String?
     @Published var disconnectPrompt = false
+    @Published private(set) var unsentChanges = false
     @Published var disconnected = false
 
     var blocked: Bool { inFlight > 0 }
@@ -585,6 +586,23 @@ package final class DriveModel: ObservableObject {
                 }
             }
         } catch { self.error = error.localizedDescription }
+    }
+
+    /// Ask the system right before showing the confirmation.
+    func checkUnsentChanges() async {
+        guard let enrollment else { unsentChanges = false; return }
+        unsentChanges = await FinderDomain.unsent(id: enrollment.finderID, system: finderSystem)
+    }
+
+    var disconnectMessage: String {
+        let message = "Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder."
+        if status?.ready == true, status?.paused == true {
+            return "Drive is paused. Changes made on this Mac since then may not have reached Drive. To send them, resume sync and wait until Drive is up to date.\n\n" + message
+        }
+        if unsentChanges {
+            return "Some changes made in Finder may not have reached Drive. Only the copies on this Mac have them.\n\n" + message
+        }
+        return message
     }
 
     func disconnect() async {

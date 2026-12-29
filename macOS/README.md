@@ -72,7 +72,7 @@ Removing a file elsewhere or making it online-only moves the local copy to **Rec
 
 ### Manage devices
 
-Open **Devices** to check connected clients. To approve another Drive installation, start pairing there, then compare both its code and fingerprint with the request on this Mac. Approval grants full Drive access. Use the web app to review requests from other apps. Removing another device stops future access after key updates finish. That device can keep its existing copies. To disconnect this Mac, use Settings.
+Open **Devices** to check connected clients. To approve another Drive installation, start pairing there, then compare both its code and fingerprint with the request on this Mac. Approval grants full Drive access. Use the web app to review requests from other apps. Removing another device stops future access after key updates finish. That device can keep its existing copies. If Drive finds that a device may be the only one able to open some app data, it asks again before removing it. To disconnect this Mac, use Settings. Files stay here, but changes made while Drive was paused or still waiting in Finder never reach the server. Drive warns about both, so resume sync and let it finish first.
 
 ### Collaborative documents
 

@@ -14,6 +14,7 @@ final class DisconnectTests: XCTestCase {
     private var opened = 0
     private var removals = 0
     private var failRemoval = false
+    private var unsent = false
     private var profileRemoved = false
     private var revealed: [URL] = []
 
@@ -54,10 +55,10 @@ final class DisconnectTests: XCTestCase {
         for key in ["DriveFinderOff.", "DriveSignedOut."] { UserDefaults.standard.removeObject(forKey: key + id) }
     }
 
-    private func writeStatus(_ phase: String, to name: String = "status") throws {
+    private func writeStatus(_ phase: String, paused: Bool = false, to name: String = "status") throws {
         let fields: [String: Any] = [
             "event": "status", "phase": phase, "state": "synced", "label": "Mac", "unverified": false, "local": true,
-            "hasProfile": true, "busy": false, "paused": false, "askBeforeDelete": false, "realtime": true,
+            "hasProfile": true, "busy": false, "paused": paused, "askBeforeDelete": false, "realtime": true,
             "online": true, "uploadRate": 0, "downloadRate": 0, "pendingBytes": 0, "verified": 0, "pending": 0,
             "issues": [String](), "queue": [String](),
         ]
@@ -86,6 +87,7 @@ final class DisconnectTests: XCTestCase {
                 self.opened += 1
                 throw NSFileProviderError(.serverUnreachable)
             },
+            unsent: { _ in self.unsent },
             pause: { _ in try await Task.sleep(for: .seconds(3600)) }
         )
         model.reveal = { self.revealed += $0 }
@@ -128,6 +130,25 @@ final class DisconnectTests: XCTestCase {
         XCTAssertTrue(model.disconnected)
         XCTAssertNil(model.worker)
         XCTAssertNil(model.status)
+    }
+
+    func testDisconnectWarnsAboutChangesDriveNeverReceived() async throws {
+        let model = makeModel()
+        try await connect(model)
+        await model.checkUnsentChanges()
+        XCTAssertFalse(model.disconnectMessage.contains("may not have reached Drive"))
+        unsent = true
+        await model.checkUnsentChanges()
+        XCTAssertTrue(model.disconnectMessage.contains("Finder may not have reached Drive"))
+        // The system never lists new files, so a paused Drive always warns.
+        unsent = false
+        await model.checkUnsentChanges()
+        try writeStatus("ready", paused: true)
+        await model.run("refresh", quiet: true)
+        XCTAssertEqual(model.status?.paused, true)
+        XCTAssertTrue(model.disconnectMessage.contains("Drive is paused"))
+        XCTAssertTrue(model.disconnectMessage.contains("will stay on this Mac"))
+        await model.stop()
     }
 
     func testDisconnectRemovesALocationThisLaunchNeverOpened() async throws {

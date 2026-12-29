@@ -308,6 +308,19 @@ package final class FinderDomain {
         return try await system.remove(current.domain)
     }
 
+    /// Whether signing out could leave behind changes that Drive never got.
+    /// The system doesn't list files it has never offered to Drive, so `false`
+    /// alone is no proof while Drive is paused.
+    package static func unsent(id: String, system: FinderSystem? = nil) async -> Bool {
+        let system = system ?? .live
+        do {
+            guard let current = try await system.registration(NSFileProviderDomainIdentifier(id)) else { return false }
+            return try await system.unsent(current.domain)
+        } catch let error as NSFileProviderError where error.code == .providerNotFound {
+            return false
+        } catch { return true }
+    }
+
     package func url(for node: String) async throws -> URL {
         guard state.connected, let manager else { throw NSFileProviderError(.serverUnreachable) }
         return try await manager.getUserVisibleURL(for: FinderWire.identifier(node))
