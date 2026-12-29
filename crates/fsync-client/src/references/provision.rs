@@ -111,6 +111,36 @@ impl Library {
         albums.chain(attrs).chain(keys)
     }
 
+    // A lost reply leaves its request behind. Maintenance holds no user edits
+    // and is derived again from the journal, so an older attempt is only of
+    // use while its opening may still have to reach the server.
+    pub(super) async fn retire_maintenance(&self) -> Result<(), Error> {
+        let head = self.graph.policy();
+        let done: Vec<_> = self
+            .pending()
+            .await?
+            .iter()
+            .filter(|p| p.is_maintenance())
+            .filter(|p| match &p.statement().action {
+                Action::Refresh(r) => {
+                    let live = self.graph.epochs.get(&r.audience.space) == Some(&r.audience)
+                        && self
+                            .graph
+                            .replacements
+                            .get(&r.path.order())
+                            .is_some_and(|(d, e)| *d == r.revision && *e == r.audience);
+                    !live && p.statement().policy != head
+                }
+                _ => true,
+            })
+            .map(Pending::id)
+            .collect();
+        for ids in done.chunks(256) {
+            self.discard_many(ids).await?;
+        }
+        Ok(())
+    }
+
     // A positive response only avoids redundant repair. It must not count
     // as authority to reuse a distribution key or grant a new path.
     pub(super) async fn inspect(&self, epoch: &Epoch, paths: &[Path]) -> Result<Vec<bool>, Error> {
@@ -150,6 +180,7 @@ impl Library {
         if self.certify(space).await? != epoch {
             return Err(changed());
         }
+        self.retire_maintenance().await?;
         // If we lost the reply after committing a replacement, the signed
         // journal alone does not say whether its envelope reached the server.
         for pending in self.pending().await? {

@@ -2111,3 +2111,36 @@ fn a_connected_reader_renews_its_cursor_only_up_to_its_own_expiry() {
         assert!(sub.catalog().unwrap().objects.is_empty());
     });
 }
+
+#[test]
+fn lost_maintenance_replies_leave_no_outbox_rows() {
+    use fsync_e2e::{Action, Matcher};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let family = space(&owner, "Family", &[]).await;
+        let mut lib = create(&owner).await;
+        lib.collection(family, b"Family").await.unwrap();
+        let photo = lib.create(b"One").await.unwrap();
+        let draft = lib.prepare_update(&photo, b"Two").unwrap();
+        lib.stage(&draft).await.unwrap();
+        let commit = || Matcher::any("/v1/references/commit");
+        if encrypted(&lib) {
+            let lost = owner.net.on_http(commit(), |_, _| Action::Drop);
+            assert!(lib.certify(family).await.is_err());
+            owner.net.remove(lost);
+            assert_eq!(lib.pending().await.unwrap().len(), 2);
+            lib.provision(family, 8).await.unwrap();
+            assert_eq!(lib.pending().await.unwrap().len(), 1);
+        }
+        let lost = owner.net.on_http(commit(), |_, _| Action::Drop);
+        assert!(lib.checkpoint().await.is_err());
+        owner.net.remove(lost);
+        assert_eq!(lib.pending().await.unwrap().len(), 2);
+        lib.checkpoint().await.unwrap();
+        // Only the user's own edit is left.
+        let left = lib.pending().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id(), draft.id());
+    });
+}

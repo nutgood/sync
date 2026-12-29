@@ -57,6 +57,7 @@ impl Library {
     /// Repeating this after a crash safely supersedes an incomplete checkpoint.
     pub async fn checkpoint(&mut self) -> Result<Receipt, Error> {
         self.refresh().await?;
+        self.retire_maintenance().await?;
         let (checkpoint, proofs) = self.graph.coverage()?;
         let pending = self.prepare(Action::Checkpoint(checkpoint), None, vec![])?;
         let receipt = self.submit(pending.maintenance()).await?;
