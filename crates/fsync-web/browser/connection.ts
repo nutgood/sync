@@ -96,7 +96,7 @@ export async function connect(options: Options) {
     link?.dispose();
     for (const pool of helpers.values()) pool.close();
     helpers.clear();
-    for (const p of pending.values()) p.reject(p.saves && error === done ? unknown : error);
+    for (const p of pending.values()) p.reject(p.saves ? unknown : error);
     pending.clear();
   }
   function fail(error: Error) {

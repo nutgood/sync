@@ -59,3 +59,29 @@ test("connecting waits for a closing worker and recovers from a lost connection"
     else Reflect.deleteProperty(globalThis, "SharedWorker");
   }
 });
+
+test("a dedicated worker that never loads its script is terminated", async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "Worker");
+  const schedule = globalThis.setTimeout;
+  let terminated = 0;
+  class SilentWorker {
+    postMessage() {}
+    terminate() { terminated++; }
+  }
+  Object.defineProperty(globalThis, "Worker", {value: SilentWorker, configurable: true});
+  // Advance just the startup deadline and leave the test runner's clock alone.
+  globalThis.setTimeout = new Proxy(schedule, {apply(target, receiver, args) {
+    if (args[1] === 120_000) args[1] = 0;
+    return Reflect.apply(target, receiver, args);
+  }});
+  try {
+    const config = {origin: "https://sync.example.com", namespace: "n", clientId: "c",
+      account: "a", label: "l", password: {} as CryptoKey};
+    await expect(join(config, "sync.wasm", () => {})).rejects.toMatchObject({name:"TimeoutError"});
+    expect(terminated).toBe(1);
+  } finally {
+    globalThis.setTimeout = schedule;
+    if (original) Object.defineProperty(globalThis, "Worker", original);
+    else Reflect.deleteProperty(globalThis, "Worker");
+  }
+});

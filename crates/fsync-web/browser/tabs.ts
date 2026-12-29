@@ -24,9 +24,9 @@ const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 // Resolves to whether the worker accepted this document. Undefined means
 // that it never replied.
 function greet({host, port, lease}: Link, config: DeviceConfig, wasm: string,
-  receive: (message: FromWorker) => void, patience: number | undefined) {
+  receive: (message: FromWorker) => void, patience: number) {
   return new Promise<boolean | undefined>((resolve, reject) => {
-    const timer = patience === undefined ? undefined : setTimeout(() => resolve(undefined), patience);
+    const timer = setTimeout(() => resolve(undefined), patience);
     const fail = (message: string, name = "Error") => {
       clearTimeout(timer);
       reject(Object.assign(new Error(message), {name}));
@@ -59,7 +59,9 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
       // loading would otherwise lose its only document and start over.
       silent?.dispose();
       silent = undefined;
-      const joined = await greet(link, config, wasm, receive, link.lease ? patience : undefined);
+      // A dedicated worker can also stall before it loads the module.
+      // There is no peer handing off its lock in this case, so try once.
+      const joined = await greet(link, config, wasm, receive, link.lease ? patience : 120_000);
       if (joined) return link;
       if (joined === false) {
         if (performance.now() > leaving)
@@ -67,7 +69,7 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
         link.dispose();
         await pause(Math.min(50 * 2 ** refused++, 500));
       } else {
-        if (patience > 30_000) throw new DOMException("Sync did not start in time.", "TimeoutError");
+        if (!link.lease || patience > 30_000) throw new DOMException("Sync did not start in time.", "TimeoutError");
         patience *= 2;
         silent = link;
       }

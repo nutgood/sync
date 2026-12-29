@@ -47,6 +47,10 @@ device can still open its local data or renew its session by itself.
 On first use, handle recovery setup or approve this device from another
 client before opening a space. Never log recovery or sign-in material.
 Keep the account, namespace, client ID and origin stable across reloads.
+If a worker closes or crashes before it confirms a write, the caller gets
+`UnknownOutcomeError`. Reopen the device and check its data and pending
+writes before you repeat a change. The worker may have saved it already.
+
 If `begin` returns `removed`, save any `sync.pending()` writes with
 `sync.exportPending(write)`. Then call `sync.forgetRemoved()` and open Sync
 again to enroll a new device. Errors have a stable `name`, such as
