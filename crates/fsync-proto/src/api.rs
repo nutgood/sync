@@ -520,7 +520,7 @@ pub struct MeteringKey {
 /// Creation defaults. Older installations advertise no policy and only
 /// support E2EE creation. A policy never changes an existing signed profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct SpacePolicy {
     /// Profile offered for a new home after a user signs in.
     pub home: crate::Confidentiality,

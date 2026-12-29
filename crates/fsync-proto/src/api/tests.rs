@@ -216,6 +216,19 @@ fn json_types() {
     .unwrap();
     assert_eq!(d.limits.max_chunk_bytes, 4_326_434);
     rt(&d);
+    assert_eq!(d.spaces, None);
+    let mut future = serde_json::to_value(&d).unwrap();
+    future["new_feature"] = json!(1);
+    future["limits"]["max_extra"] = json!(1);
+    future["spaces"] = json!({ "new_feature": true, "allow_plaintext": true });
+    let parsed: InstanceDocument = serde_json::from_value(future).unwrap();
+    assert_eq!(
+        parsed.spaces,
+        Some(SpacePolicy {
+            allow_plaintext: true,
+            ..SpacePolicy::default()
+        })
+    );
     // Namespace info with retention "none"
     let n: NamespaceInfo = serde_json::from_value(json!({
         "manifest": manifest(), "verified": true, "trusted": false, "metering": "none",

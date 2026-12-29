@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use fsync_proto::api::SpacePolicy;
 use serde::{Deserialize, Serialize};
 
 /// Environment variable naming the config file.
@@ -41,6 +42,21 @@ fn invalid(msg: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(msg.into())
 }
 
+// Operators need a diagnostic for misspelled access settings. Clients
+// reading this same policy from discovery must tolerate future fields.
+#[derive(Deserialize)]
+#[serde(
+    remote = "SpacePolicy",
+    default = "SpacePolicy::default",
+    deny_unknown_fields
+)]
+struct ConfigSpacePolicy {
+    home: fsync_proto::Confidentiality,
+    allow_e2ee: bool,
+    allow_plaintext: bool,
+    plaintext_login: bool,
+}
+
 /// Complete server configuration (S-15.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -50,7 +66,8 @@ pub struct Config {
     pub public_url: String,
     pub data_dir: PathBuf,
     /// Default for new spaces only. Existing installations remain encrypted.
-    pub spaces: fsync_proto::api::SpacePolicy,
+    #[serde(deserialize_with = "ConfigSpacePolicy::deserialize")]
+    pub spaces: SpacePolicy,
     /// Accept explicitly approved server-indexed relations.
     pub shared_refs: bool,
     /// Additionally allow references to convey current read access.
@@ -1182,6 +1199,29 @@ mod tests {
         assert_eq!(cfg.spaces.home, Plaintext);
         assert!(cfg.spaces.allows(E2ee) && cfg.spaces.allows(Plaintext));
         assert!(cfg.spaces.plaintext_login);
+    }
+
+    #[test]
+    fn space_policy_rejects_typos_and_keeps_discovery_defaults() {
+        assert!(
+            Config::from_toml_str(
+                "[spaces]
+allow_plaintex = true"
+            )
+            .is_err()
+        );
+        let c = Config::from_toml_str(
+            "[spaces]
+allow_plaintext = true",
+        )
+        .unwrap();
+        assert_eq!(
+            c.spaces,
+            SpacePolicy {
+                allow_plaintext: true,
+                ..SpacePolicy::default()
+            }
+        );
     }
 
     #[test]
