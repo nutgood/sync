@@ -1,9 +1,12 @@
 //! Result records (PT-11.7): each command appends JSON lines to
-//! `<results>/<command>.jsonl`; `report` renders them.
+//! `<results>/<command>.jsonl`; `report` renders them. Every line names the run that
+//! measured it, and `env.jsonl` holds that run's build and machine.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -213,6 +216,8 @@ pub struct CheckpointRec {
 pub struct CommitRec {
     /// `server in-process`, `server HTTP`, `client verify`.
     pub path: String,
+    /// Round of its run: 0 on a fresh log, 1 after the prefill.
+    pub round: u32,
     /// Ops per batch.
     pub ops_per_batch: u64,
     /// Concurrent writer devices.
@@ -258,8 +263,148 @@ pub struct CaseRec {
     pub notes: String,
 }
 
+/// The build and machine of one benchmark run, recorded when it starts (PT-11.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvRec {
+    /// Run identifier, repeated on every record of the run.
+    pub run: String,
+    /// Start time.
+    pub date: String,
+    /// Checkout the run started in, with `-dirty` for uncommitted changes.
+    pub commit: String,
+    /// BLAKE3 prefix of the executable. The checkout may have moved since the build.
+    pub binary: String,
+    /// `release` or `debug`.
+    pub profile: String,
+    /// Compiler of the checkout.
+    pub rustc: String,
+    /// CPU model.
+    pub cpu: String,
+    /// Hardware threads.
+    pub cores: u64,
+    /// RAM in bytes.
+    pub ram: u64,
+    /// File system holding the benchmark's `--dir`.
+    pub disk: String,
+    /// Kernel.
+    pub kernel: String,
+}
+
+fn cmd(program: &str, args: &[&str]) -> String {
+    Command::new(program)
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn proc_field(file: &str, key: &str) -> String {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split(':').nth(1))
+                .map(|v| v.trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The file system of `dir`, or of its nearest existing parent before `dir` is created.
+fn disk(dir: &Path) -> String {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let Some(at) = dir.ancestors().find(|p| p.exists()).and_then(Path::to_str) else {
+        return "unknown".into();
+    };
+    cmd("df", &["-h", "--output=source,size,fstype", "--", at])
+        .lines()
+        .last()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+impl EnvRec {
+    fn detect(run: String, dir: &Path) -> Self {
+        let binary = std::env::current_exe()
+            .and_then(fs::read)
+            .map(|b| blake3::hash(&b).to_hex()[..16].to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        let ram_kib: u64 = proc_field("/proc/meminfo", "MemTotal")
+            .split_whitespace()
+            .next()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
+        EnvRec {
+            run,
+            date: cmd("date", &["-u", "+%Y-%m-%d %H:%M UTC"]),
+            commit: cmd(
+                "git",
+                &["describe", "--always", "--dirty", "--exclude", "*"],
+            ),
+            binary,
+            profile: if cfg!(debug_assertions) {
+                "debug".into()
+            } else {
+                "release".into()
+            },
+            rustc: cmd("rustc", &["--version"]),
+            cpu: proc_field("/proc/cpuinfo", "model name"),
+            cores: std::thread::available_parallelism().map_or(0, |n| n.get() as u64),
+            ram: ram_kib * 1024,
+            disk: disk(dir),
+            kernel: cmd("uname", &["-sr"]),
+        }
+    }
+}
+
+/// A record with the run that measured it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Measured<T> {
+    /// Matches [`EnvRec::run`].
+    pub run: String,
+    /// The measurement.
+    #[serde(flatten)]
+    pub rec: T,
+}
+
+impl<T> std::ops::Deref for Measured<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.rec
+    }
+}
+
+/// Appends the records of one benchmark run.
+pub struct Recorder {
+    results: PathBuf,
+    run: String,
+}
+
+impl Recorder {
+    /// Records the environment of a run measuring in `dir`, before it measures anything.
+    pub fn start(results: &Path, dir: &Path) -> Result<Recorder, BenchError> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let run = format!("{nanos:x}-{:x}", std::process::id());
+        append(results, "env", &EnvRec::detect(run.clone(), dir))?;
+        Ok(Recorder {
+            results: results.to_path_buf(),
+            run,
+        })
+    }
+
+    /// Appends one record to `<results>/<name>.jsonl`.
+    pub fn append<T: Serialize>(&self, name: &str, rec: &T) -> Result<(), BenchError> {
+        let run = self.run.clone();
+        append(&self.results, name, &Measured { run, rec })
+    }
+}
+
 /// Appends one JSON line to `<dir>/<name>.jsonl`.
-pub fn append<T: Serialize>(dir: &Path, name: &str, rec: &T) -> Result<(), BenchError> {
+fn append<T: Serialize>(dir: &Path, name: &str, rec: &T) -> Result<(), BenchError> {
     fs::create_dir_all(dir)?;
     let mut f = OpenOptions::new()
         .create(true)
@@ -272,16 +417,21 @@ pub fn append<T: Serialize>(dir: &Path, name: &str, rec: &T) -> Result<(), Bench
 }
 
 /// Reads every record of `<dir>/<name>.jsonl` (missing file: none). Malformed lines are an
-/// error.
+/// error, as are records from before runs were recorded: nothing says which build and
+/// machine they describe.
 pub fn load<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Result<Vec<T>, BenchError> {
     let p = dir.join(format!("{name}.jsonl"));
     if !p.exists() {
         return Ok(Vec::new());
     }
-    let s = fs::read_to_string(p)?;
+    let s = fs::read_to_string(&p)?;
     s.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).map_err(BenchError::from))
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, l)| {
+            serde_json::from_str(l)
+                .map_err(|e| BenchError::Usage(format!("{}:{}: {e}", p.display(), i + 1)))
+        })
         .collect()
 }
 
@@ -309,12 +459,26 @@ mod tests {
             plaintext: Summary::default(),
             notes: String::new(),
         };
-        append(d.path(), "cases", &r).unwrap();
-        append(d.path(), "cases", &r).unwrap();
-        let got: Vec<CaseRec> = load(d.path(), "cases").unwrap();
-        assert_eq!(got, vec![r.clone(), r]);
+        let first = Recorder::start(d.path(), d.path()).unwrap();
+        // The dataset directory does not exist yet when a build starts.
+        let second = Recorder::start(d.path(), &d.path().join("new/data")).unwrap();
+        first.append("cases", &r).unwrap();
+        second.append("cases", &r).unwrap();
+        let got: Vec<Measured<CaseRec>> = load(d.path(), "cases").unwrap();
+        let env: Vec<EnvRec> = load(d.path(), "env").unwrap();
+        assert_eq!(got.len(), 2);
+        for (m, e) in got.iter().zip(&env) {
+            assert_eq!((&m.run, &m.rec), (&e.run, &r));
+        }
+        assert_ne!(env[0].run, env[1].run);
+        assert_eq!(env[0].disk, env[1].disk);
+        assert_eq!(env[0].binary.len(), 16);
         assert!(load::<CaseRec>(d.path(), "missing").unwrap().is_empty());
         fs::write(d.path().join("bad.jsonl"), "{not json}\n").unwrap();
         assert!(load::<CaseRec>(d.path(), "bad").is_err());
+        // A line without a run cannot be attributed to a build or machine.
+        append(d.path(), "old", &r).unwrap();
+        let old = load::<Measured<CaseRec>>(d.path(), "old").unwrap_err();
+        assert!(old.to_string().contains("old.jsonl:1: missing field `run`"));
     }
 }

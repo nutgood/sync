@@ -817,6 +817,8 @@ async fn run_point(
     let ls = lat.summary();
     Ok((
         CommitRec {
+            // `run` numbers its rounds.
+            round: 0,
             path: if via_http {
                 "server HTTP".into()
             } else {
@@ -1026,7 +1028,7 @@ async fn run_async(
     if opts.prefill > 0 {
         rounds.push(opts.prefill);
     }
-    for target in rounds {
+    for (round, target) in (0..).zip(rounds) {
         if b.seq < target {
             match &opts.prefill_dir {
                 Some(tmp) => {
@@ -1040,8 +1042,9 @@ async fn run_async(
         for &ops in &opts.sizes {
             for &writers in &opts.writers {
                 let writers = writers as usize;
-                let (rec, log) =
+                let (mut rec, log) =
                     point(&mut b, false, ops, writers, opts.seconds, opts.verify_cap).await?;
+                rec.round = round;
                 eprintln!(
                     "W3 in-process ops={ops} writers={writers} prefill={}: {:.0} batches/s",
                     rec.prefill, rec.batches_per_sec
@@ -1058,6 +1061,7 @@ async fn run_async(
                 if n > 0 {
                     sink(&CommitRec {
                         path: "client verify".into(),
+                        round,
                         ops_per_batch: ops,
                         writers: writers as u64,
                         prefill: rec.prefill,
@@ -1081,7 +1085,9 @@ async fn run_async(
         }
         for &ops in &opts.http_sizes {
             for &writers in &opts.writers {
-                let (rec, _) = point(&mut b, true, ops, writers as usize, opts.seconds, 0).await?;
+                let (mut rec, _) =
+                    point(&mut b, true, ops, writers as usize, opts.seconds, 0).await?;
+                rec.round = round;
                 eprintln!(
                     "W3 HTTP ops={ops} writers={writers} prefill={}: {:.0} batches/s",
                     rec.prefill, rec.batches_per_sec

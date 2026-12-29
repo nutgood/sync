@@ -3,14 +3,16 @@
 
 mod storage;
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use fsync_bench::commit::{self, CommitOpts};
 use fsync_bench::datagen::ShapeKind;
 use fsync_bench::dataset::{self, BuildOpts, Dataset};
-use fsync_bench::results::{self, CaseRec};
+use fsync_bench::results::Recorder;
 use fsync_bench::work::{self, OpsOpts, ReadOp, ReadOpts};
 use fsync_bench::{BenchError, report};
 
@@ -123,9 +125,10 @@ enum Cmd {
         #[arg(long, default_value_t = 4096)]
         verify_cap: usize,
     },
-    /// Render `docs/impl/benchmarks.md` from the results (PT-11.8).
+    /// Render the results as Markdown (PT-11.8).
     Report {
-        #[arg(long, default_value = "docs/impl/benchmarks.md")]
+        /// New file. `docs/impl/benchmarks.md` is edited by hand, so copy tables into it.
+        #[arg(long)]
         out: PathBuf,
         /// Extra Markdown appended verbatim (commands, conclusions).
         #[arg(long)]
@@ -149,6 +152,18 @@ fn num(s: &str) -> Result<u64, BenchError> {
 
 fn list(s: &str) -> Result<Vec<u64>, BenchError> {
     s.split(',').filter(|x| !x.is_empty()).map(num).collect()
+}
+
+/// Never replaces a file: the published report has findings no results file contains.
+fn write_new(out: &Path, md: &str) -> Result<(), BenchError> {
+    let mut f = File::create_new(out).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => {
+            BenchError::Usage(format!("{} exists, choose a new --out", out.display()))
+        }
+        _ => e.into(),
+    })?;
+    f.write_all(md.as_bytes())?;
+    Ok(())
 }
 
 fn run(cli: Cli) -> Result<(), BenchError> {
@@ -175,6 +190,7 @@ fn run(cli: Cli) -> Result<(), BenchError> {
         } => {
             let shape = ShapeKind::parse(&shape)
                 .ok_or_else(|| BenchError::Usage("shape is drive or music".into()))?;
+            let results = Recorder::start(&res, &dir)?;
             let rec = dataset::build(&BuildOpts {
                 shape,
                 nodes: num(&nodes)?,
@@ -193,10 +209,10 @@ fn run(cli: Cli) -> Result<(), BenchError> {
             if let Some(v) = &rec.verify
                 && !(v.builder_equal && v.replay_equal)
             {
-                results::append(&res, "build", &rec)?;
+                results.append("build", &rec)?;
                 return Err(BenchError::Check(format!("PT-11.4 step 5 failed: {v:?}")));
             }
-            results::append(&res, "build", &rec)?;
+            results.append("build", &rec)?;
         }
         Cmd::Reads {
             dir,
@@ -232,6 +248,7 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                 ops: num(&ops)?,
                 warmup: num(&warmup)?,
             };
+            let results = Recorder::start(&res, &dir)?;
             for op in which {
                 for &c in &cs {
                     let r = work::read_point(&ds, op, c, o)?;
@@ -239,12 +256,13 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                         "{} {}: pages/op {:.2} (p99 {}), p50 {} µs",
                         r.op, r.cache, r.pages.mean, r.pages.p99, r.latency_us.p50
                     );
-                    results::append(&res, "reads", &r)?;
+                    results.append("reads", &r)?;
                 }
             }
         }
         Cmd::Ops { dir, k, warmup } => {
             let ds = Dataset::open(&dir)?;
+            let results = Recorder::start(&res, &dir)?;
             let (w1, cps) = work::ops(
                 &ds,
                 &OpsOpts {
@@ -256,7 +274,7 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                 "W1: {:.0} inputs/s, {:.2} pages/input",
                 w1.inputs_per_sec, w1.pages_per_input
             );
-            results::append(&res, "reducer", &w1)?;
+            results.append("reducer", &w1)?;
             for c in cps {
                 eprintln!(
                     "W2 K={}: {} pages, {} B, seal {:.2} s, verify {} pages {:.2} s",
@@ -267,21 +285,23 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                     c.verify_pages,
                     c.verify_secs
                 );
-                results::append(&res, "checkpoint", &c)?;
+                results.append("checkpoint", &c)?;
             }
         }
         Cmd::Adversarial { dir, children } => {
             let ds = Dataset::open(&dir)?;
+            let results = Recorder::start(&res, &dir)?;
             for r in work::adversarial(&ds, num(&children)?)? {
                 eprintln!("{}: {} pages, rewritten {:?}", r.case, r.pages, r.rewritten);
-                results::append::<CaseRec>(&res, "cases", &r)?;
+                results.append("cases", &r)?;
             }
         }
         Cmd::Whole { dir } => {
             let ds = Dataset::open(&dir)?;
+            let results = Recorder::start(&res, &dir)?;
             let r = work::whole_tree(&ds)?;
             eprintln!("{}: {} pages in {:.1} s", r.case, r.pages, r.secs);
-            results::append(&res, "cases", &r)?;
+            results.append("cases", &r)?;
         }
         Cmd::Commit {
             dir,
@@ -298,6 +318,7 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                 .split(',')
                 .map(|s| if s == "max" { Ok(max) } else { num(s) })
                 .collect::<Result<Vec<_>, _>>()?;
+            let results = Recorder::start(&res, &dir)?;
             commit::run(
                 &CommitOpts {
                     dir,
@@ -309,7 +330,7 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                     http_sizes: list(&http_sizes)?,
                     verify_cap,
                 },
-                &mut |r| results::append(&res, "commit", r),
+                &mut |r| results.append("commit", r),
             )?;
         }
         Cmd::Report { out, notes } => {
@@ -318,7 +339,7 @@ fn run(cli: Cli) -> Result<(), BenchError> {
                 None => String::new(),
             };
             let md = report::render(&res, &extra)?;
-            std::fs::write(&out, md)?;
+            write_new(&out, &md)?;
             eprintln!("wrote {}", out.display());
         }
     }
@@ -349,5 +370,22 @@ mod tests {
         assert!(num("-1").is_err());
         assert!(num("x").is_err());
         assert_eq!(list("1e3,1e4").unwrap(), vec![1_000, 10_000]);
+    }
+
+    /// PT-11.7: `report` names its output and never replaces an existing file.
+    #[test]
+    fn report_keeps_existing_files() {
+        assert!(Cli::try_parse_from(["fsync-bench", "report"]).is_err());
+        let d = tempfile::tempdir().unwrap();
+        let out = d.path().join("report.md");
+        let report = || {
+            let args = ["fsync-bench", "report", "--results"].map(PathBuf::from);
+            let rest = [d.path().join("results"), "--out".into(), out.clone()];
+            run(Cli::try_parse_from(args.into_iter().chain(rest)).unwrap())
+        };
+        report().unwrap();
+        std::fs::write(&out, "edited by hand").unwrap();
+        assert!(report().unwrap_err().to_string().contains("choose a new"));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "edited by hand");
     }
 }

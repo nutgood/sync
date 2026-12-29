@@ -2,7 +2,9 @@
 
 These measurements describe the December 17 prototype. For current checkpoint sizes and incremental storage, see [What a Drive checkpoint costs](drive-storage.md). Page boundaries can change between revisions.
 
-`fsync-bench report` generated the tables from JSON-lines results. The findings and commands at the end refer to the same runs.
+`fsync-bench report` generated the tables from JSON-lines results. The findings and commands at the end refer to the same runs. The introduction, this header and the findings were then edited by hand.
+
+That version of the command read the date, compiler and machine details below when it rendered the report. The results did not record them. The date is therefore the time of rendering, after the [two sessions](#how-the-numbers-were-produced).
 
 | Item | Value |
 | --- | --- |
@@ -344,8 +346,13 @@ Per level and map (level 0 split into node-map, listing-map and the one mixed pa
 
 Release build (`[profile.release]`, `debug = 1`), private target dir, datasets and the
 server data directory under `bench-data/` (gitignored, deleted after the runs). Every
-command appends JSON lines to `bench-data/results/*.jsonl`; this file is rendered from
-them with `fsync-bench report` (the latest record of each point wins).
+command appends JSON lines to `bench-data/results/*.jsonl`. `fsync-bench report` renders
+the tables from them (the latest record of each point wins). The two rounds in table 4 have
+consecutive log lengths, so they come from a single commit run.
+
+The raw results were not kept. Current versions record the build and machine at the start
+of each run and refuse results without them. The report marks each row with its environment
+if there are several. It writes a new file, so copy the tables you need into this one.
 
 ```sh
 export CARGO_TARGET_DIR=$PWD/target/bench
@@ -369,7 +376,7 @@ $B $R ops   --dir bench-data/drive-1b-t8192 --k 1e4
 # prefill runs with the data directory on tmpfs, the measured rounds on the NVMe
 $B $R commit --dir bench-data/server --seconds 60 --prefill 1e6 \
    --prefill-dir /dev/shm/fsync-bench-prefill
-$B $R report --out docs/impl/benchmarks.md --notes bench-data/notes.md
+$B $R report --out bench-data/report.md --notes bench-data/notes.md
 ```
 
 **Two sessions.** The first session ran everything (2026-12-17, 00:00–04:20 UTC). After

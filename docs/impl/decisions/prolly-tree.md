@@ -1530,16 +1530,16 @@ fsync-bench build  --shape drive|music --nodes 1e9 --dir /data/bench/drive-1b [-
 fsync-bench reads  --dir ... [--ops 10000]
 fsync-bench ops    --dir ... --k 1e3,1e4,1e5,1e6
 fsync-bench commit [--seconds 60]
-fsync-bench report --results target/bench-results --out docs/impl/benchmarks.md
+fsync-bench report --results target/bench-results --out target/bench-report.md
 ```
 
-Each command appends JSON lines to `target/bench-results/<command>.jsonl` (raw, not committed);
-`report` renders `docs/impl/benchmarks.md`, overwriting it.
+Each command appends JSON lines to `target/bench-results/<command>.jsonl` (raw, not committed).
+`report` renders them to a new file and never overwrites one (bench-4).
 
 ### PT-11.8 `docs/impl/benchmarks.md` format
 
-Header: date, git commit, `rustc` version, CPU model, cores, RAM, disk, kernel; tree format and
-params; the generator seed. Numbers: integers with thousands separators; times with 3
+Header: date, git commit, `rustc` version, CPU model, cores, RAM, disk, kernel, all recorded
+when a run starts (bench-4); tree format and params; the generator seed. Numbers: integers with thousands separators; times with 3
 significant digits and units; bytes in B, KiB, MiB, GiB (powers of 1024). Then these tables, one
 row per (shape, N) unless stated:
 
@@ -2111,6 +2111,20 @@ Changes to bench-1 after review; generator bytes are pinned again by `testvector
    is identical; only the measured rounds run with `synchronous = FULL` on disk.
 6. **Disk store.** `DiskWriter::with_segment_limit` makes the 4 GiB segment size a
    parameter, so tests can exercise rollover.
+
+## Implementation note bench-4 (fsync-bench, attributable results)
+
+1. **Environment (PT-11.8).** Every command that measures first appends its start time, git
+   checkout (`-dirty` with uncommitted changes), a hash of its executable, build profile,
+   compiler, machine and the file system of `--dir` to `env.jsonl`. Each later record names
+   that run. `report` renders these instead of inspecting its own host. It merges identical
+   environments, lists several separately and then marks each row with the one it came from.
+   It refuses records that name no run.
+2. **Commit rounds (W3, W4).** A commit record stores its round: 0 on a fresh log, 1 after
+   the prefill. The latest record of a path, round, batch size and writer count wins, so a
+   rerun replaces the earlier rounds and an interrupted run cannot shift them.
+3. **Output (PT-11.7).** `report` requires `--out` and refuses an existing file.
+   `docs/impl/benchmarks.md` contains findings and edits that no results file holds.
 
 ## Implementation note prolly-3 (opt-in compact checkpoint pages)
 

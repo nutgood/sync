@@ -1,37 +1,41 @@
-//! Renders `docs/impl/benchmarks.md` from the JSON-lines results (PT-11.7, PT-11.8).
+//! Renders the tables of `docs/impl/benchmarks.md` from the JSON-lines results (PT-11.7,
+//! PT-11.8).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::process::Command;
 
 use crate::BenchError;
 use crate::results::{
-    BuildRec, CaseRec, CheckpointRec, CommitRec, DatasetKey, ReadRec, ReducerRec, load,
+    BuildRec, CaseRec, CheckpointRec, CommitRec, DatasetKey, EnvRec, Measured, ReadRec, ReducerRec,
+    load,
 };
 use crate::stats::{bytes, dur, int, sig3};
 
 /// Everything `report` reads.
 #[derive(Default)]
 pub struct Results {
+    /// `env.jsonl`.
+    pub env: Vec<EnvRec>,
     /// `build.jsonl`.
-    pub build: Vec<BuildRec>,
+    pub build: Vec<Measured<BuildRec>>,
     /// `reads.jsonl`.
-    pub reads: Vec<ReadRec>,
+    pub reads: Vec<Measured<ReadRec>>,
     /// `reducer.jsonl`.
-    pub reducer: Vec<ReducerRec>,
+    pub reducer: Vec<Measured<ReducerRec>>,
     /// `checkpoint.jsonl`.
-    pub checkpoint: Vec<CheckpointRec>,
+    pub checkpoint: Vec<Measured<CheckpointRec>>,
     /// `commit.jsonl`.
-    pub commit: Vec<CommitRec>,
+    pub commit: Vec<Measured<CommitRec>>,
     /// `cases.jsonl`.
-    pub cases: Vec<CaseRec>,
+    pub cases: Vec<Measured<CaseRec>>,
 }
 
 impl Results {
     /// Loads every results file of `dir`.
     pub fn load(dir: &Path) -> Result<Results, BenchError> {
         Ok(Results {
+            env: load(dir, "env")?,
             build: load(dir, "build")?,
             reads: load(dir, "reads")?,
             reducer: load(dir, "reducer")?,
@@ -63,70 +67,103 @@ fn nodes(n: u64) -> String {
     }
 }
 
-fn cmd(c: &str, args: &[&str]) -> String {
-    Command::new(c)
-        .args(args)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".into())
+/// The environments behind the rendered rows, identical ones merged (PT-11.8).
+struct Environments {
+    /// One environment per group, with the start times of its runs.
+    groups: Vec<(EnvRec, Vec<String>)>,
+    /// Group of each run.
+    of: BTreeMap<String, usize>,
 }
 
-fn proc_field(file: &str, key: &str) -> String {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with(key))
-                .and_then(|l| l.split(':').nth(1))
-                .map(|v| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown".into())
-}
+impl Environments {
+    fn new(env: &[EnvRec], used: &BTreeSet<&str>) -> Result<Self, BenchError> {
+        let mut out = Environments {
+            groups: Vec::new(),
+            of: BTreeMap::new(),
+        };
+        for e in env.iter().filter(|e| used.contains(e.run.as_str())) {
+            let same = |o: &EnvRec| {
+                let o = o.clone();
+                let (run, date) = (e.run.clone(), e.date.clone());
+                EnvRec { run, date, ..o } == *e
+            };
+            let at = match out.groups.iter().position(|(o, _)| same(o)) {
+                Some(i) => i,
+                None => {
+                    out.groups.push((e.clone(), Vec::new()));
+                    out.groups.len() - 1
+                }
+            };
+            out.groups[at].1.push(e.date.clone());
+            out.of.insert(e.run.clone(), at);
+        }
+        if let Some(run) = used.iter().find(|r| !out.of.contains_key(**r)) {
+            return Err(BenchError::Usage(format!(
+                "env.jsonl does not describe run {run}"
+            )));
+        }
+        Ok(out)
+    }
 
-/// The machine header (PT-11.8).
-pub fn header() -> String {
-    let mut s = String::new();
-    let mem_kb: f64 = proc_field("/proc/meminfo", "MemTotal")
-        .split_whitespace()
-        .next()
-        .and_then(|x| x.parse().ok())
-        .unwrap_or(0.0);
-    let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
-    let _ = writeln!(s, "| Item | Value |\n| --- | --- |");
-    let _ = writeln!(
-        s,
-        "| Date | {} |",
-        cmd("date", &["-u", "+%Y-%m-%d %H:%M UTC"])
-    );
-    let _ = writeln!(
-        s,
-        "| Git commit | `{}` |",
-        cmd("git", &["rev-parse", "--short", "HEAD"])
-    );
-    let _ = writeln!(s, "| rustc | {} |", cmd("rustc", &["--version"]));
-    let _ = writeln!(s, "| CPU | {} |", proc_field("/proc/cpuinfo", "model name"));
-    let _ = writeln!(s, "| Cores (hardware threads) | {cores} |");
-    let _ = writeln!(s, "| RAM | {} |", bytes(mem_kb * 1024.0));
-    let _ = writeln!(
-        s,
-        "| Disk | {} |",
-        cmd(
-            "sh",
-            &["-c", "df -h --output=source,size,fstype . | tail -1"]
-        )
-    );
-    let _ = writeln!(s, "| Kernel | {} |", cmd("uname", &["-sr"]));
-    let _ = writeln!(
-        s,
-        "| Tree format | 1, `PARAMS_V1` = {{min 1024, target 4096, max 16384}} (variants: min = target/4, max = 4·target) |"
-    );
-    let _ = writeln!(
-        s,
-        "| Generator | seed `0xF0705EED`, STK `0x11×32`, DK `0x22×32`, SEK `0x33×32` (PT-11.2) |"
-    );
-    s
+    /// ` [n]` for the environments of `runs`, or nothing if the report has only one.
+    fn mark<'a>(&self, runs: impl IntoIterator<Item = &'a str>) -> String {
+        if self.groups.len() < 2 {
+            return String::new();
+        }
+        let ids: BTreeSet<usize> = runs
+            .into_iter()
+            .filter_map(|r| self.of.get(r).copied())
+            .collect();
+        let ids: Vec<String> = ids.iter().map(|i| (i + 1).to_string()).collect();
+        format!(" [{}]", ids.join(", "))
+    }
+
+    fn header(&self) -> String {
+        let mut s = String::new();
+        if self.groups.len() > 1 {
+            let _ = writeln!(
+                s,
+                "These results come from {} environments. The number in brackets on each row \
+                 names the one that measured it. Compare timings only within one environment.\n",
+                self.groups.len()
+            );
+        }
+        for (i, (e, dates)) in self.groups.iter().enumerate() {
+            let title = if self.groups.len() > 1 {
+                format!("Environment {}", i + 1)
+            } else {
+                "Value".into()
+            };
+            let _ = writeln!(s, "| Item | {title} |\n| --- | --- |");
+            let started = match (dates.iter().min(), dates.iter().max()) {
+                (Some(a), Some(b)) if a != b => format!("{a} – {b}"),
+                (Some(a), _) => a.clone(),
+                _ => "unknown".into(),
+            };
+            for (item, value) in [
+                ("Runs started", started),
+                ("Git checkout", format!("`{}`", e.commit)),
+                ("Executable (BLAKE3)", format!("`{}`", e.binary)),
+                ("Build profile", e.profile.clone()),
+                ("rustc", e.rustc.clone()),
+                ("CPU", e.cpu.clone()),
+                ("Cores (hardware threads)", e.cores.to_string()),
+                ("RAM", bytes(e.ram as f64)),
+                ("Disk of `--dir`", e.disk.clone()),
+                ("Kernel", e.kernel.clone()),
+            ] {
+                let _ = writeln!(s, "| {item} | {value} |");
+            }
+            s.push('\n');
+        }
+        let _ = writeln!(
+            s,
+            "Tree format 1, `PARAMS_V1` = {{min 1024, target 4096, max 16384}} (variants: \
+             min = target/4, max = 4·target). Generator seed `0xF0705EED`, STK `0x11×32`, DK \
+             `0x22×32`, SEK `0x33×32` (PT-11.2)."
+        );
+        s
+    }
 }
 
 fn summary5(s: &crate::stats::Summary) -> String {
@@ -141,11 +178,10 @@ fn summary5(s: &crate::stats::Summary) -> String {
     )
 }
 
-/// Renders the full report: header, the six PT-11.8 tables, then `extra` (findings,
-/// commands) verbatim.
+/// Renders the full report: the environments, the six PT-11.8 tables, then `extra`
+/// (findings, commands) verbatim.
 pub fn render(dir: &Path, extra: &str) -> Result<String, BenchError> {
-    let r = Results::load(dir)?;
-    Ok(render_results(&r, &header(), extra))
+    render_results(&Results::load(dir)?, extra)
 }
 
 /// W1 inputs without effect: share of inputs and counts by reason.
@@ -163,8 +199,58 @@ fn no_effect_text(x: &ReducerRec) -> String {
     format!("no effect {}% ({})", sig3(share), parts.join(", "))
 }
 
-/// Renders from loaded results (testable without the machine header).
-pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
+/// Renders from loaded results.
+pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
+    let builds = latest(&r.build, |b| ds_order(&b.key));
+    let reads = latest(&r.reads, |x| {
+        (
+            ds_order(&x.key),
+            [
+                "open path",
+                "list 100",
+                "list largest",
+                "list 100 + records",
+                "list 100 (non-empty)",
+                "list 100 + records (non-empty)",
+                "move",
+            ]
+            .iter()
+            .position(|o| *o == x.op)
+            .unwrap_or(9),
+            // Unknown operations stay distinct.
+            x.op.clone(),
+            ["cold", "pinned", "warm"]
+                .iter()
+                .position(|c| *c == x.cache)
+                .unwrap_or(9),
+        )
+    });
+    let cps = latest(&r.checkpoint, |c| (ds_order(&c.key), c.k));
+    // A commit run measures every point once per round (fresh log, then after the
+    // prefill). A later run replaces the rounds it repeats.
+    let commits = latest(&r.commit, |c| {
+        (
+            ["server in-process", "server HTTP", "client verify"]
+                .iter()
+                .position(|p| *p == c.path)
+                .unwrap_or(9),
+            c.round,
+            c.ops_per_batch,
+            c.writers,
+        )
+    });
+    let red = latest(&r.reducer, |x| ds_order(&x.key));
+    let cases = latest(&r.cases, |c| (ds_order(&c.key), c.case.clone()));
+    let used: BTreeSet<&str> = builds
+        .iter()
+        .map(|x| x.run.as_str())
+        .chain(reads.iter().map(|x| x.run.as_str()))
+        .chain(cps.iter().map(|x| x.run.as_str()))
+        .chain(commits.iter().map(|x| x.run.as_str()))
+        .chain(red.iter().map(|x| x.run.as_str()))
+        .chain(cases.iter().map(|x| x.run.as_str()))
+        .collect();
+    let envs = Environments::new(&r.env, &used)?;
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -172,14 +258,12 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     );
     let _ = writeln!(
         s,
-        "Generated by `fsync-bench report` from the JSON-lines results; the findings and \
-         commands sections at the end are written by hand from the same runs.\n"
+        "Generated by `fsync-bench report` from the JSON-lines results.\n"
     );
-    s.push_str(header);
+    s.push_str(&envs.header());
     s.push('\n');
 
     // ---------------------------------------------------------------- M1
-    let builds = latest(&r.build, |b| ds_order(&b.key));
     let _ = writeln!(s, "## 1. Tree shape and page sizes (M1)\n");
     let _ = writeln!(
         s,
@@ -193,8 +277,9 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
         let branch: u64 = b.pages_per_level.iter().skip(1).sum();
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} | {} / {} | {} | {} | {} | {} |",
+            "| {}{} | {} | {} | {} | {} / {} | {} | {} | {} | {} |",
             b.key.shape,
+            envs.mark([b.run.as_str()]),
             nodes(b.key.nodes),
             int(b.leaf_entries),
             b.height,
@@ -221,8 +306,9 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
         for l in &b.levels {
             let _ = writeln!(
                 s,
-                "| {} | {} | {} | {} | {} | {} | {} |",
+                "| {}{} | {} | {} | {} | {} | {} | {} |",
                 b.key.shape,
+                envs.mark([b.run.as_str()]),
                 nodes(b.key.nodes),
                 l.level,
                 l.map,
@@ -252,13 +338,14 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
         };
         let _ = writeln!(
             s,
-            "| {}{} | {} | {} / {} | {} | {} | {} · {} | {} | {} | {} |",
+            "| {}{}{} | {} | {} / {} | {} | {} | {} · {} | {} | {} | {} |",
             b.key.shape,
             if b.key.target != 4096 {
                 format!(" @{}", b.key.target)
             } else {
                 String::new()
             },
+            envs.mark([b.run.as_str()]),
             nodes(b.key.nodes),
             int(b.node_entries),
             int(b.listing_entries),
@@ -273,41 +360,19 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     }
 
     // ---------------------------------------------------------------- M2
-    let reads = latest(&r.reads, |x| {
-        (
-            ds_order(&x.key),
-            [
-                "open path",
-                "list 100",
-                "list largest",
-                "list 100 + records",
-                "list 100 (non-empty)",
-                "list 100 + records (non-empty)",
-                "move",
-            ]
-            .iter()
-            .position(|o| *o == x.op)
-            .unwrap_or(9),
-            // Unknown operations stay distinct.
-            x.op.clone(),
-            ["cold", "pinned", "warm"]
-                .iter()
-                .position(|c| *c == x.cache)
-                .unwrap_or(9),
-        )
-    });
     let _ = writeln!(s, "\n## 2. Page reads per operation (M2)\n");
     let _ = writeln!(
         s,
         "| Shape | Nodes | Operation | Cache | Pages/op mean · p50 · p99 · max | Round trips/op mean | KiB/op mean | Latency p50 · p99 | Notes |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for x in reads.iter().filter(|x| x.key.target == 4096) {
-        let mut x = x.clone();
+        let mark = envs.mark([x.run.as_str()]);
+        let mut x = x.rec.clone();
         x.pages = x.pages.clamped();
         x.latency_us = x.latency_us.clamped();
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} | {} · {} · {} · {} | {} | {} | {} · {} | {} |",
+            "| {}{mark} | {} | {} | {} | {} · {} · {} · {} | {} | {} | {} · {} | {} |",
             x.key.shape,
             nodes(x.key.nodes),
             x.op,
@@ -325,7 +390,6 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     }
 
     // ---------------------------------------------------------------- M3
-    let cps = latest(&r.checkpoint, |c| (ds_order(&c.key), c.k));
     let _ = writeln!(s, "\n## 3. Checkpoint cost (M3)\n");
     let _ = writeln!(
         s,
@@ -337,8 +401,9 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
         let l2: u64 = c.pages_per_level.iter().skip(2).sum();
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}{} | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
             c.key.shape,
+            envs.mark([c.run.as_str()]),
             nodes(c.key.nodes),
             int(c.k),
             int(c.mutations),
@@ -356,39 +421,14 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     }
 
     // ---------------------------------------------------------------- M4
-    // A commit run measures every point once per round (fresh log, then after the
-    // prefill); the n-th record of a (path, ops, writers) point in file order belongs to
-    // round n. Later runs replace earlier ones round by round.
-    let mut seen: BTreeMap<(String, u64, u64), usize> = BTreeMap::new();
-    let mut keyed = Vec::new();
-    for c in &r.commit {
-        let n = seen
-            .entry((c.path.clone(), c.ops_per_batch, c.writers))
-            .or_insert(0);
-        keyed.push((*n, c.clone()));
-        *n += 1;
-    }
-    let commits: Vec<CommitRec> = latest(&keyed, |(round, c)| {
-        (
-            ["server in-process", "server HTTP", "client verify"]
-                .iter()
-                .position(|p| *p == c.path)
-                .unwrap_or(9),
-            *round,
-            c.ops_per_batch,
-            c.writers,
-        )
-    })
-    .into_iter()
-    .map(|(_, c)| c)
-    .collect();
     let _ = writeln!(s, "\n## 4. Write rate (M4)\n");
     let _ = writeln!(
         s,
         "| Path | Ops/batch | Writers | Log prefill | Batches/s | Ops/s | Latency p50 · p99 | Sig verify (server: core share; client: time share) | Batch bytes |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for c in &commits {
-        let mut c = c.clone();
+        let mark = envs.mark([c.run.as_str()]);
+        let mut c = c.rec.clone();
         c.latency_us = c.latency_us.clamped();
         let lat = if c.latency_us.n > 0 {
             format!(
@@ -401,7 +441,7 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
         };
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}{mark} | {} | {} | {} | {} | {} | {} | {} | {} |",
             c.path,
             int(c.ops_per_batch),
             c.writers,
@@ -417,13 +457,13 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
             bytes(c.batch_bytes as f64)
         );
     }
-    let red = latest(&r.reducer, |x| ds_order(&x.key));
     for x in red.iter().filter(|x| x.key.target == 4096) {
         let _ = writeln!(
             s,
-            "| reducer warm @ {} {} | 1 | 1 | – | – | {} ({} items/s) | – | – | {} pages, {} KiB read/input; {} |",
+            "| reducer warm @ {} {}{} | 1 | 1 | – | – | {} ({} items/s) | – | – | {} pages, {} KiB read/input; {} |",
             x.key.shape,
             nodes(x.key.nodes),
+            envs.mark([x.run.as_str()]),
             sig3(x.inputs_per_sec),
             sig3(x.items_per_sec),
             sig3(x.pages_per_input),
@@ -446,17 +486,25 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
         if !has_variant {
             continue;
         }
-        let rd = |cache: &str| {
+        let read = |cache: &str| {
             reads
                 .iter()
                 .find(|x| x.key == *k && x.op == "open path" && x.cache == cache)
-                .map(|x| (x.pages.mean, x.bytes.mean, x.pages.p50))
         };
+        let rd = |cache: &str| read(cache).map(|x| (x.pages.mean, x.bytes.mean, x.pages.p50));
         let cp = cps.iter().find(|c| c.key == *k && c.k == 10_000);
         let _ = writeln!(
             s,
-            "| {} | {} | {} | {} | {} · {} · {} | {} | {} | {} | {} | {} |",
+            "| {}{} | {} | {} | {} | {} · {} · {} | {} | {} | {} | {} | {} |",
             k.shape,
+            envs.mark(
+                [&b.run]
+                    .into_iter()
+                    .chain(read("cold").map(|x| &x.run))
+                    .chain(read("warm").map(|x| &x.run))
+                    .chain(cp.map(|x| &x.run))
+                    .map(String::as_str)
+            ),
             int(u64::from(k.target)),
             nodes(k.nodes),
             b.height,
@@ -472,7 +520,6 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     }
 
     // ---------------------------------------------------------------- M6, M7
-    let cases = latest(&r.cases, |c| (ds_order(&c.key), c.case.clone()));
     let _ = writeln!(s, "\n## 6. Adversarial run (M6) and whole tree (M7)\n");
     let _ = writeln!(
         s,
@@ -481,9 +528,10 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     for c in &cases {
         let _ = writeln!(
             s,
-            "| {} {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} {}{} | {} | {} | {} | {} | {} | {} | {} |",
             c.key.shape,
             nodes(c.key.nodes),
+            envs.mark([c.run.as_str()]),
             c.case,
             int(c.pages),
             if c.max_page > 0 {
@@ -502,13 +550,95 @@ pub fn render_results(r: &Results, header: &str, extra: &str) -> String {
     if !s.ends_with('\n') {
         s.push('\n');
     }
-    s
+    Ok(s)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stats::Summary;
+
+    fn measured<T>(run: &str, rec: T) -> Measured<T> {
+        Measured {
+            run: run.into(),
+            rec,
+        }
+    }
+
+    fn env(run: &str, date: &str, commit: &str) -> EnvRec {
+        EnvRec {
+            run: run.into(),
+            date: date.into(),
+            commit: commit.into(),
+            binary: "00".into(),
+            profile: "release".into(),
+            rustc: "rustc".into(),
+            cpu: "cpu".into(),
+            cores: 8,
+            ram: 1 << 30,
+            disk: "disk".into(),
+            kernel: "kernel".into(),
+        }
+    }
+
+    fn commit(run: &str, round: u32, batches_per_sec: f64) -> Measured<CommitRec> {
+        let rec = CommitRec {
+            path: "server HTTP".into(),
+            round,
+            ops_per_batch: 16,
+            writers: 1,
+            prefill: 0,
+            batches: 1,
+            secs: 1.0,
+            batches_per_sec,
+            ops_per_sec: 1.0,
+            latency_us: Summary::default(),
+            sig_share: 0.0,
+            batch_bytes: 1,
+        };
+        measured(run, rec)
+    }
+
+    /// PT-11.8: a second run replaces the rounds it repeats, also after an interrupted run,
+    /// and only environments with a surviving row are described.
+    #[test]
+    fn reruns_replace_rounds_and_name_their_environment() {
+        let mut r = Results {
+            env: vec![
+                env("a", "2026-12-17 01:00 UTC", "old"),
+                env("b", "2026-12-18 01:00 UTC", "new"),
+                env("c", "2026-12-19 01:00 UTC", "new"),
+            ],
+            // `a` stopped before its second round.
+            commit: vec![
+                commit("a", 0, 111.0),
+                commit("b", 0, 222.0),
+                commit("b", 1, 333.0),
+                commit("c", 0, 444.0),
+            ],
+            ..Results::default()
+        };
+        let md = render_results(&r, "").unwrap();
+        assert_eq!(md.matches("| server HTTP |").count(), 2, "{md}");
+        for gone in ["| 111 |", "| 222 |", "`old`", "environments"] {
+            assert!(!md.contains(gone), "{gone}");
+        }
+        assert!(md.contains("| 444 |") && md.contains("| 333 |"));
+        assert!(md.contains("| Runs started | 2026-12-18 01:00 UTC – 2026-12-19 01:00 UTC |"));
+
+        // The same results after only a second round exists on the new build.
+        r.commit = vec![commit("a", 0, 111.0), commit("b", 1, 333.0)];
+        let md = render_results(&r, "").unwrap();
+        assert!(md.contains("| Item | Environment 2 |"));
+        assert!(
+            md.contains("| server HTTP [1] | 16 | 1 | 0 | 111 |"),
+            "{md}"
+        );
+        assert!(md.contains("| server HTTP [2] | 16 | 1 | 0 | 333 |"));
+
+        r.env.remove(0);
+        assert!(render_results(&r, "").is_err());
+    }
 
     /// PT-11.8: every table is present, numbers use the required formats, later records
     /// of the same key replace earlier ones.
@@ -541,34 +671,44 @@ mod tests {
             calls: sum,
             notes: "n".into(),
         };
-        r.reads.push(ReadRec {
-            notes: "old".into(),
-            ..rr.clone()
-        });
-        r.reads.push(rr);
-        r.cases.push(CaseRec {
-            key: key.clone(),
-            case: "c".into(),
-            pages: 1234,
-            max_page: 16_400,
-            rewritten: Some(3700),
-            bytes: 1 << 20,
-            secs: 2.5,
-            plaintext: sum,
-            notes: String::new(),
-        });
-        r.reducer.push(ReducerRec {
-            key: key.clone(),
-            items: 900,
-            inputs: 1000,
-            inputs_per_sec: 5000.0,
-            items_per_sec: 4500.0,
-            pages_per_input: 2.0,
-            bytes_per_input: 8192.0,
-            no_effect: vec![("AlreadyDeleted".into(), 12)],
-            secs: 0.2,
-        });
-        let md = render_results(&r, "HEADER\n", "## Findings\n");
+        r.env.push(env("a", "2026-12-17 01:00 UTC", "abc1234"));
+        r.reads.push(measured(
+            "a",
+            ReadRec {
+                notes: "old".into(),
+                ..rr.clone()
+            },
+        ));
+        r.reads.push(measured("a", rr));
+        r.cases.push(measured(
+            "a",
+            CaseRec {
+                key: key.clone(),
+                case: "c".into(),
+                pages: 1234,
+                max_page: 16_400,
+                rewritten: Some(3700),
+                bytes: 1 << 20,
+                secs: 2.5,
+                plaintext: sum,
+                notes: String::new(),
+            },
+        ));
+        r.reducer.push(measured(
+            "a",
+            ReducerRec {
+                key: key.clone(),
+                items: 900,
+                inputs: 1000,
+                inputs_per_sec: 5000.0,
+                items_per_sec: 4500.0,
+                pages_per_input: 2.0,
+                bytes_per_input: 8192.0,
+                no_effect: vec![("AlreadyDeleted".into(), 12)],
+                secs: 0.2,
+            },
+        ));
+        let md = render_results(&r, "## Findings\n").unwrap();
         for h in [
             "## 1. Tree shape and page sizes (M1)",
             "## 2. Page reads per operation (M2)",
@@ -577,7 +717,7 @@ mod tests {
             "## 5. Page-size variants (M5)",
             "## 6. Adversarial run (M6) and whole tree (M7)",
             "## Findings",
-            "HEADER",
+            "| Git checkout | `abc1234` |",
         ] {
             assert!(md.contains(h), "{h}");
         }
