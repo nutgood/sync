@@ -108,6 +108,13 @@ class Publish(unittest.TestCase):
                 for child in blobs[pin.partition("@")[2]]["manifests"]:
                     self.assertEqual(blobs[child]["run"], run)
 
+    def test_retried_comparison_does_not_include_a_previous_error(self):
+        self.release(OLD, 1)
+        self.change(fail_comparison_once=True)
+        self.release(NEW, 2)
+        self.assertNotIn("fail_comparison_once", self.load())
+        self.assert_tags(main=2, latest=2)
+
     def test_older_commits_keep_the_newer_tags(self):
         self.publish(OLD, 1)
         self.release(CURRENT, 2)

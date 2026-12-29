@@ -4,13 +4,17 @@
 # Each registry operation is idempotent for a given revision. Registries can
 # briefly report missing blobs on a concurrent upload or index read.
 registry() {
-    local attempt
-    for attempt in 1 2 3 4; do
-        if "$@"; then return 0; fi
+    local attempt output
+    # Only the successful response belongs in a digest or commit comparison.
+    for attempt in 1 2 3 4 5; do
+        if output=$("$@"); then
+            if [[ -n $output ]]; then printf '%s\n' "$output"; fi
+            return 0
+        fi
+        if (( attempt == 5 )); then return 1; fi
         echo "Registry operation failed, retrying in $((attempt * 5)) seconds" >&2
         sleep "$((attempt * 5))"
     done
-    "$@"
 }
 
 # Print the tags to move for this ref, one per line. The caller must check the

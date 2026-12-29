@@ -36,6 +36,11 @@ def fake_tool(argv):
         if endpoint.endswith("/git/ref/heads/main"):
             out = state["history"][-1]
         else:
+            if state.pop("fail_comparison_once", False):
+                with open(path, "w") as file:
+                    json.dump(state, file)
+                print('{"message":"Service Unavailable"}')
+                sys.exit(1)
             base, _, commit = endpoint.rpartition("/")[2].partition("...")
             order = [state["history"].index(sha) for sha in (base, commit)]
             out = "identical" if order[0] == order[1] else "ahead" if order[0] < order[1] else "behind"
