@@ -22,9 +22,9 @@ device can read the new version once it has received the verified log entry.
 
 ### Install the package
 
-From the workspace root, build the SDK with the [browser build tools](../../drive/INSTALL.md),
-Python 3.10 or later and the Rust toolchain's `rust-docs` component.
-The packager reads the license notices from that toolchain and the Cargo
+From the workspace root, build the SDK with the [browser build tools](../../drive/INSTALL.md)
+and Python 3.10 or later.
+The packager reads the license notices from the Rust toolchain and the Cargo
 dependencies. Cargo may download missing crates.
 
 ```sh
@@ -36,6 +36,8 @@ The command writes an npm archive, a static-site ZIP and a checksum file
 to `dist/sdk/`. Pass `--files-only` to omit SQLite or `--scalar` to build
 without Wasm SIMD. The options can be combined. Each variant has separate
 filenames. Choose one per app. The package has no runtime npm dependencies.
+The `gitHead` field in its `package.json` records the source revision. It ends
+in `-dirty` if the build included local changes.
 
 In the application directory, install the archive from its actual location.
 

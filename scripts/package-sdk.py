@@ -11,25 +11,39 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from third_party import ROOT, render_notices, run, rust_packages
+from third_party import ROOT, render_notices, run, rust_library, rust_packages
 
 DIST = ROOT / "crates/fsync-web/dist"
+ENTRIES = (
+    "index.js", "index.d.ts", "package.json", "README.md", "LICENSE.md",
+    "worker-*.js", "transfer.worker-*.js", "unlock.worker-*.js", "sync_bg-*.wasm",
+)
+
+
+def built(dist):
+    # build-sdk starts with an empty output directory. Expect the public entry
+    # points, declarations and the four assets from this build. Stop on any
+    # other file. The bundler could start to emit a chunk that index.js needs.
+    files = {path.relative_to(dist).as_posix(): path for path in dist.rglob("*") if path.is_file()}
+    known = {name for name in files if name.endswith(".d.ts") and "/" not in name}
+    for pattern in ENTRIES:
+        found = [path.name for path in dist.glob(pattern)]
+        if len(found) != 1:
+            raise ValueError(f"Expected one {pattern} in the SDK build, found {found}")
+        known.update(found)
+    if extra := sorted(files.keys() - known):
+        raise ValueError(f"Unexpected files in the SDK build: {extra}")
+    return {name: path.read_bytes() for name, path in files.items()}
 
 
 def contents(simd, sqlite):
-    # build-sdk starts with an empty output directory. Include only the public
-    # entry points, declarations and the four assets from this build.
-    files = {path.name: path.read_bytes() for path in DIST.glob("*.d.ts")}
-    if "index.d.ts" not in files:
-        raise ValueError("Missing browser SDK types")
-    for pattern in (
-        "index.js", "package.json", "README.md", "LICENSE.md",
-        "worker-*.js", "transfer.worker-*.js", "unlock.worker-*.js", "sync_bg-*.wasm",
-    ):
-        (path,) = DIST.glob(pattern)
-        files[path.name] = path.read_bytes()
-    if json.loads(files["package.json"])["name"] != "@fsync/browser":
+    files = built(DIST)
+    manifest = json.loads(files["package.json"])
+    if manifest["name"] != "@fsync/browser":
         raise ValueError("Unexpected npm package name")
+    # The version stays the same between releases. Record the exact source.
+    manifest["gitHead"] = run("git", "describe", "--always", "--abbrev=40", "--dirty", "--exclude=*")
+    files["package.json"] = (json.dumps(manifest, indent=2) + "\n").encode()
     features = ["--no-default-features"]
     if simd:
         features += ["--features", "simd"]
@@ -43,8 +57,7 @@ def contents(simd, sqlite):
         "Numbers refer to the shared texts below. See RUST-LIBRARY.html for the",
         "Rust standard library.",
     ])
-    rust = Path(run("rustc", "--print", "sysroot"))
-    files["RUST-LIBRARY.html"] = (rust / "share/doc/rust/COPYRIGHT-library.html").read_bytes()
+    files["RUST-LIBRARY.html"] = rust_library()
     return files
 
 
