@@ -57,6 +57,7 @@ final class DriveStore {
     @ObservationIgnored var downloadID: UUID?
     @ObservationIgnored private var worker: Worker?
     @ObservationIgnored private var disconnecting = false
+    @ObservationIgnored private var preparing: Task<Void, Never>?
 
     var privacy: SpacePrivacy? { status?.storage?.confidentiality }
     func privacy(of id: String) -> SpacePrivacy? {
@@ -137,8 +138,23 @@ final class DriveStore {
         _ = try? await worker.call("activity")
     }
 
+    /// The sign-in screen starts this by itself and also offers a button.
+    /// A second call waits for the first instead of clearing its folder.
     func prepareOfflineDirectory() async {
+        if let preparing { return await preparing.value }
+        let setup = Task {
+            defer { self.preparing = nil }
+            await self.configureOfflineDirectory()
+        }
+        preparing = setup
+        await setup.value
+    }
+
+    private func configureOfflineDirectory() async {
         guard status?.phase == "folder", let profile else { return }
+        // The worker answers in order. A setup that timed out here may still
+        // be creating the folder, and this waits for it and its status.
+        guard await run("activity") != nil, status?.phase == "folder" else { return }
         // The worker has no folder yet. Clear what an interrupted setup left.
         if status?.folder == nil { _ = try? UnfinishedFolder.remove(profile.offline) }
         let selection = Selection(all: false)
