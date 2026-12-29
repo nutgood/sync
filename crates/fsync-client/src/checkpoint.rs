@@ -1390,6 +1390,19 @@ pub(crate) async fn write(
     cell: &SpaceCell,
     fake_state_hash: Option<[u8; 32]>,
 ) -> Result<crate::CheckpointInfo, Error> {
+    write_when_ready(inner, cell, fake_state_hash, false)
+        .await?
+        .ok_or_else(|| Error::Protocol("foreground checkpoint was deferred".into()))
+}
+
+/// A background checkpoint can defer to the outbox without waiting on a
+/// large file upload. Foreground callers still settle synchronously.
+async fn write_when_ready(
+    inner: &Inner,
+    cell: &SpaceCell,
+    fake_state_hash: Option<[u8; 32]>,
+    background: bool,
+) -> Result<Option<crate::CheckpointInfo>, Error> {
     let s = cell.id;
     let id = inner.ready_identity()?;
     if !may_checkpoint(inner, cell) {
@@ -1398,7 +1411,17 @@ pub(crate) async fn write(
         ));
     }
     use crate::document::snapshot::{self, Progress};
-    snapshot::settle_pending(inner, cell).await?;
+    if background {
+        // A periodic tick also services remote changes and shutdown. Let
+        // the dedicated sender finish queued document edits on its own.
+        if cell.outbox.try_lock().is_none()
+            || !crate::outbox::active_intents(inner, &s).await?.is_empty()
+        {
+            return Ok(None);
+        }
+    } else {
+        snapshot::settle_pending(inner, cell).await?;
+    }
     let mut previous = None;
     let mut conflicts = 0u32;
     let mut lease: Option<String> = None;
@@ -1410,6 +1433,11 @@ pub(crate) async fn write(
             // Sending and then verifying the signed snapshot requires this
             // same space lock. Recheck the tree after concurrent edits.
             drop(st);
+            if background {
+                // Staging woke the sender. Keep the due time so a later
+                // tick can finish the checkpoint once the snapshot lands.
+                return Ok(None);
+            }
             crate::outbox::settle(inner, cell).await?;
             if let Progress::Submitted(node, state) = progress {
                 previous = Some((node, state));
@@ -1465,12 +1493,12 @@ pub(crate) async fn write(
                 if !committed {
                     return Err(e);
                 }
-                return Ok(crate::CheckpointInfo {
+                return Ok(Some(crate::CheckpointInfo {
                     keyring_n: n,
                     seq: p.seq,
                     signed_at_ms: inner.now_ms(),
                     objections: 0,
-                });
+                }));
             }
             Err(e) => return Err(e),
         }
@@ -1480,12 +1508,12 @@ pub(crate) async fn write(
         process(inner, cell, &mut st).await?;
         drop(st);
         inner.ckpt_due.borrow_mut().remove(&s);
-        return Ok(crate::CheckpointInfo {
+        return Ok(Some(crate::CheckpointInfo {
             keyring_n: n,
             seq: p.seq,
             signed_at_ms: inner.now_ms(),
             objections: 0,
-        });
+        }));
     }
 }
 
@@ -1519,7 +1547,7 @@ pub(crate) async fn tick(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
         let j = fsync_crypto::rng::u32().map(u64::from).unwrap_or(0);
         now + j * crate::config::CHECKPOINT_JITTER_MS / (u64::from(u32::MAX) + 1)
     });
-    if now < at {
+    if now < at || cell.outbox.try_lock().is_none() {
         return Ok(());
     }
     // Re-check after the jitter: another member may have checkpointed.
@@ -1528,7 +1556,7 @@ pub(crate) async fn tick(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
         inner.ckpt_due.borrow_mut().remove(&s);
         return Ok(());
     }
-    match write(inner, cell, None).await {
+    match write_when_ready(inner, cell, None, true).await {
         Ok(_) => Ok(()),
         Err(Error::InvalidArgument(_)) => {
             inner.ckpt_due.borrow_mut().remove(&s);

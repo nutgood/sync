@@ -103,6 +103,8 @@ pub(crate) struct CountingStore {
     pub yield_intent_read: bool,
     /// Model a durable IndexedDB commit whose completion callback is delayed.
     pub delay_log_reply: Rc<Cell<bool>>,
+    pub delay_outbox_reply: Rc<Cell<bool>>,
+    pub outbox_waiting: Rc<Cell<bool>>,
     pub log_waiting: Rc<Cell<bool>>,
     pub inner: crate::store::memory::MemoryStore,
     pub outbox_scans: Rc<Cell<u32>>,
@@ -179,7 +181,17 @@ impl crate::host::LocalStore for CountingStore {
         let delay = self.delay_log_reply.get() && batch.ops.iter().any(|op| {
             matches!(op, crate::WriteOp::Put { table, .. } if *table == crate::store::table::LOG_HEAD)
         });
+        let delay_outbox = self.delay_outbox_reply.get() && batch.ops.iter().any(|op| {
+            matches!(op, crate::WriteOp::Put { table, .. } if *table == crate::store::table::OUTBOX)
+        });
         self.inner.commit(batch).await?;
+        if delay_outbox {
+            self.outbox_waiting.set(true);
+            while self.delay_outbox_reply.get() {
+                yield_now().await;
+            }
+            self.outbox_waiting.set(false);
+        }
         if delay {
             self.log_waiting.set(true);
             while self.delay_log_reply.get() {

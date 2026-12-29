@@ -626,6 +626,7 @@ struct FlushPass {
 }
 
 async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<FlushPass, Error> {
+    crate::outbox::repair_counts(inner).await?;
     crate::objects::reap(inner).await?;
     let mut pass = FlushPass::default();
     let spaces: BTreeSet<SpaceId> = inner
@@ -690,6 +691,7 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
     if inner.ready_identity().is_err() {
         return Ok(());
     }
+    crate::outbox::repair_counts(inner).await?;
     refresh_spaces(inner).await?;
     // A foreground sync just reached the server, even if there was nothing
     // to upload. Resume a disconnected loop without waiting out its old

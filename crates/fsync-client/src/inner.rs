@@ -294,6 +294,8 @@ pub(crate) struct Inner {
     /// Spaces share a single durable intent counter. Keep allocation and the
     /// outbox commit together even when the host yields between store calls.
     pub intent_lock: Mutex<()>,
+    /// A cancelled store callback can leave the outbox ahead of Status.
+    pub outbox_counts_stale: Cell<bool>,
     pub chain_lock: Mutex<()>,
     /// Compare and advance durable journal pins across open library handles.
     pub reference_lock: Mutex<crate::references::FeedHandles>,
@@ -361,6 +363,7 @@ impl Inner {
             list_lock: Mutex::new(()),
             install_lock: Mutex::new(()),
             intent_lock: Mutex::new(()),
+            outbox_counts_stale: Cell::new(false),
             chain_lock: Mutex::new(()),
             reference_lock: Mutex::new(Default::default()),
             chains: RefCell::new(HashMap::new()),

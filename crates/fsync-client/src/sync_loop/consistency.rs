@@ -742,3 +742,70 @@ fn sharing_the_original_handle_after_a_push_uses_its_exact_mount() {
     assert!(matches!(block_on(dir.share_target()), Err(Error::NotFound)));
     assert_eq!(srv.state.borrow().spaces.len(), 2);
 }
+
+#[test]
+fn offline_counts_include_an_enqueue_cancelled_after_commit() {
+    let srv = server();
+    let store = CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("offline-count@example.org"));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert_eq!(sync.status().pending_batches, 0);
+    srv.set_break_after(|_| true);
+    store.delay_outbox_reply.set(true);
+    block_on(async {
+        let mut pending = Box::pin(space.mkdir("/cancelled"));
+        for _ in 0..100 {
+            assert!(futures::poll!(&mut pending).is_pending());
+            if store.outbox_waiting.get() {
+                break;
+            }
+        }
+        assert!(store.outbox_waiting.get());
+    });
+    store.delay_outbox_reply.set(false);
+    assert!(block_on(space.node("/cancelled")).unwrap().is_some());
+    // A scheduled retry holds the upload back, even if the network is offline.
+    let mut retries = FlushRetries::new();
+    retries.insert(space.id(), (u64::MAX, Backoff::new()));
+    block_on(flush_all(&sync.inner, &mut retries)).unwrap();
+    assert_eq!(sync.status().pending_batches, 1);
+    srv.set_break_after(|_| false);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(sync.status().pending_batches, 0);
+}
+
+#[test]
+fn due_checkpoint_yields_to_an_active_uploader() {
+    let (srv, sync, space) = setup("checkpoint-busy@example.org");
+    let doc = block_on(space.doc("/plan")).unwrap();
+    block_on(sync.flush()).unwrap();
+    block_on(doc.edit(&[crate::document::Edit::Splice {
+        at: 0,
+        delete: 0,
+        insert: "draft".into(),
+    }]))
+    .unwrap();
+    srv.clock.advance(86_400_001);
+    let cell = sync.inner.space_cell(&space.id()).unwrap();
+    assert!(crate::checkpoint::due(&sync.inner, &cell.rec()));
+    sync.inner.ckpt_due.borrow_mut().insert(space.id(), 0);
+    block_on(async {
+        let _upload = cell.outbox.lock().await;
+        let mut tick = Box::pin(crate::checkpoint::tick(&sync.inner, &cell));
+        assert!(matches!(
+            futures::poll!(&mut tick),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    });
+    assert!(sync.inner.ckpt_due.borrow().contains_key(&space.id()));
+    block_on(sync.flush()).unwrap();
+    for _ in 0..3 {
+        block_on(crate::checkpoint::tick(&sync.inner, &cell)).unwrap();
+        block_on(sync.flush()).unwrap();
+    }
+    assert!(!crate::checkpoint::due(&sync.inner, &cell.rec()));
+}

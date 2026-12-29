@@ -584,6 +584,7 @@ async fn commit_enqueue(inner: &Inner, s: SpaceId, batch: WriteBatch) -> Result<
             }
             if !self.returned {
                 // The caller can't notify the sender after cancellation.
+                self.inner.outbox_counts_stale.set(true);
                 self.inner.wake(Wake::Outbox(self.space));
             }
         }
@@ -723,8 +724,20 @@ pub(crate) async fn enqueue_many(
     Ok(ids)
 }
 
+/// A cancelled commit may have completed. Re-read even if the next
+/// network operation fails or the affected space is still in backoff.
+pub(crate) async fn repair_counts(inner: &Inner) -> Result<(), Error> {
+    if inner.outbox_counts_stale.get() {
+        refresh_counts(inner).await?;
+    }
+    Ok(())
+}
+
 /// Recomputes `Status.pending_batches/pending_bytes/blocked` from the outbox.
 pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
+    // Serialize with the fast increment in enqueue. A cancellation during
+    // this scan must not be lost when the count is published.
+    let _allocation = inner.intent_lock.lock().await;
     let mut n = 0u64;
     let mut bytes = 0u64;
     let mut blocked = Vec::new();
@@ -749,6 +762,7 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
         s.pending_bytes = bytes;
         s.blocked = blocked;
     });
+    inner.outbox_counts_stale.set(false);
     Ok(())
 }
 
