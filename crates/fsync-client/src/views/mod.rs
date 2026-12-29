@@ -308,7 +308,7 @@ impl View {
             view: self.clone(),
             query,
             rx,
-            first: true,
+            dirty: true,
         })
     }
 
@@ -376,23 +376,30 @@ impl View {
 }
 
 /// The first `next` returns the initial result, later calls wait for invalidation.
-/// Drop the handle to unsubscribe.
+/// Drop the handle to unsubscribe. A change stays due until `next` returns a
+/// page for it, so a call can be cancelled, raced or retried without losing it.
 pub struct ViewSubscription {
     view: View,
     query: ViewQuery,
     rx: mpsc::Receiver<()>,
-    first: bool,
+    // Set by a received invalidation, cleared only by a delivered page.
+    dirty: bool,
 }
 
 impl ViewSubscription {
     /// Await the current page or the next invalidation of this space.
+    /// Dropping the future, for example on a timeout, is safe. After an error
+    /// the next call retries at once instead of waiting for another change.
     pub async fn next(&mut self) -> Result<ViewPage, Error> {
-        if !self.first {
+        if !self.dirty {
             self.rx.next().await.ok_or(Error::NotFound)?;
+            self.dirty = true;
         }
+        // The query below covers everything signalled so far. A change during
+        // the query leaves its own signal for the following call.
         while self.rx.try_recv().is_ok() {}
         let page = self.view.query(self.query.clone()).await?;
-        self.first = false;
+        self.dirty = false;
         Ok(page)
     }
 }

@@ -102,7 +102,8 @@ of deleted folders. Mounts are ordinary nodes. The Drive projections select
 only regular files. An index is sorted and cached in memory for the lifetime
 of that tree snapshot. New writes, cancellation, verified remote edits and
 checkpoint adoption invalidate this cache and wake subscribers. Invalidations
-can coalesce. Local builds take O(n) memory and O(n log n) time. A cold device
+can coalesce. A change stays due until `ViewSubscription::next` returns a page,
+so a call can time out or fail and the next one still delivers it. Local builds take O(n) memory and O(n log n) time. A cold device
 may need to fetch missing tree pages. Full verification and publication have
 the same scan cost, so the default read tries a published range when possible.
 A file or folder [offline selection](offline.md) protects neither a complete

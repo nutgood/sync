@@ -169,3 +169,66 @@ fn bounded_subscription_coalesces_and_reclaims_dropped_receivers() {
     r.invalidate();
     assert!(r.listeners.borrow().is_empty());
 }
+
+fn subscribed() -> (crate::Sync, Space, ViewSubscription) {
+    use crate::objects::tests::setup;
+    let (_srv, sync, space) = setup("views@example.org");
+    let view = space
+        .define_view(ViewDef::new("byName", 1, vec![ViewField::Name]))
+        .unwrap();
+    let mut updates = view
+        .subscribe(ViewQuery {
+            read: ViewRead::Local,
+            ..ViewQuery::default()
+        })
+        .unwrap();
+    assert_eq!(due(&mut updates).unwrap().unwrap().total, 0);
+    (sync, space, updates)
+}
+
+/// Poll without hanging the test when a subscription waits for a change.
+fn due(updates: &mut ViewSubscription) -> Option<Result<ViewPage, Error>> {
+    use futures::future::{Either, select};
+    pollster::block_on(async {
+        let next = std::pin::pin!(updates.next());
+        let idle = std::pin::pin!(async {
+            for _ in 0..1000 {
+                crate::testing::yield_now().await;
+            }
+        });
+        match select(next, idle).await {
+            Either::Left((page, _)) => Some(page),
+            Either::Right(_) => None,
+        }
+    })
+}
+
+#[test]
+fn cancelled_subscription_call_does_not_lose_its_update() {
+    let (_sync, space, mut updates) = subscribed();
+    assert!(due(&mut updates).is_none());
+    pollster::block_on(space.mkdir("/new")).unwrap();
+    {
+        // Time out while the query waits for the space, after the signal
+        // has already been taken from the channel.
+        let cell = space.cell().unwrap();
+        crate::tree::invalidate(&cell);
+        let _busy = pollster::block_on(cell.state.lock());
+        assert!(due(&mut updates).is_none());
+    }
+    assert_eq!(due(&mut updates).unwrap().unwrap().total, 1);
+    // One delivery per change. A finished call leaves nothing due.
+    assert!(due(&mut updates).is_none());
+}
+
+#[test]
+fn failed_subscription_query_is_retried_without_another_change() {
+    let (_sync, space, mut updates) = subscribed();
+    pollster::block_on(space.mkdir("/new")).unwrap();
+    let cell = space.cell().unwrap();
+    cell.rec.borrow_mut().fault = Some(fsync_proto::codec::Bytes(vec![]));
+    assert!(due(&mut updates).unwrap().is_err());
+    cell.rec.borrow_mut().fault = None;
+    assert_eq!(due(&mut updates).unwrap().unwrap().total, 1);
+    assert!(due(&mut updates).is_none());
+}
