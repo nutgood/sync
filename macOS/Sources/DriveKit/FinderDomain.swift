@@ -176,7 +176,9 @@ package final class FinderDomain {
     }
 
     private func scheduleRetry() {
-        guard !suspended, state.userEnabled == true else { return }
+        // The first lookup can fail before the system says whether the
+        // location is enabled. Only a location turned off waits for the user.
+        guard !suspended, state.userEnabled != false else { return }
         let delay = retry.next()
         let pause = system.pause
         retrying?.cancel()
@@ -227,6 +229,11 @@ package final class FinderDomain {
                 state.userEnabled = enabled
                 state.problem = nil
                 if enabled == true { connect() }
+                else {
+                    // A pending attempt must not bring back a removed location.
+                    retrying?.cancel()
+                    retrying = nil
+                }
             } catch {
                 // A transient lookup failure gives no evidence of removal.
             }
