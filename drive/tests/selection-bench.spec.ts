@@ -1,10 +1,9 @@
 // Opt-in round trip for a selection of many small files. Use an isolated
 // pair per trial so a repeated name or a warm cache cannot satisfy it.
-import { randomBytes } from "node:crypto";
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { Page } from "@playwright/test";
-import { verifyArchive } from "./benchmark/verify";
+import { randomInput, verifyArchive } from "./benchmark/verify";
 import { button, field, pair } from "./actions";
 import { benchmarkSave } from "./benchmark/save";
 import { benchmarkStorage, transferHost } from "./benchmark/host";
@@ -39,10 +38,7 @@ for (const network of enabled ? networks : []) {
     const directory = env.DRIVE_BENCH_FILES || info.outputPath("input");
     await mkdir(directory,{recursive:true});
     const paths=Array.from({length:count},(_,i)=>join(directory,"selection-"+trial+"-"+i+".bin"));
-    for (const path of paths) {
-      try { await writeFile(path,randomBytes(size),{flag:"wx",mode:0o600}); }
-      catch(e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
-    }
+    for (const path of paths) await randomInput(path,size);
     const names=paths.map(path=>basename(path));
     const { link, app, setup, backend, deployment, cleanup, storage } = await transferHost(benchmarkStorage(networks.length * repeat));
     try {

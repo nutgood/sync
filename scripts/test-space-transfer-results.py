@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Guard the comparison against missing trials, mixed link settings and incomplete copies."""
+import contextlib
 import csv
+import io
 import json
+import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 
@@ -128,8 +133,11 @@ class StorageMeasurements(unittest.TestCase):
     def test_resumed_trials_recreate_the_same_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            seed = bench["study_seed"](root, False)
-            self.assertEqual(bench["study_seed"](root, True), seed)
+            study = {"trials": 2, "current drive": "ab"}
+            seed = bench["study_seed"](root, False, study)
+            self.assertEqual(bench["study_seed"](root, True, study), seed)
+            with self.assertRaises(FileExistsError):
+                bench["study_seed"](root, False, study)
 
             def contents(name, seed, trial):
                 names = bench["write_inputs"](root / name, seed, trial, [1])
@@ -147,9 +155,115 @@ class StorageMeasurements(unittest.TestCase):
             self.assertFalse(set(first.values()) & set(contents("other", seed, 3).values()))
             self.assertFalse(set(first.values()) & set(contents("study", "other", 2).values()))
 
-    def test_resume_needs_the_input_seed(self):
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
-            bench["study_seed"](Path(tmp), True)
+    def test_resume_needs_a_recorded_study(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Earlier versions saved only the seed, which says nothing about the builds.
+            (Path(tmp) / "inputs.seed").write_text("ab\n")
+            with self.assertRaisesRegex(ValueError, "study.json"):
+                bench["study_seed"](Path(tmp), True, {})
+            for saved in ("{}", '{"seed": "ab"', '{"seed": "ab", "trials": 1}'):
+                (Path(tmp) / "study.json").write_text(saved)
+                with self.subTest(saved=saved), self.assertRaises(ValueError):
+                    bench["study_seed"](Path(tmp), True, {})
+
+    def study(self, root, *arguments, fail_after=None):
+        """Run the command with fake builds. Each browser run becomes one verified row per case."""
+        for name in ("current", "baseline"):
+            if not (root / name).exists():
+                (root / name / "dist-drive").mkdir(parents=True)
+                (root / name / "dist-drive/index.html").write_text(name)
+                for binary in ("drive", "drive-web"):
+                    (root / name / binary).write_text(name)
+        web = root / "drive"
+        for path in ("dist-admin/index.html", "node_modules/.bin/playwright"):
+            if not (web / path).exists():
+                (web / path).parent.mkdir(parents=True)
+                (web / path).write_text("")
+        calls = []
+
+        def browser(command, check, cwd, env):
+            if len(calls) == fail_after:
+                raise RuntimeError("interrupted")
+            # Never put the inherited environment in a failure message.
+            calls.append((Path(env["DRIVE_BIN"]).read_text(), env["DRIVE_BENCH_GENERATE"]))
+            # A rebuild during the study must not reach later measurements.
+            (root / "current/drive").write_text("rebuilt")
+            row = fixture(env["DRIVE_BENCH_LAYOUT"], env["FSYNC_TEST_PROFILE"])
+            del row["mb"], row["feedbackMs"]
+            row.update(network="local", up=0, down=0, rtt=0, trial=int(env["DRIVE_BENCH_FIRST"]),
+                       count=24, size=64_000, singleReads=1, groupedReads=0)
+            if row["layout"] == "native" and row["confidentiality"] == "plaintext":
+                row["publicBytes"] = 1_536_000
+            with open(env["DRIVE_BENCH_REPORT"], "a") as f:
+                f.write(json.dumps(row) + "\n")
+
+        scope = bench["main"].__globals__
+        command = ["bench", str(root / "out"), "--selection-only", "--bin-dir", str(root / "current"),
+                   "--web", str(root / "current/dist-drive"), *map(str, arguments)]
+        errors = io.StringIO()
+        try:
+            with (mock.patch.dict(scope, DRIVE=web), mock.patch.object(sys, "argv", command),
+                  mock.patch.object(scope["subprocess"], "run", browser),
+                  contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors)):
+                bench["main"]()
+        except (SystemExit, RuntimeError) as error:
+            return calls, errors.getvalue() or str(error)
+        finally:
+            (root / "current/drive").write_text("current")
+        return calls, None
+
+    def test_resume_refuses_another_build_or_other_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paired = ("--compare", root / "baseline", "--trials", 2)
+            calls, error = self.study(root, *paired, fail_after=3)
+            self.assertEqual((len(calls), error), (3, "interrupted"))
+            # The browser runs used the copied build and could not create inputs.
+            self.assertEqual(set(calls), {("current", "0"), ("baseline", "0")})
+            measured = {p.name: p.read_bytes() for p in (root / "out").iterdir()}
+
+            changes = {
+                "current/drive": "current drive", "current/drive-web": "current drive-web",
+                "current/dist-drive/index.html": "current web", "baseline/drive": "baseline drive",
+                "drive/dist-admin/index.html": "admin assets",
+            }
+            for path, label in changes.items():
+                original = (root / path).read_text()
+                (root / path).write_text("another build")
+                with self.subTest(path=path):
+                    calls, error = self.study(root, *paired, "--resume")
+                    self.assertEqual(calls, [])
+                    self.assertRegex(error, f"Different: {label}$")
+                (root / path).write_text(original)
+            for arguments, label in [
+                (("--compare", root / "baseline", "--trials", 4), "trials"),
+                ((*paired, "--networks", "home"), "networks"),
+                (("--trials", 2), "baseline drive"),
+            ]:
+                with self.subTest(label=label):
+                    calls, error = self.study(root, *arguments, "--resume")
+                    self.assertEqual(calls, [])
+                    self.assertIn(label, error)
+            with mock.patch.dict(os.environ, DRIVE_BROWSER_PATH="/other/browser"):
+                self.assertRegex(self.study(root, *paired, "--resume")[1], "Different: browser$")
+            self.assertEqual({p.name: p.read_bytes() for p in (root / "out").iterdir()}, measured)
+
+            calls, error = self.study(root, *paired, "--resume")
+            self.assertEqual((len(calls), error), (13, None))
+            self.assertTrue((root / "out/before.csv").is_file() and (root / "out/transfers.csv").is_file())
+            self.assertIn("unfinished", self.study(root, *paired, "--resume")[1])
+
+    def test_paired_studies_need_balanced_trials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for trials in ([], ["--trials", 3]):
+                calls, error = self.study(root, "--compare", root / "baseline", *trials)
+                self.assertEqual(calls, [])
+                self.assertIn("even number", error)
+            self.assertFalse((root / "out").exists())
+            # A study of one build has no order to balance.
+            calls, error = self.study(root)
+            self.assertEqual((len(calls), error), (4, None))
 
     def test_incomplete_or_incomparable(self):
         for changes in [

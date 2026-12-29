@@ -4,6 +4,30 @@ import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { suiteTimeout, transferTimeout, validFileSize } from "./link";
 import { outputMode } from "./save";
+import { fingerprints, randomInput } from "./verify";
+
+test("supplied inputs are never replaced with generated ones", async ({}, info) => {
+  const [file, selection] = ["file.bin", "selection.bin"].map(name => info.outputPath(name));
+  const before = process.env.DRIVE_BENCH_GENERATE;
+  try {
+    process.env.DRIVE_BENCH_GENERATE = "0";
+    await expect(fingerprints(file, 1000, true)).rejects.toThrow("ENOENT");
+    await expect(randomInput(selection, 1000)).rejects.toThrow("ENOENT");
+    expect([file, selection].some(existsSync)).toBe(false);
+    delete process.env.DRIVE_BENCH_GENERATE;
+    const hashes = await fingerprints(file, 1000, true);
+    await randomInput(selection, 1000);
+    const bytes = readFileSync(selection);
+    process.env.DRIVE_BENCH_GENERATE = "0";
+    expect(await fingerprints(file, 1000, true)).toEqual(hashes);
+    await randomInput(selection, 1000);
+    expect(readFileSync(selection).equals(bytes)).toBe(true);
+    await expect(randomInput(selection, 999)).rejects.toThrow();
+  } finally {
+    if (before === undefined) delete process.env.DRIVE_BENCH_GENERATE;
+    else process.env.DRIVE_BENCH_GENERATE = before;
+  }
+});
 
 test("browser exports stay within the example's in-memory limit", () => {
   expect(outputMode(undefined, [1000])).toBeUndefined();

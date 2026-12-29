@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { open as file, readFile, stat } from "node:fs/promises";
+import { open as file, readFile, stat, writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import { unzipSync } from "fflate";
 import type { Page } from "@playwright/test";
@@ -84,8 +84,20 @@ export function prepareOutput(page: Page, requested?: "opfs" | "indexeddb") {
   }, {size: blockSize, requested});
 }
 
+// A runner that recreates its inputs from a seed supplies every file and sets
+// DRIVE_BENCH_GENERATE=0. Fail before measuring instead of filling in new bytes.
+const canGenerate = () => process.env.DRIVE_BENCH_GENERATE !== "0";
+
+export async function randomInput(path: string, size: number) {
+  if (canGenerate()) {
+    try { return await writeFile(path, randomBytes(size), {flag: "wx", mode: 0o600}); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+  }
+  expect((await stat(path)).size).toBe(size);
+}
+
 export async function fingerprints(path:string, size:number, generate=false) {
-  const write = generate && !(await stat(path).catch(() => null));
+  const write = generate && canGenerate() && !(await stat(path).catch(() => null));
   const handle = await file(path, write ? "wx" : "r", 0o600);
   const hashes:string[] = [];
   try {

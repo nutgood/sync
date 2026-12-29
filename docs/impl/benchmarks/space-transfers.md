@@ -114,12 +114,17 @@ python3 scripts/benchmark-space-storage.py /tmp/drive-zip --full --selection-onl
   --trials 6 --compare /tmp/individual-reads
 ```
 
-After an interruption, repeat the command with `--resume`, the same builds,
-link profiles and trial count. The runner checks each saved measurement and
-runs only the missing combinations. It recreates the inputs of a trial from
-`inputs.seed` in the output directory. It rejects a directory without that
-seed, incomplete lines, duplicate measurements, unexpected files and
-directories with a finished CSV.
+`--compare` needs an even number of trials.
+
+After an interruption, repeat the command with `--resume`. The runner checks
+each saved measurement and runs only the missing combinations. `study.json`
+in the output directory holds the input seed, the arguments, the browser path
+and SHA-256 hashes of both builds, their web assets and the test harness. The
+runner recreates the inputs from the seed and refuses to resume if anything
+else differs. It measures private copies of the builds, so you can rebuild
+during a run. It also rejects a directory without `study.json`, incomplete
+lines, duplicate measurements, unexpected files and directories with a
+finished CSV. Keep `study.json` with the CSV.
 
 The short run has eight verified measurements. Each full trial has 100.
 For each layout and confidentiality mode the runner starts disposable Sync
@@ -127,9 +132,9 @@ and Drive processes on different loopback origins. Two Chromium profiles
 share an account. Single files have 1, 10, 100 or 1,000 decimal MB. Each
 batch is 24 files of 64,000 bytes. The four combinations use the same
 source bytes in a trial. The run order reverses on even trials.
-The published samples predate `inputs.seed`. In those runs a resumed trial
-would have generated new random files of the same sizes. The CSV files do
-not record whether a trial was resumed.
+The published samples predate `study.json`. In those runs a resumed trial
+would have generated new random files of the same sizes and could have used
+another build. The CSV files do not record whether a trial was resumed.
 
 | Link | Upload Mbps | Download Mbps | Round trip ms |
 | --- | ---: | ---: | ---: |

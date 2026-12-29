@@ -6,7 +6,9 @@ and Playwright Chromium. Uses fresh profiles, loopback servers and temporary
 SQLite databases. Defaults to 1 MB plus 24 small files on the local link.
 --full adds 10, 100 and 1,000 MB and four shaped links. --all-sizes uses
 the same workloads on loopback. --compare alternates two builds per case
-on identical inputs. Use an even number of trials to balance run order.
+on identical inputs. It needs an even number of trials to balance run order.
+--resume continues only with the builds, harness, browser and arguments
+recorded in study.json.
 --selection-only measures the ZIP workflow and records HTTP reads.
 --networks chooses specific links, e.g. --networks local remote mobile.
 """
@@ -14,12 +16,14 @@ import argparse
 from copy import copy
 import csv
 from collections import defaultdict
+import hashlib
 from itertools import product
 import json
 import os
 from pathlib import Path
 import random
 import secrets
+import shutil
 import subprocess
 import tempfile
 
@@ -29,7 +33,13 @@ LINKS = {
     "local": (0, 0, 0), "fiber": (1000, 1000, 10), "remote": (200, 200, 150),
     "home": (50, 250, 40), "mobile": (10, 40, 90),
 }
-SEED = "inputs.seed"
+STUDY = "study.json"
+# Everything that decides what a run does and when its timers stop.
+HARNESS = (
+    Path(__file__).resolve(), DRIVE / "package-lock.json", DRIVE / "tests/transfer-bench.spec.ts",
+    DRIVE / "tests/selection-bench.spec.ts", DRIVE / "tests/actions.ts", DRIVE / "tests/fixtures.ts",
+    DRIVE / "tests/drive-web.ts", DRIVE / "tests/benchmark",
+)
 LAYOUTS = ("managed", "native")
 MODES = ("e2ee", "plaintext")
 FIELDS = (
@@ -127,15 +137,59 @@ def write_inputs(folder, seed, trial, sizes):
     return {name for name, _ in files}
 
 
-def study_seed(out, resume):
-    path = out / SEED
-    if resume:
-        # Studies from before the seed was saved used random inputs.
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f"Cannot recreate the inputs without {path}")
-        return path.read_text().strip()
-    seed = secrets.token_hex(16)
-    path.write_text(seed + "\n")
+def digest(*paths):
+    """Hash files, and the names and contents of every file in directories."""
+    total = hashlib.sha256()
+    for root in paths:
+        files = sorted(p for p in root.rglob("*") if p.is_file()) if root.is_dir() else [root]
+        for path in files:
+            with path.open("rb") as f:
+                content = hashlib.file_digest(f, "sha256").hexdigest()
+            total.update(f"{path.relative_to(root.parent)}\0{content}\n".encode())
+    return total.hexdigest()
+
+
+def snapshot(build, folder):
+    """Measure a private copy, so a rebuild during the study cannot change it."""
+    folder.mkdir()
+    for name in ("drive", "drive-web"):
+        shutil.copy2(build.bin_dir / name, folder / name)
+    shutil.copytree(build.web, folder / "web")
+    build.bin_dir, build.web = folder, folder / "web"
+
+
+def describe(args, builds, links, sizes):
+    """What every measurement of a study must share."""
+    browser = os.environ.get("DRIVE_BROWSER_PATH") or os.environ.get("CHROMIUM_PATH")
+    study = {
+        "networks": list(links), "sizes": list(sizes), "trials": args.trials,
+        "selection_only": args.selection_only,
+        "browser": os.path.realpath(browser) if browser else "bundled",
+        "harness": digest(*HARNESS), "admin assets": digest(DRIVE / "dist-admin"),
+    }
+    for name, build in builds.items():
+        label = "baseline" if name == "before" else "current"
+        for part in ("drive", "drive-web", "web"):
+            study[f"{label} {part}"] = digest(build.bin_dir / part)
+    return study
+
+
+def study_seed(out, resume, study):
+    """Record the study, or check that a resumed one is the same. Returns the input seed."""
+    path = out / STUDY
+    if not resume:
+        seed = secrets.token_hex(16)
+        with path.open("x") as f:
+            f.write(json.dumps({"seed": seed, **study}, indent=2) + "\n")
+        return seed
+    # Older studies did not record their inputs or builds.
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Cannot tell which inputs and builds to continue with without {path}")
+    saved = json.loads(path.read_text())
+    seed = saved.pop("seed", None)
+    changed = sorted(k for k in saved.keys() | study.keys() if saved.get(k) != study.get(k))
+    if not seed or changed:
+        raise ValueError("Resume needs what the study started with. Different: " + ", ".join(changed or ["seed"]))
     return seed
 
 
@@ -185,6 +239,8 @@ def measure(args, tmp, mode, layout, trial, links, workloads, path):
         DRIVE_BENCH_NETWORKS=",".join(links), DRIVE_BENCH_MB=",".join(map(str, sizes)),
         DRIVE_BENCH_FILES=str(tmp / "inputs"), DRIVE_BENCH_REPORT=str(path),
         DRIVE_BENCH_PROFILE="disk",
+        # Fail before measuring if an input is missing. The tests must not create another.
+        DRIVE_BENCH_GENERATE="0",
     )
     subprocess.run(
         ["node_modules/.bin/playwright", "test", "--workers=1", "--output", tmp / "test",
@@ -209,15 +265,18 @@ def main():
     p.add_argument("--networks", choices=LINKS, nargs="+",
                    help="Override the default network list for this run")
     p.add_argument("--compare", type=Path,
-                   help="Baseline build directory containing drive, drive-web and dist-drive/")
+                   help="Baseline build directory containing drive, drive-web and dist-drive/ "
+                        "(requires an even number of --trials)")
     p.add_argument("--resume", action="store_true",
-                   help="Continue an interrupted run using the same builds, profiles and --trials")
+                   help="Continue an interrupted run with the same builds, harness, browser and arguments")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--bin-dir", type=Path, default=ROOT / "target/release")
     p.add_argument("--web", type=Path, default=DRIVE / "dist-drive")
     args = p.parse_args()
     if not 1 <= args.trials <= 100:
         p.error("Use 1 to 100 trials")
+    if args.compare and args.trials % 2:
+        p.error("Use an even number of trials with --compare, so each build goes first equally often")
     args.out = args.out.resolve()
     args.web = args.web.resolve(strict=True)
     args.bin_dir = args.bin_dir.resolve(strict=True)
@@ -243,22 +302,26 @@ def main():
             p.error("Resume requires an unfinished report directory")
         names = {f"{build.prefix}{mode}-{layout}-{trial}.jsonl" for build in builds.values()
                  for mode, layout, trial in product(MODES, LAYOUTS, range(1, args.trials + 1))}
-        names.add(SEED)
-        if any(path.name not in names for path in args.out.iterdir()):
-            p.error("Unexpected entries in the report directory")
-    else:
-        args.out.mkdir(parents=True)
-    seed = study_seed(args.out, args.resume)
+        names.add(STUDY)
     paths = defaultdict(list)
-    for trial in range(1, args.trials + 1):
-        with tempfile.TemporaryDirectory(prefix="drive-measure-") as tmp:
-            folder = Path(tmp) / "inputs"
-            inputs = write_inputs(folder, seed, trial, sizes)
-            for layout, mode, name in order(trial, builds):
-                print(f"Trial {trial}  {layout}  {mode}  {name}", flush=True)
-                paths[name].append(run(builds[name], Path(tmp), mode, layout, trial, links, sizes))
-            if {path.name for path in folder.iterdir()} != inputs:
-                raise ValueError("A browser test created its own input")
+    with tempfile.TemporaryDirectory(prefix="drive-builds-") as copies:
+        for name, build in builds.items():
+            snapshot(build, Path(copies) / name)
+        study = describe(args, builds, links, sizes)
+        if not args.resume:
+            args.out.mkdir(parents=True)
+        try:
+            seed = study_seed(args.out, args.resume, study)
+        except ValueError as error:
+            p.error(str(error))
+        if args.resume and any(path.name not in names for path in args.out.iterdir()):
+            p.error("Unexpected entries in the report directory")
+        for trial in range(1, args.trials + 1):
+            with tempfile.TemporaryDirectory(prefix="drive-measure-") as tmp:
+                write_inputs(Path(tmp) / "inputs", seed, trial, sizes)
+                for layout, mode, name in order(trial, builds):
+                    print(f"Trial {trial}  {layout}  {mode}  {name}", flush=True)
+                    paths[name].append(run(builds[name], Path(tmp), mode, layout, trial, links, sizes))
     workloads = [24 * 64_000] + [n * 1_000_000 for n in sizes]
     # Validate every series before publishing either CSV.
     with tempfile.TemporaryDirectory(dir=args.out) as results:
