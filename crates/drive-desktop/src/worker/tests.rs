@@ -105,9 +105,33 @@ impl Desk {
         self.worker.shut_down().await;
         let (env, tmp) = (self.env.clone(), self.tmp.clone());
         drop(self);
-        // Aborted tasks release their replica handles on the next poll.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        change(&tmp.path().join("Data"));
+        // Wait for aborted tasks to release the replica as they would
+        // on process exit. One scheduling tick can be too short under load.
+        let data = tmp.path().join("Data");
+        let path = data
+            .join("Replica")
+            .join(fsync_client_native::store::LOCK_FILE);
+        if path.try_exists().unwrap() {
+            let lock = fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            tokio::time::timeout(DEADLINE, async {
+                loop {
+                    match lock.try_lock() {
+                        Ok(()) => return,
+                        Err(fs::TryLockError::WouldBlock) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await
+                        }
+                        Err(e) => panic!("cannot check replica lock: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("the previous worker still holds its replica");
+        }
+        change(&data);
         Self::open(env, tmp).await
     }
 
