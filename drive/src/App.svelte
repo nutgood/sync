@@ -71,7 +71,8 @@
     renewing = false;
     bridge?.stop();
     bridge = null;
-    join = null;
+    // Keep an invitation that no session has taken. Its secret is no longer
+    // in the address bar.
     notice = text;
     choices = [];
     session = null;

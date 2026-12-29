@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { action, add, button, bytes, createLink, heading, open, reloadDocument, screenshot, signOut, sync } from "./actions";
+import { action, add, button, bytes, createLink, field, heading, open, reloadDocument, screenshot, signOut, sync } from "./actions";
 import { driveWeb } from "./drive-web";
-import { expect, finishSetup, register, test } from "./fixtures";
+import { credentials, expect, finishSetup, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { split } from "./split";
 
@@ -90,6 +90,31 @@ for (const mode of ["reload","close","sign out","cancel","expire"]) {
       await add(page,"New.txt","Saved after updating");
       await expect(open(other,"New.txt")).toBeVisible();
     }
+  });
+}
+
+for (const mode of ["reload","sign in"]) {
+  test("an invitation survives an open tab from the previous build, then "+mode,async({page,context,drive})=>{
+    await previousBuild(page);
+    await register(page,drive.setup);
+    await sync(page);
+    const guest=await context.newPage();
+    const url=drive.origin+"/join/example#private-secret";
+    await guest.goto(url);
+    await expect(guest.getByText(/Reload the other tab/)).toBeVisible();
+    expect(guest.url()).toBe(drive.origin+"/");
+    await expect(guest.getByText("Sign in to the account invited to this shared item.")).toBeVisible();
+    if (mode==="reload") await reloadDocument(page);
+    else {
+      await page.close();
+      await credentials(guest,"robin",false);
+    }
+    await expect(heading(guest,"Open an invitation")).toBeVisible();
+    await expect(field(guest,"Invitation link")).toHaveValue(url);
+    // The session took it. Signing out on purpose must not offer it again.
+    await button(guest,"Close").click();
+    await signOut(guest);
+    await expect(guest.getByText("Sign in to the account invited to this shared item.")).toHaveCount(0);
   });
 }
 

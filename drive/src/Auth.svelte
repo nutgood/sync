@@ -109,7 +109,7 @@
     // Don't replace an invitation, password, or in-progress sign-in. After a
     // deliberate sign-out, only rejoin the same account on a fresh sign-in.
     let listening=true;
-    const idle=()=>listening && !busy && !client && !oidc && !invite && !join &&
+    const idle=()=>listening && !busy && !client && !oidc && !invite &&
       !error && !settingUp && !username && !password && !extra && !handingOff;
     const stop=observeOpen(async resumed=>{
       if (!idle()) return;
@@ -119,6 +119,8 @@
         if (retryAttach===resumed) onOpen?.(resumed);
         return;
       }
+      // The invitation may be for another account than the one just opened.
+      if (join) return;
       if (!rejoin) {
         if (!notice) onOpen?.();
         return;
