@@ -5,17 +5,27 @@ import type { Result } from "./wire";
 type SqlAction = {kind: string; params?: unknown[]; read?: boolean; create?: boolean};
 type Encoded = number | string | null | {buffer: number} | {integer: string} | {real: string};
 
+// The shortest decimal form identifies every finite double exactly.
+function real(value: number) {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new TypeError("Expected a finite SQLite number.");
+  return {real: Object.is(value, -0) ? "-0" : String(value)};
+}
+
 // This boundary lives inside the replica worker. Send binary bindings to
 // Wasm in typed arrays and preserve signed 64-bit integers across JSON.
 function encode(value: SqlParameter, buffers: Uint8Array[]) {
   if (typeof value === "bigint") return {integer: String(value)};
   if (value instanceof Uint8Array) return {buffer: buffers.push(value) - 1};
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new TypeError("Expected a finite SQLite number.");
-    if (Number.isInteger(value) && !Number.isSafeInteger(value))
-      throw new TypeError("Pass 64-bit integer parameters as bigint.");
+    if (Number.isSafeInteger(value)) return value;
+    // A number past the signed 64-bit range can only be a REAL. Below that
+    // it may be an integer ID that has already lost precision.
+    if (Number.isInteger(value) && value < 2 ** 63 && value >= -(2 ** 63))
+      throw new TypeError("Pass 64-bit integer parameters as bigint, or a REAL as {real: value}.");
+    return real(value);
   }
-  if (value !== null && !["number", "string", "boolean"].includes(typeof value))
+  if (value !== null && typeof value === "object") return real(value.real);
+  if (value !== null && !["string", "boolean"].includes(typeof value))
     throw new TypeError("Invalid SQLite parameter.");
   return value;
 }

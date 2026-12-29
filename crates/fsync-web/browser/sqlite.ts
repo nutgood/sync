@@ -4,7 +4,10 @@ import type { Changes, Opened, Query, Requests, Schema, Snapshot } from "./sqlit
 /** Large integers come back as bigint. BLOBs are complete, unshared
  * byte arrays, ready for file streams and Web Crypto without a copy. */
 export type SqlValue = number | bigint | string | null | Uint8Array<ArrayBuffer>;
-export type SqlParameter = SqlValue | boolean | Uint8Array;
+export type SqlParameter = SqlValue | boolean | Uint8Array | SqlReal;
+/** Bind a REAL explicitly. Whole numbers otherwise bind as an INTEGER, and
+ * those outside the safe integer range need a bigint or this form. */
+export type SqlReal = {real: number};
 export type SqlQuery = Omit<Query, "rows"> & {rows: SqlValue[][]};
 type Commands = Omit<Requests, "run" | "historical"> & {
   run: [{handle: number; sql: string; params?: readonly SqlParameter[]; read: boolean},
