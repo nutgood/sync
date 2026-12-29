@@ -136,25 +136,47 @@ struct DevicesView: View {
         ), titleVisibility: .visible) {
             if let removal {
                 Button("Remove device", role: .destructive) {
-                    Task {
-                        if let reply = await drive.run("removeDevice", ["device": removal.id]) {
-                            if let warning = reply.recoveryWarning {
-                                drive.error = warning
-                            } else if (reply.unrotated ?? 0) > 0 || (reply.incomplete ?? 0) > 0 {
-                                drive.error = "Device removed. Some spaces still need key rotation. Review them on the web."
-                            }
-                            await load()
-                        }
-                    }
+                    Task { await remove(removal) }
                 }
             }
         } message: {
-            Text(removal?.removalWarning ?? "This device will lose access to future updates. It may keep local copies.")
+            if let removal {
+                Text(removal.lossWarning
+                     ?? "“\(removal.title)” will lose access to future updates. It may keep local copies.")
+            }
         }
     }
 
     private func load() async {
         if let list = await drive.run("devices")?.devices { devices = list }
+    }
+
+    /// A device can need the warning after this list was loaded. Check again,
+    /// and don't remove a device whose warning the user hasn't seen.
+    private func remove(_ device: ConnectedDevice) async {
+        guard let list = await drive.run("devices")?.devices else { return }
+        devices = list
+        guard let current = list.known.first(where: { $0.id == device.id }) else { return }
+        if let warning = current.lossWarning, device.lossWarning == nil {
+            drive.error = "Drive didn’t remove “\(device.title)”. " + warning
+            return
+        }
+        guard let reply = await drive.run("removeDevice", ["device": device.id]) else { return }
+        var notes = [reply.recoveryWarning].compactMap { $0 }
+        if (reply.unrotated ?? 0) > 0 || (reply.incomplete ?? 0) > 0 {
+            if notes.isEmpty { notes.append("Device removed.") }
+            notes.append("Some spaces still need key rotation. Review them on the web.")
+        }
+        if !notes.isEmpty { drive.error = notes.joined(separator: " ") }
+        await load()
+    }
+}
+
+private extension ConnectedDevice {
+    /// Name the device. The list already calls the one in hand “This device”.
+    var lossWarning: String? {
+        guard recoveryUnavailable == true else { return nil }
+        return "“\(title)” may be the only device that can open some app data. Your recovery key could not open it. Save a copy of that data before you remove “\(title)”."
     }
 }
 
