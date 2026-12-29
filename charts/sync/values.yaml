@@ -262,4 +262,10 @@ tolerations: []
 podAnnotations: {}
 podLabels: {}
 priorityClassName: ""
+# Time from the start of a pod's termination until Kubernetes kills it. Raise
+# this for slow uploads. The API gets it all to finish running requests, except
+# for cluster.drainSeconds and 15 seconds to release the database and exit.
 terminationGracePeriodSeconds: 60
+# 0 derives the limit above, up to one hour. To set it yourself, leave at least
+# 10 seconds of the grace period, plus cluster.drainSeconds in cluster mode.
+shutdownTimeoutSeconds: 0

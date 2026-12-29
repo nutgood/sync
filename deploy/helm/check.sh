@@ -129,6 +129,27 @@ render --set-string 'database.cnpg.scheduledBackup.schedule=0 0 2 * * *' --set d
 accept 'kind: ScheduledBackup'
 accept 'name: team-sync-db'
 
+# The drain always ends before Kubernetes kills the pod.
+drain() {
+    want=$1
+    shift
+    render "$@"
+    got=$(grep -A1 'name: FSYNC_SHUTDOWN_TIMEOUT_SECS' "$out" | sed -n 's/.*value: "\(.*\)"/\1/p')
+    [ "$got" = "$want" ] || { echo "Drain is $got rather than $want for $*" >&2; exit 1; }
+}
+drain 45
+drain 40 -f deploy/helm/cluster.yaml
+drain 265 -f deploy/helm/cluster.yaml --set terminationGracePeriodSeconds=300,cluster.drainSeconds=20
+drain 3600 --set terminationGracePeriodSeconds=86400
+drain 1 --set terminationGracePeriodSeconds=5
+drain 30 --set shutdownTimeoutSeconds=30
+drain 50 --set shutdownTimeoutSeconds=50
+# Values saved by an earlier chart lack the setting.
+drain 45 --set shutdownTimeoutSeconds=null
+invalid --set shutdownTimeoutSeconds=51
+invalid -f deploy/helm/cluster.yaml --set shutdownTimeoutSeconds=46
+invalid --set shutdownTimeoutSeconds=3601,terminationGracePeriodSeconds=9000
+
 invalid --set replicas=2
 invalid --set database.mode=postgresql
 invalid --set database.mode=external

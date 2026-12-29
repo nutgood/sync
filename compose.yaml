@@ -61,6 +61,9 @@ services:
 
   drive:
     <<: *drive
+    # Linux ignores SIGTERM for PID 1 until it installs a handler. Run Drive
+    # under Docker's init so it can also be stopped while it is starting.
+    init: true
     # The hosted overlay replaces the entire PostgreSQL connection profile.
     env_file: [./deploy/compose/postgres.env]
     restart: unless-stopped
@@ -84,6 +87,8 @@ services:
       FSYNC_UPLOAD_MAX_CONCURRENT: ${FSYNC_UPLOAD_MAX_CONCURRENT:-}
       FSYNC_UPLOAD_MAX_PER_ACCOUNT: ${FSYNC_UPLOAD_MAX_PER_ACCOUNT:-}
       FSYNC_UPLOAD_IDLE_TIMEOUT_SECS: ${FSYNC_UPLOAD_IDLE_TIMEOUT_SECS:-}
+      # Keep the stop period at least 10 seconds longer than this limit.
+      FSYNC_SHUTDOWN_TIMEOUT_SECS: ${FSYNC_SHUTDOWN_TIMEOUT_SECS:-40}
       FSYNC_ADMIN_TOKEN_FILE: /run/sync/admin/token
       FSYNC_ADMIN_PUBLIC_URL:
       FSYNC_ADMIN_DISABLE_KEY: ${FSYNC_ADMIN_DISABLE_KEY:-false}
@@ -116,7 +121,7 @@ services:
       - db-client:/run/sync/app:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
-    stop_grace_period: 60s
+    stop_grace_period: ${SYNC_STOP_GRACE_PERIOD:-60s}
     healthcheck:
       test: ["CMD", "drive", "healthcheck"]
       interval: 10s

@@ -11,7 +11,7 @@
 {{ fail "Cluster mode requires shared S3 storage" }}
 {{- end -}}
 {{- if and $c.enabled (le (int $v.terminationGracePeriodSeconds) (int $c.drainSeconds)) -}}
-{{ fail "terminationGracePeriodSeconds must leave time to finish requests after cluster.drainSeconds" }}
+{{ fail "terminationGracePeriodSeconds must be longer than cluster.drainSeconds" }}
 {{- end -}}
 {{- if and (eq $db.mode "sqlite") (or $s.enabled (gt (int $db.partitions) 0)) -}}
 {{ fail "SQLite does not support S3 or database.partitions" }}

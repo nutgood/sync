@@ -11,7 +11,8 @@ unset COMPOSE_PROJECT_NAME COMPOSE_FILE DRIVE_PORT DRIVE_UI_PORT DRIVE_PUBLIC_UR
     SYNC_POOL_CONFIG_DIR SYNC_POOL_ROOT SYNC_NATIVE_SOURCE FSYNC_FDB_PREFIX SYNC_LIBRARY_CONFIG SYNC_LIBRARY_INDEX SYNC_LIBRARY_ROOT \
     SYNC_API_REPLICAS SYNC_NFS_VOLUME FSYNC_S3_BUCKET FSYNC_S3_REGION FSYNC_S3_PREFIX \
     FSYNC_S3_ENDPOINT FSYNC_PUBLIC_URL SYNC_PG_MAX_CONNECTIONS SYNC_PG_LOCKS_PER_TX \
-    FSYNC_DATABASE_PARTITIONS SYNC_METRICS_TOKEN_FILE SYNC_PROMETHEUS_PORT
+    FSYNC_DATABASE_PARTITIONS SYNC_METRICS_TOKEN_FILE SYNC_PROMETHEUS_PORT \
+    FSYNC_SHUTDOWN_TIMEOUT_SECS SYNC_STOP_GRACE_PERIOD
 cat >"$tmp/example" <<'EOF'
 FSYNC_S3_BUCKET=test-ciphertext
 FSYNC_S3_REGION=us-east-1
@@ -50,6 +51,13 @@ check '(.postgres.ports | not) and (.postgres.networks | keys == ["database"]) a
     .drive.environment.FSYNC_DATABASE_PARTITIONS == "256" and
     .drive.ports[0].host_ip == "127.0.0.1" and
     any(.drive.volumes[]; .source == "objects" and .target == "/app/drive-data")'
+check '.drive.init and .drive.stop_grace_period == "1m0s" and
+    .drive.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "40"'
+SYNC_STOP_GRACE_PERIOD=10m FSYNC_SHUTDOWN_TIMEOUT_SECS=580 render
+check '.drive.stop_grace_period == "10m0s" and .drive.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "580"'
+docker compose --project-name sync-check --env-file "$tmp/example" -f compose.drive.yaml config --format json >"$tmp/config"
+check '.drive.init and .drive.stop_grace_period == "1m0s" and
+    .drive.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "40"'
 render -f deploy/compose/split.yaml -f deploy/compose/nfs.yaml
 check '.drive.environment.FSYNC_REQUIRE_NFS == "true" and
     .drive.environment.FSYNC_API_ONLY == "true" and

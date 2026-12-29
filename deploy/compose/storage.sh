@@ -95,7 +95,7 @@ case "$1" in
             trap resume EXIT
         fi
         trap 'exit 1' HUP INT TERM
-        stack stop --timeout 60 drive
+        stack stop drive
         [ -z "$(stack ps --status running -q drive)" ] || fail "Drive is still running."
         dump_pair "$archive"
         if [ "${SYNC_BACKUP_KEEP_STOPPED:-false}" != true ]; then resume; fi

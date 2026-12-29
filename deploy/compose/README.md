@@ -38,6 +38,17 @@ The proxy must preserve Host. Set `DRIVE_TRUST_PROXY=true` only if it overwrites
 
 Use the [image guide](../images/README.md#pin-verified-images) to generate a verified env file for the published combined or split containers. For local builds the default application image is `sync-host:local`. Pin an approved PostgreSQL 19 image with `SYNC_POSTGRES_IMAGE` if needed. For a routine source upgrade, [check migration requirements](#upgrade-an-existing-deployment), back up first, update the checkout, run `docker compose up --build -d --wait` again and check **Instance** in the console. Use `docker compose down` to stop. **Do not run `down -v` on data you want to keep.**
 
+### Stop and restart
+
+On `docker compose stop`, `up` or `down` the server refuses new work and lets running uploads and downloads [finish](../../docs/replicas.md#stop-a-server) for up to 40 seconds. Docker kills it after 60. For slow or large uploads raise both in `.env` and keep at least 10 seconds between them.
+
+```dotenv
+FSYNC_SHUTDOWN_TIMEOUT_SECS=280
+SYNC_STOP_GRACE_PERIOD=300s
+```
+
+Drive runs under Docker's init process. A container that is still waiting for its database stops at once.
+
 ### Upload limits
 
 Leave room for the upload spool on the data volume. Both Compose files accept `FSYNC_UPLOAD_SPOOL_SIZE`, `FSYNC_UPLOAD_MAX_CONCURRENT`, `FSYNC_UPLOAD_MAX_PER_ACCOUNT` and `FSYNC_UPLOAD_IDLE_TIMEOUT_SECS` in `.env`. See [upload limits](../../docs/upload-limits.md) for sizing, defaults and retry behavior.

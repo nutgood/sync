@@ -84,6 +84,21 @@ seccompProfile:
 {{- mul $amount $unit -}}
 {{- end -}}
 
+{{/* Fit the server's drain into the grace period, so raising the latter is enough.
+     Never reject a grace period that an earlier chart accepted. */}}
+{{- define "sync.shutdownTimeout" -}}
+{{- $v := .Values -}}
+{{- $available := int $v.terminationGracePeriodSeconds -}}
+{{- if $v.cluster.enabled -}}
+{{- $available = sub $available (int $v.cluster.drainSeconds) -}}
+{{- end -}}
+{{- $limit := int (default 0 $v.shutdownTimeoutSeconds) -}}
+{{- if and $limit (gt (add $limit 10) $available) -}}
+{{ fail (printf "terminationGracePeriodSeconds must be at least %d to cover shutdownTimeoutSeconds, cluster.drainSeconds and 10 seconds to exit" (add (int $v.terminationGracePeriodSeconds) (sub (add $limit 10) $available))) }}
+{{- end -}}
+{{- default (max 1 (min 3600 (sub $available 15))) $limit -}}
+{{- end -}}
+
 {{- define "sync.validate" -}}
 {{- include "sync.validateStorage" . -}}
 {{- include "sync.validateSpaces" . -}}
