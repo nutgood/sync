@@ -20,6 +20,7 @@
     if (status.blocked) return status.blocked + (status.blocked === 1 ? " change needs review." : " changes need review.");
     const updates = status.updateRequired.length;
     if (updates) return "Sync is paused in " + updates + (updates === 1 ? " space." : " spaces.");
+    if (status.waitingForMemory?.length) return "A document needs more memory. Sync will retry in a minute.";
     if (!status.online) return "Changes stay on this device until the server responds.";
     if (traffic.delay && count && !active) return traffic.delay +
       (traffic.retryAt > Date.now() ? ". Retry after " + clock(traffic.retryAt) + "." : ". Sync will retry automatically.");

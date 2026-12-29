@@ -14,6 +14,11 @@ test("an idle queue cannot hide a paused space or mislabel uploads to other spac
   expect(writeStage(write,undefined,status,false,traffic)).toContain("update Drive");
   expect(writeStage({...write,space:"current"},undefined,status,false,traffic)).toBe("Uploading encrypted data");
   status.updateRequired=[];
+  status.waitingForMemory=["older"];
+  expect(syncSummary(status,false,traffic)).toBe("Low memory");
+  expect(writeStage(write,undefined,status,false,traffic)).toContain("waiting for memory");
+  expect(writeStage({...write,space:"current"},undefined,status,false,traffic)).toBe("Uploading encrypted data");
+  status.waitingForMemory=[];
   expect(syncSummary(status,false,traffic)).toBe("Uploading");
 });
 

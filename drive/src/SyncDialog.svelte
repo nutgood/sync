@@ -138,6 +138,12 @@
     </div>
   {:else}
     <SyncActivity {summary} {traffic} {status} {paused}/>
+    {#if status?.waitingForMemory?.length}
+      <div class="notice" role="alert">
+        Sync needs more memory to read a document in {status.waitingForMemory.includes(space.id) ? "this space" : "another space"}.
+        Close other tabs or apps to free memory. Sync will retry in a minute.
+      </div>
+    {/if}
     {#if updates}
       <div class="notice" role="alert">
         {#if updates === 1}

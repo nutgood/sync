@@ -99,6 +99,7 @@ impl Worker {
             .home
             .as_ref()
             .is_some_and(|s| status.update_required.contains(&s.id()));
+        let memory = !status.waiting_for_memory.is_empty();
         let paused = p.is_some_and(|p| p.paused);
         let progress = self
             .transfer
@@ -124,7 +125,7 @@ impl Worker {
             "blocked"
         } else if paused {
             "paused"
-        } else if self.detail.is_some() && status.online {
+        } else if memory || self.detail.is_some() && status.online {
             "attention"
         } else if self.review.is_some() {
             "review"
@@ -165,8 +166,12 @@ impl Worker {
         let space = self.home.as_ref().map(Space::id);
         let privacy = self.home.as_ref().and_then(|s| s.confidentiality().ok());
         let policy = self.conn.as_ref().and_then(|sync| sync.space_policy().ok());
+        let detail = self.detail.as_deref().or_else(|| {
+            memory
+                .then_some("Sync needs more memory to read a document. It will retry in a minute.")
+        });
         let mut next = json!({
-            "event":"status","phase":self.phase,"state":state,"detail":self.detail,
+            "event":"status","phase":self.phase,"state":state,"detail":detail,
             "enrollmentRevision":self.enrollment_revision,
             "label":self.label,"name":p.map(|p|p.name.as_str()),"unverified":p.is_some_and(|p|p.unverified),
             "drive":self.site.as_ref().map(|s|&s.drive),"api":self.site.as_ref().map(|s|&s.api),

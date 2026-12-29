@@ -52,6 +52,7 @@ fn error(e: Error) -> JsValue {
         }
         Error::Host(HostError::Cancelled) => "AbortError",
         Error::Offline => "OfflineError",
+        Error::DocumentMemory => "DocumentMemoryError",
         Error::VersionGone | Error::NotFound => "NotFoundError",
         Error::Tamper(_) | Error::SpaceFaulted(_) => "VerificationError",
         Error::Store(fsync_client::StoreError::QuotaExceeded) | Error::QuotaExceeded => {

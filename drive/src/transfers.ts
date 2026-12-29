@@ -3,7 +3,7 @@ import type { Transfers } from "../../crates/fsync-web/browser/meter";
 export { emptyTransfers, transferTime, type Transfers } from "../../crates/fsync-web/browser/meter";
 
 export function needsAttention(status: SyncStatus | null) {
-  return !!(status && (status.faults || status.blocked || status.updateRequired.length));
+  return !!(status && (status.faults || status.blocked || status.updateRequired.length || status.waitingForMemory?.length));
 }
 
 export function syncSummary(status: SyncStatus | null, paused: boolean, t: Transfers) {
@@ -11,6 +11,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
   if (!status) return "Connecting…";
   if (status.faults || status.blocked) return "Needs attention";
   if (status.updateRequired.length) return "Update Drive";
+  if (status.waitingForMemory?.length) return "Low memory";
   if (!status.online) return "Offline";
   if (t.uploading && t.downloading) return "Transferring";
   if (t.uploading) return "Uploading";
@@ -29,6 +30,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
 export function writeStage(p: Pending, previous: Pending | undefined,
   status: SyncStatus | null, paused: boolean, t: Transfers, encrypted = true) {
   if (status?.updateRequired.includes(p.space)) return "Saved on this device · update Drive to resume sync";
+  if (status?.waitingForMemory?.includes(p.space)) return "Saved on this device · waiting for memory";
   if (paused) return "Paused until you sign in";
   if (status?.online === false) return p.state === "sent"
     ? "Offline · confirmation pending" : "Saved locally · waiting for connection";
