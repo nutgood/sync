@@ -81,16 +81,17 @@ enum Item {
     Entry(Vec<u8>, Vec<u8>),
 }
 
-/// Pops the subtree on top of `stack`, loads (and verifies) its page, and pushes its
-/// entries or child subtrees in reverse order.
+/// Replace a subtree only after loading and verifying its page, so a failed or
+/// cancelled read leaves the next item in place for a retry.
 async fn expand<S: PageStore>(r: &Reader<S>, stack: &mut Vec<Item>) -> Result<(), ProllyError> {
-    let Some(Item::Sub(sub)) = stack.pop() else {
+    let Some(Item::Sub(sub)) = stack.last() else {
         return Ok(());
     };
-    let node = match &sub {
+    let node = match sub {
         Sub::Root { .. } => r.root_node().await?,
         Sub::Child { parent, idx } => r.child(parent, *idx).await?,
     };
+    stack.pop();
     match &node.page.page {
         Page::Leaf(es) => {
             for (k, v) in es.iter().rev() {

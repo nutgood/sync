@@ -337,6 +337,7 @@ impl<S: PageStore> Reader<S> {
             hi: hi.map(<[u8]>::to_vec),
             stack: Vec::new(),
             state: CursorState::Start,
+            remaining_hint: u64::MAX,
         }
     }
 
@@ -481,9 +482,17 @@ pub struct Cursor<'a, S: PageStore> {
     hi: Bound<Vec<u8>>,
     stack: Vec<Frame>,
     state: CursorState,
+    remaining_hint: u64,
 }
 
 impl<S: PageStore> Cursor<'_, S> {
+    /// Tune prefetch for a caller expecting to consume about this many entries.
+    /// This never limits iteration. A merge can skip deleted rows and keep scanning.
+    pub fn with_read_hint(mut self, entries: usize) -> Self {
+        self.remaining_hint = entries as u64;
+        self
+    }
+
     fn above_hi(&self, k: &[u8]) -> bool {
         match &self.hi {
             Bound::Unbounded => false,
@@ -497,7 +506,12 @@ impl<S: PageStore> Cursor<'_, S> {
     fn window(&self, node: &Node, start: usize) -> Result<usize, ProllyError> {
         let es = node.branch()?;
         let mut end = start;
+        let mut needed = self.remaining_hint;
         while end < es.len() && end < start + FETCH_BATCH {
+            // Seeking can skip all but one entry of the first child. Later
+            // children start at their first key, so their whole count applies.
+            let count = if end == start { 1 } else { es[end].count };
+            needed = needed.saturating_sub(count);
             end += 1;
             let past = match &self.hi {
                 Bound::Unbounded => false,
@@ -505,7 +519,7 @@ impl<S: PageStore> Cursor<'_, S> {
                     es[end - 1].key.as_slice() >= h.as_slice()
                 }
             };
-            if past {
+            if past || needed == 0 {
                 break;
             }
         }
@@ -569,6 +583,8 @@ impl<S: PageStore> Cursor<'_, S> {
         match self.state {
             CursorState::Done => return Ok(None),
             CursorState::Start => {
+                // A failed or cancelled descent may have installed ancestor frames.
+                self.stack.clear();
                 self.seek().await?;
                 self.state = CursorState::Running;
             }
@@ -596,6 +612,7 @@ impl<S: PageStore> Cursor<'_, S> {
                     self.finish();
                     return Ok(None);
                 }
+                self.remaining_hint = self.remaining_hint.saturating_sub(1);
                 return Ok(Some((k, v)));
             }
             // Leaf exhausted or a branch frame: advance.

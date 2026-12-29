@@ -248,6 +248,49 @@ fn prefetch_all_pt_8_6() {
     assert_eq!(block(e.prefetch_all(&Collect::default())).unwrap(), 0);
 }
 
+/// Retry the same iterator after a page becomes available. The first descent has
+/// already visited at least one branch when the store reports the missing leaf.
+#[test]
+fn retry_failed_cursor_and_diff_without_losing_position() {
+    let (store, k, root, expected) = setup(1500, 817);
+    assert!(root.level >= 2);
+    let r = reader(&store, &k, TINY, &root);
+    let c = Collect::default();
+    block(r.prefetch_all(&c)).unwrap();
+    let pages = c.0.into_inner();
+    let missing: Vec<_> = pages
+        .iter()
+        .filter(|p| p.level == 0)
+        .map(|p| (p.r#ref.id, store.remove(&p.r#ref.id).unwrap()))
+        .collect();
+    let r = reader(&store, &k, TINY, &root);
+    let mut cursor = r.range(Bound::Unbounded, Bound::Unbounded);
+    assert!(block(cursor.next()).is_err());
+    for (id, bytes) in missing {
+        store.insert(id, bytes);
+    }
+    for (key, value) in &expected {
+        assert_eq!(
+            block(cursor.next()).unwrap(),
+            Some((key.clone(), value.clone()))
+        );
+    }
+    assert_eq!(block(cursor.next()).unwrap(), None);
+
+    let empty = build_into(&store, &k, TINY, &dk(1), &Map::new());
+    let a = reader(&store, &k, TINY, &root);
+    let b = reader(&store, &k, TINY, &empty);
+    let mut d = diff(&a, &b);
+    let id = root.page.as_ref().unwrap().id;
+    let bytes = store.remove(&id).unwrap();
+    assert!(block(d.next()).is_err());
+    store.insert(id, bytes);
+    for (key, value) in expected {
+        assert_eq!(block(d.next()).unwrap(), Some((key, Some(value), None)));
+    }
+    assert_eq!(block(d.next()).unwrap(), None);
+}
+
 /// PT-4.1: a missing page is a store error, never "key absent".
 #[test]
 fn missing_page_is_error() {

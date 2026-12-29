@@ -265,6 +265,7 @@ impl<S: PageStore> TreeState<S> {
         let first = self
             .base
             .range(Bound::Unbounded, Bound::Unbounded)
+            .with_read_hint(1)
             .next()
             .await?;
         match first {
@@ -280,6 +281,7 @@ impl<S: PageStore> TreeState<S> {
         let past = self
             .base
             .range(Bound::Included(&hi[..]), Bound::Unbounded)
+            .with_read_hint(1)
             .next()
             .await?;
         if let Some((key, _)) = past {
@@ -291,6 +293,7 @@ impl<S: PageStore> TreeState<S> {
             if self
                 .base
                 .range(Bound::Included(&[3, 3]), Bound::Unbounded)
+                .with_read_hint(1)
                 .next()
                 .await?
                 .is_some()
@@ -373,7 +376,10 @@ impl<S: PageStore> TreeState<S> {
         if limit == 0 || empty_range(&lo, &hi) {
             return Ok(out);
         }
-        let mut cur = self.base.range(as_slice(&lo), as_slice(&hi));
+        let mut cur = self
+            .base
+            .range(as_slice(&lo), as_slice(&hi))
+            .with_read_hint(limit);
         let mut ov = self.overlay.0.range((lo.clone(), hi.clone())).peekable();
         let mut b = cur.next().await?;
         while out.len() < limit {

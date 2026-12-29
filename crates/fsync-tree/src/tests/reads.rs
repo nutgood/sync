@@ -74,6 +74,50 @@ fn partial_sync_spec_7_1() {
     assert!(store.stats().pages <= 4 * height, "{:?}", store.stats());
 }
 
+/// A probe should fetch a path, not whole batches of adjacent subtrees.
+#[test]
+fn cold_probes_only_fetch_their_paths() {
+    use crate::journal::{Header, Stream};
+    use fsync_proto::ids::{AccountId, DeviceId};
+    let (mut t, mut s, store) = big(1, 800, SMALL);
+    for with_journal in [false, true] {
+        if with_journal {
+            let head = Header {
+                stream: Stream::sealed(&[7; 32]),
+                account: AccountId([0; 32]),
+                device: DeviceId([0; 16]),
+                id: [2; 16],
+                parts: 1,
+                through: 0,
+                object: false,
+                guard: None,
+            };
+            for _ in 0..100 {
+                assert_eq!(t.op(Input::Meta(head.op(0, &[3; 32]))), Outcome::Applied);
+            }
+            let cp = t.checkpoint(2);
+            s = from_root(&t, &cp.root, SMALL);
+        }
+        let height = u64::from(s.reader().root().level) + 1;
+        assert!(height >= 3);
+        store.reset();
+        block(s.apply(
+            OpPos {
+                seq: t.seq + 1,
+                idx: 0,
+            },
+            Input::NoTreeEffect,
+        ))
+        .unwrap();
+        assert!(store.stats().pages <= 2 * height, "{:?}", store.stats());
+
+        s.reader().clear_cache();
+        store.reset();
+        assert_eq!(block(s.children(nid(0), None, 1)).unwrap().len(), 1);
+        assert!(store.stats().pages <= height, "{:?}", store.stats());
+    }
+}
+
 /// PT-7.9: children pagination with `after`, merged over base and overlay.
 #[test]
 fn children_pagination_and_overlay_merge() {
