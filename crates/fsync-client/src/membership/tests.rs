@@ -431,8 +431,15 @@ fn device_revocation() {
     let c = a.inner.space_cell(&s.id()).unwrap();
     let e0 = c.view().unwrap().state.current_epoch().unwrap();
     let out = block_on(a.devices().revoke(phone_id)).unwrap();
-    assert!(out.unrotated.is_empty());
     let chain = block_on(crate::account::onboard::own_chain(&a.inner)).unwrap();
+    let app_key = chain
+        .keys()
+        .find(|k| !k.primary && k.recoverable)
+        .unwrap()
+        .key_id;
+    // The lost phone held the primary and could read the tablet's copy.
+    // The laptop lacks a direct grant, so the tablet must rotate this one.
+    assert_eq!(out.unrotated, [app_key]);
     assert!(!chain.device_current(&phone_id));
     let pk = chain.primary_key_id();
     assert_eq!(chain.current_generation(&pk).unwrap().generation, 1);
@@ -1082,9 +1089,116 @@ fn app_copy_is_repaired_when_a_direct_grant_is_available() {
     assert!(out.unrecoverable.is_empty());
     let devices = block_on(tablet.devices().list()).unwrap();
     assert!(!devices.iter().any(|d| d.recovery_unavailable));
-    assert!(tablet.inner.identity().unwrap().akey(&key, 0).is_some());
+    // The lost phone could read app copies, so the direct holder also
+    // rotated the app key. Its new generation is readable by this tablet.
+    assert!(tablet.inner.identity().unwrap().akey(&key, 1).is_some());
     // Reading a copy does not confer permission to rotate as a direct holder.
     let revoked = block_on(tablet.devices().revoke(device_of(&owner))).unwrap();
     assert_eq!(revoked.unrotated, [key]);
     assert!(revoked.unrecoverable.is_empty());
+}
+
+#[test]
+fn recovery_rotates_an_app_key_after_earlier_removal_of_its_only_holder() {
+    check_recovered_rotation(true);
+}
+
+#[test]
+fn recovery_rotates_app_keys_readable_by_the_removed_primary() {
+    check_recovered_rotation(false);
+}
+
+fn check_recovered_rotation(remove_app_first: bool) {
+    use crate::testing::flows::{server, signed_up};
+    let email = "recover-rotate@example.org";
+    let srv = server();
+    let first = open(&srv, &MemoryStore::new(), email, "laptop");
+    let master = signed_up(&first);
+    let tablet = open(&srv, &MemoryStore::new(), email, "tablet");
+    let pair = block_on(tablet.request_enrollment(KeyChoice::Own)).unwrap();
+    block_on(first.devices().approve(&pair.enrollment_id, KeyChoice::Own)).unwrap();
+    block_on(tablet.await_enrollment()).unwrap();
+    let key = block_on(tablet.devices().list())
+        .unwrap()
+        .into_iter()
+        .find(|d| d.this_device)
+        .unwrap()
+        .keys[0];
+    if remove_app_first {
+        let out = block_on(first.devices().revoke(device_of(&tablet))).unwrap();
+        assert_eq!(out.unrotated, [key]);
+    }
+    let replacement = open(&srv, &MemoryStore::new(), email, "replacement");
+    let recovered = block_on(replacement.recover(&master)).unwrap();
+    let remove = if remove_app_first {
+        // Neither requested target originally held the app key directly.
+        vec![]
+    } else {
+        vec![device_of(&first)]
+    };
+    let ceremony = block_on(recovered.complete(&replacement, remove)).unwrap();
+    let groups = crate::account::master_groups(&ceremony.text);
+    let answers: Vec<_> = ceremony
+        .ask_groups
+        .iter()
+        .map(|i| (*i, groups[usize::from(*i) - 1].to_string()))
+        .collect();
+    block_on(replacement.confirm_master_key(&answers)).unwrap();
+    let chain = block_on(crate::account::onboard::own_chain(&replacement.inner)).unwrap();
+    assert_eq!(chain.current_generation(&key).unwrap().generation, 1);
+    assert!(chain.holds_key(&device_of(&replacement), &key));
+    assert_eq!(
+        chain.holds_key(&device_of(&tablet), &key),
+        !remove_app_first
+    );
+    // The earlier removal cannot cause another rotation of the new generation.
+    let again = block_on(replacement.devices().revoke(device_of(&first))).unwrap();
+    assert!(again.unrotated.is_empty());
+    let chain = block_on(crate::account::onboard::own_chain(&replacement.inner)).unwrap();
+    assert_eq!(chain.current_generation(&key).unwrap().generation, 1);
+}
+
+/// This replica has never authored a keyring entry. Loading just the
+/// authors' chains on restart would turn an app reader into an admin.
+#[test]
+fn indirect_app_member_stays_a_reader_after_offline_reopen() {
+    let (srv, owner, space) = setup("owner@example.org");
+    let db = MemoryStore::new();
+    let email = "reader@example.org";
+    let primary = open(&srv, &db, email, "laptop");
+    crate::testing::flows::signed_up(&primary);
+    let app = open(&srv, &MemoryStore::new(), email, "notes");
+    let pair = block_on(app.request_enrollment(KeyChoice::Own)).unwrap();
+    block_on(
+        primary
+            .devices()
+            .approve(&pair.enrollment_id, KeyChoice::Own),
+    )
+    .unwrap();
+    block_on(app.await_enrollment()).unwrap();
+    let mut options = opts(email, true, Delivery::SelfDelivered);
+    options.role = Role::Admin;
+    let invite = block_on(space.share("/", options)).unwrap();
+    block_on(app.accept_invite(&invite.link, None)).unwrap();
+    block_on(space.complete_invite(invite.invite_id, true)).unwrap();
+    block_on(owner.flush()).unwrap();
+    block_on(app.flush()).unwrap();
+    let direct = app.inner.space_cell(&space.id()).unwrap();
+    assert!(crate::checkpoint::may_checkpoint(&app.inner, &direct));
+
+    block_on(primary.flush()).unwrap();
+    let check = |reader: &Sync| {
+        let shared = block_on(reader.space_by_id(space.id())).unwrap();
+        assert_eq!(shared.verified_info().unwrap().role, Role::Reader);
+        let cell = reader.inner.space_cell(&space.id()).unwrap();
+        assert!(!crate::checkpoint::may_checkpoint(&reader.inner, &cell));
+        assert!(matches!(
+            block_on(shared.mkdir("/no-grant")),
+            Err(Error::InvalidArgument(_))
+        ));
+    };
+    check(&primary);
+    drop(primary);
+    srv.set_intercept(|_| panic!("offline reopen must use cached grants"));
+    check(&open(&srv, &db, email, "laptop"));
 }

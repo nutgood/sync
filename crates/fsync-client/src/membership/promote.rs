@@ -242,9 +242,8 @@ async fn build(
     let prec = pcell.rec();
     let me = fsync_proto::ids::MemberId::from(id.account_id());
     if !pview
-        .state
-        .role_at(pview.state.len(), &me)
-        .is_some_and(|r| r.is_admin())
+        .local_member(inner, &me)
+        .is_some_and(|m| m.role.is_admin())
     {
         return Err(Error::InvalidArgument("only admins promote nodes".into()));
     }

@@ -700,7 +700,11 @@ impl Sync {
         let mut unresolved = None;
         for sum in listed {
             // The listing is unverified: it only narrows the candidates.
-            if sum.owner != id.account_id() || sum.parent.is_some() || sum.namespace != ns {
+            if sum.owner != id.account_id()
+                || sum.parent.is_some()
+                || sum.namespace != ns
+                || sum.role != Role::Owner
+            {
                 continue;
             }
             let Some(cell) = inner.space_cell(&sum.space_id) else {
@@ -717,6 +721,9 @@ impl Sync {
                 continue;
             };
             if view.state.owner() != id.account_id()
+                || !view
+                    .local_member(inner, &MemberId::from(id.account_id()))
+                    .is_some_and(|m| m.role == Role::Owner)
                 || view.state.parent().is_some()
                 || view.state.namespace() != ns
             {
@@ -1027,6 +1034,17 @@ impl Sync {
     }
 
     // ---------------------------------------------------------------- test hooks (C-2.12)
+
+    /// IDs on the first page of an older client's direct-membership list.
+    #[cfg(feature = "test-hooks")]
+    pub async fn debug_direct_spaces(&self) -> Result<Vec<SpaceId>, Error> {
+        let page = self
+            .inner
+            .api
+            .spaces_page(None, None, config::SPACE_PAGE_LIMIT)
+            .await?;
+        Ok(page.items.into_iter().map(|s| s.space_id).collect())
+    }
 
     /// Verified state of a space, for assertions (C-2.12).
     #[cfg(feature = "test-hooks")]

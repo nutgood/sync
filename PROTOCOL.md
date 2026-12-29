@@ -854,7 +854,7 @@ Authentication answers four separate questions: who the person is (OIDC), which 
 - **Session.** The device sends its ID token, account ID, device ID and a nonce. The instance replies with its own nonce and a hybrid KEM ciphertext encapsulated to the device’s `DKem`. The device returns a composite `DSig` signature over `"fsync session v1"`, the instance, account ID, device ID, the ciphertext and both nonces. The KEM’s shared secret becomes the session key. The instance checks that the token comes from a trusted issuer, that the identity is bound to the account, and that the device is current in the account chain. It then issues a session token valid for 1 hour.
 - **Requests.** Every HTTP request carries the session token and a BLAKE3 MAC under the session key over the method, path, body hash and a timestamp. The instance never accepts an issuer’s tokens directly.
 - **Refresh.** A new session needs a new device signature. The instance MAY require a fresh ID token at most every 30 days.
-- **Authorization.** The instance decides each request from the space keyring and the account chain: a device reaches a space only if the account is a member and the device holds the account key that membership names. Tokens carry no per-space scopes.
+- **Authorization.** The instance checks the space keyring and the account chain on each request. For an account membership, the device needs a grant for the key the membership names. Section 4.2 also allows a primary holder to read a recoverable app space. Only direct holders can send live updates or act with the account’s full role. Tokens carry no per-space scopes.
 - **First sign-in.** With no account bound to the identity, the device creates its keys and the primary account key, writes account chain entry 0, binds the identity, and has the person save the master key (section 4.6).
 - **New device.** Sign-in plus an enrollment entry signed by an existing device, approved on the same machine or from another by QR code or short code. Sign-in alone never enrolls a device.
 - **Recovery.** The master key lets a new device take the primary key and enroll itself (section 4.6).
@@ -1133,7 +1133,7 @@ Each call states one of these levels.
 | Public | Anyone | Nothing |
 | ID token | A person signed in at the issuer, on a device with no session yet | `id_token` in the JSON body, or the header `FSync-Id-Token` when the body is CBOR |
 | Session | An enrolled device with a session | The three headers below |
-| Session, with a role | As above, and the account holds that role in the space, or the device holds the primary key | The same headers; the server checks the keyring or account chain |
+| Session, with a role | The account has the role and the device holds the membership key. A primary holder may also read recoverable app spaces | The same headers; the server checks the keyring or account chain |
 | Link | The holder of a share link | `Authorization: FSync-Link <bearer>` |
 
 ```
@@ -1795,11 +1795,11 @@ interface SpaceCreateResponse { space_id: Hex }
 
 ## `GET /v1/spaces`
 
-Lists the spaces the calling device can open: those where the account is a member and the device holds the account key that membership names.
+Lists spaces where the device holds the membership key. A client that can open app keys through the primary key may also ask for those spaces with `recoverable=true`. They appear as read-only unless the device has its own grant. Older clients can omit this option.
 
 **Who may call:** Session.
 
-**Request:** query `namespace` (optional filter), `after`, `limit`.
+**Request:** query `namespace` (optional filter), `after`, `limit`, `recoverable` (optional, default false).
 
 **Response:** `Page<SpaceSummary>`.
 
@@ -2658,7 +2658,7 @@ interface Problem {
 | `unauthorized` | 401 | Token, MAC or device signature invalid | Open a new session |
 | `signin_required` | 401 | A fresh ID token is needed | Sign in again |
 | `not_member` | 403 | Account is not a member of the space | Stop |
-| `key_not_held` | 403 | The device does not hold the account key this membership names | Ask a device that does |
+| `key_not_held` | 403 | The device lacks the grant this action requires | Use a device that holds the membership key |
 | `not_writer` | 403 | Account is not a writer or admin | Stop |
 | `not_admin` | 403 | Needs an admin, or the checkpoint role | Stop |
 | `invite_email_mismatch` | 403 | Signed-in email differs from the invited address | Sign in with the invited address |

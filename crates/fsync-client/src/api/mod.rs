@@ -715,7 +715,8 @@ impl Api {
             .await
     }
 
-    /// One page of `GET /v1/spaces` (query order: `namespace`, `after`, `limit`, C-7.2).
+    /// One page of direct memberships, for keyring reconciliation and
+    /// compatibility with clients that do not request app recovery.
     pub(crate) async fn spaces_page(
         &self,
         namespace: Option<&str>,
@@ -723,7 +724,7 @@ impl Api {
         limit: u32,
     ) -> Result<Page<SpaceSummary>, Error> {
         Ok(self
-            .space_listing(namespace, after, limit, false)
+            .space_listing(namespace, after, limit, false, false)
             .await?
             .page)
     }
@@ -734,6 +735,7 @@ impl Api {
         after: Option<&str>,
         limit: u32,
         partial: bool,
+        recoverable: bool,
     ) -> Result<SpacePage, Error> {
         let mut q = Vec::new();
         if let Some(n) = namespace {
@@ -745,6 +747,11 @@ impl Api {
         q.push(format!("limit={limit}"));
         if partial {
             q.push("partial=true".to_owned());
+        }
+        // Opt into application spaces readable through a primary grant.
+        // Servers from before this capability list direct memberships only.
+        if recoverable {
+            q.push("recoverable=true".to_owned());
         }
         let listing: SpacePage = self
             .json_resp(Req::new(Method::Get, format!("/v1/spaces?{}", q.join("&"))))

@@ -448,7 +448,13 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
     loop {
         let page = inner
             .api
-            .space_listing(ns.as_deref(), after.as_deref(), SPACE_PAGE_LIMIT, partial)
+            .space_listing(
+                ns.as_deref(),
+                after.as_deref(),
+                SPACE_PAGE_LIMIT,
+                partial,
+                true,
+            )
             .await?;
         // A temporarily unavailable space is not a revocation. Preserve
         // its existing record without inventing one for an unseen space.
@@ -534,6 +540,11 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
 
 /// Loads every space of the local store at open (records, keyring views, epoch keys).
 pub(crate) async fn load_spaces(inner: &Inner) -> Result<(), Error> {
+    // App and group readers may never have signed an entry here. Load our
+    // own chain as well as the authors' chains before deriving offline roles.
+    if let Ok(id) = inner.ready_identity() {
+        crate::account::chain::load_chain(inner, &id.account_id()).await?;
+    }
     let mut update_required = BTreeSet::new();
     let mut faulted = Vec::new();
     for (k, v) in inner.db.scan(table::SPACE, &[], None, usize::MAX).await? {
@@ -544,13 +555,6 @@ pub(crate) async fn load_spaces(inner: &Inner) -> Result<(), Error> {
             .map_err(|e| Error::Store(crate::host::StoreError::Corrupt(format!("space: {e}"))))?;
         let cell = SpaceCell::new(s, rec);
         if let Some(view) = crate::keyring::load_view(inner, &s).await? {
-            // A group reader may never have signed a record here. Replay
-            // their own cached enrollment as well as the authors' chains.
-            if view.state.server_access_at(view.state.len()).is_some()
-                && let Ok(id) = inner.ready_identity()
-            {
-                crate::account::chain::load_chain(inner, &id.account_id()).await?;
-            }
             *cell.view.borrow_mut() = Some(Rc::new(view));
         }
         inner.spaces.borrow_mut().insert(s, cell.clone());

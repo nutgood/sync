@@ -416,6 +416,11 @@ fn recoverable_app_key_survives_losing_the_app_and_primary_devices() {
                 .all(|s| s.space_id != private.id())
         );
 
+        // Older clients cannot open app keys held through the primary.
+        // Simulate their request against this same real server.
+        let legacy_list = first.sync.debug_direct_spaces().await.unwrap();
+        assert!(legacy_list.contains(&private.id()));
+        assert!(!legacy_list.contains(&notes.id()));
         let listed = first.sync.spaces().await.unwrap();
         let entry = listed
             .iter()
@@ -433,6 +438,14 @@ fn recoverable_app_key_survives_losing_the_app_and_primary_devices() {
             b"before loss"
         );
         assert!(via_primary.mkdir("/no-write-grant").await.is_err());
+
+        // Name lookup and home adoption must select writable roots even
+        // when an app uses the same namespace and the same name.
+        let own = first.sync.space("notebook").await.unwrap();
+        assert_ne!(own.id(), notes.id());
+        own.mkdir("/my-folder").await.unwrap();
+        first.flush().await;
+        assert_eq!(first.sync.space("notebook").await.unwrap().id(), own.id());
 
         let restored = env.device(&alice, "restored", DeviceOpts::default()).await;
         let recovery = restored.sync.recover(&old.text).await.unwrap();

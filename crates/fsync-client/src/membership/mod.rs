@@ -60,10 +60,14 @@ fn parent_mount(drafts: &[Draft], inner: &Inner, d: &SpaceId) -> Option<Vec<u8>>
 }
 
 fn admin_check(inner: &Inner, d: &Draft, id: &Identity) -> Result<(), Error> {
-    let _ = inner;
     if d.state
-        .role_at(d.state.len(), &MemberId::from(id.account_id()))
-        .is_some_and(Role::is_admin)
+        .member_at(d.state.len(), &MemberId::from(id.account_id()))
+        .is_some_and(|m| {
+            m.role.is_admin()
+                && inner
+                    .chain(&id.account_id())
+                    .is_some_and(|chain| chain.holds_key(&id.device_id(), &m.key_id))
+        })
     {
         Ok(())
     } else {
@@ -693,9 +697,8 @@ fn writer_here(inner: &Inner, cell: &SpaceCell) -> bool {
         return false;
     };
     cell.view().is_some_and(|v| {
-        v.state
-            .role_at(v.state.len(), &MemberId::from(id.account_id()))
-            .is_some_and(Role::can_write)
+        v.local_member(inner, &MemberId::from(id.account_id()))
+            .is_some_and(|m| m.role.can_write())
     })
 }
 
@@ -974,12 +977,28 @@ async fn run_revoke(
     }
     // Step 2: keys a removed device holds at their current generation; primary first.
     let primary = chain.primary_key_id();
+    // Every primary holder could read a recoverable app key, even
+    // without a signing grant. Include older removals too: a replacement
+    // enrolled by the master may now hold a previously unrotatable key.
+    // A generation introduced after the removal needs no further work.
+    let last_primary_removal = chain
+        .devices()
+        .filter_map(|d| d.removed_n.map(|n| (n, d.device_id)))
+        .filter(|(_, d)| chain.device_held_key(d, &primary, 0))
+        .map(|(n, _)| n)
+        .max();
     let mut order: Vec<KeyId> = chain
         .keys()
         // The enrollment signer never wraps an encrypted space. Revocation
         // invalidates the removed device's session and signatures immediately.
         .filter(|k| !k.plaintext_only())
-        .filter(|k| devices.iter().any(|d| k.current().holders.contains_key(d)))
+        .filter(|k| {
+            let current = k.current();
+            current.holders.keys().any(|d| !chain.device_current(d))
+                || (k.recoverable
+                    && !k.primary
+                    && last_primary_removal.is_some_and(|n| current.introduced_n < n))
+        })
         .map(|k| k.key_id)
         .collect();
     order.sort_by_key(|k| (*k != primary, *k));

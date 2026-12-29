@@ -1181,8 +1181,8 @@ pub(crate) fn may_checkpoint(inner: &Inner, cell: &SpaceCell) -> bool {
         return false;
     };
     cell.view().is_some_and(|v| {
-        v.state
-            .is_checkpointer_at(v.state.len(), &MemberId::from(id.account_id()))
+        v.local_member(inner, &MemberId::from(id.account_id()))
+            .is_some_and(|m| m.checkpointer || m.role.is_admin())
     })
 }
 

@@ -96,9 +96,11 @@ pub async fn list_spaces(
     namespace: Option<String>,
     page: Pagination,
 ) -> ApiResult<Page<SpaceSummary>> {
-    Ok(list_space_page(state, session, namespace, page, false)
-        .await?
-        .page)
+    Ok(
+        list_space_page(state, session, namespace, page, false, false)
+            .await?
+            .page,
+    )
 }
 
 pub(crate) async fn list_space_page(
@@ -107,6 +109,7 @@ pub(crate) async fn list_space_page(
     namespace: Option<String>,
     page: Pagination,
     partial: bool,
+    recoverable: bool,
 ) -> ApiResult<SpacePage> {
     let after = match &page.after {
         Some(a) => Some(crate::http::parse_hex::<16>(a, "after")?),
@@ -187,6 +190,11 @@ pub(crate) async fn list_space_page(
                     continue;
                 }
                 let a = authorize_space(&st.chains, tx, &p, sid, Need::Read, now)?;
+                // Older clients only understand direct grants. Filter
+                // before applying the page limit and deriving its cursor.
+                if a.via_primary && !recoverable {
+                    continue;
+                }
                 // Never hide an authorization or storage failure. A missing
                 // head after successful authorization is local to this space.
                 let item = if partial && a.head.is_none() {

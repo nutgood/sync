@@ -254,6 +254,8 @@ pub enum Need {
 /// The result of [`authorize_space`].
 #[derive(Clone, Debug)]
 pub struct SpaceAuth {
+    /// Read access via a recoverable app key on a primary holder.
+    pub via_primary: bool,
     pub space_id: [u8; 16],
     pub space: SpaceRow,
     pub head: Option<HeadRow>,
@@ -387,6 +389,7 @@ pub fn authorize_space(
                 return Err(ApiError::not_found());
             }
             Ok(SpaceAuth {
+                via_primary: false,
                 space_id,
                 space,
                 head,
@@ -417,6 +420,7 @@ pub fn authorize_space(
                 // The account may own the space, but this device can only
                 // read it through its primary key. Never grant owner rights.
                 return Ok(SpaceAuth {
+                    via_primary: true,
                     space_id,
                     space,
                     head,
@@ -446,6 +450,7 @@ pub fn authorize_space(
             }
             let checkpointer = rank >= 3 || member.checkpointer;
             Ok(SpaceAuth {
+                via_primary: false,
                 space_id,
                 space,
                 head,

@@ -2350,8 +2350,11 @@ member of its parent can still rotate `S'` alone: its `parent_wrap` targets the 
 2. For every account key `K` that `D` held at its current generation and that this device
    holds: `rotate-key(K)` with a fresh KEM pair, `generation + 1`, grants to every
    remaining holder, and for recoverable keys a new `wrapped_to_primary` (C-22 SI-11).
-   Keys `D` held that this device does not hold are reported in the result
-   (`RevokeOutcome.unrotated`); a holder of them must rotate.
+   Include recoverable app keys that a removed primary device could read.
+   Recheck previous removals too. A device enrolled by the master may be the
+   first to receive a grant for a key after the last holder was removed.
+   Report keys this device cannot rotate in `RevokeOutcome.unrotated`.
+   A remaining direct holder must rotate those keys.
    **Primary rotation and `rewraps`** (encoding.md E-5.2, L2 enforced by
    `AccountState::apply` on server and client): when `K` is the primary key, its
    `rotate-key` is appended first and carries `RotateKeyBody.rewraps`, exactly one

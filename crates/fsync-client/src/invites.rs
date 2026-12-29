@@ -145,11 +145,10 @@ pub(crate) async fn create(
         let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
         let mut d = Draft::of(&cell)?;
         let me = MemberId::from(id.account_id());
-        if !d
-            .state
-            .role_at(d.state.len(), &me)
-            .is_some_and(Role::is_admin)
-        {
+        if !cell.view().is_some_and(|v| {
+            v.local_member(inner, &me)
+                .is_some_and(|m| m.role.is_admin())
+        }) {
             return Err(Error::InvalidArgument("only admins invite".into()));
         }
         let wraps = match &k_inv {
@@ -291,9 +290,10 @@ pub(crate) async fn accept(
     // Step 5: the chosen key, else the primary if held, else this device's own key.
     let chain = crate::account::onboard::own_chain(inner).await?;
     let held = |k: &KeyId| {
-        chain
-            .current_generation(k)
-            .is_some_and(|g| id.akey(k, g.generation).is_some())
+        chain.holds_key(&id.device_id(), k)
+            && chain
+                .current_generation(k)
+                .is_some_and(|g| id.akey(k, g.generation).is_some())
     };
     let account_key_id = match key {
         Some(k) if held(&k) => k,
@@ -599,9 +599,8 @@ pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
             continue;
         }
         let admin = cell.view().is_some_and(|v| {
-            v.state
-                .role_at(v.state.len(), &me)
-                .is_some_and(Role::is_admin)
+            v.local_member(inner, &me)
+                .is_some_and(|m| m.role.is_admin())
         });
         if !admin {
             continue;

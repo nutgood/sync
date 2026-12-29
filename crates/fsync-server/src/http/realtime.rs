@@ -309,6 +309,7 @@ async fn handshake(st: &AppState, inbox: &mut Inbox, out: &Outbox) -> Option<Ses
 /// before this snapshot also covers changes between the check and the ACK.
 struct StartPosition {
     expiry_ms: Option<Ms>,
+    can_send_live: bool,
     backlog: bool,
 }
 
@@ -345,6 +346,7 @@ fn validate_positions(
             return Err(ApiError::invalid("position beyond the space's head").space_id(sid));
         }
         starts.push(StartPosition {
+            can_send_live: !a.via_primary,
             expiry_ms: a
                 .member
                 .filter(|m| m.kind == "machine")
@@ -380,6 +382,7 @@ struct Sub {
     delivered_seq: u64,
     /// A machine member's expiry: pushes stop after it (spec 7.9).
     expiry_ms: Option<Ms>,
+    can_send_live: bool,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -820,6 +823,16 @@ impl Conn {
             .await;
             return;
         }
+        // A primary reader may subscribe to the app's changes. Sending
+        // presence requires a direct grant even on a single-node server.
+        if self.subs.get(&space).is_some_and(|s| !s.can_send_live) {
+            self.send(reject(
+                id,
+                ApiError::new(ErrorCode::KeyNotHeld).space_id(space),
+            ))
+            .await;
+            return;
+        }
         if m.device_id.0 != self.session.device_id {
             self.send(reject(
                 id,
@@ -1079,6 +1092,7 @@ impl Conn {
                     delivered_n: s.keyring_n,
                     delivered_seq: s.seq,
                     expiry_ms: start.expiry_ms,
+                    can_send_live: start.can_send_live,
                     _slot: slot,
                 },
             );
@@ -1140,6 +1154,7 @@ impl Conn {
                 sub.delivered_n = page.through_n;
                 sub.delivered_seq = page.through_seq;
                 sub.expiry_ms = page.expiry_ms;
+                sub.can_send_live = page.can_send_live;
             }
             if self.closed || !page.more {
                 return;
@@ -1192,9 +1207,11 @@ impl Conn {
                 out.push((
                     *s,
                     a.map(|a| {
-                        a.member
+                        let expiry = a
+                            .member
                             .filter(|m| m.kind == "machine")
-                            .and_then(|m| m.expiry_ms)
+                            .and_then(|m| m.expiry_ms);
+                        (expiry, !a.via_primary)
                     }),
                 ));
             }
@@ -1216,9 +1233,10 @@ impl Conn {
         };
         for (s, res) in results {
             match res {
-                Ok(exp) => {
+                Ok((exp, can_send_live)) => {
                     if let Some(sub) = self.subs.get_mut(&s) {
                         sub.expiry_ms = exp;
+                        sub.can_send_live = can_send_live;
                     }
                 }
                 Err(removed) => {
@@ -1409,6 +1427,7 @@ struct Page {
     through_n: u32,
     through_seq: u64,
     expiry_ms: Option<Ms>,
+    can_send_live: bool,
     /// The head was further when this was read.
     more: bool,
 }
@@ -1433,6 +1452,7 @@ fn read_page(
         needs: None,
         through_n: after_n,
         through_seq: after_seq,
+        can_send_live: !a.via_primary,
         expiry_ms: a
             .member
             .filter(|m| m.kind == "machine")

@@ -118,8 +118,13 @@ async fn list(
         None | Some("false") => false,
         _ => return Err(ApiError::invalid("partial must be true or false")),
     };
+    let recoverable = match q.get("recoverable").map(String::as_str) {
+        Some("true") => true,
+        None | Some("false") => false,
+        _ => return Err(ApiError::invalid("recoverable must be true or false")),
+    };
     Ok(super::json(
-        &spaces::list_space_page(&st, s, ns, page, partial).await?,
+        &spaces::list_space_page(&st, s, ns, page, partial, recoverable).await?,
     ))
 }
 
