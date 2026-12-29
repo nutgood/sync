@@ -2087,7 +2087,9 @@ namespace cap.
 5. For file storage, lock each bounded group's stripes and commit cleanup records
    for the distinct files about to be installed. Run `BlobStore::put_after` for the group,
    then stage the successful prefix in request order (S-9.4.3). Remove the matching
-   cleanup records in that transaction. The first failed put or stage ends the prefix.
+   cleanup records in that transaction. If `blob[C]` names a pooled object, the new file
+   has no owner: queue it for removal after the 7-day recovery window instead. The first
+   failed put or stage ends the prefix. A cleanup error never replaces this result.
 6. Response: if at least one chunk staged or no failure: 200 `UploadResponse{staged,
    failed?}`; if nothing staged and a failure occurred: the failure as a Problem with its
    status (API "as the call's status when nothing was staged").

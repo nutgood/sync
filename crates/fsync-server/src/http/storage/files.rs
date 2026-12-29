@@ -37,7 +37,7 @@ async fn publish(
         for item in &items {
             manifests::stage_stored(tx, &ctx, &item.chunk_id, item.len, now, None)?;
             if item.at.is_some() {
-                blob_delete::T.delete(tx, &blob_delete::key(&item.chunk_id))?;
+                manifests::finish_file_install(tx, &item.chunk_id, now)?;
             }
         }
         if finish {

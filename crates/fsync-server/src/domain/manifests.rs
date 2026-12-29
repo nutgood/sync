@@ -309,6 +309,31 @@ pub(crate) fn queue_file_cleanup(
     Ok(())
 }
 
+/// Settle the cleanup record in the transaction that staged this file.
+/// The chunk may already live in a pool, whose mapping `stage_stored` keeps.
+/// Nothing refers to the local file then. It may still be the source of a
+/// recent move, so it goes through the same recovery window.
+pub(crate) fn finish_file_install(
+    tx: &mut (impl WriteTx + ?Sized),
+    chunk: &[u8; 32],
+    now: Ms,
+) -> Result<(), StoreError> {
+    let owned = tables::blob::T
+        .get(tx, &tables::blob::key(chunk))?
+        .is_some_and(|row| row.object.is_none());
+    if !owned {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::pools::moves::retire_file(tx, chunk, now)?;
+        // Pools never move files here. Leave the record to the worker.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = now;
+            return Ok(());
+        }
+    }
+    tables::blob_delete::T.delete(tx, &tables::blob_delete::key(chunk))
+}
+
 /// Check file ownership before unlinking. Hold all affected chunk stripes
 /// through this check and the unlink. A timed-out PostgreSQL COMMIT can
 /// still be waiting for a standby after the client returned its stripe.

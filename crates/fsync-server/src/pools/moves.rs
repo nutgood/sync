@@ -449,6 +449,18 @@ fn finish(tx: &mut dyn WriteTx, claim: &Claim, now: Ms, failure: Option<&str>) -
     Ok(copied)
 }
 
+/// Queue an unowned local copy of a pooled chunk for removal. Whole days
+/// keep repeated uploads from adding a record each.
+pub(crate) fn retire_file(
+    tx: &mut (impl WriteTx + ?Sized),
+    chunk: &Chunk,
+    now: Ms,
+) -> Result<(), StoreError> {
+    let due = now.saturating_add(objects::RECOVERY_WINDOW);
+    let due = due.saturating_add((-due).rem_euclid(crate::DAY));
+    tx.put(Table::Host, &queue_key(OLD_FILE, due, chunk), &[1])
+}
+
 pub(crate) async fn release_files(st: &AppState) -> ApiResult<()> {
     let now = st.now_ms();
     loop {

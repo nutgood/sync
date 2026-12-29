@@ -288,7 +288,7 @@ impl Prepared {
             None => {
                 for item in &self.missing {
                     manifests::stage_stored(tx, ctx, &item.id, item.size, now, None)?;
-                    tables::blob_delete::T.delete(tx, &tables::blob_delete::key(&item.id))?;
+                    manifests::finish_file_install(tx, &item.id, now)?;
                 }
             }
         }
