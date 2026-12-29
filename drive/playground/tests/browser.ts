@@ -19,6 +19,9 @@ type Audit = {
   rollbacks: number;
   requests: number;
   tables: string[];
+  // The saved limit of each account, and the workers that still run.
+  quotas: unknown[];
+  workers: number;
 };
 declare global {
   interface Window {
@@ -27,7 +30,7 @@ declare global {
 }
 function listen(model: Model) {
   const audit: Audit = window.audit = {
-    problems: [], snapshots: 0, rollbacks: 0, requests: 0, tables: [],
+    problems: [], snapshots: 0, rollbacks: 0, requests: 0, tables: [], quotas: [], workers: 0,
   };
   const sorted = (_: string, value: unknown) => {
     if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -38,6 +41,7 @@ function listen(model: Model) {
   window.Worker = class extends Worker {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
+      audit.workers++;
       let last: Snapshot | undefined;
       this.addEventListener("message", ({ data }: MessageEvent<Update>) => {
         if (data.fatal) audit.problems.push("Worker stopped");
@@ -46,16 +50,28 @@ function listen(model: Model) {
         last = data.state;
         audit.snapshots++;
         if (data.dropped) audit.problems.push("Lost trace events");
+        // The page counts calls and shows replies within one action. Each
+        // request must arrive together with its reply.
+        const ids = (kind: string, id: "id" | "request") =>
+          data.events.filter(e => e.kind === kind).map(e => e[id]).sort((a, b) => a! - b!).join();
+        if (ids("request", "id") !== ids("response", "request")) {
+          audit.problems.push("Snapshot " + audit.snapshots + " separates a request from its reply");
+        }
         audit.requests += data.events.filter(e => e.kind === "request").length;
         audit.rollbacks += data.events.filter(e => e.kind === "tx" && !e.ok).length;
         const result = model.replay(start.tables, data.events, Infinity);
         audit.tables = Object.keys(data.state.tables);
+        audit.quotas = data.state.tables.account.rows.map(row => row.fields?.quota_override ?? null);
         for (const name of audit.tables) {
           if (JSON.stringify(result[name], sorted) !== JSON.stringify(data.state.tables[name], sorted)) {
             audit.problems.push("Snapshot " + audit.snapshots + " disagrees with replay for " + name);
           }
         }
       });
+    }
+    terminate() {
+      audit.workers--;
+      super.terminate();
     }
   };
 }

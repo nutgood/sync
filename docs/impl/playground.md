@@ -83,6 +83,8 @@ The page runs the [Rust clients](../../crates/fsync-client/) and the [Sync serve
 
 The demo uses a test sign-in service and mailbox. It can show you what each device sees. Use sample data. A file you export can include names or text that only the client could read. This demo cannot test a real network, a sign-in provider, a disk failure or a storage service.
 
+With live updates on, a request appears in the list once its reply arrives. The request, its database changes and its reply stay together.
+
 The playground keeps 32 recent actions. If a trace fills its buffer of 4,096 events, you can still see the final state. For a file upload, choose up to 12 files. Keep each file at or below 8 MiB and the total at or below 16 MiB.
 
 ## Build and test

@@ -339,8 +339,9 @@ impl Playground {
             device["store"] = replica::snapshot(&d.store).await?;
             devices.push(device);
         }
+        // Nothing can await between the position and the reads that follow.
         Ok(
-            json!({"up":self.up.get(),"now":self.clock.now_ms(),"devices":devices,"tables":self.db.snapshot()?,
+            json!({"through":self.trace.position(),"up":self.up.get(),"now":self.clock.now_ms(),"devices":devices,"tables":self.db.snapshot()?,
             "objects":self.blobs.snapshot(),"home":self.home.get(),
             "workers":fsync_server::Worker::ALL.map(|w|w.name())}),
         )
@@ -405,6 +406,9 @@ impl Playground {
             "live" => {
                 if let Some(task) = d.live.take() {
                     task.abort();
+                    // Let the task drop its requests. They end in this
+                    // command and not in a later one.
+                    network::sleep(0).await;
                 }
                 if c["on"] == true {
                     let (task, abort) = futures_util::future::abortable(d.sync.run());

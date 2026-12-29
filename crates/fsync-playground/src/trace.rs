@@ -62,6 +62,12 @@ impl Trace {
         result
     }
 
+    /// The last recorded event. Read it together with the database so that
+    /// the page can tell which events a snapshot already contains.
+    pub fn position(&self) -> u32 {
+        self.0.lock().unwrap().id
+    }
+
     pub fn drain(&self) -> Value {
         let mut t = self.0.lock().unwrap();
         json!({"events": std::mem::take(&mut t.events), "dropped": std::mem::take(&mut t.dropped), "counts":std::mem::take(&mut t.counts)})

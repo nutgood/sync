@@ -149,6 +149,24 @@ fn failure(reason: impl ToString) -> TransportError {
     TransportError::Broken(reason.to_string())
 }
 
+/// The SDK can drop a request before it gets a reply, for example when the
+/// user turns off live updates. Record how it ended so that each request in
+/// the trace has a response.
+struct Unanswered<'a> {
+    trace: &'a Trace,
+    device: &'a str,
+    id: u32,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        self.trace.record(
+            "response",
+            json!({"device":self.device,"request":self.id,"error":"request canceled"}),
+        );
+    }
+}
+
 impl Wire {
     fn check(&self) -> Result<(), TransportError> {
         if !self.link.online() {
@@ -235,6 +253,11 @@ impl Transport for Wire {
         let id=self.trace.record("request",json!({"device":self.link.device,"method":req.method.as_str(),
             "path":endpoint, "bytes":req.body.len(),"auth":auth,"signed":req.header("fsync-mac").is_some(),
             "idempotent":req.header("idempotency-key").is_some()}));
+        let unanswered = Unanswered {
+            trace: &self.trace,
+            device: &self.link.device,
+            id,
+        };
         let submit = req.method.as_str() == "POST"
             && (endpoint.ends_with("/log") || endpoint.ends_with("/commit"));
         let result = self
@@ -265,6 +288,7 @@ impl Transport for Wire {
                 Err(err)
             }
         };
+        std::mem::forget(unanswered);
         self.trace.record("response", e);
         result
     }
