@@ -10,7 +10,9 @@ use super::{
     paths::{self, Stamp},
 };
 use crate::pools::Mount;
-use crate::pools::native::tree::{self, Checked, Digest, Disk, Failure, Listing, Revision, Staged};
+use crate::pools::native::tree::{
+    self, Checked, Digest, Disk, Failure, Listing, Revision, Staged, Watch,
+};
 use fsync_proto::filesystem::Kind;
 pub use mount::prepare_native_source;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -20,13 +22,23 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
+
+/// Pauses before a folder that changed during its listing is listed again.
+const RELIST: [Duration; 3] = [
+    Duration::from_millis(20),
+    Duration::from_millis(100),
+    Duration::from_millis(500),
+];
 
 impl From<Fault> for Failure {
     fn from(e: Fault) -> Failure {
         match e {
             Fault::Conflict | Fault::Missing => Failure::Changed,
             Fault::Bad(_) => Failure::Unsupported,
+            // Trying again does not help until the host changes something.
+            e if e.permission() => Failure::Permissions,
             _ => Failure::Unavailable,
         }
     }
@@ -322,12 +334,12 @@ impl Files {
 
     #[cfg(test)]
     pub fn scan(&self) -> Checked<tree::Snapshot> {
-        self.list()?.complete()
+        self.list(None)?.complete()
     }
 
     /// Walk the whole tree. An entry which cannot be used is reported and
     /// skipped. Losing the root or finding private staging is still fatal.
-    pub fn list(&self) -> Checked<Listing> {
+    pub fn list(&self, watch: Option<&Watch>) -> Checked<Listing> {
         self.mounted()?;
         let mut audit = self
             .untried
@@ -337,9 +349,9 @@ impl Files {
         let mut todo = vec![String::new()];
         let mut vacant = vec![];
         while let Some(folder) = todo.pop() {
-            match self.list_folder(&folder, &mut result, &mut audit, &mut vacant) {
+            match self.list_folder(&folder, &mut result, &mut audit, &mut vacant, watch) {
                 Ok(children) => todo.extend(children),
-                Err(e) if folder.is_empty() || !e.local() => return Err(e),
+                Err(e) if watch.is_some() || folder.is_empty() || !e.local() => return Err(e),
                 Err(e) => {
                     self.mounted()?;
                     result.reject(folder, e);
@@ -371,11 +383,14 @@ impl Files {
         result: &mut Listing,
         audit: &mut Option<access::Audit<'_>>,
         vacant: &mut Vec<(String, String)>,
+        watch: Option<&Watch>,
     ) -> Checked<Vec<String>> {
-        const ATTEMPTS: usize = 3;
+        let initial = watch.map(Watch::tally);
         let mut attempt = 0;
         loop {
-            attempt += 1;
+            if let Some(watch) = watch {
+                watch.check()?;
+            }
             let dir = if folder.is_empty() {
                 self.root.try_clone()?
             } else {
@@ -403,6 +418,9 @@ impl Files {
                     }
                 };
                 if self.names.ignored(&path)? {
+                    if let Some(watch) = watch {
+                        watch.skipped(names::rule(&name).unwrap_or_default())?;
+                    }
                     continue;
                 }
                 if let Err(e) = self.check_path(&path) {
@@ -416,7 +434,11 @@ impl Files {
                         {
                             audit.file(&dir, &name, &stamp)?;
                         }
-                        found.push((path, stamp));
+                        let item = revision(&stamp);
+                        if let Some(watch) = watch {
+                            watch.found(&item)?;
+                        }
+                        found.push((path, item));
                     }
                     Ok(None) => rejected.push((path, Failure::Unsupported)),
                     Err(Fault::Missing) => settled = false,
@@ -428,7 +450,12 @@ impl Files {
                 unnamed = unnamed::list(&dir)?;
             }
             settled &= Stamp::require(&dir)? == before;
-            if !settled && attempt < ATTEMPTS {
+            if !settled && attempt < RELIST.len() {
+                if let (Some(watch), Some(initial)) = (watch, &initial) {
+                    std::thread::sleep(RELIST[attempt]);
+                    watch.restore(initial.clone());
+                }
+                attempt += 1;
                 continue;
             }
             if !settled {
@@ -454,11 +481,11 @@ impl Files {
                 result.reject(tree::label(folder, &name), Failure::Name);
             }
             let mut folders = Vec::new();
-            for (path, stamp) in found {
-                if stamp.kind == Kind::Folder {
+            for (path, item) in found {
+                if item.folder {
                     folders.push(path.clone());
                 }
-                if result.files.insert(path, revision(&stamp)).is_some() {
+                if result.files.insert(path, item).is_some() {
                     return Err(Failure::Incomplete);
                 }
             }
@@ -924,7 +951,7 @@ mod tests {
         f.confirm_missing(path).unwrap();
         std::os::unix::fs::symlink(tmp.path(), root.join("bad")).unwrap();
         assert_eq!(f.scan(), Err(Failure::Incomplete));
-        let listing = f.list().unwrap();
+        let listing = f.list(None).unwrap();
         assert!(listing.files.is_empty() && listing.problems.covers("bad"));
         assert!(f.mkdir("bad/escaped").is_err());
         assert!(!tmp.path().join("escaped").exists());
@@ -943,6 +970,65 @@ mod tests {
             ),
             Err(Failure::Identity)
         ));
+    }
+
+    #[test]
+    fn a_listing_reports_exact_counts_and_can_be_stopped() {
+        let (temp, _, f) = fixture();
+        let root = public(&temp);
+        for dir in ["a/@eaDir", "a/b", "#recycle"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for name in [
+            "one",
+            "a/two",
+            "a/b/three",
+            "a/@eaDir/x",
+            "a/.nfs01",
+            ".nfs02",
+        ] {
+            std::fs::write(root.join(name), "12345").unwrap();
+        }
+        let watch = Watch::default();
+        assert_eq!(f.survey(&watch).unwrap().len(), 5);
+        let tally = watch.tally();
+        assert_eq!((tally.files, tally.folders, tally.bytes), (3, 2, 15));
+        assert_eq!(
+            tally.skipped.into_iter().collect::<Vec<_>>(),
+            [
+                ("#recycle".into(), 1),
+                (".nfs*".into(), 2),
+                ("@eaDir".into(), 1)
+            ]
+        );
+        watch.stop();
+        assert_eq!(f.survey(&watch), Err(Failure::Stopped));
+        // A stopped listing leaves nothing behind that affects the next one.
+        assert_eq!(f.scan().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_busy_folder_is_listed_again_without_counting_twice() {
+        let (temp, _, f) = fixture();
+        let root = public(&temp);
+        for n in 0..200 {
+            std::fs::write(root.join(format!("{n:03}")), "x").unwrap();
+        }
+        let busy = root.clone();
+        let writer = std::thread::spawn(move || {
+            for n in 0..60 {
+                let path = busy.join(format!("temporary-{n}"));
+                std::fs::write(&path, "x").unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+                std::fs::remove_file(path).unwrap();
+            }
+        });
+        let watch = Watch::default();
+        let seen = f.survey(&watch).unwrap();
+        writer.join().unwrap();
+        assert!(seen.len() >= 200);
+        assert_eq!(watch.tally().files, seen.len() as u64);
+        assert_eq!(watch.tally().bytes, seen.len() as u64);
     }
 
     #[test]

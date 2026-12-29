@@ -34,6 +34,8 @@ pub struct ImportInfo {
     limit: ServerAccess,
     /// Only unapproved offers created through Sync Admin can be withdrawn.
     withdraw: Option<String>,
+    /// The owner's check of the offer, without the plan itself.
+    review: Option<review::Outline>,
 }
 
 impl config::Source {
@@ -159,20 +161,25 @@ impl Catalog {
         &self,
         tx: &mut dyn ReadTx,
         space: &Space,
+        now: Ms,
     ) -> Result<Option<ImportInfo>, StoreError> {
         let Some(import) = self.resolve(tx, space)? else {
             return Ok(None);
         };
         let binding = adoption::binding(tx, space)?;
-        let withdraw = if binding.is_none() {
-            get::<Selection>(tx, SELECTION, space)?.map(|s| s.id)
+        let (withdraw, review) = if binding.is_none() {
+            (
+                get::<Selection>(tx, SELECTION, space)?.map(|s| s.id),
+                review::outline(tx, space, &import, now)?,
+            )
         } else {
-            None
+            (None, None)
         };
         Ok(Some(ImportInfo {
             name: import.name,
             limit: binding.map_or(import.initial_server_access, |b| b.limit),
             withdraw,
+            review,
         }))
     }
 
@@ -245,6 +252,7 @@ pub(in crate::pools) fn withdraw(
         return Err(ControlError::Stale);
     }
     detach(tx, space, None)?;
+    review::forget(tx, space)?;
     Ok(format!("Withdraw source {id} from {}", hex::encode(space)))
 }
 

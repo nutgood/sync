@@ -161,7 +161,7 @@ pub(super) fn require_review(
     Ok(source)
 }
 
-fn plan(
+pub(super) fn plan(
     space: Space,
     source: &config::Import,
     placement: u64,
@@ -192,50 +192,6 @@ fn plan(
         bytes,
         ticket: hash.finalize().to_hex().to_string(),
     })
-}
-
-pub(crate) async fn review(
-    st: &AppState,
-    principal: Principal,
-    space: Space,
-) -> ApiResult<ImportPlan> {
-    let ctx = st.clone();
-    let (source, placement) = run_read(st.meta.clone(), move |tx| {
-        let auth = authorize_space(
-            &ctx.chains,
-            tx,
-            &principal,
-            space,
-            Need::Owner,
-            ctx.now_ms(),
-        )?;
-        require_plain(tx, &space, &auth)?;
-        require_primary(&ctx, tx, &principal, auth.space.owner)?;
-        let source =
-            require_review(&ctx, tx, &space, &auth, true)?.ok_or_else(ApiError::not_found)?;
-        Ok::<_, ApiError>((
-            source,
-            get::<State>(tx, STATE, &space)?
-                .unwrap_or_default()
-                .placement,
-        ))
-    })
-    .await?;
-    let st = st.clone();
-    let target = Target {
-        pool: pool_id(&source.pool),
-        space,
-    };
-    tokio::task::spawn_blocking(move || {
-        tokio::runtime::Handle::current().block_on(async move {
-            let tree = Tree::open_at(&st, target, None, Some(&source)).await?;
-            let snapshot = tree.scan().await?;
-            plan(space, &source, placement, tree.identity(), &snapshot)
-        })
-    })
-    .await
-    .map_err(|_| ApiError::unavailable())?
-    .map_err(|failure| ApiError::invalid(failure.reason()))
 }
 
 pub(super) fn pin(

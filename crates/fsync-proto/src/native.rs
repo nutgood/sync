@@ -179,6 +179,84 @@ pub struct ImportPlan {
     pub ticket: String,
 }
 
+/// A check that finishes within this time is repeated right before approval,
+/// so that a stale dialog cannot register a writer. A slower one is not. The
+/// server always compares the reviewed listing again before importing.
+pub const QUICK_REVIEW_MS: u64 = 10_000;
+
+/// Progress of the read-only check behind an [`ImportPlan`]. It runs on the
+/// server and continues without the client that started it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReview {
+    /// Destination.
+    pub space_id: SpaceId,
+    /// Public display label supplied by the operator.
+    pub name: String,
+    /// Identifies this run, so that a late request cannot stop another one.
+    pub id: String,
+    /// Whether the check still runs, and how it ended.
+    pub state: ReviewState,
+    /// Regular files found so far.
+    pub files: u64,
+    /// Directories found so far, excluding the root.
+    pub folders: u64,
+    /// Total size of the files found so far in bytes.
+    pub bytes: u64,
+    /// Items the import leaves out, by the rule that matched. A folder
+    /// counts once with everything inside it. These never contain a path.
+    #[serde(default)]
+    pub skipped: Vec<SkippedItems>,
+    /// Time from the start to the latest sign of progress.
+    pub elapsed_ms: u64,
+    /// Present once the check is ready. Approve exactly this plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<ImportPlan>,
+    /// Why the check failed or, while it runs, why it had to start over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// State of an import check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    /// Listing the source.
+    Running,
+    /// The server running it stopped or lost its database. Start it again.
+    Interrupted,
+    /// Complete. The plan can be approved.
+    Ready,
+    /// The source cannot be imported in its current state.
+    Failed,
+    /// Stopped on request.
+    Cancelled,
+}
+
+/// Items with a name that belongs to a NAS or a desktop program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedItems {
+    /// The fixed name or pattern, such as `@eaDir` or `.nfs*`.
+    pub name: String,
+    /// Matching files and folders.
+    pub count: u64,
+}
+
+/// Controls the check of an offered source. No variant changes any file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReviewCommand {
+    /// Join a running check or start one. A recent result of a slow check
+    /// is returned as it is.
+    Start,
+    /// Join a running check or discard the last result and start again.
+    Restart,
+    /// Stop a check, by its ID.
+    Cancel {
+        /// [`ImportReview::id`].
+        id: String,
+    },
+}
+
 /// Public part of a dedicated service identity. Never a private key or a session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PublisherOffer {

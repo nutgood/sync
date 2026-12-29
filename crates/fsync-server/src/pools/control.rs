@@ -169,7 +169,7 @@ impl Pools {
                     && row.parent.is_none()
                     && row.confidentiality == Confidentiality::Plaintext
                 {
-                    self.imports.info(tx, &space)?
+                    self.imports.info(tx, &space, now)?
                 } else {
                     None
                 };

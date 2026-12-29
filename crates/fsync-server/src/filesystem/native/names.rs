@@ -25,8 +25,13 @@ pub(super) struct Names {
     record: Option<Mutex<Record>>,
 }
 
+/// The rule that leaves a name out.
+pub(super) fn rule(name: &str) -> Option<&'static str> {
+    DEFAULT_IGNORE.into_iter().find(|p| matches_name(p, name))
+}
+
 pub(super) fn metadata(name: &str) -> bool {
-    DEFAULT_IGNORE.iter().any(|p| matches_name(p, name))
+    rule(name).is_some()
 }
 
 fn inside(path: &str) -> bool {

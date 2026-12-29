@@ -205,7 +205,7 @@ fn unusable_keys_never_hide_or_remove_their_neighbors() {
             e_tag: tag.map(str::to_owned),
             version: None,
         };
-        insert(&mut listing, &prefix, path.into(), meta, is_dir);
+        insert(&mut listing, &prefix, path.into(), meta, is_dir, None).unwrap();
     }
     listing.prune();
     assert_eq!(

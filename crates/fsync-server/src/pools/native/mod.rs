@@ -4,12 +4,12 @@ mod adoption;
 pub(crate) mod sharing;
 pub(super) mod sources;
 pub(super) use adoption::check_imports;
-pub(crate) use adoption::review;
 pub(crate) mod protected;
 mod receipts;
 mod reconcile;
 mod replica;
 pub(super) mod restore;
+pub(crate) mod review;
 mod work;
 pub(in crate::pools) use work::Passes;
 pub(crate) use work::{idle, run, serve, wake};
@@ -390,13 +390,6 @@ pub(crate) async fn activate(
         placement,
         import,
     } = approved;
-    if let Some(plan) = &import
-        && review(st, principal.clone(), space).await? != *plan
-    {
-        return Err(ApiError::invalid(
-            "The source changed. Review the import again.",
-        ));
-    }
     let ctx = st.clone();
     let who = principal.clone();
     let scheduled = st.now_ms();
@@ -416,7 +409,15 @@ pub(crate) async fn activate(
         require_primary(&ctx, tx, &who, auth.space.owner)?;
         let source = adoption::require_review(&ctx, tx, &space, &auth, import.is_some())?;
         if let (Some(source), Some(plan)) = (source, import.as_ref()) {
+            // Listing a large source again would outlast this request. The
+            // lease holder compares it with the plan before importing.
+            if !review::approved(tx, &space, &source, placement, plan)? {
+                return Err(ApiError::invalid(
+                    "The source changed. Review the import again.",
+                ));
+            }
             adoption::pin(tx, &source, plan)?;
+            review::forget(tx, &space)?;
         }
         if !state.enabled || state.lease.is_none() {
             state.reason = None;
@@ -467,6 +468,7 @@ pub(super) fn detach(
     sharing::detach(tx, space)?;
     adoption::detach(tx, space)?;
     sources::detach(tx, space, None)?;
+    review::forget(tx, space)?;
     clear_index(tx, space)?;
     Ok(())
 }
@@ -482,6 +484,7 @@ pub(crate) fn deleted(tx: &mut (impl WriteTx + ?Sized), space: &Space) -> Result
     }
     tx.delete(Table::Host, &[ISSUES, space].concat())?;
     sources::detach(tx, space, until)?;
+    review::forget(tx, space)?;
     if adoption::binding(tx, space)?.is_some() {
         sharing::forget(tx, space)?;
         adoption::detach(tx, space)?;

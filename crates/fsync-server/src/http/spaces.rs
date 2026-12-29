@@ -35,6 +35,10 @@ pub fn routes() -> Router<AppState> {
             get(review).post(prepare_import),
         )
         .route(
+            "/v1/spaces/{space_id}/storage/import/review",
+            get(review_progress).post(review_command),
+        )
+        .route(
             "/v1/spaces/{space_id}/storage/server-recipient",
             get(server_recipient).post(prepare_server_recipient),
         )
@@ -176,7 +180,35 @@ async fn review(
     a.no_body()?;
     let id = super::parse_hex::<16>(&space, "space_id")?;
     Ok(super::json(
-        &crate::pools::native::review(&st, a.principal, id).await?,
+        &crate::pools::native::review::review(&st, a.principal, id).await?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn review_progress(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    a.no_body()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    Ok(super::json(
+        &crate::pools::native::review::progress(&st, a.principal, id).await?,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn review_command(
+    State(st): State<AppState>,
+    Path(space): Path<String>,
+    a: Authed,
+) -> ApiResult<Response> {
+    a.session()?;
+    let id = super::parse_hex::<16>(&space, "space_id")?;
+    let command = a.json::<fsync_proto::native::ReviewCommand>()?;
+    Ok(super::json(
+        &crate::pools::native::review::command(&st, a.principal, id, command).await?,
     ))
 }
 

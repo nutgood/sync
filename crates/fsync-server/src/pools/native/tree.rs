@@ -3,6 +3,10 @@
 use super::*;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{fs::File, path::Path};
 
 pub(crate) type Snapshot = BTreeMap<String, Revision>;
@@ -35,6 +39,7 @@ pub(crate) enum Failure {
     Database,
     /// A failed replacement still owns the publication journal.
     Interrupted,
+    Stopped,
 }
 
 impl Failure {
@@ -116,6 +121,7 @@ impl Failure {
             Self::ImportedMount => {
                 "A separately shared item would leave the imported folder. Check its contents in Drive before reconnecting the folder."
             }
+            Self::Stopped => "The check was stopped.",
             Self::Collision => "Multiple items have the same external path. Rename one in Drive.",
             Self::Name => "An item's name cannot be used on both sides. Rename it.",
             Self::Content => "A file could not be read from the object store.",
@@ -254,6 +260,76 @@ pub(crate) struct Revision {
     pub identity: String,
     pub tag: String,
     pub version: Option<String>,
+}
+
+/// What a listing has found so far. An item left out counts under the rule
+/// that matched it, never under its own name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Tally {
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    pub skipped: BTreeMap<String, u64>,
+}
+
+/// Lets another task follow a long listing and stop it between two items. A
+/// call that hangs in the kernel can only be stopped once it returns.
+#[derive(Default)]
+pub(crate) struct Watch {
+    stop: AtomicBool,
+    tally: Mutex<Tally>,
+}
+
+impl Watch {
+    // The counters are plain numbers, so a panic elsewhere cannot leave
+    // them in a state that matters.
+    fn counters(&self) -> MutexGuard<'_, Tally> {
+        self.tally.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn check(&self) -> Checked<()> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Failure::Stopped);
+        }
+        Ok(())
+    }
+
+    pub fn found(&self, item: &Revision) -> Checked<()> {
+        self.check()?;
+        let mut tally = self.counters();
+        if item.folder {
+            tally.folders += 1;
+        } else {
+            tally.files += 1;
+            tally.bytes = tally.bytes.saturating_add(item.size);
+        }
+        Ok(())
+    }
+
+    pub fn skipped(&self, rule: &str) -> Checked<()> {
+        self.check()?;
+        let mut tally = self.counters();
+        match tally.skipped.get_mut(rule) {
+            Some(count) => *count += 1,
+            None => {
+                tally.skipped.insert(rule.to_owned(), 1);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tally(&self) -> Tally {
+        self.counters().clone()
+    }
+
+    /// Return to an earlier count when part of the listing starts over.
+    pub fn restore(&self, earlier: Tally) {
+        *self.counters() = earlier;
+    }
 }
 
 /// Private, restart-disposable storage. Each export uses one stream backed
@@ -422,9 +498,19 @@ impl Tree {
     pub async fn list(&self) -> Checked<Listing> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Disk(f) => f.list(),
-            Self::S3(s) => s.list().await,
+            Self::Disk(f) => f.list(None),
+            Self::S3(s) => s.list(None).await,
         }
+    }
+
+    /// Initial approval requires a complete listing of the source.
+    pub async fn survey(&self, watch: &Watch) -> Checked<Snapshot> {
+        let listing = match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.list(Some(watch))?,
+            Self::S3(s) => s.list(Some(watch)).await?,
+        };
+        listing.complete()
     }
 
     /// Tell a failure of one item apart from a lost mount or bucket.

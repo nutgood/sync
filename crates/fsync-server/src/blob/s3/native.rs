@@ -1,7 +1,9 @@
 //! Conditional operations on ordinary bucket keys. A disposable capability
 //! check is mandatory: some compatible providers silently ignore If-Match.
 use super::*;
-use crate::pools::native::tree::{self, Checked, Digest, Failure, Listing, Revision, Staged};
+use crate::pools::native::tree::{
+    self, Checked, Digest, Failure, Listing, Revision, Staged, Watch,
+};
 use object_store::{
     ObjectMeta,
     aws::AmazonS3,
@@ -236,7 +238,17 @@ fn ordinary(root: &Path, path: &str) -> Checked<Path> {
     Ok(key)
 }
 
-fn insert(listing: &mut Listing, prefix: &Path, path: String, meta: ObjectMeta, is_dir: bool) {
+fn insert(
+    listing: &mut Listing,
+    prefix: &Path,
+    path: String,
+    meta: ObjectMeta,
+    is_dir: bool,
+    watch: Option<&Watch>,
+) -> Checked<()> {
+    if let Some(watch) = watch {
+        watch.check()?;
+    }
     let usable = ordinary(prefix, &path).is_ok_and(|key| key == meta.location);
     let revision = if is_dir { Ok(directory()) } else { file(meta) };
     if !usable {
@@ -253,14 +265,20 @@ fn insert(listing: &mut Listing, prefix: &Path, path: String, meta: ObjectMeta, 
                 .or_insert_with(directory);
         }
         listing.reject(tree::label(parent, name), Failure::Name);
-        return;
+        return Ok(());
     }
     // A bucket can hold both `a` and `a/b`. Neither can be placed.
     for parent in tree::ancestors(&path).skip(1) {
-        let entry = listing
-            .files
-            .entry(parent.to_owned())
-            .or_insert_with(directory);
+        let entry = match listing.files.entry(parent.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let folder = directory();
+                if let Some(watch) = watch {
+                    watch.found(&folder)?;
+                }
+                v.insert(folder)
+            }
+        };
         if !entry.folder {
             listing.problems.insert(parent, Some(Failure::Collision));
         }
@@ -268,6 +286,11 @@ fn insert(listing: &mut Listing, prefix: &Path, path: String, meta: ObjectMeta, 
     match revision {
         Err(why) => listing.reject(path, why),
         Ok(revision) => {
+            if let Some(watch) = watch
+                && !listing.files.contains_key(&path)
+            {
+                watch.found(&revision)?;
+            }
             if let Some(old) = listing.files.insert(path.clone(), revision)
                 && (!old.folder || !is_dir)
             {
@@ -275,6 +298,7 @@ fn insert(listing: &mut Listing, prefix: &Path, path: String, meta: ObjectMeta, 
             }
         }
     }
+    Ok(())
 }
 
 impl Keys {
@@ -304,7 +328,7 @@ impl Keys {
             dirs,
             identity,
         };
-        if source.is_none() && known.is_none() && !keys.list().await?.complete()?.is_empty() {
+        if source.is_none() && known.is_none() && !keys.list(None).await?.complete()?.is_empty() {
             return Err(Failure::Identity);
         }
         Ok(keys)
@@ -318,7 +342,7 @@ impl Keys {
 
     /// Walk the whole prefix. A key which cannot be used is reported and
     /// skipped. An incomplete response is still an error for all of it.
-    pub async fn list(&self) -> Checked<Listing> {
+    pub async fn list(&self, watch: Option<&Watch>) -> Checked<Listing> {
         self.check().await?;
         let mut listing = Listing::default();
         let _slot = self
@@ -337,7 +361,14 @@ impl Keys {
                     .strip_prefix(&start)
                     .ok_or(Failure::Incomplete)?
                     .to_string();
-                insert(&mut listing, prefix, path, meta, is_dir);
+                insert(&mut listing, prefix, path, meta, is_dir, watch)?;
+                if watch.is_some() && !listing.problems.is_empty() {
+                    return Err(listing
+                        .problems
+                        .issues()
+                        .next()
+                        .map_or(Failure::Incomplete, |(_, e)| e));
+                }
             }
         }
         listing.prune();
