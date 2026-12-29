@@ -138,6 +138,12 @@
     </div>
   {:else}
     <SyncActivity {summary} {traffic} {status} {paused}/>
+    {#if status?.documentErrors?.length}
+      <div class="notice" role="alert">
+        Sync could not read a document in {status.documentErrors.includes(space.id) ? "this space" : "another space"} on this device.
+        Your local changes are still here. Sync will retry in a minute.
+      </div>
+    {/if}
     {#if status?.waitingForMemory?.length}
       <div class="notice" role="alert">
         Sync needs more memory to read a document in {status.waitingForMemory.includes(space.id) ? "this space" : "another space"}.

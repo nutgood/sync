@@ -120,7 +120,7 @@ async fn catch_up_listed(
     let covered = guard(inner, cell, r).await?;
     if covered {
         cell.initial_log_covered.set(true);
-        inner.document_wait(cell, false);
+        inner.document_wait(cell, None);
     }
     if pending && cell.rec.borrow().pending_promotion.is_none() {
         inner.wake(Wake::Refresh);
@@ -526,7 +526,7 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
         newly_followed |= *followed;
         cell.rec.borrow_mut().followed = *followed;
         if !*followed {
-            inner.document_wait(cell, false);
+            inner.document_wait(cell, None);
         }
         inner.refresh_engine_status(cell);
         inner.emit(Event::SpaceAccessChanged { space: cell.id });
@@ -589,7 +589,7 @@ fn followed(inner: &Inner) -> Vec<Rc<SpaceCell>> {
 }
 
 // One stuck fold must not turn into a tight allocation loop.
-const MEMORY_RETRY_MS: u64 = 60_000;
+const DOCUMENT_RETRY_MS: u64 = 60_000;
 
 /// Catch up the other spaces even if one backend asks for a retry. Surface
 /// transport failures, including a rate limit's retry hint, to explicit flushes.
@@ -600,10 +600,7 @@ async fn catch_up_all(inner: &Inner) -> Result<(), Error> {
             Ok(()) => {}
             Err(Error::Store(e)) => return Err(Error::Store(e)),
             Err(Error::Offline) => return Err(Error::Offline),
-            Err(e @ Error::DocumentMemory) => {
-                retry.get_or_insert(e);
-            }
-            Err(e) if crate::membership::transient(&e) => {
+            Err(e) if e.is_document_stop() || crate::membership::transient(&e) => {
                 retry.get_or_insert(e);
             }
             Err(_) => {}
@@ -659,9 +656,9 @@ async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<
                 continue;
             }
             Err(Error::Store(e)) => return Err(Error::Store(e)),
-            Err(Error::DocumentMemory) => {
-                pass.stopped = Some(Error::DocumentMemory);
-                MEMORY_RETRY_MS
+            Err(e) if e.is_document_stop() => {
+                pass.stopped = Some(e);
+                DOCUMENT_RETRY_MS
             }
             // Includes pulls before signing and after an accepted append.
             Err(e) if crate::membership::transient(&e) => {
@@ -708,12 +705,15 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
     let mut retries = FlushRetries::new();
     for pass_index in 0..64 {
         if let Err(e) = catch_up_all(inner).await {
-            if matches!(e, Error::DocumentMemory) {
+            if e.is_document_stop() {
                 // Let independent queues progress, but don't retry the same
                 // large fold in this foreground pass or report success.
-                let until = inner.now_ms().saturating_add(MEMORY_RETRY_MS);
-                for &id in &inner.status.borrow().waiting_for_memory {
-                    retries.insert(id, (until, Backoff::new()));
+                let until = inner.now_ms().saturating_add(DOCUMENT_RETRY_MS);
+                {
+                    let status = inner.status.borrow();
+                    for &id in status.waiting_for_memory.union(&status.document_errors) {
+                        retries.insert(id, (until, Backoff::new()));
+                    }
                 }
                 flush_all_settled(inner, &mut retries).await?;
                 crate::outbox::refresh_counts(inner).await?;
@@ -737,8 +737,8 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
             let st = inner.status.borrow();
             st.pending_batches > st.blocked.len() as u64
         })? && (pass.waiting || pass.retry.is_some());
-        if matches!(pass.stopped, Some(Error::DocumentMemory)) {
-            return Err(Error::DocumentMemory);
+        if let Some(e @ (Error::DocumentMemory | Error::DocumentEngine)) = pass.stopped {
+            return Err(e);
         }
         if !pending {
             catch_up_all(inner).await?;
@@ -1395,7 +1395,7 @@ fn poll_delay(result: Result<bool, Error>, backoff: &mut Backoff) -> Result<u64,
             Ok(0)
         }
         Ok(false) => Ok(backoff.next_delay()),
-        Err(Error::DocumentMemory) => Ok(MEMORY_RETRY_MS),
+        Err(e) if e.is_document_stop() => Ok(DOCUMENT_RETRY_MS),
         Err(Error::Store(e)) => Err(Error::Store(e)),
         Err(e) => Ok(e
             .problem()

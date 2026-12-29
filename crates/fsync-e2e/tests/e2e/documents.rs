@@ -785,7 +785,16 @@ fn signed_edits_exceeding_the_merged_limit_are_exportable_after_restart() {
 /// Foreground sync must report a local stop, even with an empty outbox.
 #[test]
 fn a_document_can_resume_after_local_memory_pressure() {
-    run_local(async {
+    local_document_stop(false);
+}
+
+#[test]
+fn a_document_can_resume_after_an_engine_failure() {
+    local_document_stop(true);
+}
+
+fn local_document_stop(engine: bool) {
+    run_local(async move {
         let env = TestEnv::default_env().await;
         let a = env
             .account(
@@ -795,6 +804,7 @@ fn a_document_can_resume_after_local_memory_pressure() {
             )
             .await;
         let sa = a.sync.space("notes").await.unwrap();
+        let healthy = a.sync.space("photos").await.unwrap();
         let doc = sa.doc("/test").await.unwrap();
         doc.edit(&[splice(0, 0, "before")]).await.unwrap();
         a.flush().await;
@@ -815,16 +825,31 @@ fn a_document_can_resume_after_local_memory_pressure() {
         let sb = b.sync.space_by_id(sa.id()).await.unwrap();
         let copy = sb.doc("/test").await.unwrap();
         assert_eq!(copy.read().await.unwrap().text(), "before");
+        let other = b.sync.space_by_id(healthy.id()).await.unwrap();
         doc.edit(&[splice(6, 0, " and after")]).await.unwrap();
+        healthy.mkdir("/summer").await.unwrap();
         a.flush().await;
-        let limited = fsync_document::test_memory_budget(64);
-        let stopped = b.try_flush().await;
-        drop(limited);
-        assert!(matches!(stopped, Err(Error::DocumentMemory)), "{stopped:?}");
-        assert!(b.sync.status().waiting_for_memory.contains(&sb.id()));
+        assert_eq!(b.sync.status().pending_batches, 0);
+        if engine {
+            let panic = fsync_document::test_engine_panic();
+            let stopped = b.try_flush().await;
+            drop(panic);
+            assert!(matches!(stopped, Err(Error::DocumentEngine)), "{stopped:?}");
+            assert!(b.sync.status().document_errors.contains(&sb.id()));
+            assert!(b.sync.status().waiting_for_memory.is_empty());
+        } else {
+            let limited = fsync_document::test_memory_budget(64);
+            let stopped = b.try_flush().await;
+            drop(limited);
+            assert!(matches!(stopped, Err(Error::DocumentMemory)), "{stopped:?}");
+            assert!(b.sync.status().waiting_for_memory.contains(&sb.id()));
+        }
+        assert_eq!(other.list("/").await.unwrap().len(), 1);
+        assert!(b.sync.status().faulted.is_empty());
         assert_eq!(copy.read().await.unwrap().text(), "before");
         b.flush().await;
         assert_eq!(copy.read().await.unwrap().text(), "before and after");
         assert!(b.sync.status().waiting_for_memory.is_empty());
+        assert!(b.sync.status().document_errors.is_empty());
     });
 }

@@ -764,7 +764,8 @@ impl Sync {
 }
 pub struct Status { pub online: bool, pub realtime: bool, pub pending_batches: u64,
     pub pending_bytes: u64, pub blocked: Vec<(SpaceId, u64, ErrorCode)>, pub faulted: Vec<SpaceId>,
-    pub update_required: BTreeSet<SpaceId>, pub waiting_for_memory: BTreeSet<SpaceId> }
+    pub update_required: BTreeSet<SpaceId>, pub waiting_for_memory: BTreeSet<SpaceId>,
+    pub document_errors: BTreeSet<SpaceId> }
 impl EventStream { pub async fn next(&mut self) -> Option<Event>; }
 pub enum Event {
     SpaceUpdated { space: SpaceId, seq: u64 },
@@ -798,6 +799,7 @@ pub enum Error {
     #[error("transaction exceeds the batch limit")] TxTooLarge,
     #[error("no key for this space or epoch")] KeyUnavailable,
     #[error("This device needs more memory to open the document. Close other apps and try again.")] DocumentMemory,
+    #[error("Sync could not read a document on this device. Keep your local data and try again.")] DocumentEngine,
     #[error("Update Sync before opening this space. Keep your local data.")] UnsupportedEngine,
     #[error("version content no longer retained")] VersionGone,
     #[error("faulty writer: {0}")] FaultyWriter(String),
@@ -812,9 +814,11 @@ pub enum Error {
 }
 
 // If a document exceeds this device's memory budget, flush returns
-// DocumentMemory. The previous verified state stays readable. Each
-// affected space appears in waiting_for_memory until catch-up succeeds
-// or the space is unfollowed. The worker retries after a minute.
+// DocumentMemory and lists the space in waiting_for_memory. If the
+// engine itself fails, flush returns DocumentEngine and lists the space
+// in document_errors. The worker keeps the previous verified state,
+// syncs other spaces and tries again after a minute. Catching up or
+// unfollowing the space clears the warning.
 pub struct TamperReport {
     pub space: Option<SpaceId>, pub account: Option<AccountId>,
     pub check: TamperCheck, pub seq: Option<u64>, pub keyring_n: Option<u32>, pub detail: String,

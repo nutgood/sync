@@ -475,17 +475,27 @@ impl Inner {
         self.update_status(|s| s.online = online);
     }
 
-    pub(crate) fn document_wait(&self, cell: &SpaceCell, waiting: bool) {
-        let waiting = waiting && cell.rec.borrow().followed && !cell.is_faulted();
-        if self.status.borrow().waiting_for_memory.contains(&cell.id) != waiting {
-            self.update_status(|s| {
-                if waiting {
-                    s.waiting_for_memory.insert(cell.id);
-                } else {
-                    s.waiting_for_memory.remove(&cell.id);
-                }
-            });
+    pub(crate) fn document_wait(&self, cell: &SpaceCell, cause: Option<&Error>) {
+        let active = cell.rec.borrow().followed && !cell.is_faulted();
+        let memory = active && matches!(cause, Some(Error::DocumentMemory));
+        let engine = active && matches!(cause, Some(Error::DocumentEngine));
+        {
+            let status = self.status.borrow();
+            if status.waiting_for_memory.contains(&cell.id) == memory
+                && status.document_errors.contains(&cell.id) == engine
+            {
+                return;
+            }
         }
+        self.update_status(|s| {
+            s.waiting_for_memory.remove(&cell.id);
+            s.document_errors.remove(&cell.id);
+            if memory {
+                s.waiting_for_memory.insert(cell.id);
+            } else if engine {
+                s.document_errors.insert(cell.id);
+            }
+        });
     }
 
     pub(crate) fn refresh_engine_status(&self, cell: &SpaceCell) {

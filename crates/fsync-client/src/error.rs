@@ -40,6 +40,9 @@ pub enum Error {
     /// This device cannot currently fit an otherwise valid document in memory.
     #[error("This device needs more memory to open the document. Close other apps and try again.")]
     DocumentMemory,
+    /// This device's document engine stopped before the edit could be verified.
+    #[error("Sync could not read a document on this device. Keep your local data and try again.")]
+    DocumentEngine,
     /// The space requires a newer reducer. Leave local writes untouched.
     #[error("Update Sync before opening this space. Keep your local data.")]
     UnsupportedEngine,
@@ -91,6 +94,10 @@ impl From<CryptoError> for Error {
 }
 
 impl Error {
+    pub(crate) fn is_document_stop(&self) -> bool {
+        matches!(self, Self::DocumentMemory | Self::DocumentEngine)
+    }
+
     /// A tamper error.
     pub(crate) fn tamper(report: TamperReport) -> Error {
         Error::Tamper(report)

@@ -332,7 +332,30 @@ impl Default for Replica {
 }
 
 fn isolated<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::Engine))
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(feature = "test-hooks")]
+        assert!(!TEST_PANIC.get(), "simulated document engine panic");
+        f()
+    }))
+    .unwrap_or(Err(Error::Engine))
+}
+
+#[cfg(feature = "test-hooks")]
+thread_local! {
+    static TEST_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Simulate an engine panic inside the unwind boundary on this test thread.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn test_engine_panic() -> impl Drop {
+    struct Restore(bool, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PANIC.set(self.0);
+        }
+    }
+    Restore(TEST_PANIC.replace(true), std::marker::PhantomData)
 }
 
 /// Separate this device's memory from the verdict on the input. The other two

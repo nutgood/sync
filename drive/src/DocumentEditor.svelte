@@ -50,6 +50,7 @@
   const online = $derived(!!status?.online && !!status.realtime);
   const stateText = $derived(doc.failure ? (doc.dirty ? "Save interrupted" : "Document unavailable") :
     updateRequired ? "Update Drive to resume sync" :
+    status?.documentErrors?.includes(doc.address.space) ? "Document sync paused" :
     status?.waitingForMemory?.includes(doc.address.space) ? "Sync needs more memory" :
     !canEdit ? "View only" : doc.saving || doc.dirty ? "Saving…" :
     !status?.online ? "Offline · Saved locally" : status.pending ? "Saved locally" : "Synced");

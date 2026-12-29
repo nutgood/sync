@@ -26,6 +26,7 @@
   const statusText=$derived.by(()=>{
     if(view.working) return view.working;
     if(!view.server && status?.updateRequired.includes(target(view.file).space)) return "Update Drive to resume sync";
+    if(!view.server && status?.documentErrors?.includes(target(view.file).space)) return "Document sync paused";
     if(!view.server && status?.waitingForMemory?.includes(target(view.file).space)) return "Sync needs more memory";
     if(!editor && view.reading && !view.basic && !view.pdf) return "Opening…";
     if(!editor && view.preparing) return "Preparing full layout…";

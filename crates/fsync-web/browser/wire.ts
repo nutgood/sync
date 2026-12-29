@@ -19,6 +19,8 @@ export type Status = {
   updateRequired: string[];
   /** A local document read stopped. Older workers omit this field. */
   waitingForMemory?: string[];
+  /** Space IDs where the document engine failed. The worker will retry. */
+  documentErrors?: string[];
 };
 export type WriteId = { space: string; intent: string };
 export type Receipt = WriteId & { bytes: number; pendingBytes: number };

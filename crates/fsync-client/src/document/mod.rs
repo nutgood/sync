@@ -173,7 +173,7 @@ fn engine(err: fsync_document::Error) -> Error {
         ),
         E::Limit => Error::InvalidArgument("This edit exceeds the document limits.".into()),
         E::Memory => Error::DocumentMemory,
-        E::Engine => Error::Host(crate::host::HostError::Other(err.to_string())),
+        E::Engine => Error::DocumentEngine,
         _ => Error::InvalidArgument(err.to_string()),
     }
 }

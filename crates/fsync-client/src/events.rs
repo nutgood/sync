@@ -31,6 +31,8 @@ pub struct Status {
     pub update_required: BTreeSet<SpaceId>,
     /// Spaces waiting to retry a document that exceeded this device's memory budget.
     pub waiting_for_memory: BTreeSet<SpaceId>,
+    /// Spaces where the local document engine stopped. The previous state is intact.
+    pub document_errors: BTreeSet<SpaceId>,
 }
 
 /// A warning shown before completing an invitation to a new account (C-13.4).

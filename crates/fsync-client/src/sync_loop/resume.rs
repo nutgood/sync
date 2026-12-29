@@ -73,14 +73,14 @@ pub(super) async fn list(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
 }
 
 fn retry_space(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::DocumentMemory
-            | Error::Server {
+    e.is_document_stop()
+        || matches!(
+            e,
+            Error::Server {
                 code: ErrorCode::Internal | ErrorCode::Unavailable | ErrorCode::RateLimited,
                 ..
             }
-    )
+        )
 }
 
 async fn retry(
@@ -92,8 +92,8 @@ async fn retry(
     let mut backoff = Backoff::new();
     loop {
         let hinted = error.problem().and_then(|p| p.retry_after).unwrap_or(0);
-        let delay = if matches!(error, Error::DocumentMemory) {
-            super::MEMORY_RETRY_MS
+        let delay = if error.is_document_stop() {
+            super::DOCUMENT_RETRY_MS
         } else {
             backoff.next_delay().max(hinted.saturating_mul(1000))
         };
@@ -190,7 +190,7 @@ impl<'a> Pulls<'a> {
         id: SpaceId,
         result: Result<Vec<u8>, Error>,
     ) -> Result<(), Error> {
-        let mut backoff = self.backoffs.remove(&id).unwrap_or_else(Backoff::new);
+        let mut backoff = self.backoffs.remove(&id).unwrap_or_default();
         if let Some(cell) = self.inner.space_cell(&id)
             && let Some(delay) = after_poll(
                 self.inner,
