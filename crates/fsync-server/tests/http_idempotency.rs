@@ -111,12 +111,14 @@ async fn scopes_and_stored_errors() {
     assert_eq!(h.send(del(&sa)).await.status, 204);
     assert_eq!(h.send(del(&sb)).await.status, 204);
     assert_eq!(idem_rows(&h).await, 2);
-    // A stored client error replays as such.
+    // A replay needs the same request body. Minting another token can
+    // change its issue time when the two attempts straddle a second.
+    let token = h.srv.issue_id_token("nobody@x.org");
     let bad = || {
         h.http
             .post(h.url("/v1/recovery/master-blob"))
             .header("idempotency-key", "e1")
-            .json(&json!({"id_token": h.srv.issue_id_token("nobody@x.org")}))
+            .json(&json!({"id_token": token}))
     };
     h.send(bad()).await.expect(404, "not_found");
     let n = idem_rows(&h).await;
