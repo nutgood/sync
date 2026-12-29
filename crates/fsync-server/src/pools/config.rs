@@ -19,6 +19,9 @@ pub(super) struct Settings {
     pub imports: BTreeMap<String, Import>,
     #[serde(default)]
     pub sources: BTreeMap<String, Source>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub roots: Arc<std::sync::Mutex<roots::Checked>>,
     #[serde(default)]
     pub native: Native,
 }
@@ -123,6 +126,16 @@ pub(crate) enum Mount {
     Smb,
 }
 
+/// Compare paths before looking at the disk. A missing directory has no
+/// canonical form that could reveal an overlap.
+fn plain(path: &Path) -> bool {
+    use std::path::Component;
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
 fn separate(a: &Path, b: &Path) -> bool {
     !a.starts_with(b) && !b.starts_with(a)
 }
@@ -182,7 +195,8 @@ impl Settings {
         let text = std::fs::read_to_string(path)
             .map_err(|_| invalid("could not read FSYNC_STORAGE_FILE"))?;
         // Do not include the source TOML or provider parameters in logs.
-        let settings: Self = toml::from_str(&text).map_err(|e| {
+        #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
+        let mut settings: Self = toml::from_str(&text).map_err(|e| {
             invalid(format!(
                 "invalid storage TOML near byte {}",
                 e.span().unwrap_or_default().start
@@ -221,13 +235,9 @@ impl Settings {
                             "a node-local pool cannot be shared by API replicas",
                         ));
                     }
-                    if !root.is_absolute()
-                        || !root.is_dir()
-                        || root.canonicalize().as_ref().ok() != Some(root)
-                        || paths.iter().any(|other| !separate(root, other))
-                    {
+                    if !plain(root) || paths.iter().any(|other| !separate(root, other)) {
                         return Err(invalid(format!(
-                            "{name} requires a separate existing absolute directory without symlinks"
+                            "{name} requires a separate absolute directory without symlinks"
                         )));
                     }
                     paths.push(root.clone());
@@ -250,7 +260,77 @@ impl Settings {
         if !settings.imports.is_empty() || !settings.sources.is_empty() {
             settings.validate_imports(cfg, paths, buckets)?;
         }
+        #[cfg(target_os = "linux")]
+        {
+            settings.roots = Arc::new(settings.inspect()?.into());
+        }
         Ok(settings)
+    }
+
+    /// Reject anything that is present but wrong. Leave a missing directory to
+    /// the pool that attaches it or to the first use of the import.
+    #[cfg(target_os = "linux")]
+    fn inspect(&self) -> Result<roots::Checked, StoreError> {
+        use roots::{Found, Root};
+        let private = |pool: &str| match self.pools.get(pool) {
+            Some(Driver::Filesystem { root, .. }) => Some(root.clone()),
+            _ => None,
+        };
+        let fixed = self
+            .imports
+            .iter()
+            .map(|(id, s)| (id, &s.pool, &s.root, s.mount));
+        let named = self
+            .sources
+            .iter()
+            .map(|(id, s)| (id, &s.pool, &s.root, s.mount));
+        let mut names = Vec::new();
+        let mut roots = Vec::new();
+        for name in self.pools.keys() {
+            if let Some(path) = private(name) {
+                names.push(name);
+                roots.push(Root { path, import: None });
+            }
+        }
+        for (id, pool, path, mount) in fixed.chain(named) {
+            if let Some(private) = private(pool) {
+                names.push(id);
+                roots.push(Root {
+                    path: path.into(),
+                    import: Some((private, mount)),
+                });
+            }
+        }
+        let mut checked = roots::Checked::default();
+        for ((name, root), found) in names
+            .into_iter()
+            .zip(&roots)
+            .zip(roots::inspect(roots.clone()))
+        {
+            match found {
+                Found::Invalid => {
+                    return Err(invalid(format!(
+                        "{name} requires a separate absolute directory without symlinks"
+                    )));
+                }
+                Found::Ready(volume) => {
+                    if !checked.accept(&root.path, volume) {
+                        return Err(invalid(
+                            "a prepared native source may only be configured once",
+                        ));
+                    }
+                }
+                Found::Unavailable if root.import.is_some() => {
+                    tracing::warn!(
+                        source = %name,
+                        "imported directory unavailable, check the mount and its type and run drive prepare-native-source for a new separate mount"
+                    );
+                    checked.unavailable.insert(root.path.clone());
+                }
+                Found::Unavailable => {}
+            }
+        }
+        Ok(checked)
     }
 
     fn validate_imports<'a>(
@@ -322,8 +402,6 @@ impl Settings {
             .sources
             .values()
             .map(|s| (&s.name, &s.pool, &s.root, s.mount));
-        #[cfg(target_os = "linux")]
-        let mut mounted = std::collections::BTreeSet::new();
         for (name, pool, path, mount) in fixed.chain(selectable) {
             if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
                 return Err(invalid("supply a short display name for the imported root"));
@@ -334,31 +412,15 @@ impl Settings {
                 .get(pool)
                 .ok_or_else(|| invalid("unknown import pool"))?
             {
-                Driver::Filesystem { root: private, .. } => {
-                    if !root.is_absolute()
-                        || !root.is_dir()
-                        || root.canonicalize().as_deref().ok() != Some(root)
-                        || paths.iter().any(|p| !separate(root, p))
-                    {
+                Driver::Filesystem { .. } => {
+                    if !plain(root) || paths.iter().any(|p| !separate(root, p)) {
                         return Err(invalid(
-                            "import an existing, separate absolute directory without symlinks or legacy library mappings",
+                            "import a separate absolute directory without symlinks or legacy library mappings",
                         ));
                     }
                     if cfg.cluster && mount == Some(Mount::Local) {
                         return Err(invalid("a local import cannot be shared by API replicas"));
                     }
-                    #[cfg(target_os = "linux")]
-                    if let Some(id) = crate::filesystem::native::check_source(private, root, mount).map_err(|_| {
-                        if mount.is_some() {
-                            invalid("verify the source mount type, then run drive prepare-native-source as the service user")
-                        } else {
-                            invalid("an imported directory and its private pool must use the same mount, or configure a separately prepared source mount")
-                        }
-                    })? && !mounted.insert(id) {
-                        return Err(invalid("a prepared native source may only be configured once"));
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    let _ = private;
                     paths.push(root.to_owned());
                 }
                 Driver::S3 { config } => {

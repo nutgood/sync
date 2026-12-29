@@ -28,7 +28,7 @@
   };
   type Page={
     sources?:Source[];
-    pools:{name:string;medium:"nfs"|"smb"|"s3"|"local"}[];
+    pools:{name:string;medium:"nfs"|"smb"|"s3"|"local";available:boolean}[];
     policy:{allow_e2ee:boolean;allow_plaintext:boolean};
     inherited:Defaults;overrides:Defaults;workers:boolean;
     spaces:Space[];next:string|null;
@@ -211,7 +211,7 @@
           <label>{mode(profile)} spaces
             <select bind:value={draft[profile]} disabled={busy}>
               <option value="">Inherit · {location(page.inherited[profile])}</option>
-              {#each page.pools as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}</option>{/each}
+              {#each page.pools as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}{pool.available===false?" · Offline":""}</option>{/each}
             </select>
           </label>
           {#if draft[profile]}
@@ -316,7 +316,7 @@
           <label>Destination pool
             <select bind:value={destination} disabled={busy||!page.workers}>
               <option value="">Choose a destination</option>
-              {#each options as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}</option>{/each}
+              {#each options as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}{pool.available===false?" · Offline":""}</option>{/each}
             </select>
           </label>
           {#if destination}

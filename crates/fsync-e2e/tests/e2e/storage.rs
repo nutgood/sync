@@ -2326,6 +2326,80 @@ async fn native_import(
     assert_eq!(source.read(id, path).await.unwrap(), b"accepted");
 }
 
+/// A server restarted during a NAS outage must keep serving everything else
+/// and never write to the directory below the missing mount.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_offline_pool_only_affects_its_own_spaces() {
+    use fsync_client::Publication;
+    use std::{fs, time::Duration};
+    run_local(async {
+        let temp = tempfile::tempdir().unwrap();
+        let mut opts = native_options(&temp);
+        let cfg = opts.config.as_mut().unwrap();
+        cfg.spaces.plaintext_login = false;
+        let settings = cfg.storage_file.clone().unwrap();
+        let text = fs::read_to_string(&settings).unwrap();
+        let split = text.replace(
+            r#"e2ee = { pool = "library""#,
+            r#"e2ee = { pool = "archive""#,
+        );
+        assert_ne!(text, split);
+        fs::write(&settings, split).unwrap();
+        let env = TestEnv::start(opts.clone()).await;
+        let person = env.person("outage@example.org");
+        let device = env.account(&person, "Web", DeviceOpts::http_only()).await;
+        let create = |name, mode| device.sync.create_space_with_confidentiality(name, mode);
+        let nas = create("NAS", Confidentiality::Plaintext).await.unwrap();
+        let vault = create("Vault", Confidentiality::E2ee).await.unwrap();
+        let (nas_id, vault_id) = (nas.id(), vault.id());
+        put(&nas, "/Before.txt", b"before").await;
+        put(&vault, "/Before.txt", b"before").await;
+        device.flush().await;
+        nas.enable_native().await.unwrap();
+        published(&env, &nas).await;
+        drop((nas, vault));
+        let device = device.stop().await;
+        let root = temp.path().join("private");
+        let detached = temp.path().join("detached");
+        fs::rename(&root, &detached).unwrap();
+        // An unmounted share leaves its empty mount point behind.
+        fs::create_dir(&root).unwrap();
+        opts.initial_offset_ms = env.server.clock.offset_ms();
+        let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
+        let env = TestEnv {
+            server: Rc::new(server.restart(opts).await.unwrap()),
+        };
+        let pools = &env.server.server().state().pools;
+        assert_eq!(pools.health(), (1, 1));
+        let device = device.start(&env).await;
+        let vault = device.sync.space_by_id(vault_id).await.unwrap();
+        // Small files travel in the signed log. These need the object store.
+        let healthy = data("healthy", 1_500_000);
+        let waiting = data("waiting", 1_500_000);
+        put(&vault, "/During.txt", &healthy).await;
+        device.flush().await;
+        let nas = device.sync.space_by_id(nas_id).await.unwrap();
+        let status = native_scan(&env, &nas).await;
+        assert_eq!(status.state, Publication::Failed);
+        assert!(status.reason.unwrap().contains("Check the mount"));
+        put(&nas, "/During.txt", &waiting).await;
+        let blocked = tokio::time::timeout(Duration::from_secs(2), device.sync.flush()).await;
+        assert!(!matches!(blocked, Ok(Ok(_))), "wrote to a missing pool");
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+        // The mount returns without a restart of the server.
+        fs::remove_dir(&root).unwrap();
+        fs::rename(&detached, &root).unwrap();
+        pools.check().await.unwrap();
+        assert_eq!(pools.health(), (2, 0));
+        device.flush().await;
+        published(&env, &nas).await;
+        let files = root.join(format!("spaces/{nas_id}/files"));
+        assert_eq!(fs::read(files.join("Before.txt")).unwrap(), b"before");
+        assert!(fs::read(files.join("During.txt")).unwrap() == waiting);
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_plaintext_disk() {

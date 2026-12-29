@@ -140,7 +140,7 @@ async fn separate_listener_serves_aggregate_data_only_to_the_collector() {
     state.readiness.record(Err(Check::ObjectStore));
     assert!(report().contains("fsync_admitted 1\n") && report().contains("fsync_ready 0\n"));
     assert!(report().contains("fsync_readiness_failing{check=\"object_store\"} 1\n"));
-    assert!(report().contains("fsync_readiness_failing{check=\"pools\"} 0\n"));
+    assert!(report().contains("fsync_readiness_failing{check=\"volume\"} 0\n"));
     state.readiness.record(Ok(()));
     state.coordination.stop();
     assert!(report().contains("fsync_ready 0\n"));
@@ -357,4 +357,35 @@ async fn streaming_counts_until_the_last_frame_and_reports_interruptions() {
         assert!(report.lines().any(|s| s == line), "{line}");
     }
     assert!(!report.contains("private"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pool_health_is_exported_without_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = dir.path().canonicalize().unwrap().join("pool");
+    std::fs::create_dir(&pool).unwrap();
+    let file = dir.path().join("storage.toml");
+    std::fs::write(
+        &file,
+        format!("[pools.nas]\ndriver='filesystem'\nmount='local'\nroot={pool:?}\n"),
+    )
+    .unwrap();
+    let mut options = crate::testing::TestOptions::default();
+    options
+        .config
+        .get_or_insert_with(Config::default)
+        .storage_file = Some(file);
+    let host = TestServer::start(options).await;
+    let state = host.server().state();
+    let report = || exposition::render(state, &Default::default());
+    assert!(report().contains("fsync_storage_pools{state=\"unavailable\"} 0\n"));
+    std::fs::remove_dir_all(&pool).unwrap();
+    for _ in 0..2 {
+        assert!(state.pools.check().await.is_err());
+    }
+    let report = report();
+    assert!(report.contains("fsync_storage_pools{state=\"available\"} 0\n"));
+    assert!(report.contains("fsync_storage_pools{state=\"unavailable\"} 1\n"));
+    assert!(!report.contains("nas"));
 }

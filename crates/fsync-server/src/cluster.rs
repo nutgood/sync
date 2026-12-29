@@ -304,6 +304,18 @@ pub(crate) async fn serve(
 }
 
 pub(crate) async fn start(state: &AppState) -> io::Result<Tasks> {
+    #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
+    let mut tasks = coordinate(state).await?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if state.pools.enabled() {
+        let state = state.clone();
+        let watch = async move { state.pools.watch().await };
+        tasks.0.push(tokio::spawn(watch));
+    }
+    Ok(tasks)
+}
+
+async fn coordinate(state: &AppState) -> io::Result<Tasks> {
     if !state.coordination.required {
         let workers = maintenance(state);
         let state = state.clone();

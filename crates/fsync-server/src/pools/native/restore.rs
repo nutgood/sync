@@ -104,6 +104,7 @@ async fn open(
     space: Space,
     base: &Baseline,
     source: Option<&config::Import>,
+    catalog: &sources::Catalog,
     driver: config::Driver,
 ) -> Result<Tree, StorageOpenError> {
     if driver.fingerprint()? != base.record.location {
@@ -115,6 +116,9 @@ async fn open(
     match driver {
         #[cfg(target_os = "linux")]
         config::Driver::Filesystem { root, mount } => {
+            if let Some(source) = source {
+                catalog.verify(&root, source).map_err(failure)?;
+            }
             let disk = disk::Disk::open(root, mount, base.record.identity, false)?;
             let files = crate::filesystem::native::Files::verify_restore(
                 disk,
@@ -126,16 +130,14 @@ async fn open(
             Ok(Tree::Disk(Box::new(files)))
         }
         #[cfg(not(target_os = "linux"))]
-        config::Driver::Filesystem { .. } => Err(invalid("filesystem pools require Linux").into()),
+        config::Driver::Filesystem { .. } => {
+            let _ = catalog;
+            Err(invalid("filesystem pools require Linux").into())
+        }
         config::Driver::S3 { config } => {
             let target = base.assignment.target(space);
-            let store = S3BlobStore::named(
-                &config,
-                db,
-                [b"storage/s3/1/".as_slice(), &target.pool].concat(),
-                true,
-            )
-            .await?;
+            let store =
+                S3BlobStore::named(&config, db, attach::volume_key(&target.pool), true).await?;
             let keys = crate::blob::s3::native::Keys::open(
                 store.for_space(&space),
                 base.state.root.as_deref(),
@@ -247,8 +249,9 @@ pub async fn verify_native_restore(
     let space = config::space(space_id)?;
     let mut settings = config::Settings::load(cfg)?;
     let catalog = sources::Catalog::new(&settings)?;
+    let imports = catalog.clone();
     let (base, source) = run_read(db.clone(), move |tx| {
-        let source = catalog.resolve(tx, &space)?;
+        let source = imports.resolve(tx, &space)?;
         Ok::<_, StoreError>((baseline(tx, &space, source.as_ref())?, source))
     })
     .await?;
@@ -256,7 +259,16 @@ pub async fn verify_native_restore(
         .pools
         .remove(&base.assignment.pool)
         .ok_or_else(|| invalid("restore the configured pool first"))?;
-    let tree = open(cfg, db.clone(), space, &base, source.as_ref(), driver).await?;
+    let tree = open(
+        cfg,
+        db.clone(),
+        space,
+        &base,
+        source.as_ref(),
+        &catalog,
+        driver,
+    )
+    .await?;
     let mut report = review(db.clone(), space, &base, &tree).await?;
     if let Some(expected) = confirm {
         if report.fingerprint != expected || !report.rebind_required {

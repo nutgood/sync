@@ -11,7 +11,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::PathBuf;
 use tokio::sync::Semaphore;
 
-const DETACHED: &str = "pool directory, mount or volume marker changed";
+const CHANGED: &str = "pool directory, mount or volume marker changed";
+const DETACHED: &str = "a check of the pool directory and mount";
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::DIRECTORY)
@@ -89,8 +90,16 @@ impl Disk {
             }
             dir.sync_all()?;
         }
-        disk.open_checked()?;
+        disk.verify()?;
         Ok(disk)
+    }
+
+    pub(super) fn same_volume(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
     }
 
     pub(crate) fn native_root(&self, space: &[u8; 16], create: bool) -> Result<File, BlobError> {
@@ -99,13 +108,19 @@ impl Disk {
         Ok(directory(&parent, &hex::encode(space), create)?)
     }
 
+    /// Any mismatch can be a temporary outage. Report it as one so that a
+    /// client retries.
     fn open_checked(&self) -> Result<File, BlobError> {
+        self.verify().map_err(|_| BlobError::Unavailable(DETACHED))
+    }
+
+    fn verify(&self) -> Result<File, BlobError> {
         let dir = root_at(&self.root, self.mount)?;
         let info = dir.metadata()?;
         if (info.dev(), info.ino()) != self.identity
             || directory(&dir, &self.marker, false).is_err()
         {
-            return Err(BlobError::Config(DETACHED));
+            return Err(BlobError::Config(CHANGED));
         }
         Ok(dir)
     }

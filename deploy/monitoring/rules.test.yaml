@@ -145,6 +145,27 @@ tests:
         exp_alerts:
           - exp_labels: { job: sync, instance: api-b, severity: warning }
             exp_annotations: { summary: Sync API api-b failed its readiness probe or is no longer probed }
+  - name: Report a named pool outage only from the server that sees it
+    interval: 1m
+    input_series:
+      - series: 'fsync_storage_pools{job="sync",instance="api-a",state="unavailable"}'
+        values: '0 1 1 1 0'
+      - series: 'fsync_storage_pools{job="sync",instance="api-b",state="unavailable"}'
+        values: '0x4'
+      - series: 'fsync_storage_pools{job="sync",instance="api-b",state="available"}'
+        values: '2x4'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SyncStoragePoolUnavailable
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SyncStoragePoolUnavailable
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, state: unavailable, severity: critical }
+            exp_annotations: { summary: api-a cannot use 1 named storage pool(s) }
+      - eval_time: 4m
+        alertname: SyncStoragePoolUnavailable
+        exp_alerts: []
   - name: Allow a brief handoff but flag a persistent missing or second leader
     interval: 1m
     input_series:

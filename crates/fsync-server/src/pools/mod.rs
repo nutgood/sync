@@ -2,6 +2,8 @@
 //! profile. Existing spaces never consult defaults. Each object generation and
 //! cleanup intent carries its own immutable destination, even during a move.
 #[cfg(not(target_arch = "wasm32"))]
+mod attach;
+#[cfg(not(target_arch = "wasm32"))]
 mod config;
 #[cfg(not(target_arch = "wasm32"))]
 mod control;
@@ -17,6 +19,8 @@ pub use moves::{Progress, Stage};
 pub use native::restore::{RestoreReview, verify_native_restore};
 #[cfg(target_os = "linux")]
 mod disk;
+#[cfg(target_os = "linux")]
+mod roots;
 #[cfg(target_os = "linux")]
 pub use crate::filesystem::native::prepare_native_source;
 #[cfg(target_os = "linux")]
@@ -147,21 +151,16 @@ struct Record {
     active: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Backend {
     #[cfg(target_os = "linux")]
     Disk(disk::Disk),
-    #[cfg(not(target_arch = "wasm32"))]
     S3(S3BlobStore),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Backend {
     fn store(&self, space: &Space) -> Arc<dyn BlobStore> {
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = space;
-            match *self {}
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         match self {
             #[cfg(target_os = "linux")]
             Self::Disk(disk) => disk.for_space(space),
@@ -174,11 +173,14 @@ impl Backend {
 pub struct PoolInfo {
     pub name: String,
     pub medium: &'static str,
+    /// Whether this API process can currently use the pool.
+    pub available: bool,
 }
 
 #[derive(Default)]
 pub struct Pools {
-    backends: BTreeMap<PoolId, Backend>,
+    #[cfg(not(target_arch = "wasm32"))]
+    backends: BTreeMap<PoolId, Arc<attach::Slot>>,
     names: BTreeMap<String, PoolInfo>,
     defaults: Defaults,
     configured: BTreeMap<Account, Defaults>,
@@ -221,6 +223,7 @@ impl Pools {
                 PoolInfo {
                     name: name.clone(),
                     medium: driver.medium(),
+                    available: false,
                 },
             );
         }
@@ -290,13 +293,14 @@ impl Pools {
                 .pools
                 .get(name)
                 .ok_or_else(|| invalid(format!("restore the configuration of pool {name}")))?;
-            if record.location != driver.fingerprint()? {
+            if record.active && record.location != driver.fingerprint()? {
                 return Err(invalid(format!(
                     "pool {name} changed location; create a new pool and migrate the space"
                 ))
                 .into());
             }
         }
+        let mut attached = Vec::new();
         for (name, driver) in settings.pools {
             let id = pool_id(&name);
             let location = driver.fingerprint()?;
@@ -305,10 +309,16 @@ impl Pools {
             let key = name.clone();
             let record = run_write(db.clone(), move |tx| {
                 if let Some(r) = get::<Record>(tx, REGISTRY, key.as_bytes())? {
-                    if r.location != location {
+                    if r.location == location {
+                        return Ok(r);
+                    }
+                    if r.active {
                         return Err(invalid("pool location changed concurrently"));
                     }
-                    return Ok(r);
+                    // The first attach never finished, so the pool is still
+                    // empty and the operator may correct its location. A new
+                    // identity fences a server using the previous settings.
+                    tx.delete(Table::Host, &attach::volume_key(&id))?;
                 }
                 let pending = Record {
                     location,
@@ -319,30 +329,16 @@ impl Pools {
                 Ok(pending)
             })
             .await?;
-            let backend = match driver {
-                config::Driver::S3 { config } => Backend::S3(
-                    S3BlobStore::named(
-                        &config,
-                        db.clone(),
-                        [b"storage/s3/1/".as_slice(), &id].concat(),
-                        record.active,
-                    )
-                    .await?,
-                ),
-                #[cfg(target_os = "linux")]
-                config::Driver::Filesystem { root, mount } => Backend::Disk(
-                    tokio::task::spawn_blocking(move || {
-                        disk::Disk::open(root, mount, record.identity, !record.active)
-                    })
-                    .await
-                    .map_err(|_| invalid("filesystem attach task failed"))??,
-                ),
-                #[cfg(not(target_os = "linux"))]
-                config::Driver::Filesystem { .. } => {
-                    return Err(invalid("filesystem pools require Linux").into());
-                }
-            };
-            if !record.active {
+            let slot = Arc::new(attach::Slot::new(
+                name.clone(),
+                driver,
+                record.identity,
+                db.clone(),
+            ));
+            if record.active {
+                attached.push(slot.clone());
+            } else {
+                slot.enroll().await?;
                 run_write(db.clone(), move |tx| {
                     let mut r: Record = get(tx, REGISTRY, name.as_bytes())?
                         .ok_or_else(|| invalid("lost pool record"))?;
@@ -354,15 +350,30 @@ impl Pools {
                 })
                 .await?;
             }
-            if pools.backends.insert(id, backend).is_some() {
+            if pools.backends.insert(id, slot).is_some() {
                 return Err(invalid("duplicate storage pool ID").into());
+            }
+        }
+        // A pool that has held data may be offline. Its spaces fail until it
+        // returns. Every other space must stay reachable after a restart.
+        let probes = attached.iter().map(|slot| slot.probe());
+        for result in futures_util::future::join_all(probes).await {
+            if let Err(e @ StorageOpenError::Store(_)) = result {
+                return Err(e);
             }
         }
         Ok(pools)
     }
 
-    pub fn list(&self) -> impl Iterator<Item = &PoolInfo> {
-        self.names.values()
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn list(&self) -> impl Iterator<Item = PoolInfo> {
+        self.names.values().map(|pool| PoolInfo {
+            available: self
+                .backends
+                .get(&pool_id(&pool.name))
+                .is_some_and(|slot| slot.available()),
+            ..pool.clone()
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -374,21 +385,44 @@ impl Pools {
         !self.names.is_empty()
     }
 
-    pub async fn check(&self) -> Result<(), BlobError> {
-        futures_util::future::try_join_all(
-            self.backends
-                .values()
-                .map(|backend| async move { backend.store(&[0; 16]).check().await }),
-        )
-        .await?;
-        Ok(())
+    /// Check every pool now and attach those that came back.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn check(&self) -> Result<(), StorageOpenError> {
+        let probes = self.backends.values().map(|slot| slot.probe());
+        futures_util::future::join_all(probes)
+            .await
+            .into_iter()
+            .collect()
     }
 
-    pub fn resolve(&self, target: Target) -> Result<Arc<dyn BlobStore>, BlobError> {
+    /// Pools this process can and cannot use, as of the last check.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn health(&self) -> (usize, usize) {
+        let up = self.backends.values().filter(|s| s.available()).count();
+        (up, self.backends.len() - up)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn watch(&self) {
+        futures_util::future::join_all(self.backends.values().map(|slot| slot.watch())).await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn backend(&self, pool: &PoolId) -> Result<Arc<Backend>, BlobError> {
         self.backends
-            .get(&target.pool)
-            .map(|backend| backend.store(&target.space))
-            .ok_or(BlobError::Config("unavailable storage pool"))
+            .get(pool)
+            .ok_or(BlobError::Config("unknown storage pool"))?
+            .backend()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resolve(&self, target: Target) -> Result<Arc<dyn BlobStore>, BlobError> {
+        Ok(self.backend(&target.pool)?.store(&target.space))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn resolve(&self, _: Target) -> Result<Arc<dyn BlobStore>, BlobError> {
+        Err(BlobError::Config("unknown storage pool"))
     }
 
     fn effective(

@@ -11,6 +11,8 @@ const CLAIM: &[u8] = b"native/claim/1/";
 pub(in crate::pools) struct Catalog {
     fixed: BTreeMap<Space, config::Import>,
     named: BTreeMap<String, config::Source>,
+    #[cfg(target_os = "linux")]
+    roots: Arc<std::sync::Mutex<roots::Checked>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,11 +74,40 @@ impl Catalog {
         let mut catalog = Self {
             fixed: BTreeMap::new(),
             named: settings.sources.clone(),
+            #[cfg(target_os = "linux")]
+            roots: settings.roots.clone(),
         };
         for (id, entry) in &settings.imports {
             catalog.fixed.insert(config::space(id)?, entry.clone());
         }
         Ok(catalog)
+    }
+
+    /// Run the checks that startup had to skip while this directory was
+    /// missing. Call from a blocking thread.
+    #[cfg(target_os = "linux")]
+    pub(in crate::pools) fn verify(
+        &self,
+        private: &std::path::Path,
+        source: &config::Import,
+    ) -> tree::Checked<()> {
+        let lock = || self.roots.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::path::Path::new(&source.root);
+        if !lock().unavailable.contains(path) {
+            return Ok(());
+        }
+        let root = roots::Root {
+            path: path.to_owned(),
+            import: Some((private.to_owned(), source.mount)),
+        };
+        match root.inspect() {
+            roots::Found::Ready(volume) => lock()
+                .accept(path, volume)
+                .then_some(())
+                .ok_or(tree::Failure::Identity),
+            roots::Found::Unavailable => Err(tree::Failure::Unavailable),
+            roots::Found::Invalid => Err(tree::Failure::Identity),
+        }
     }
 
     pub(in crate::pools) fn is_empty(&self) -> bool {

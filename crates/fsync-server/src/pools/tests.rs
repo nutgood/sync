@@ -88,12 +88,25 @@ async fn a_pool_requires_the_original_volume_on_every_operation() {
     assert!(store.get_range(key, 0, 1).await.is_err());
     assert!(store.put(key, "missing".into()).await.is_err());
     assert!(store.delete(key).await.is_err());
-    assert!(Pools::open(&cfg, db.clone()).await.is_err());
+    // A restart during the outage only affects this pool.
+    let restarted = Pools::open(&cfg, db.clone()).await.unwrap();
+    assert_eq!(restarted.health(), (1, 1));
+    assert!(matches!(
+        restarted.resolve(a),
+        Err(BlobError::Unavailable(_))
+    ));
+    let healthy = restarted.resolve(b).unwrap();
+    assert_eq!(healthy.get_range(key, 0, 6).await.unwrap(), "second");
+    assert!(restarted.check().await.is_err());
     assert!(fs::read_dir(&path).unwrap().next().is_none());
     fs::remove_dir(path.clone()).unwrap();
     fs::rename(retained, &path).unwrap();
     pools.check().await.unwrap();
     assert_eq!(store.get_range(key, 1, 3).await.unwrap(), "irs");
+    restarted.check().await.unwrap();
+    assert_eq!(restarted.health(), (2, 0));
+    let back = restarted.resolve(a).unwrap();
+    assert_eq!(back.get_range(key, 0, 5).await.unwrap(), "first");
     store.delete(key).await.unwrap();
     store.delete(key).await.unwrap();
     assert_eq!(pools.resolve(b).unwrap().len(key).await.unwrap(), Some(6));
@@ -218,6 +231,7 @@ fn import_roots_are_distinct_from_private_data_and_from_each_other() {
     fs::create_dir_all(dir.join("a/sub")).unwrap();
     fs::create_dir(&cfg.data_dir).unwrap();
     std::os::unix::fs::symlink(&public, dir.join("alias")).unwrap();
+    fs::write(dir.join("file"), "fixture").unwrap();
     let import = |byte, root: &std::path::Path| {
         format!(
             "[imports.{}]\nname = 'Reports'\nowner = '{}'\npool = 'a'\nroot = {root:?}\n",
@@ -235,7 +249,10 @@ fn import_roots_are_distinct_from_private_data_and_from_each_other() {
         import(1, &dir.join("b")),
         import(1, dir),
         import(0, &public),
-        import(2, &dir.join("missing")),
+        import(2, &dir.join("missing/../public")),
+        import(2, &dir.join("a/missing")),
+        import(2, &dir.join("alias/missing")),
+        import(2, &dir.join("file")),
         good.clone() + &import(2, &public),
         good.clone() + &import(2, &public.join("inside")),
     ] {
@@ -311,4 +328,128 @@ async fn an_import_entry_outlives_its_purged_space() {
     .await
     .unwrap();
     assert!(Pools::open(&cfg, db).await.is_err());
+}
+
+#[tokio::test]
+async fn an_offline_pool_recovers_after_its_volume_is_mounted_again() {
+    let (dir, cfg, db) = fixture();
+    configure(&cfg, "");
+    let pools = Pools::open(&cfg, db.clone()).await.unwrap();
+    let a = Target {
+        pool: pool_id("a"),
+        space: [2; 16],
+    };
+    let key = BlobKey([7; 32]);
+    let before = pools.resolve(a).unwrap();
+    before.put(key, "first".into()).await.unwrap();
+    let path = dir.path().join("a");
+    let marker = fs::read_dir(&path)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.starts_with(".sync-volume-"))
+        .unwrap();
+    let old = dir.path().join("old");
+    fs::rename(&path, &old).unwrap();
+    // One failure can be a blip. A second one refuses new work early.
+    assert!(pools.check().await.is_err());
+    assert_eq!(pools.health(), (2, 0));
+    assert!(pools.check().await.is_err());
+    assert_eq!(pools.health(), (1, 1));
+    assert!(pools.resolve(a).is_err());
+    assert!(!path.exists());
+    // Settings also load while the directory itself is missing.
+    let restarted = Pools::open(&cfg, db.clone()).await.unwrap();
+    assert_eq!(restarted.health(), (1, 1));
+    // A remounted volume can carry another device number. The marker decides.
+    fs::create_dir_all(path.join(&marker)).unwrap();
+    for pools in [&pools, &restarted] {
+        pools.check().await.unwrap();
+        let store = pools.resolve(a).unwrap();
+        store.put(key, "again".into()).await.unwrap();
+    }
+    // Work from before the outage never moves to the other directory.
+    assert!(matches!(
+        before.put(BlobKey([8; 32]), "late".into()).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn an_unfinished_attachment_can_be_corrected_but_an_active_pool_cannot() {
+    let (dir, cfg, db) = fixture();
+    configure(&cfg, "");
+    let file = cfg.storage_file.clone().unwrap();
+    let good = fs::read_to_string(&file).unwrap();
+    let root = dir.path().join("a");
+    let typo = dir.path().join("typo");
+    let to = |path: &std::path::Path| good.replace(&format!("{root:?}"), &format!("{path:?}"));
+    fs::write(&file, to(&typo)).unwrap();
+    let error = Pools::open(&cfg, db.clone()).await.err().unwrap();
+    assert!(error.to_string().contains("pool a"), "{error}");
+    assert!(!typo.exists());
+    fs::write(&file, &good).unwrap();
+    Pools::open(&cfg, db.clone())
+        .await
+        .unwrap()
+        .check()
+        .await
+        .unwrap();
+    fs::create_dir(&typo).unwrap();
+    fs::write(&file, to(&typo)).unwrap();
+    let error = Pools::open(&cfg, db.clone()).await.err().unwrap();
+    assert!(error.to_string().contains("changed location"), "{error}");
+    assert!(fs::read_dir(&typo).unwrap().next().is_none());
+}
+
+#[tokio::test]
+async fn a_missing_import_is_checked_again_before_its_first_use() {
+    use native::tree::Failure;
+    let (dir, cfg, db) = fixture();
+    let source = |id: &str, root: &std::path::Path| {
+        format!("[sources.{id}]\nname = 'Files'\npool = 'a'\nmount = 'local'\nroot = {root:?}\n")
+    };
+    let media = dir.path().join("media");
+    let other = dir.path().join("other");
+    fs::create_dir(&other).unwrap();
+    configure(&cfg, &(source("media", &media) + &source("other", &other)));
+    let settings = config::Settings::load(&cfg).unwrap();
+    let pools = Pools::open(&cfg, db).await.unwrap();
+    pools.check().await.unwrap();
+    let private = dir.path().join("a");
+    let verify = |id: &str| {
+        let s = &settings.sources[id];
+        let import = config::Import {
+            name: s.name.clone(),
+            owner: hex::encode([4; 32]),
+            pool: s.pool.clone(),
+            root: s.root.clone(),
+            mount: s.mount,
+            initial_server_access: Default::default(),
+        };
+        pools.imports.verify(&private, &import)
+    };
+    assert_eq!(verify("media"), Err(Failure::Unavailable));
+    // The mount point alone has no marker.
+    fs::create_dir(&media).unwrap();
+    assert_eq!(verify("media"), Err(Failure::Unavailable));
+    assert!(fs::read_dir(&media).unwrap().next().is_none());
+    prepare_native_source(&media, "local").unwrap();
+    verify("media").unwrap();
+    verify("media").unwrap();
+    fs::remove_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&media, &other).unwrap();
+    assert_eq!(verify("other"), Err(Failure::Identity));
+    assert!(config::Settings::load(&cfg).is_err());
+}
+
+#[test]
+fn one_volume_cannot_back_two_imports() {
+    let mut checked = roots::Checked::default();
+    let (a, b) = (std::path::Path::new("/a"), std::path::Path::new("/b"));
+    checked.unavailable.extend([a.to_owned(), b.to_owned()]);
+    assert!(checked.accept(a, Some("volume".into())));
+    assert!(checked.accept(a, Some("volume".into())));
+    assert!(!checked.accept(b, Some("volume".into())));
+    assert!(checked.unavailable.contains(b) && !checked.unavailable.contains(a));
 }

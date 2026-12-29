@@ -11,16 +11,14 @@ use crate::runtime::Instant;
 #[repr(u8)]
 pub enum Check {
     ObjectStore,
-    Pools,
     Replication,
     Volume,
     Metadata,
 }
 
 impl Check {
-    pub const ALL: [Check; 5] = [
+    pub const ALL: [Check; 4] = [
         Check::ObjectStore,
-        Check::Pools,
         Check::Replication,
         Check::Volume,
         Check::Metadata,
@@ -29,7 +27,6 @@ impl Check {
     pub fn name(self) -> &'static str {
         match self {
             Check::ObjectStore => "object_store",
-            Check::Pools => "pools",
             Check::Replication => "replication",
             Check::Volume => "volume",
             Check::Metadata => "metadata",

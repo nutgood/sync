@@ -629,6 +629,52 @@ mod http_tests {
         t.await.unwrap().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn readiness_covers_the_default_store_but_not_a_named_pool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let pool = root.join("pool");
+        fs::create_dir(&pool).unwrap();
+        let settings = root.join("storage.toml");
+        fs::write(
+            &settings,
+            format!("[pools.nas]\ndriver='filesystem'\nmount='local'\nroot={pool:?}\n"),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cli = Cli::parse_from(["drive"]);
+        cli.url = None; // Ignore operator environment in a local test.
+        cli.data = root.join("data");
+        fs::create_dir_all(&cli.data).unwrap();
+        let mut cfg = config(&cli, listener.local_addr().unwrap()).unwrap();
+        cfg.storage_file = Some(settings);
+        let url = format!("{}/readyz", cfg.public_url);
+        let blobs = cfg.blobs_dir();
+        let (_, deps) = local_services(&cfg, Arc::new(SystemClock), Default::default())
+            .await
+            .unwrap();
+        let server = Server::new(cfg, deps).await.unwrap();
+        let state = server.state().clone();
+        let app = health::router(&state);
+        let (stop, end) = tokio::sync::oneshot::channel();
+        let t = tokio::spawn(server.serve_router(app, listener, async {
+            let _ = end.await;
+        }));
+        let status = async || reqwest::get(&url).await.unwrap().status().as_u16();
+        assert_eq!(status().await, 200);
+        fs::rename(&pool, root.join("offline")).unwrap();
+        for _ in 0..2 {
+            assert!(state.pools.check().await.is_err());
+        }
+        assert_eq!(state.pools.health(), (0, 1));
+        assert_eq!(status().await, 200);
+        fs::rename(&blobs, root.join("blobs")).unwrap();
+        assert_eq!(status().await, 503);
+        stop.send(()).unwrap();
+        t.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_private_admin_hostname_opens_the_console_and_links_to_drive() {
         let tmp = tempfile::tempdir().unwrap();

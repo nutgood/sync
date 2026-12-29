@@ -29,15 +29,13 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
             return Err(state.readiness.current());
         };
         let shared = state.blobs.shared();
+        // A named pool can be unavailable while unrelated spaces still
+        // work. Report those failures separately through storage metrics.
         if shared {
             state.readiness.enter(Check::ObjectStore);
             if state.blobs.check().await.is_err() {
                 return Err(Check::ObjectStore);
             }
-        }
-        state.readiness.enter(Check::Pools);
-        if state.pools.check().await.is_err() {
-            return Err(Check::Pools);
         }
         // A hard-mounted NFS operation can wait past the HTTP deadline. Keep
         // the permit in that task so probes cannot exhaust the blocking pool.

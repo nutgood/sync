@@ -76,6 +76,18 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
             .unwrap();
         }
     }
+    if state.pools.enabled() {
+        let (up, down) = state.pools.health();
+        family(
+            &mut out,
+            "storage_pools",
+            "gauge",
+            "Named storage pools by the result of the last check from this process.",
+        );
+        for (health, count) in [("available", up), ("unavailable", down)] {
+            writeln!(out, "fsync_storage_pools{{state=\"{health}\"}} {count}").unwrap();
+        }
+    }
     if state.cfg.cluster || activity.database.is_some() {
         metric!(
             counter,

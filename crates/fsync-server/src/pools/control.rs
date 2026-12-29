@@ -188,7 +188,7 @@ impl Pools {
             }
         }
         Ok(OperatorPage {
-            pools: self.list().cloned().collect(),
+            pools: self.list().collect(),
             sources: self.imports.available(tx, now)?,
             policy,
             inherited: self.inherited(policy, &owner),

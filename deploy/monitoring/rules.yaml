@@ -53,6 +53,13 @@ groups:
           severity: critical
         annotations:
           summary: Expected one Sync maintenance leader
+      - alert: SyncStoragePoolUnavailable
+        expr: fsync_storage_pools{job="sync",state="unavailable"} > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} cannot use {{ $value }} named storage pool(s)"
       - alert: SyncSpoolPressure
         expr: fsync_upload_spool_reserved_bytes{job="sync"} / fsync_upload_spool_capacity_bytes{job="sync"} > 0.9
         for: 5m

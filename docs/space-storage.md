@@ -93,16 +93,41 @@ Keep the same configuration on every replica. Start every replica with
 support for placements before enabling this option. Older servers cannot
 interpret the new locations. Older clients can still use E2EE unchanged.
 A missing or replaced storage root fails checks. Never delete a marker,
-rename a pool or point an existing name at a different location.
+rename a pool or point an existing name at a different location. The one
+exception is a pool whose very first attachment failed, for example because
+of a mistyped path. Correct its location and restart.
 
 Filesystem pools require Linux. Choose `mount = "local"`, `"nfs"` or `"smb"`
 for a directory on the corresponding mount. Local directories require a
 single API process. The filesystem must honor exclusive create, coherent
 reads and durable file and directory sync. An S3 pool uses the same settings
 as the [object store](object-storage.md), including conditional create.
-Provider credentials and physical paths stay on the API host. Readiness
-checks include all configured pools. Test the exact mount or object-store
-implementation with disposable data before entrusting it with real data.
+Provider credentials and physical paths stay on the API host. Test the exact
+mount or object-store implementation with disposable data before entrusting
+it with real data.
+
+### When a pool is offline
+
+A named pool can fail without stopping the server. Each API process checks
+its pools every 15 seconds, or every five seconds after a failure.
+
+- Spaces on that pool return a retryable error. Clients keep their pending
+  changes. Native publication reports a storage error and retries. Spaces on
+  the default store and on other pools keep working.
+- Sync never writes to the directory left behind by a missing mount. It
+  requires the configured mount type and the volume marker each time.
+- The server can restart during the outage. It uses the pool again once the
+  original volume returns, with no further restart.
+- `/readyz` covers the default store and the database. It stays ready during
+  a pool outage, even if the pool is the default for new spaces or only one
+  replica has lost its mount. Alert on
+  [`fsync_storage_pools`](monitoring.md#read-the-measurements) and check the
+  server log for the name of the pool. Sync Admin marks the pool as offline.
+
+Resume a storage move by hand if it failed during the outage. A new pool
+still has to attach successfully before the server starts. Startup also stops
+for a changed location, a symlink, overlapping paths, invalid settings or a
+missing configuration for a registered pool.
 
 ### Deployment paths
 
@@ -120,7 +145,7 @@ use the same paths. For the example above, set these three fields in
 For the filesystem example mount a dedicated share at `/pools/archive`
 and pre-create an empty private `managed` subdirectory writable by UID
 10001. Match `mount` to the actual filesystem. The directory must be
-present when the API starts. Keep imported folders separate from private
+present when the API first attaches the pool. Keep imported folders separate from private
 objects and never expose credential files to other applications. With more
 than one API, use a shared mount and the same configuration everywhere.
 Check the rendered API volume list when combining overlays.
@@ -265,7 +290,10 @@ personal files in a different space.
    `mount` from the source and skip preparation. Sync then stages files in
    the private pool.
 
-4. Start or restart the API with the same settings on each replica.
+4. Start or restart the API with the same settings on each replica. A
+   source that is missing, unprepared or on the wrong mount type is logged as
+   unavailable. It cannot be reviewed or imported until these checks pass.
+   Preparing or mounting it afterwards requires no further restart.
    Use a unique source ID such as `media` for each folder. Keep source
    paths separate and avoid aliases. You can also use a private S3 pool
    with a separate prefix as the source. In that case, leave out `mount`

@@ -252,6 +252,8 @@ For multiple replicas use a shared read-write volume or a qualified S3 pool.
 For just S3 pools leave `spaces.mounts` empty. Keep provider traffic
 reachable through any egress policies. Restart API pods after changing
 Secret contents and verify readiness on every replica before admitting writes.
+Readiness does not cover named pools. Check `fsync_storage_pools` or the log of
+each API for an [offline pool](../../docs/space-storage.md#when-a-pool-is-offline).
 
 Maintenance mode leaves additional volumes and credentials unmounted.
 Follow the [paired recovery procedure](../../docs/space-storage.md#backing-up-and-restoring-named-pools)

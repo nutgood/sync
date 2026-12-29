@@ -475,12 +475,14 @@ impl Tree {
             .tempdir_in(st.cfg.tmp_dir())?;
         let pool = st
             .pools
-            .backends
-            .get(&target.pool)
-            .ok_or(Failure::Identity)?;
-        match pool {
+            .backend(&target.pool)
+            .map_err(|_| Failure::Unavailable)?;
+        match &*pool {
             #[cfg(target_os = "linux")]
             Backend::Disk(disk) => {
+                if let Some(source) = source {
+                    st.pools.imports.verify(disk.root(), source)?;
+                }
                 let files = crate::filesystem::native::Files::open(
                     disk.clone(),
                     target.space,
