@@ -1,7 +1,7 @@
 import { message } from "../bridge";
 import { saveBlob } from "../common";
 import type { FileDraft } from "../draft";
-import { DocumentConflict, type ServerDocuments } from "../filesystem/office";
+import { DocumentConflict, DocumentUnreachable, type ServerDocuments } from "../filesystem/office";
 import { syncOrigin } from "../endpoint";
 import { safeName, target } from "../model";
 import type { Session } from "../session";
@@ -68,6 +68,13 @@ export class Editing {
   private capturing=false;
   private delay=300;
   private failures=0;
+  private attempts=0;
+  private upload?:AbortController;
+  // Nothing reaches the server while the user decides whether to discard.
+  private held=false;
+  landed=$state(false);
+  // The server may have a save whose reply was lost.
+  unconfirmed=$state(false);
   private readonly media:string;
   private base:string;
 
@@ -79,7 +86,13 @@ export class Editing {
     if(!editor.checkpoint) this.delay=this.interval(file.size??0,0);
     this.base=draft?.meta.version??file.version!;
     if(this.base!==file.version) this.changedElsewhere();
+    if(hooks.server) window.addEventListener("online",this.online);
   }
+  private online=()=>{
+    if(!this.attempts) return;
+    this.attempts=1;
+    if(!this.held) void this.save(false);
+  };
 
   private changedElsewhere(){
     this.conflict=true;
@@ -127,7 +140,10 @@ export class Editing {
     return Math.min(5000,Math.max(300,Math.ceil(size/1048576)*80,cost*3));
   }
   private autosave(){
-    const pause=Math.min(20_000,5000+Math.floor((this.file.size??0)/1048576)*300);
+    clearTimeout(this.publish);
+    if(this.held) return;
+    const size=Math.min(20_000,5000+Math.floor((this.file.size??0)/1048576)*300);
+    const pause=this.attempts?Math.max(size,Math.min(60_000,2500*2**this.attempts)):size;
     this.publish=setTimeout(()=>void this.save(false),pause);
   }
   private schedule(){
@@ -153,7 +169,7 @@ export class Editing {
       try {await work();return true;}
       // Whatever a stopped engine left pending fails too. Keep the message
       // that says what happened to the changes.
-      catch(err){if(!this.stopped) this.error=message(err);return false;}
+      catch(err){if(!this.stopped && !this.discarding) this.error=message(err);return false;}
     });
     this.queue=job.then(()=>{});
     return job;
@@ -234,12 +250,19 @@ export class Editing {
   private async publishNative(blob:Blob,copy:boolean){
     const server=this.hooks.server!;
     let file:Item;
+    const upload=this.upload=new AbortController();
     try{
-      file=await (copy?server.copy(this.file,blob):server.save(this.file,blob));
+      file=await (copy?server.copy(this.file,blob):server.save(this.file,blob,upload.signal));
     }catch(e){
       if(e instanceof DocumentConflict)this.conflict=true;
-      throw e;
-    }
+      if(copy) throw e;
+      if(!(e instanceof DocumentUnreachable)){this.attempts=0;throw e;}
+      // Unlike an encrypted draft, these changes only exist in this tab.
+      if(e.unconfirmed) this.unconfirmed=true;
+      this.attempts++;
+      this.autosave();
+      throw Error(e.message+" Drive keeps trying while this file is open.");
+    }finally{this.upload=undefined;}
     if(copy){
       const release=await reserve(this.session,file);
       this.release();
@@ -248,10 +271,23 @@ export class Editing {
     this.file=file;
     this.base=file.version!;
     this.hooks.version(file,blob);
-    this.conflict=false;
+    this.conflict=this.unconfirmed=false;
+    this.attempts=0;
+    this.landed=this.held && !copy;
     this.draft=null;
     this.savedAt=Date.now();
     this.settled();
+  }
+  // Stop publishing while the user is asked about discarding. A save that
+  // is already on its way can still land, and the question then says so.
+  hold(){
+    this.held=true;
+    this.landed=false;
+    clearTimeout(this.publish);
+  }
+  resume(){
+    this.held=false;
+    if(!this.closed && !this.conflict && (this.draft || this.edits!==this.local)) this.autosave();
   }
 
   save(explicit=true){
@@ -268,6 +304,7 @@ export class Editing {
         if(this.stopped && this.local!==this.edits) return;
         const {meta}=this.draft;
         const blob=await this.savedBytes(this.draft);
+        if(this.held) return;
         if(this.hooks.server)return await this.publishNative(blob,false);
         const ref=target(this.file);
         let version:string;
@@ -340,22 +377,26 @@ export class Editing {
     if(keepDraft && this.hooks.server){
       // Native edits have no persistent draft. A confirmed discard must
       // never flush the editor or let an autosave timer publish it.
-      this.discarding=true;
+      this.held=this.discarding=true;
       clearTimeout(this.timer);
       clearTimeout(this.publish);
       this.timer=undefined;
+      // Give up an upload that the server hasn't published yet. Otherwise
+      // wait for its receipt, so that Drive can say what became of it.
+      this.upload?.abort();
       await this.queue;
     }else {
       const ok=keepDraft ? await this.flush() : await this.save();
-      if(!ok || this.dirty) return false;
+      if(!ok || this.dirty || this.held) return false;
     }
     try {await this.editor.close();}
-    catch(err){this.discarding=false;this.error=message(err);return false;}
+    catch(err){this.discarding=false;this.error=message(err);this.resume();return false;}
     this.dispose();
     return true;
   }
   dispose(){
     this.closed=true;
+    window.removeEventListener("online",this.online);
     this.release();
     clearTimeout(this.timer);
     clearTimeout(this.publish);

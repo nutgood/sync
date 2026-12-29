@@ -1,3 +1,4 @@
+import { message,OfflineError } from "../bridge";
 import { conflict,copyName,display,reason,Unconfirmed,type LibraryClient } from "./client";
 import type { NativeEntry } from "./types";
 import type { Browser } from "./browser.svelte";
@@ -36,7 +37,7 @@ export class ServerDocuments {
   read(file:Item,signal:AbortSignal,start=0,end=file.size??0){
     return this.api.read(this.resolve(file),start,end,signal);
   }
-  private async write(key:string,name:string,data:Blob,prior?:NativeEntry){
+  private async write(key:string,name:string,data:Blob,prior?:NativeEntry,signal=new AbortController().signal){
     if(!this.writable)throw Error("This library is not writable right now.");
     try{
       let last=this.lost.get(key);
@@ -47,7 +48,7 @@ export class ServerDocuments {
       }
       const base=last??prior;
       const parent=base?.parent??Number(this.folder.node);
-      const file=await this.api.write(parent,base?.name??name,data,base,new AbortController().signal,()=>{},"edit");
+      const file=await this.api.write(parent,base?.name??name,data,base,signal,()=>{},"edit");
       this.lost.delete(key);
       return this.item(file);
     }catch(e){
@@ -56,16 +57,25 @@ export class ServerDocuments {
         if(prior)throw new DocumentConflict();
         throw Error("That name is already used. Choose a different name.");
       }
+      const unconfirmed=e instanceof Unconfirmed;
+      if(unconfirmed || e instanceof OfflineError || /unavailable|rate_limited/.test(message(e)))
+        throw new DocumentUnreachable(reason(e),unconfirmed);
       throw Error(reason(e));
     }
   }
   create(name:string,data:Blob){return this.write("create "+name,name,data);}
-  save(file:Item,data:Blob){return this.write("save "+file.id,file.name,data,this.resolve(file));}
+  save(file:Item,data:Blob,signal?:AbortSignal){return this.write("save "+file.id,file.name,data,this.resolve(file),signal);}
   async copy(file:Item,data:Blob){
     const parent=this.resolve(file).parent;
     const {entries}=await this.api.list(parent);
     return this.write("copy "+file.id,copyName(file.name,entries),data);
   }
+}
+
+// The same save can succeed later without anyone changing anything. When
+// it is unconfirmed, the server may already have it.
+export class DocumentUnreachable extends Error {
+  constructor(text:string,readonly unconfirmed:boolean){super(text);}
 }
 
 export class DocumentConflict extends Error {

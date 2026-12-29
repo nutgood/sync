@@ -809,6 +809,40 @@ test("restoring again after a lost reply waits for the first restore",async({pag
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("a native document saves itself once the connection returns",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  let down=false,refused=0;
+  try{
+    await inspectWorker(page);
+    drive.environment.DRIVE_OFFICE="ask";
+    const root=await configure(page,drive,base);
+    await context.route("**/v1/filesystem/**",route=>{
+      if(!down)return route.continue();
+      refused++;
+      return route.abort("internetdisconnected");
+    });
+    const name="Lock log.odt";
+    await createNativeOffice(page,"Document",name);
+    await expect(button(page,"Save")).toBeEnabled();
+    down=true;
+    await field(page,"Paragraph 1").fill("Last reading of the day");
+    await expect(dialog(page).getByRole("alert")).toContainText("Drive keeps trying",{timeout:30_000});
+    expect(refused).toBeGreaterThan(0);
+    // Not even a repeated save may publish while the user is deciding.
+    const before=await readFile(join(root,name));
+    await button(page,"Discard edits").click();
+    await expect(page.getByText("The file on the server will stay as it is.")).toBeVisible();
+    down=false;
+    await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+    await page.waitForTimeout(6_000);
+    expect((await readFile(join(root,name))).equals(before)).toBe(true);
+    await button(page,"Keep editing").click();
+    await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+    await expect(dialog(page).getByRole("alert")).toHaveCount(0);
+    expect(nativeXml(await readFile(join(root,name)))).toContain("Last reading of the day");
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("native documents move from Quick edit into full Writer and back to the same file",async({page,drive,context,browserName})=>{
   const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
   test.skip(!mirror||browserName!=="chromium","Uses the verified Office mirror with worker WebGL");

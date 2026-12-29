@@ -163,11 +163,27 @@
     const server=view?.server;
     return close(server?file=>server.history(file):history);
   }
+  function askDiscard(){
+    if(view?.server) view.editor?.hold();
+    discard=true;
+  }
+  function keepEditing(){
+    discard=false;
+    view?.editor?.resume();
+  }
+  async function discardChanges(){
+    discard=false;
+    const editor=view?.editor;
+    await close(undefined,true);
+    if(view?.editor){view.editor.resume();return;}
+    if(editor?.landed) notify("Your last save had already reached the server");
+    else if(editor?.unconfirmed) notify("Your last save may already have reached the server");
+  }
   async function close(next?:(file:Item)=>void,keep=false){
     if(closing || !view) return;
     if(presenting){end();return;}
     if(!keep && view.server && view.editor?.stopped && (view.editor.draft || view.editor.dirty)){
-      discard=true;return;
+      askDiscard();return;
     }
     closing=true;
     try {
@@ -225,7 +241,7 @@
           {/if}
           {#if v.server}
             {#if !edit.stopped || edit.draft}<Button disabled={edit.saving} onclick={()=>edit.download()}>Download changes</Button>{/if}
-            {#if !edit.stopped || edit.draft || edit.dirty}<Button disabled={edit.saving} onclick={()=>discard=true}>Discard edits</Button>{/if}
+            {#if !edit.stopped || edit.draft || edit.dirty}<Button disabled={edit.saving} onclick={askDiscard}>Discard edits</Button>{/if}
           {/if}
         </div>
       {:else if v.draft}
@@ -340,11 +356,19 @@
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
 {:else if discard && view?.server}
-  <Modal title="Discard your changes?" onClose={()=>discard=false}>
-    <p>Unsaved edits in this tab will be lost. The file on the server will stay as it is.</p>
+  {const edit=$derived(view.editor)}
+  <Modal title="Discard your changes?" onClose={keepEditing}>
+    {#if edit?.landed}
+      <p>Your latest save reached the server before you could discard it. If this library keeps earlier versions, you can go back to one in Version history.
+        {#if edit.draft || edit.dirty}Edits made after that save will be lost.{/if}</p>
+    {:else}
+      <p>Unsaved edits in this tab will be lost. {#if edit?.saving}A save is still under way. Drive will stop it unless the server already has it.
+        {:else if edit?.unconfirmed}Drive couldn’t confirm the last save, so the server may already have it.
+        {:else}The file on the server will stay as it is.{/if}</p>
+    {/if}
     <div class="modal-actions">
-      <Button onclick={()=>discard=false}>Keep editing</Button>
-      <Button class="danger" onclick={()=>{discard=false;void close(undefined,true);}}>Discard changes</Button>
+      <Button onclick={keepEditing}>Keep editing</Button>
+      <Button class="danger" onclick={discardChanges}>Discard changes</Button>
     </div>
   </Modal>
 {:else if discard && view}

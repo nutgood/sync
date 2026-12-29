@@ -392,7 +392,9 @@ export class View {
     if(this.working) return false;
     this.working="Closing…";
     try {
-      if(this.editor && !this.editor.stopped && !await this.editor.finish(keep)) return false;
+      // After the engine has stopped there is nothing left to save, but
+      // discarding still has to deal with a save that is under way.
+      if(this.editor && (!this.editor.stopped || keep && this.server) && !await this.editor.finish(keep)) return false;
       return true;
     } finally {this.working="";}
   }
