@@ -1,5 +1,5 @@
 import type { BrowserClient } from "./wasm/sync";
-import { tokenLimit, type FromWorker, type ToWorker } from "./wire";
+import { tokenLimit, type Failure, type FromWorker, type ToWorker } from "./wire";
 
 type Port = MessagePort | DedicatedWorkerGlobalScope;
 export const shared = "onconnect" in self;
@@ -27,25 +27,25 @@ export class Peer {
   }
 
   constructor(private port: Port) {}
-  receive(callback: (data: ToWorker) => void, disconnect: () => void) {
-    this.port.onmessageerror = disconnect;
+  receive(callback: (data: ToWorker) => void, disconnect: () => void, invalid: () => void) {
+    this.port.onmessageerror = invalid;
     this.port.onmessage = ({data}: MessageEvent<ToWorker>) => callback(data);
     this.life.signal.addEventListener("abort", disconnect, {once: true});
   }
-  watch(lease: string | undefined) {
+  watch(lease: string | undefined, failed: () => void) {
     if (!shared) return;
     if (!lease || !/^sync-tab-[0-9a-f-]{36}$/.test(lease)) throw new Error("Missing tab lock.");
     // The browser releases the lock when the tab dies, including after
     // crashes that cannot send an explicit close message.
     void navigator.locks.request(lease, {signal: this.life.signal}, () => this.life.abort())
-      .catch(() => this.life.abort());
+      .catch(() => { if (!this.closed) failed(); });
   }
   get closed() { return this.life.signal.aborted; }
   send(message: FromWorker, transfer: Transferable[] = []) {
     if (!this.closed) this.port.postMessage(message, transfer);
   }
-  close() {
-    if (!this.closed) this.send({id: 0, result: {value: null}});
+  close(fatal?: Failure) {
+    this.send(fatal ? {fatal} : {id: 0, result: {value: null}});
     this.life.abort();
     this.release();
     this.port.onmessage = this.port.onmessageerror = null;

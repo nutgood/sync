@@ -14,6 +14,10 @@ import {
 } from "./wire";
 
 const peers = new Set<Peer>();
+// Closing tabs that still wait for their saves, and why they were disconnected.
+const leaving = new Map<Peer, Failure | undefined>();
+// Unfinished local saves of every tab, including those that have closed.
+const saves = new Set<Promise<void>>();
 let engine: BrowserClient;
 let replica: Replica;
 let host: ReturnType<typeof installHost>;
@@ -23,6 +27,7 @@ let beginning: Promise<Result<unknown>> | undefined;
 let ready: Result<unknown> | undefined;
 let running: Promise<void> | undefined;
 let closing = false;
+let refusal: Failure = {name: "AbortError", message: "Sync is closing."};
 let writes = Promise.resolve();
 let upload: {peer: Peer; id: number; report(file: Blob, position: number): void} | undefined;
 
@@ -110,7 +115,9 @@ function start(result: Result<unknown>) {
   ready = result;
   running = engine.run((raw: string) => broadcast({event: JSON.parse(raw)}))
     .catch(error => {
-      if (!closing) abandon(failure(error));
+      if (closing) return;
+      if (error instanceof WebAssembly.RuntimeError) abandon(crash);
+      else void end(failure(error));
     });
 }
 
@@ -235,8 +242,10 @@ function schedule(peer: Peer, data: Call) {
   let saved: (() => void) | undefined;
   if (savesLocally(data.action)) {
     const save = new Promise<void>(resolve => { saved = resolve; });
-    peer.saves.add(save);
-    void save.then(() => peer.saves.delete(save));
+    for (const set of [saves, peer.saves]) {
+      set.add(save);
+      void save.then(() => set.delete(save));
+    }
   }
   function finish() {
     peer.jobs.delete(id);
@@ -298,24 +307,36 @@ function schedule(peer: Peer, data: Call) {
 
 // Keep this below the document's own deadline in connection.ts.
 const shutdownLimit = 2000;
-async function disconnect(peer: Peer) {
+let limit: Promise<unknown> | undefined;
+// Stop this worker once the saves of every tab and the engine have finished.
+// Never let a stalled request or token provider hold the writer lock.
+// Ending early is as safe as a browser crash.
+async function end(fatal?: Failure) {
+  closing = true;
+  if (fatal) refusal = fatal;
+  limit = sleep(shutdownLimit);
+  await Promise.race([Promise.all([...saves, running]), limit]);
+  for (const [peer, reason] of leaving) peer.close(reason);
+  if (fatal) for (const peer of peers) peer.send({fatal});
+  self.close();
+}
+async function disconnect(peer: Peer, fatal?: Failure) {
   if (!peers.delete(peer)) return;
-  const last = !peers.size;
-  if (last) closing = true;
+  leaving.set(peer, fatal);
   for (const cancel of peer.jobs.values()) cancel();
   if (upload?.peer === peer) host.releaseSlots();
-  if (last) engine?.shutdown();
-  // Report saves that were past cancellation. Then let the engine finish,
-  // but never let a stalled request or token provider hold the writer lock.
-  // Ending this worker early is as safe as a browser crash.
-  await Promise.race([
-    Promise.all([...peer.saves, last ? running : undefined]),
-    sleep(shutdownLimit),
-  ]);
-  peer.close();
-  if (last) self.close();
+  if (!peers.size && !limit) {
+    engine?.shutdown();
+    return end();
+  }
+  // Report saves that were past cancellation. Other tabs keep the engine.
+  await Promise.race([Promise.all(peer.saves), limit ?? sleep(shutdownLimit)]);
+  peer.close(fatal);
+  leaving.delete(peer);
 }
 
+// The page cannot tell which request was lost, so none may stay pending.
+const unusable = {name: "SyncError", message: "Sync could not read a request from this page. Open Sync again."};
 listen(peer => {
   peers.add(peer);
   peer.receive(data => {
@@ -332,7 +353,7 @@ listen(peer => {
           throw new Error("Could not join this Sync worker.");
         const name = replicaName(data.init);
         if (initialized && name !== identity) throw new Error("Different Sync replica.");
-        peer.watch(data.lease);
+        peer.watch(data.lease, () => void disconnect(peer, unusable));
         identity = name;
         peer.send({joined: true});
         initialized ??= initialize(data.init, data.wasm);
@@ -340,18 +361,12 @@ listen(peer => {
           if (!peers.has(peer)) return;
           peer.session = engine.session();
           peer.send({id: 0, result: {value: null}});
-        }, error => {
-          peer.send({fatal: failure(error)});
-          void disconnect(peer);
-        });
-      } catch (error) {
-        peer.send({fatal: failure(error)});
-        void disconnect(peer);
-      }
+        }, error => void disconnect(peer, failure(error)));
+      } catch (error) { void disconnect(peer, failure(error)); }
     } else if (peer.joined) {
       if ("cancel" in data) peer.jobs.get(data.cancel)?.();
-      else if (closing) peer.send({id: data.id, error: {name: "AbortError", message: "Sync is closing."}});
+      else if (closing || !peers.has(peer)) peer.send({id: data.id, error: leaving.get(peer) ?? refusal});
       else schedule(peer, data);
     }
-  }, () => void disconnect(peer));
+  }, () => void disconnect(peer), () => void disconnect(peer, unusable));
 });
