@@ -185,6 +185,7 @@ pub(crate) struct State {
     /// Session lifetime.
     session_ms: u64,
     realtime: bool,
+    pub(crate) suppress_pushes: bool,
     rt_connects: u32,
     pub(crate) reject_subscriptions: VecDeque<Problem>,
     /// Clock, HTTP request count, requested positions.
@@ -1849,6 +1850,9 @@ impl FakeRt {
             return;
         }
         let srv = self.server.state.borrow();
+        if srv.suppress_pushes {
+            return;
+        }
         let mut out = Vec::new();
         for (s, (seq, kn)) in rt.subs.iter_mut() {
             let Some(sp) = srv.spaces.get(s) else {

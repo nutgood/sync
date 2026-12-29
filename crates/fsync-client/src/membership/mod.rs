@@ -1102,11 +1102,16 @@ async fn reconcile_space(
     sum: &fsync_proto::api::SpaceSummary,
 ) -> Result<(), Error> {
     let s = sum.space_id;
-    let cell = match inner.space_cell(&s) {
-        Some(c) => c,
-        None => {
-            // A space outside the followed set: tracked (not followed) so its keyring can
-            // be verified and extended.
+    let cell = if let Some(c) = inner.space_cell(&s) {
+        c
+    } else {
+        // A space outside the followed set is tracked so we can verify and
+        // extend its keyring. A listing or promotion may already have added it.
+        let _listing = inner.list_lock.lock().await;
+        let _installing = inner.install_lock.lock().await;
+        if let Some(c) = inner.space_cell(&s) {
+            c
+        } else {
             let mut r = SpaceRecord::new(sum.namespace.clone(), sum.owner, sum.parent);
             r.followed = false;
             let mut b = WriteBatch::default();
@@ -1119,9 +1124,8 @@ async fn reconcile_space(
     };
     cell.check_not_faulted()?;
     if cell.rec().keyring_n < i64::from(sum.keyring_n) || cell.view().is_none() {
-        let st = cell.state.lock().await;
+        let _state = cell.state.lock().await;
         let r = crate::keyring::fetch_keyring(inner, &cell).await;
-        drop(st);
         crate::log::guard(inner, &cell, r).await?;
     }
     let Some(v) = cell.view() else {

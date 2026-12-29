@@ -101,6 +101,9 @@ pub(crate) fn config(label: &str) -> crate::SyncConfig {
 #[derive(Clone, Default)]
 pub(crate) struct CountingStore {
     pub yield_intent_read: bool,
+    /// Model a durable IndexedDB commit whose completion callback is delayed.
+    pub delay_log_reply: Rc<Cell<bool>>,
+    pub log_waiting: Rc<Cell<bool>>,
     pub inner: crate::store::memory::MemoryStore,
     pub outbox_scans: Rc<Cell<u32>>,
     pub pending_scans: Rc<Cell<u32>>,
@@ -173,7 +176,18 @@ impl crate::host::LocalStore for CountingStore {
         if jobs != 0 {
             self.pending_updates.borrow_mut().push(jobs);
         }
-        self.inner.commit(batch).await
+        let delay = self.delay_log_reply.get() && batch.ops.iter().any(|op| {
+            matches!(op, crate::WriteOp::Put { table, .. } if *table == crate::store::table::LOG_HEAD)
+        });
+        self.inner.commit(batch).await?;
+        if delay {
+            self.log_waiting.set(true);
+            while self.delay_log_reply.get() {
+                yield_now().await;
+            }
+            self.log_waiting.set(false);
+        }
+        Ok(())
     }
 
     async fn blob_put(

@@ -60,7 +60,8 @@ pub(crate) async fn fault_space(
     Ok(())
 }
 
-/// Runs `f`; a tamper error faults the space and is returned.
+/// A tamper error faults the space and is returned. The caller must hold
+/// the space state lock until the fault record has been published.
 pub(crate) async fn guard<T>(
     inner: &Inner,
     cell: &SpaceCell,

@@ -262,6 +262,10 @@ pub(crate) struct Inner {
     /// Apply complete listings in order. A delayed reconnect must not
     /// undo a newer foreground refresh after a grant or revocation.
     pub list_lock: Mutex<()>,
+    /// Publish a new space exactly once, even if listing discovers a
+    /// promoted child before the request returns. Acquire after space locks
+    /// and release before contacting the server or acquiring another lock.
+    pub install_lock: Mutex<()>,
     /// Spaces share a single durable intent counter. Keep allocation and the
     /// outbox commit together even when the host yields between store calls.
     pub intent_lock: Mutex<()>,
@@ -330,6 +334,7 @@ impl Inner {
             create_lock: Mutex::new(()),
             lookup_lock: Mutex::new(()),
             list_lock: Mutex::new(()),
+            install_lock: Mutex::new(()),
             intent_lock: Mutex::new(()),
             chain_lock: Mutex::new(()),
             reference_lock: Mutex::new(Default::default()),

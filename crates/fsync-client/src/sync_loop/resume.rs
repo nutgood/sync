@@ -8,8 +8,9 @@ type Request = (Rc<SpaceCell>, oneshot::Sender<Result<(), Error>>);
 
 // A catch-up can hold the space mutex while waiting for HTTP. Drive these
 // requests alongside the entire session, including any handler waiting for
-// that mutex. Sleeping retries consume no request slots. Dropping the
-// session cancels both the queue and the in-flight requests.
+// that mutex. Sleeping retries consume no request slots. When a session
+// ends we discard queued retries but let active pulls publish their state.
+// An IndexedDB commit may complete even after its future is dropped.
 pub(super) async fn run<'a, T, F>(
     inner: &'a Inner,
     session: impl FnOnce(Pulls<'a>) -> F,
@@ -19,6 +20,9 @@ where
 {
     let (send, receive) = mpsc::unbounded::<Request>();
     let worker = receive.for_each_concurrent(8, |(cell, reply)| async move {
+        if reply.is_canceled() {
+            return;
+        }
         let result = if cell.rec.borrow().followed && !cell.is_faulted() {
             catch_up(inner, &cell).await
         } else {
@@ -34,12 +38,11 @@ where
         polling: BTreeSet::new(),
     };
     pulls.refresh().await?;
-    let session = session(pulls);
-    futures::pin_mut!(session, worker);
-    match select(session, worker).await {
-        Either::Left((result, _)) => result,
-        Either::Right(_) => Err(Error::Offline),
-    }
+    // Either side can finish first. The session can release its senders
+    // before finishing a flush. Conversely a worker may still be publishing
+    // a committed record when the session and its senders are dropped.
+    let (result, ()) = futures::join!(session(pulls), worker);
+    result
 }
 
 enum Done {
@@ -109,19 +112,34 @@ impl<'a> Pulls<'a> {
             if self.deferred.contains(&cell.id) {
                 continue;
             }
-            match catch_up_listed(inner, &cell, listed.get(&cell.id)).await {
-                Err(e) if retry_space(&e) => {
-                    self.deferred.insert(cell.id);
+            let result = catch_up_listed(inner, &cell, listed.get(&cell.id)).await;
+            self.settle(&cell, result.map(|_| ()))?;
+        }
+        Ok(())
+    }
+
+    /// A push can require HTTP too, for instance to verify a new device.
+    /// Retry a failed space without waiting for another message from it.
+    pub(super) fn settle(
+        &mut self,
+        cell: &Rc<SpaceCell>,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        match result {
+            Err(e) if retry_space(&e) => {
+                if self.deferred.insert(cell.id) {
                     let send = self.send.clone();
+                    let cell = cell.clone();
+                    let inner = self.inner;
                     self.pending.push(Box::pin(async move {
                         Done::Pull(cell.id, retry(inner, send, &cell, e).await)
                     }));
                 }
-                Err(e) if matches!(e, Error::Store(_)) || crate::membership::transient(&e) => {
-                    return Err(e);
-                }
-                _ => {}
             }
+            Err(e) if matches!(e, Error::Store(_)) || crate::membership::transient(&e) => {
+                return Err(e);
+            }
+            _ => {}
         }
         Ok(())
     }

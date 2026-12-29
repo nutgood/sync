@@ -1,6 +1,8 @@
 //! The background loop (client.md C-15): followed spaces, HTTP catch-up, realtime and
 //! long-poll modes, notifications and periodic work.
 
+#[cfg(test)]
+mod consistency;
 mod resume;
 mod subscriptions;
 
@@ -105,8 +107,8 @@ async fn catch_up_listed(
     let mut st = cell.state.lock().await;
     let mut inventory = None;
     let r = catch_up_locked(inner, cell, &mut st, listed, &mut inventory).await;
-    drop(st);
     let covered = guard(inner, cell, r).await?;
+    drop(st);
     if let Some(seq) = inventory {
         // Publication is independent of accepting a signed log batch.
         // The server requests this again until a complete listing arrives.
@@ -465,6 +467,15 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
     for (cell, _) in changes.values() {
         guards.push(cell.state.lock().await);
     }
+    let installing = if added.is_empty() {
+        None
+    } else {
+        let lock = inner.install_lock.lock().await;
+        // A successful promotion can publish the same child while we wait
+        // on a different space. Never overwrite its verified record.
+        added.retain(|id, _| inner.space_cell(id).is_none());
+        Some(lock)
+    };
     let mut b = WriteBatch::default();
     for (cell, followed) in changes.values() {
         let mut rec = cell.rec();
@@ -481,6 +492,7 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
             .borrow_mut()
             .insert(*id, SpaceCell::new(*id, rec.clone()));
     }
+    drop(installing);
     let mut newly_followed = false;
     for (cell, followed) in changes.values() {
         newly_followed |= *followed;
@@ -959,19 +971,28 @@ async fn realtime_body(
     expires_ms: &mut u64,
 ) -> Result<bool, Error> {
     // 2. Catch up over HTTP, then subscribe (at most 10,000 per connection).
-    resume::run(inner, |pulls| {
-        realtime_session(inner, rt, wake_rx, backoff, expires_ms, pulls)
+    resume::run(inner, |pulls| async move {
+        let mut flush = None;
+        let result =
+            realtime_session(inner, rt, wake_rx, backoff, expires_ms, pulls, &mut flush).await;
+        // Losing the socket must not interrupt a local transaction between
+        // its durable commit and publication to the in-memory replica.
+        if let Some(active) = flush {
+            active.await.0?;
+        }
+        result
     })
     .await
 }
 
-async fn realtime_session(
-    inner: &Inner,
+async fn realtime_session<'a>(
+    inner: &'a Inner,
     rt: &RtConn,
     wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
     backoff: &mut Backoff,
     expires_ms: &mut u64,
     mut pulls: resume::Pulls<'_>,
+    flush_fut: &mut Option<FlushFuture<'a>>,
 ) -> Result<bool, Error> {
     // C-13.4: notifications sent while disconnected are lost; the space-list refresh
     // completes accepted invitations.
@@ -986,7 +1007,6 @@ async fn realtime_session(
     // PINGs are answered, keepalives sent and pushes applied during a long upload (the
     // server closes a connection it has heard nothing from for 90 s). At most one runs; a
     // request while it runs starts another when it ends.
-    let mut flush_fut: Option<FlushFuture<'_>> = None;
     let mut want_flush = true;
     let mut flush_retries = Some(FlushRetries::new());
     let mut retry_at: Option<u64> = None;
@@ -1009,7 +1029,7 @@ async fn realtime_session(
         {
             want_flush = false;
             retry_at = None;
-            flush_fut = Some(Box::pin(async move {
+            *flush_fut = Some(Box::pin(async move {
                 let r = flush_all(inner, &mut fb).await;
                 (r, fb)
             }));
@@ -1083,7 +1103,7 @@ async fn realtime_session(
         };
         let tick = match tick {
             Tick::Flushed(r, fb) => {
-                flush_fut = None;
+                *flush_fut = None;
                 flush_retries = Some(fb);
                 if let Some(ms) = r? {
                     retry_at = Some(inner.now_ms().saturating_add(ms));
@@ -1136,8 +1156,9 @@ async fn realtime_session(
                                     k.entries.iter().map(|e| e.to_cbor()).collect();
                                 let st = c.state.lock().await;
                                 let r = crate::keyring::apply_pushed(inner, &c, raw).await;
+                                let r = guard(inner, &c, r).await;
                                 drop(st);
-                                let _ = guard(inner, &c, r).await;
+                                pulls.settle(&c, r.map(|_| ()))?;
                             }
                         }
                         Frame::Batches(b) => {
@@ -1149,9 +1170,11 @@ async fn realtime_session(
                                 let mut st = c.state.lock().await;
                                 let r = apply_records(inner, &c, &mut st, recs).await;
                                 drop(st);
-                                if let Ok(Applied::Gap) = r {
-                                    let _ = catch_up(inner, &c).await;
-                                }
+                                let result = match r {
+                                    Ok(Applied::Gap) => catch_up(inner, &c).await,
+                                    other => other.map(|_| ()),
+                                };
+                                pulls.settle(&c, result)?;
                                 after_push(inner, &c.id).await?;
                             }
                         }
@@ -1192,7 +1215,7 @@ async fn realtime_session(
                                 let mut again = Vec::new();
                                 for s in spaces {
                                     if let Some(c) = inner.space_cell(&s) {
-                                        let _ = catch_up(inner, &c).await;
+                                        pulls.settle(&c, catch_up(inner, &c).await)?;
                                         if p.space_id != Some(s) {
                                             again.push(c);
                                         } else {
@@ -1264,7 +1287,7 @@ async fn realtime_session(
                     }
                     if now >= last_refresh + SPACE_LIST_REFRESH_MS {
                         last_refresh = now;
-                        resume::list(inner).await?;
+                        pulls.refresh().await?;
                         complete_invites(inner).await?;
                     }
                     if now >= last_quota + QUOTA_RETRY_MS {
@@ -1297,15 +1320,15 @@ async fn realtime_session(
                 }
             }
         };
-        if let Some(v) = out? {
-            return Ok(v);
-        }
         if let Some((r, fb)) = flushed {
-            flush_fut = None;
+            *flush_fut = None;
             flush_retries = Some(fb);
             if let Some(ms) = r? {
                 retry_at = Some(inner.now_ms().saturating_add(ms));
             }
+        }
+        if let Some(v) = out? {
+            return Ok(v);
         }
     }
 }
@@ -1356,7 +1379,10 @@ pub(crate) async fn after_poll(
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    let _ = guard(inner, c, Err::<(), Error>(e)).await;
+                    let _state = c.state.lock().await;
+                    if let Err(Error::Store(e)) = guard(inner, c, Err::<(), Error>(e)).await {
+                        return Err(Error::Store(e));
+                    }
                 }
             }
             0
@@ -1380,7 +1406,11 @@ pub(crate) async fn after_poll(
             problem,
         }) => {
             // C-17.4: store the override; the next poll goes there.
-            let ok = set_region(inner, c, problem.api.clone()).await.is_ok();
+            let _state = c.state.lock().await;
+            let ok = match set_region(inner, c, problem.api.clone()).await {
+                Err(Error::Store(e)) => return Err(Error::Store(e)),
+                other => other.is_ok(),
+            };
             if !ok || !redirected.insert(s) {
                 backoff.next_delay()
             } else {

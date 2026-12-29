@@ -1,0 +1,309 @@
+//! Races between durable store writes, network replies and realtime frames.
+use super::*;
+use crate::host::Method;
+use crate::objects::tests::setup;
+use crate::testing::flows::{second_device, server, signed_up};
+use crate::testing::{CountingStore, TestIdTokens, config, yield_now};
+use pollster::block_on;
+use std::cell::Cell;
+
+#[test]
+fn disconnect_cannot_drop_the_in_memory_half_of_a_log_commit() {
+    let srv = server();
+    let store = CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("delayed@example.org"));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    srv.enable_realtime();
+    srv.state.borrow_mut().suppress_pushes = true;
+    block_on(space.mkdir("/one")).unwrap();
+    let cell = sync.inner.space_cell(&space.id()).unwrap();
+    let before = cell.rec().seq;
+    block_on(async {
+        let Connected { rt, mut expires_ms } = connect(&sync.inner).await.unwrap().unwrap();
+        let (_tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut backoff = Backoff::new();
+        store.delay_log_reply.set(true);
+        let mut task = Box::pin(realtime_body(
+            &sync.inner,
+            &rt,
+            &mut rx,
+            &mut backoff,
+            &mut expires_ms,
+        ));
+        for _ in 0..2000 {
+            assert!(futures::poll!(&mut task).is_pending());
+            if store.log_waiting.get() {
+                break;
+            }
+        }
+        assert!(store.log_waiting.get());
+        rt.close().await;
+        for _ in 0..5 {
+            assert!(
+                futures::poll!(&mut task).is_pending(),
+                "session abandoned its local commit"
+            );
+        }
+        store.delay_log_reply.set(false);
+        assert!(!task.await.unwrap());
+        let durable: SpaceRecord = sync
+            .inner
+            .db
+            .get_rec(table::SPACE, &space.id().0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(durable.seq > before);
+        assert_eq!(cell.rec().seq, durable.seq);
+        catch_up(&sync.inner, &cell).await.unwrap();
+        assert!(!cell.is_faulted());
+        assert_eq!(sync.status().pending_batches, 0);
+    });
+}
+
+#[test]
+fn failed_push_is_retried_without_another_write() {
+    let (srv, owner, space) = setup("owner@example.org");
+    let (member, shared) = crate::invites::tests::join(&srv, &owner, &space, "writer@example.org");
+    block_on(owner.flush()).unwrap();
+    // Make the owner verify one write of the first device, so the chain is cached.
+    block_on(shared.mkdir("/first")).unwrap();
+    block_on(member.flush()).unwrap();
+    block_on(owner.flush()).unwrap();
+    let m2 = second_device(&srv, &member, "writer@example.org");
+    let remote = block_on(m2.space_by_id(space.id())).unwrap();
+    srv.enable_realtime();
+    let fails = Rc::new(Cell::new(0));
+    let f = fails.clone();
+    let cell = owner.inner.space_cell(&space.id()).unwrap();
+    block_on(async {
+        let Connected { rt, mut expires_ms } = connect(&owner.inner).await.unwrap().unwrap();
+        let (_tx, mut rx) = futures::channel::mpsc::unbounded();
+        let mut backoff = Backoff::new();
+        let mut task = Box::pin(realtime_body(
+            &owner.inner,
+            &rt,
+            &mut rx,
+            &mut backoff,
+            &mut expires_ms,
+        ));
+        for _ in 0..200 {
+            assert!(futures::poll!(&mut task).is_pending());
+        }
+        assert_eq!(cell.rec().seq as usize, srv.log_len(&space.id()));
+        remote.mkdir("/from-new-device").await.unwrap();
+        m2.flush().await.unwrap();
+        srv.set_intercept(move |r| {
+            (f.get() == 0 && r.method == Method::Get && r.url.contains("/chain")).then(|| {
+                f.set(1);
+                crate::testing::flows::problem_resp(ErrorCode::Unavailable)
+            })
+        });
+        let start = srv.clock.now.get();
+        let expected = srv.log_len(&space.id()) as u64;
+        for _ in 0..2000 {
+            assert!(futures::poll!(&mut task).is_pending());
+            if cell.rec().seq == expected || srv.clock.now.get() - start >= SPACE_LIST_REFRESH_MS {
+                break;
+            }
+        }
+        assert_eq!(fails.get(), 1);
+        assert_eq!(cell.rec().seq, expected);
+        assert!(!cell.is_faulted());
+    });
+}
+
+// Lost reply to a promotion; the realtime push lands before the existence probe replies.
+#[test]
+fn promotion_with_lost_reply_and_early_push_counts_batches_once() {
+    let (srv, a, space) = setup("promote@example.org");
+    let dir = block_on(space.mkdir("/shared")).unwrap();
+    block_on(a.flush()).unwrap();
+    let pcell = a.inner.space_cell(&space.id()).unwrap();
+    let before = pcell.rec();
+    srv.set_break_after(|r| r.method == Method::Post && r.url.ends_with("/v1/keyring"));
+    block_on(async {
+        let promote = crate::membership::promote::promote(&a.inner, space.id(), dir.id());
+        let push = async {
+            // The push arrives while the POST is pending and queues on the space mutex.
+            for _ in 0..200 {
+                if srv.log_len(&space.id()) as u64 != before.seq {
+                    break;
+                }
+                yield_now().await;
+            }
+            assert!(srv.log_len(&space.id()) as u64 > before.seq);
+            let recs: Vec<_> = (before.seq..srv.log_len(&space.id()) as u64)
+                .map(|i| {
+                    let st = srv.state.borrow();
+                    let (h, b) = st.spaces[&space.id()].log[i as usize].clone();
+                    (i + 1, h, b)
+                })
+                .collect();
+            let entries: Vec<Vec<u8>> = srv.state.borrow().spaces[&space.id()].entries
+                [(before.keyring_n + 1) as usize..]
+                .to_vec();
+            if !entries.is_empty() {
+                let _g = pcell.state.lock().await;
+                crate::keyring::apply_pushed(&a.inner, &pcell, entries)
+                    .await
+                    .unwrap();
+            }
+            let mut st = pcell.state.lock().await;
+            assert_eq!(
+                apply_records(&a.inner, &pcell, &mut st, recs)
+                    .await
+                    .unwrap(),
+                Applied::Done
+            );
+        };
+        let (r, ()) = futures::join!(promote, push);
+        r.unwrap();
+    });
+    srv.set_break_after(|_| false);
+    assert_eq!(pcell.rec().device_seq, srv.log_len(&space.id()) as u64);
+    block_on(space.mkdir("/later")).unwrap();
+    block_on(a.flush()).unwrap();
+    assert!(!pcell.is_faulted());
+    assert_eq!(a.status().pending_batches, 0);
+}
+
+#[test]
+fn listing_preserves_a_space_installed_while_waiting_for_other_locks() {
+    let (srv, sync, space) = setup("replace@example.org");
+    let other = block_on(sync.create_space("revoked")).unwrap();
+    let dir = block_on(space.mkdir("/shared")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let ocell = sync.inner.space_cell(&other.id()).unwrap();
+    block_on(async {
+        srv.state.borrow_mut().spaces.remove(&other.id()).unwrap();
+        let held = ocell.state.lock().await;
+        let mut promote = Box::pin(crate::membership::promote::promote(
+            &sync.inner,
+            space.id(),
+            dir.id(),
+        ));
+        let n = srv.state.borrow().spaces.len();
+        for _ in 0..200 {
+            if srv.state.borrow().spaces.len() != n {
+                break;
+            }
+            assert!(futures::poll!(&mut promote).is_pending());
+        }
+        assert!(srv.state.borrow().spaces.len() > n);
+        // Reply still in flight; a notification lists the spaces.
+        let mut list = Box::pin(resume::list(&sync.inner));
+        for _ in 0..4 {
+            assert!(futures::poll!(&mut list).is_pending());
+        }
+        let child = promote.await.unwrap();
+        let cell = sync.inner.space_cell(&child).unwrap();
+        let good = cell.rec();
+        drop(held);
+        list.await.unwrap();
+        let now = sync.inner.space_cell(&child).unwrap();
+        let durable: SpaceRecord = sync
+            .inner
+            .db
+            .get_rec(table::SPACE, &child.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Rc::ptr_eq(&cell, &now));
+        assert_eq!(durable.keyring_n, good.keyring_n);
+        assert_eq!(durable.seq, good.seq);
+        assert!(now.view().is_some());
+        sync.handle(child).mkdir("/inside").await.unwrap();
+        sync.flush().await.unwrap();
+    });
+}
+
+#[test]
+fn disconnect_during_a_deferred_pull_finishes_the_local_commit() {
+    let srv = server();
+    let store = CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("pull@example.org"));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let remote = second_device(&srv, &sync, "pull@example.org");
+    let other = block_on(remote.space_by_id(space.id())).unwrap();
+    let cell = sync.inner.space_cell(&space.id()).unwrap();
+    let before = cell.rec().seq;
+    block_on(async {
+        let waiting = &store;
+        let target = &cell;
+        let mut session = Box::pin(resume::run(&sync.inner, |mut pulls| async move {
+            other.mkdir("/remote").await.unwrap();
+            remote.flush().await.unwrap();
+            let error = Error::server(fsync_proto::Problem::new(ErrorCode::Unavailable, "busy"));
+            pulls.settle(target, Err(error))?;
+            waiting.delay_log_reply.set(true);
+            // Poll the retry request until it has committed to disk, then
+            // leave the session while its completion callback is outstanding.
+            while !waiting.log_waiting.get() {
+                assert!(futures::poll!(Box::pin(pulls.next())).is_pending());
+                yield_now().await;
+            }
+            Ok(())
+        }));
+        for _ in 0..2000 {
+            assert!(futures::poll!(&mut session).is_pending());
+            if store.log_waiting.get() {
+                break;
+            }
+        }
+        assert!(store.log_waiting.get());
+        assert!(futures::poll!(&mut session).is_pending());
+        store.delay_log_reply.set(false);
+        session.await.unwrap();
+        assert!(cell.rec().seq > before);
+        assert_eq!(cell.rec().seq, srv.log_len(&space.id()) as u64);
+        catch_up(&sync.inner, &cell).await.unwrap();
+        assert!(!cell.is_faulted());
+    });
+}
+
+#[test]
+fn poll_redirect_and_fault_wait_for_an_in_flight_space_write() {
+    let (_srv, sync, space) = setup("region@example.org");
+    let cell = sync.inner.space_cell(&space.id()).unwrap();
+    let mut region = fsync_proto::Problem::new(ErrorCode::WrongRegion, "moved");
+    let api = "https://example.org/region";
+    region.api = Some(api.into());
+    let mut backoff = Backoff::new();
+    let mut redirected = BTreeSet::new();
+    block_on(async {
+        for reply in [Err(Error::server(region)), Ok(vec![0xff])] {
+            let hold = cell.state.lock().await;
+            let mut poll = Box::pin(after_poll(
+                &sync.inner,
+                &cell,
+                reply,
+                &mut backoff,
+                &mut redirected,
+            ));
+            assert!(futures::poll!(&mut poll).is_pending());
+            assert!(!cell.is_faulted());
+            drop(hold);
+            poll.await.unwrap();
+            assert_eq!(cell.rec().api.as_deref(), Some(api));
+        }
+        assert!(cell.is_faulted());
+        let durable: SpaceRecord = sync
+            .inner
+            .db
+            .get_rec(table::SPACE, &space.id().0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(durable.api.as_deref(), Some(api));
+        assert!(durable.fault.is_some());
+    });
+}

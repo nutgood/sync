@@ -1121,6 +1121,7 @@ pub(crate) async fn finish_create(
             TamperCheck::ServerResponse,
             "POST /v1/spaces returned another space ID",
         );
+        let _state = cell.state.lock().await;
         log::fault_space(inner, cell, rep.clone()).await?;
         return Err(Error::Tamper(rep));
     }

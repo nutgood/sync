@@ -37,7 +37,7 @@ struct Plan {
     body: Vec<u8>,
     child: SpaceId,
     child_batches: u64,
-    parent_batches: u64,
+    parent_device_seq: u64,
     namespace: String,
     owner: AccountId,
 }
@@ -64,26 +64,7 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
         }
         let plan = build(inner, &pcell, &mut st, x, &id, lease.take()).await?;
         match inner.api.keyring_append(plan.body.clone()).await {
-            Ok(_) => {
-                // C-5.3 item 3 for the batches signed here; the log verification settles
-                // them like any own batch.
-                let mut prec = pcell.rec();
-                prec.device_seq += plan.parent_batches;
-                let mut crec = SpaceRecord::new(plan.namespace.clone(), plan.owner, Some(parent));
-                crec.device_seq = plan.child_batches;
-                let mut b = WriteBatch::default();
-                put_rec(&mut b, table::SPACE, parent.0.to_vec(), &prec);
-                put_rec(&mut b, table::SPACE, plan.child.0.to_vec(), &crec);
-                inner.db.commit(b).await?;
-                *pcell.rec.borrow_mut() = prec;
-                let ccell = SpaceCell::new(plan.child, crec);
-                inner.spaces.borrow_mut().insert(plan.child, ccell.clone());
-                drop(st);
-                crate::sync_loop::catch_up(inner, &pcell).await?;
-                crate::sync_loop::catch_up(inner, &ccell).await?;
-                inner.emit(crate::events::Event::SpaceAdded { space: plan.child });
-                return Ok(plan.child);
-            }
+            Ok(_) => {}
             Err(Error::Server { code, .. })
                 if matches!(code, ErrorCode::HeadConflict | ErrorCode::StaleKeyring) =>
             {
@@ -98,31 +79,54 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
                 if conflicts >= crate::config::HEAD_CONFLICT_RETRIES {
                     lease = Some(inner.api.lease(&parent, pcell.base()).await?.lease_id);
                 }
+                continue;
             }
             Err(e) if e.outcome_unknown() => {
                 // C-17.1: committed iff the child space exists now.
                 drop(st);
-                if inner.api.space_get(&plan.child, None).await.is_ok() {
-                    let mut prec = pcell.rec();
-                    prec.device_seq += plan.parent_batches;
-                    let mut crec =
-                        SpaceRecord::new(plan.namespace.clone(), plan.owner, Some(parent));
-                    crec.device_seq = plan.child_batches;
-                    let mut b = WriteBatch::default();
-                    put_rec(&mut b, table::SPACE, parent.0.to_vec(), &prec);
-                    put_rec(&mut b, table::SPACE, plan.child.0.to_vec(), &crec);
-                    inner.db.commit(b).await?;
-                    *pcell.rec.borrow_mut() = prec;
-                    let ccell = SpaceCell::new(plan.child, crec);
-                    inner.spaces.borrow_mut().insert(plan.child, ccell.clone());
-                    crate::sync_loop::catch_up(inner, &pcell).await?;
-                    crate::sync_loop::catch_up(inner, &ccell).await?;
-                    return Ok(plan.child);
+                if inner.api.space_get(&plan.child, None).await.is_err() {
+                    return Err(e);
                 }
-                return Err(e);
+                // The realtime echo may have advanced the parent while we
+                // were checking the outcome. Do not replay the increment.
+                st = pcell.state.lock().await;
             }
             Err(e) => return Err(e),
         }
+
+        // C-5.3 item 3. Use the sequence that was actually signed, and
+        // preserve any verified child a concurrent listing already found.
+        let mut prec = pcell.rec();
+        prec.device_seq = prec.device_seq.max(plan.parent_device_seq);
+        let installing = inner.install_lock.lock().await;
+        let mut b = WriteBatch::default();
+        put_rec(&mut b, table::SPACE, parent.0.to_vec(), &prec);
+        let (ccell, added) = if let Some(cell) = inner.space_cell(&plan.child) {
+            (cell, false)
+        } else {
+            let mut rec = SpaceRecord::new(plan.namespace, plan.owner, Some(parent));
+            rec.device_seq = plan.child_batches;
+            put_rec(&mut b, table::SPACE, plan.child.0.to_vec(), &rec);
+            (SpaceCell::new(plan.child, rec), true)
+        };
+        inner.db.commit(b).await?;
+        *pcell.rec.borrow_mut() = prec;
+        if added {
+            inner.spaces.borrow_mut().insert(plan.child, ccell.clone());
+        }
+        drop(installing);
+        drop(st);
+        crate::sync_loop::catch_up(inner, &pcell).await?;
+        crate::sync_loop::catch_up(inner, &ccell).await?;
+        if added {
+            inner.wake(crate::inner::Wake::Followed);
+            inner.emit(crate::events::Event::SpaceAdded { space: plan.child });
+        } else if !ccell.rec.borrow().followed {
+            // Account-wide reconciliation can discover a child before
+            // namespace-scoped listing. Let the listing decide whether to follow.
+            inner.wake(crate::inner::Wake::Refresh);
+        }
+        return Ok(plan.child);
     }
 }
 
@@ -460,11 +464,9 @@ async fn build(
     }
     pops.push(plain_tree(&TreeOp::Delete { node: x }));
     let mut prec2 = prec.clone();
-    let mut parent_batches = 0u64;
     for group in pack(pops, max) {
         let b = build_batch(&parent, &pview, &pkeys, id, &prec2, &group, max)?;
         prec2.device_seq += 1;
-        parent_batches += 1;
         batches.push(b.batch);
     }
     // Step 6: one request, `expect` on the parent only.
@@ -475,7 +477,7 @@ async fn build(
         body,
         child,
         child_batches,
-        parent_batches,
+        parent_device_seq: prec2.device_seq,
         namespace: pview.state.namespace().to_string(),
         owner: pview.state.owner(),
     })

@@ -1377,7 +1377,11 @@ async fn reconciled(
     signed: &SignedBatch,
 ) -> Result<bool, Error> {
     let r = crate::checkpoint::pending::reconcile(inner, cell, id, signed).await;
-    crate::log::guard(inner, cell, r).await
+    if matches!(r, Err(Error::Tamper(_))) {
+        let _state = cell.state.lock().await;
+        return crate::log::guard(inner, cell, r).await;
+    }
+    r
 }
 
 /// A realtime pull can settle the request while the HTTP response is
@@ -1568,6 +1572,7 @@ async fn handle_append_error(
                         signed.device_seq - 1
                     ),
                 );
+                let _state = cell.state.lock().await;
                 crate::log::fault_space(inner, cell, r.clone()).await?;
                 Err(Error::Tamper(r))
             } else {
@@ -1582,6 +1587,7 @@ async fn handle_append_error(
                 return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
             }
             retries.redirects += 1;
+            let _state = cell.state.lock().await;
             crate::sync_loop::set_region(inner, cell, problem.api.clone()).await?;
             Ok(None)
         }
