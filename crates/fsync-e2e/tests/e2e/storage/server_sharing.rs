@@ -426,7 +426,15 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         // File names are for the owner and operator. Others only learn
         // that something needs attention.
         let link = std::path::Path::new(&root).join("Reports/Payroll");
-        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+        if let Some(volume) = mount.as_ref().filter(|m| m.kind == "smb") {
+            // SMB without POSIX extensions can't create a symlink. A hard
+            // link to a file outside the import must be rejected too.
+            let outside = volume.dir.path().join("outside");
+            fs::write(&outside, b"private").unwrap();
+            fs::hard_link(outside, &link).unwrap();
+        } else {
+            std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+        }
         let status = native_scan(&env, &archive).await;
         assert_eq!(status.issues[0].path, "Reports/Payroll");
         assert_eq!(status.issue_count, 1);
