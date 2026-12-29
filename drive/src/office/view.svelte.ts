@@ -16,7 +16,7 @@ import type { Pages } from "./pdf";
 import { readDraft } from "./recovery";
 import type { Runtime } from "./runtime.svelte";
 
-export type OpenOptions={server?:ServerDocuments;edit:boolean;change:()=>void;copied:(file:Item)=>void};
+export type OpenOptions={server?:ServerDocuments;edit:boolean;engine:()=>Runtime;change:()=>void;copied:(file:Item)=>void};
 
 export class View {
   file=$state.raw<Item>()!;
@@ -55,12 +55,36 @@ export class View {
   runtime=$state.raw<Runtime>()!;
   app=$derived(this.kind==="spreadsheet"?"Calc":this.kind==="presentation"?"Impress":"Writer");
   get server(){return this.options.server;}
-  constructor(private session:Session,file:Item,runtime:Runtime,private options:OpenOptions) {
-    this.runtime=runtime;
+  constructor(private session:Session,file:Item,private options:OpenOptions) {
+    this.runtime=options.engine();
     this.file=file;
     this.handler=handlerFor(file);
     this.signal=this.life.signal;
     if(!this.server)this.cover=cache(session.bridge).get(key(file));
+  }
+  // An engine that outlasts its time limit is removed for good, and a
+  // preview in the background can do that. Start again with a new one.
+  private renew(){
+    if(this.runtime.disposed && !this.signal.aborted) this.runtime=this.options.engine();
+    return this.runtime;
+  }
+  // Offer the full editor again, but don't start it unasked.
+  private recover(){
+    if(this.runtime.disposed && !this.signal.aborted) void this.renew().inspect().catch(()=>{});
+  }
+  private async preload(){
+    await this.runtime.preload();
+    this.recover();
+  }
+  // Work can also be waiting behind that preview when the engine goes. It
+  // never started, so it can move to the new engine.
+  private async withEngine<T>(work:(runtime:Runtime)=>Promise<T>){
+    const runtime=this.renew();
+    try {return await work(runtime);}
+    catch(err){
+      if(!runtime.disposed || this.signal.aborted || !(err instanceof DOMException && err.name==="AbortError")) throw err;
+      return work(this.renew());
+    }
   }
   private bytes(){
     const file=this.file;
@@ -100,7 +124,7 @@ export class View {
         await this.runtime.inspect().catch(()=>{});
         return;
       }
-      await this.runtime.preload();
+      await this.preload();
       this.signal.throwIfAborted();
       await this.fullPreview(false).catch(e=>{this.warning=message(e);});
       return;
@@ -114,7 +138,7 @@ export class View {
       // the same document invisibly for PDF export first can stall Writer
       // as the frame becomes interactive. Publish its preview on close.
       this.publishOnClose=true;
-      void this.runtime.preload();
+      void this.preload();
       await this.parse();
       return;
     }
@@ -140,7 +164,7 @@ export class View {
     if(!viewer && !basic.readonly) void this.fullPreview(false).catch(()=>{});
   }
   private async warm(){
-    await this.runtime.preload();
+    await this.preload();
     if(this.runtime.ready && this.basic && !this.basic.readonly && !this.signal.aborted && !this.working) {
       await this.fullPreview(false).catch(()=>{});
     }
@@ -216,7 +240,7 @@ export class View {
       if(this.editor || this.full || this.signal.aborted || basic.readonly || generation!==this.generation) return;
       const result=await office.export!(this.file,await this.bytes(),basic,this.runtime);
       if(!this.signal.aborted && generation===this.generation) await this.showPdf(result,this.options.edit);
-    })().finally(()=>{this.rendered=undefined;this.preparing=false;});
+    })().finally(()=>{this.rendered=undefined;this.preparing=false;this.recover();});
     return this.rendered;
   }
   async publish(){
@@ -243,7 +267,7 @@ export class View {
     if(!this.signal.aborted) this.options.change();
   }
   async editPreferred(recover=false){
-    const runtime=this.runtime;
+    const runtime=this.renew();
     // A small document can finish parsing before the cache and capability
     // checks. Wait for those checks only, never for a new download.
     await runtime.inspect().catch(()=>{});
@@ -251,11 +275,11 @@ export class View {
     const full=!!runtime.available && (runtime.ready || runtime.cached);
     await this.edit(full,recover);
     if(full || recover || !runtime.automatic || !runtime.available) return;
-    await runtime.preload();
+    await this.preload();
     // An untouched new document can go directly to the suite. Never
     // replace a field under the user's cursor or switch a deliberate
     // Quick edit session when a download finishes in another tab.
-    if(this.signal.aborted || !runtime.ready || !this.editor?.untouched || document.hidden ||
+    if(this.signal.aborted || !this.runtime.ready || !this.editor?.untouched || document.hidden ||
       document.activeElement?.matches("input, textarea, [contenteditable]") ||
       document.querySelectorAll("dialog[open]").length!==1) return;
     await this.useFullEditor();
@@ -289,13 +313,14 @@ export class View {
       const basic=recovery??await this.parse();
       if(basic.readonly) throw Error("This file is read-only.");
       this.signal.throwIfAborted();
-      if(full) await this.runtime.prepare(this.runtime.automatic?"auto":"cache");
+      if(full) await this.withEngine(engine=>engine.prepare(engine.automatic?"auto":"cache"));
       const page=this.position(basic);
       const sheet=!full && this.kind==="spreadsheet" && !this.basicVisible ? 1 : this.page;
       this.full=full;
       this.page=Math.min(sheet,full?this.count:basic.pages.length||1);
       await tick();
-      const api=await office.open!(this.file,bytes,basic,{runtime:this.runtime,page,full});
+      const open=(runtime:Runtime)=>office.open!(this.file,bytes,basic,{runtime,page,full});
+      const api=await (full?this.withEngine(open):open(this.runtime));
       if(this.signal.aborted){await api.close();return;}
       const editor=new Editing(this.session,this.file,api,release,{
         version:(file,blob)=>{
@@ -319,6 +344,7 @@ export class View {
     } catch(err){
       this.full=false;
       this.warning=message(err);
+      this.recover();
     } finally {recovery?.dispose();release?.();this.working="";}
   }
   private listen(editor:Editing){
@@ -339,15 +365,15 @@ export class View {
     let started=false;
     try {
       // Leave text fields usable throughout the download and startup.
-      await this.runtime.prepare(this.runtime.automatic?"auto":"cache");
+      await this.withEngine(engine=>engine.prepare(engine.automatic?"auto":"cache"));
       if(this.signal.aborted || this.full || this.working || this.editor!==editor) return;
       started=true;
       const page=this.position(basic);
       this.working="Opening "+this.app+"…";
       this.full=true;
       await tick();
-      const opened=await editor.useFullEditor(bytes=>office.open!(this.file,bytes,basic,
-        {runtime:this.runtime,page,full:true}));
+      const opened=await editor.useFullEditor(bytes=>this.withEngine(runtime=>
+        office.open!(this.file,bytes,basic,{runtime,page,full:true})));
       if(this.signal.aborted) return;
       if(!opened){this.full=false;return;}
       this.listen(editor);
@@ -357,6 +383,7 @@ export class View {
     } catch(err){
       this.full=false;
       this.warning=message(err);
+      this.recover();
     } finally {
       this.switching=false;
       if(started) this.working="";

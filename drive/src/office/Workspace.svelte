@@ -58,7 +58,10 @@
   });
 
   function engine(){
-    if(!runtime || runtime.disposed) runtime=new Runtime(host);
+    if(!runtime || runtime.disposed){
+      runtime=new Runtime(host);
+      if(view) view.runtime=runtime;
+    }
     return runtime;
   }
   function reset(){
@@ -93,7 +96,7 @@
   }
   export function open(file:Item,edit=false,server?:ServerDocuments){
     if(!alive || view) return;
-    const v=view=new View(session,file,engine(),{server,edit:server?server.writable:canEdit(file),
+    const v=view=new View(session,file,{engine,server,edit:server?server.writable:canEdit(file),
       change:server?.changed??change,copied});
     desk.showModal();
     void v.start(edit).then(async()=>{
@@ -137,7 +140,7 @@
       const entry=await bridge.call("entry",ref);
       if(!alive || !supported(entry) || !entry.version) return;
       const file={...entry,space:ref.space};
-      const owner=generator=new View(session,file,engine(),{edit:true,change,copied});
+      const owner=generator=new View(session,file,{engine,edit:true,change,copied});
       try {await owner.publish();}
       finally {owner.dispose();generator=undefined;}
     }).catch(()=>{ /* Rebuild from the original when it is next opened. */ });

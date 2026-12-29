@@ -188,6 +188,49 @@ test("discarding stops an upload under way, or says that it already landed",asyn
   }
 });
 
+test("a preview that takes the engine down leaves the full editor available",async({sources:page})=>{
+  for(const early of [false,true]){
+    await engineRoutes(page);
+    // Only an online browser replays a stalled load in a second frame.
+    const session=await page.evaluateHandle(async()=>{
+      Object.defineProperty(navigator,"onLine",{value:false,configurable:true});
+      const load=(path:string)=>import(path);
+      const [{Runtime},{View},{blank}]=await Promise.all([load("/src/office/runtime.svelte.ts"),load("/src/office/view.svelte.ts"),load("/src/office/new.ts")]);
+      const bytes=blank("odt");
+      const engines:{disposed:boolean}[]=[];
+      const engine=()=>{
+        if(!engines.length || engines.at(-1)!.disposed) engines.push(new Runtime(document.body));
+        return engines.at(-1);
+      };
+      const server={read:async()=>bytes,save:async(file:object)=>file};
+      const file={space:"filesystem:a",id:"early"+Math.random(),name:"Report.odt",version:"1",size:bytes.size,kind:"file",media:null,mount:null};
+      const view=new View({account:"a",bridge:{}},file,{engine,server,edit:true,change(){},copied(){}});
+      return {view,engines,opening:undefined as Promise<void>|undefined};
+    });
+    await session.evaluate(({view})=>view.runtime.inspect());
+    await hold(page,"render");
+    await session.evaluate(({view})=>view.start());
+    await expect.poll(()=>frame(page).evaluate(()=>waiting.length)).toBe(1);
+    // Edit can also be waiting behind the preview when its time runs out.
+    if(early) await session.evaluate(state=>{state.opening=state.view.editPreferred();});
+    await page.clock.runFor(70_000);
+    await expect.poll(()=>session.evaluate(({engines})=>engines.map(e=>e.disposed))).toEqual([true,false]);
+    await expect.poll(()=>session.evaluate(({view})=>view.runtime.available)).toBe(true);
+    if(early) await session.evaluate(state=>state.opening);
+    else {
+      // The new engine doesn't start until it is wanted.
+      expect(await session.evaluate(({view})=>view.runtime.ready)).toBe(false);
+      await session.evaluate(({view})=>view.editPreferred());
+    }
+    expect(await session.evaluate(({view})=>[view.full,!!view.editor,view.warning])).toEqual([true,true,""]);
+    expect(await frame(page).evaluate(()=>ops)).toEqual(["open","activate"]);
+    // The editor listens to the engine that has its document.
+    await frame(page).evaluate(()=>port.postMessage({type:"modified"}));
+    await expect.poll(()=>session.evaluate(({view})=>view.editor.dirty || !!view.editor.draft)).toBe(true);
+    await page.reload();
+  }
+});
+
 test("an open document survives slow saves and exports",async({sources:page})=>{
   const session=await edit(page,true);
   for(const op of ["save","pdf"]){
