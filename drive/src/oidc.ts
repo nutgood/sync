@@ -96,6 +96,26 @@ export function inSignInWindow() {
   return !!saved && !!(JSON.parse(saved) as Pending).channel;
 }
 
+// The browser can close a popup before it delivers a pagehide message.
+// Hold a Web Lock while the callback document lives. Its name is visible
+// to other tabs, so it must be independent of the private grant channel.
+export async function announceCallbackWindow() {
+  const saved=sessionStorage.getItem(storageKey);
+  const channel=saved && (JSON.parse(saved) as Pending).channel;
+  if (!channel) return;
+  const key="drive.oidc.window."+crypto.randomUUID();
+  await new Promise<void>(ready=>{
+    void navigator.locks.request(key,()=>{
+      const notice=new BroadcastChannel("drive.oidc.watch."+channel);
+      notice.postMessage(key);
+      notice.close();
+      ready();
+      // Navigation, closing the window or losing the renderer releases it.
+      return new Promise<void>(()=>{});
+    }).catch(()=>ready());
+  });
+}
+
 // Tell the original tab when this window gives up on the provider's response.
 export function abandonSignIn() {
   if (!inSignInWindow()) return;
@@ -136,15 +156,32 @@ export function connectInWindow(signal:AbortSignal,fresh=false):Promise<OidcGran
   return new Promise((resolve,reject)=>{
     const channel=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
     const receiver=new BroadcastChannel("drive.oidc."+channel);
-    const timer=setTimeout(cancel,5*60_000);
-    function close() {
+    // Use a separate channel so an older Drive tab never treats this
+    // notice as a grant. COOP can sever window.opener at the provider.
+    const notice=new BroadcastChannel("drive.oidc.watch."+channel);
+    const watching=new AbortController();
+    let timer=setTimeout(cancel,5*60_000);
+    notice.onmessage=({data:key})=>{
+      if (typeof key!=="string" || !key.startsWith("drive.oidc.window.")) return;
+      notice.close();
+      void navigator.locks.request(key,{signal:watching.signal},()=>{
+        // A normal result sent just before closing may still be in transit.
+        clearTimeout(timer);
+        timer=setTimeout(cancel,1000);
+      }).catch(()=>{});
+    };
+    function stopWatching() {
       signal.removeEventListener("abort",cancel);
+      watching.abort();
+      notice.close();
       clearTimeout(timer);
+    }
+    function close() {
+      stopWatching();
       receiver.close();
     }
     function cancel() {
-      signal.removeEventListener("abort",cancel);
-      clearTimeout(timer);
+      stopWatching();
       // The other window can still finish. Revoke a grant nobody will use.
       receiver.onmessage=(event:MessageEvent<Result>)=>{
         receiver.close();

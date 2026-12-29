@@ -438,6 +438,7 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
       failures=1;
       const [popup]=await Promise.all([page.waitForEvent("popup"),authButton(page).click()]);
       await expect(heading(popup,"Drive is unavailable")).toBeVisible();
+      await expect(button(popup,"Cancel sign-in")).toBeVisible();
       await expect(heading(page,"Continue signing in")).toBeVisible();
       return popup;
     };
@@ -445,8 +446,13 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
     await button(cancelled,"Cancel sign-in").click();
     await expect(page.getByRole("alert")).toContainText("cancelled");
     const closed=await separate();
-    // Close it as the browser does, which still fires pagehide.
+    // A browser close can discard the last pagehide message. Deliberately
+    // suppress it so a working window-lifetime check is required.
+    await closed.evaluate(()=>window.addEventListener("pagehide",e=>e.stopImmediatePropagation(),true));
     await closed.close({runBeforeUnload:true});
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    const lost=await separate();
+    await lost.close();
     await expect(page.getByRole("alert")).toContainText("cancelled");
     expect(provider.exchanges).toBe(1);
     const retried=await separate();

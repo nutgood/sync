@@ -1,7 +1,7 @@
 <script lang="ts">
   import { restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
-  import { AccountRefused, abandonSignIn, configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, inSignInWindow, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { AccountRefused, abandonSignIn, announceCallbackWindow, configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, inSignInWindow, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
   import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Server, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
@@ -80,16 +80,21 @@
   // works once, so a failure before that point must not lose it.
   let callback=$state.raw<URL|null>(null);
   let refused=false;
-  async function load() {
+  async function load(first=false) {
     error="";
     loading=true;
     const url=callback;
+    let redirecting=false;
     try {
       if (url?.pathname==="/drive/oidc/connect") {
         callback=null;
         await connectWindow(url.hash.slice(1));
+        // location.replace returns before the browser starts navigating.
+        // No configuration is loaded in this window until the callback.
+        redirecting=true;
         return;
       }
+      if (first && url) await announceCallbackWindow();
       options=await configuration();
       callback=null;
       if (url) {
@@ -99,12 +104,12 @@
         else returned=true;
       }
     } catch(e){ error=message(e); refused=e instanceof AccountRefused; }
-    finally { loading=false; }
+    finally { loading=redirecting; }
   }
   onMount(()=>{
     callback=takeHandoff();
     const returning=!!callback;
-    void load();
+    void load(true);
     if (returning || !onOpen) return;
     // Don't replace an invitation, password, or in-progress sign-in. After a
     // deliberate sign-out, only rejoin the same account on a fresh sign-in.
