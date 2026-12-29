@@ -1,4 +1,6 @@
 //! Application databases on independently keyed devices with a real Sync server.
+mod failures;
+
 use std::time::Duration;
 
 use crate::sharing::invite_and_join;
