@@ -6,7 +6,8 @@ import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
 import { formats } from "../src/office/formats";
-import type { Page } from "@playwright/test";
+import type { Page, Request as PlaywrightRequest } from "@playwright/test";
+import { expectOfficeDownload } from "./office-download";
 
 // The ordinary suite must work without contacting a distribution server.
 // The first-use cases below run their own hosts with controlled assets.
@@ -857,11 +858,11 @@ test("a fresh browser can fetch the pinned vendor package directly and open Writ
   const host=new Instance();
   await host.start();
   try {
-    const files:string[]=[];
+    const files:PlaywrightRequest[]=[];
     const external=new Set<string>();
     page.on("request",req=>{
       const url=new URL(req.url());
-      if(url.origin==="https://cdn.zetaoffice.net") files.push(url.pathname);
+      if(url.origin==="https://cdn.zetaoffice.net") files.push(req);
       else if(/^https?:$/.test(url.protocol) && url.origin!==host.origin) external.add(url.origin);
     });
     await register(page,host.setup);
@@ -874,7 +875,7 @@ test("a fresh browser can fetch the pinned vendor package directly and open Writ
     await page.keyboard.type("Direct entry");
     const doc=await downloadParts(page,"Work log.odt");
     expect(doc["content.xml"].replace(/<[^>]*>/g,"")).toContain("Direct entry");
-    expect(files.sort()).toEqual(manifest.map(item=>"/zetaoffice_latest/"+item.name).sort());
+    await expectOfficeDownload(files);
     expect([...external]).toEqual([]);
   } finally {await host.cleanup();}
 });

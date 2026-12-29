@@ -81,6 +81,10 @@ Set `DRIVE_OFFICE` on the service that serves the Drive UI. In a split deploymen
 | `off` | Disable the full editor and the installer on this host. Quick edit and PDF viewing remain available. |
 | Absolute directory | Download on first Office use from a read-only local mirror. The external installer is disabled. |
 
+If the connection to the vendor drops or the server reports a temporary failure
+before the first 512 KiB of a file arrive, the installer tries that file once
+more. It keeps the other downloads. Later interruptions need a manual retry.
+
 Sign-in, folder browsing, uploaded-file indexing, PDFs and opening public links never start an automatic download of the suite. Browsers reporting Data Saver wait for an explicit installation. **Cancel** stops a download and disables automatic downloads for this browser. You can change that preference in **Office settings**. Concurrent tabs share the download through a browser lock. If a component is missing, only missing or invalid components are fetched again.
 
 Allow about 251 MiB of browser cache for the optional engine and additional memory while it runs. The cache contains only public engine files. Every load verifies exact lengths and SHA-256 digests against the [release manifest](../../drive/src/office/engine.json). Installation can serve just the current tab if persistent caching fails. **Remove download** in Office settings removes cached components for this Drive origin across accounts. After an upgrade changes the engine, the first start removes the files of the earlier one. Already running tabs can continue using their in-memory copy.

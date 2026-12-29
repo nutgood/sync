@@ -95,3 +95,51 @@ test("an operator mirror streams only the fixed Office assets and disables exter
     }
   } finally {await server.cleanup();}
 });
+
+test("the Office installer retries only a failed public component once",async({drive,page,context})=>{
+  const calls=new Map<string,number>();
+  const headers={"Access-Control-Allow-Origin":"*","Cross-Origin-Resource-Policy":"cross-origin"};
+  await context.route("https://cdn.zetaoffice.net/**", async route=>{
+    const request=route.request();
+    const name=new URL(request.url()).pathname.split("/").at(-1)!;
+    const n=(calls.get(name)??0)+1;
+    calls.set(name,n);
+    expect(request.headers()).not.toHaveProperty("authorization");
+    expect(request.headers()).not.toHaveProperty("cookie");
+    expect(request.headers()).not.toHaveProperty("referer");
+    if(name==="soffice.data" && n===1) return route.abort("connectionreset");
+    if(name==="soffice.wasm" && n===1) return route.fulfill({status:503,headers});
+    if(name==="soffice.data.js.metadata") return route.fulfill({status:404,headers});
+    if(name==="soffice.wasm" && n>2) return route.fulfill({status:502,headers});
+    return route.fulfill({headers,body:"test"});
+  });
+  await page.goto(drive.origin);
+  // Exercise just the download port with tiny responses. Only Drive can
+  // verify real components and hand them to the editor.
+  const fetchParts=(components:string[])=>page.evaluate(names=>new Promise<string[]>((resolve,reject)=>{
+    const frame=document.createElement("iframe");
+    frame.sandbox.add("allow-scripts");
+    frame.src="/office/v1/download";
+    const {port1,port2}=new MessageChannel();
+    const deadline=setTimeout(()=>reject(Error("Installer timed out")),10_000);
+    const got:string[]=[];
+    port1.onmessage=({data})=>{
+      if(data.blob instanceof Blob) got.push(data.name);
+      if(data.failed || got.length===names.length){
+        clearTimeout(deadline);
+        port1.close();
+        frame.remove();
+        resolve(data.failed?["failed"]:got.sort());
+      }
+    };
+    frame.onload=()=>frame.contentWindow!.postMessage({components:names},"*",[port2]);
+    document.body.append(frame);
+  }),components);
+  const parts=["soffice.data","soffice.js","soffice.wasm"];
+  expect(await fetchParts(parts)).toEqual(parts);
+  expect(Object.fromEntries(calls)).toEqual({"soffice.data":2,"soffice.js":1,"soffice.wasm":2});
+  expect(await fetchParts(["soffice.data.js.metadata"])).toEqual(["failed"]);
+  expect(calls.get("soffice.data.js.metadata")).toBe(1);
+  expect(await fetchParts(["soffice.wasm"])).toEqual(["failed"]);
+  expect(calls.get("soffice.wasm")).toBe(4);
+});

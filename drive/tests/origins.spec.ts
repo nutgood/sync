@@ -1,5 +1,6 @@
 import { unzipSync } from "fflate";
-import office from "../src/office/engine.json" with { type: "json" };
+import type { Request } from "@playwright/test";
+import { expectOfficeDownload } from "./office-download";
 import { button, field, add, bytes, choose, createLink, edit, heading, open, reloadDocument, screenshot, sync } from "./actions";
 import { expect, finishSetup, register, test } from "./fixtures";
 import { split } from "./split";
@@ -66,14 +67,14 @@ test("a split Drive installation can hand a live Quick edit to Writer and reopen
   test.setTimeout(360_000);
   const { server, app, api, cleanup } = await split();
   const vendor = "https://cdn.zetaoffice.net";
-  const files: string[] = [];
+  const files: Request[] = [];
   const unexpected = new Set<string>();
   let release!: () => void;
   const waiting = new Promise<void>((done) => { release = done; });
   try {
     page.on("request", (req) => {
       const url = new URL(req.url());
-      if (url.origin === vendor) files.push(url.pathname);
+      if (url.origin === vendor) files.push(req);
       else if (/^https?:$/.test(url.protocol) && url.origin !== app && url.origin !== api)
         unexpected.add(url.origin);
       else if (url.pathname.startsWith("/office/v1/assets/")) unexpected.add("local mirror");
@@ -114,7 +115,7 @@ test("a split Drive installation can hand a live Quick edit to Writer and reopen
     await button(page, "Edit").click();
     await expect(page.getByText("Writer", { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(canvas).toBeVisible();
-    expect(files.sort()).toEqual(office.map((item) => "/zetaoffice_latest/" + item.name).sort());
+    await expectOfficeDownload(files);
     expect([...unexpected]).toEqual([]);
   } finally {
     release();
