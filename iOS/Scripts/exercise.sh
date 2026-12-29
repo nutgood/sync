@@ -16,7 +16,7 @@ install -m 600 "$1" "$cache/loopback.json"
 launch() { SIMCTL_CHILD_DRIVE_SIMULATION=1 sim launch "$id"; }
 launch
 last=
-end=$((SECONDS + 330))
+end=$((SECONDS + 390))
 while (( SECONDS < end )); do
     progress=
     if [[ -f "$cache/progress" ]]; then progress=$(cat "$cache/progress"); fi
@@ -60,7 +60,7 @@ while (( SECONDS < end )); do
             ;;
         done)
             sim terminate "$id"
-            echo "Verified $DRIVE_PHONE including relaunch and offline read"
+            echo "Verified $DRIVE_PHONE including relaunch, draft recovery, offline read and sign-out"
             exit 0
             ;;
     esac

@@ -47,6 +47,8 @@ xcrun simctl install "$UDID" Drive-Simulator/Drive.app
 The [iOS workflow](../.github/workflows/ios.yml) builds both targets and
 publishes the Simulator archive and checksum for 14 days on pushes. The
 job summary lists which simulator tests ran and which runtimes were absent.
+The job fails if the runner can't test an iPhone. A missing Duo or iPad run
+is a warning. `python3 -B iOS/Tests/test_models.py` checks that selection.
 
 ## Connect and use Drive
 
@@ -63,9 +65,9 @@ existing client or use your recovery file for encrypted spaces.
   formatting, fields and lists. For UTF-8 notes, Markdown and delimited
   files up to 128 KiB choose **Edit text**. A concurrent replacement of
   a regular file blocks saving over it. Share the draft before closing.
-  If your session ends while you edit, Drive keeps the text in memory.
-  Sign in again to save it, or share a copy. Quitting the app or
-  disconnecting discards it.
+  Drive recovers unsaved text if your session ends, iOS closes the app or
+  the app crashes. Sign in again if asked, then save it or share a copy.
+  See [unsaved text](#unsaved-text) for what is stored.
 - Choose **Keep Offline** on a file or folder at the top of My Drive.
   Open the downloaded files from **Offline**. The mirror is private to
   the app. A file exported to Files is a separate copy. Keep a copy
@@ -79,6 +81,26 @@ existing client or use your recovery file for encrypted spaces.
   **Settings** includes Trash, device approval, storage and publication.
   Resume the app to refresh after suspension. This preview makes no
   guarantee of continuous uploads while iOS suspends the process.
+
+## Unsaved text
+
+While a draft has edits, Drive seals the text, the text it started from
+and the file's name and location with AES-GCM. It writes this file at most
+one second after an edit and again when you leave the app. A crash can lose
+that last second. The key is derived from the profile's Keychain key, which
+never leaves the device. iOS backups exclude the file. Its size is visible
+to anyone who can read the app's storage.
+
+- Drive opens the text only after the worker reports the same server and
+  account. If the session has expired, sign in again first. A removed
+  device can still open its own text, so that you can share a copy.
+- A recovered draft can be saved only if the file still holds the text it
+  started from. Otherwise share a copy, then discard the draft.
+- Drive deletes the file when you discard the draft, when the server
+  confirms the save, or when you disconnect. If the app stops during a
+  disconnect you confirmed, the next launch deletes the text.
+- The editor warns you if the text can't be stored, for example because
+  the device is full.
 
 ## Reproduce the integration test
 
@@ -100,8 +122,14 @@ run `DRIVE_IOS_TESSERACT="$(command -v tesseract)" ./iOS/test.sh tablet`.
 
 The simulator run also ends a session under an edited document, brings the
 draft back and saves it, and cancels a download by closing its task. It
-can't check the app switcher. On a device, open a preview and an editor,
-go to the app switcher and check that Drive shows only its mark.
+then ends the process with unsaved text open, recovers the text in a new
+one, disconnects with unsaved text and checks a third launch for leftovers.
+Synthetic accounts and servers check that nobody else's text opens.
+
+The simulator doesn't enforce file protection and can't show the app
+switcher. On a device, edit a document, lock the screen for a minute, force
+quit Drive and check that the text returns. Then open a preview and an
+editor, go to the app switcher and check that Drive shows only its mark.
 
 Each test creates a temporary simulator and removes it on exit. The test
 uses an isolated local server and a second SDK

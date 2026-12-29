@@ -26,6 +26,7 @@ import SwiftUI
         do {
             if let error = app.startError { throw DriveError.message(error) }
             let test = cache.appendingPathComponent("loopback.json")
+            let left = cache.appendingPathComponent("signed-out")
             if fm.fileExists(atPath: test.path) {
                 let input = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: test))
                 try fm.removeItem(at: test)
@@ -33,8 +34,13 @@ import SwiftUI
                       site.host == "127.0.0.1", site.port != nil else { throw Failure.check }
                 try await first(app, input)
                 try record("restart")
-            } else {
+            } else if !fm.fileExists(atPath: left.path) {
                 try await relaunch(app)
+                try await signOut(app)
+                try Data().write(to: left)
+                try record("restart")
+            } else {
+                try await afterSignOut(app)
                 try record("done")
             }
         } catch {
@@ -96,6 +102,14 @@ import SwiftUI
         try await wait("enroll") { app.status?.phase == "device" }
         stage = "recover"
         _ = try await app.request("recover", ["key": f.recovery])
+        // The sign-in screen starts the same setup when this phase appears.
+        stage = "overlapping folder setup"
+        async let once: Void = app.prepareOfflineDirectory()
+        async let again: Void = app.prepareOfflineDirectory()
+        _ = await (once, again)
+        guard app.error == nil, app.status?.ready == true, let offline = app.profile?.offline,
+              fm.fileExists(atPath: offline.appendingPathComponent(".drive-local/identity").path)
+        else { throw Failure.check }
         try await wait("browse") {
             app.status?.ready == true && app.library.items.contains { $0.path == "Shared project/Research/Launch plan.txt" }
         }
@@ -234,6 +248,109 @@ import SwiftUI
         guard app.trails[.offline] == [.folder(design.id)] else { throw Failure.check }
         stage = "final app error check"
         guard app.error == nil else { throw Failure.check }
+        try checkDraftOwners(try item("Costs.csv"))
+        // The harness ends the process next, without any lifecycle callback.
+        try await leaveDraft(try item("Costs.csv"), app: app)
+    }
+
+    private static let typed = "\nLisbon hotel,212"
+
+    private static func draftFile(_ app: DriveStore) throws -> URL {
+        guard let profile = app.profile else { throw Failure.check }
+        return DraftVault.file(in: profile)
+    }
+
+    /// Type into an open editor and wait for the timer to seal the text.
+    private static func leaveDraft(_ sheet: Item, app: DriveStore) async throws {
+        let file = try draftFile(app)
+        guard !fm.fileExists(atPath: file.path) else { throw Failure.check }
+        app.presentation = FilePresentation(panel: .edit(sheet), parent: sheet.parent)
+        try await wait("open unsaved text") { app.draft?.attached == true }
+        guard let text = app.draft?.text else { throw Failure.check }
+        app.drafts.edit(text + typed)
+        try await wait("seal unsaved text", timeout: .seconds(5)) { fm.fileExists(atPath: file.path) }
+        stage = "sealed text"
+        let bytes = try Data(contentsOf: file)
+        for plain in ["Lisbon", "Costs.csv", "first device", sheet.id] {
+            guard bytes.range(of: Data(plain.utf8)) == nil else { throw Failure.check }
+        }
+        // Everything in the profile's parent directory stays out of backups.
+        let root = file.deletingLastPathComponent().deletingLastPathComponent()
+        guard try root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true,
+              !app.drafts.exposed else { throw Failure.check }
+    }
+
+    /// Text sealed for one account must stay hidden from every other one.
+    private static func checkDraftOwners(_ sheet: Item) throws {
+        stage = "draft owners"
+        func status(_ phase: String, _ api: String, _ account: String?) throws -> Status {
+            var fields: [String: Any] = [
+                "phase": phase, "state": phase, "label": "Simulator", "api": api, "unverified": false,
+                "local": true, "hasProfile": true, "busy": false, "paused": false, "askBeforeDelete": false,
+                "realtime": false, "online": true, "uploadRate": 0, "downloadRate": 0, "pendingBytes": 0,
+                "verified": 0, "pending": 0, "issues": [String](), "queue": [String](),
+            ]
+            if let account { fields["account"] = account }
+            return try JSONDecoder().decode(Status.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        let vault = DraftVault(file: folder.appendingPathComponent("Draft"), profileKey: Data(repeating: 7, count: 32))
+        func launch(_ vault: DraftVault) -> Drafts {
+            let drafts = Drafts()
+            drafts.use(vault)
+            return drafts
+        }
+        let mine = try status("ready", "https://one.example", "me")
+        let writer = launch(vault)
+        writer.open(sheet, version: "1", token: "t", text: "Original", for: mine)
+        writer.store()
+        guard !vault.exists else { throw Failure.check }
+        writer.edit("Mine")
+        writer.store()
+        guard vault.exists, !writer.exposed else { throw Failure.check }
+
+        for other in [try status("ready", "https://one.example", "you"), try status("ready", "https://two.example", "me"),
+                      try status("ready", "https://one.example", nil), try status("removed", "https://two.example", nil),
+                      try status("removed", "https://one.example", "you"), try status("login", "https://one.example", "me")] {
+            let reader = launch(vault)
+            try reader.restore(other)
+            guard reader.current == nil, vault.exists else { throw Failure.check }
+        }
+        // Text in memory also belongs to one account.
+        try writer.restore(try status("ready", "https://one.example", "you"))
+        guard writer.current == nil, vault.exists else { throw Failure.check }
+
+        // A removed device can still export its own text.
+        for own in [mine, try status("removed", "https://one.example", nil)] {
+            let reader = launch(vault)
+            guard reader.unsaved else { throw Failure.check }
+            try reader.restore(own)
+            guard reader.current?.text == "Mine", reader.current?.edited == true, reader.current?.attached == false,
+                  reader.current?.item.id == sheet.id, reader.current?.item.name == sheet.name else { throw Failure.check }
+        }
+
+        // A refused sign-out keeps the text. An interrupted one doesn't.
+        let leaving = launch(vault)
+        leaving.withdraw()
+        guard !vault.exists else { throw Failure.check }
+        leaving.putBack()
+        guard vault.exists, leaving.unsaved else { throw Failure.check }
+        leaving.withdraw()
+        guard !launch(vault).unsaved, try fm.contentsOfDirectory(atPath: folder.path).isEmpty else { throw Failure.check }
+
+        // The file is useless without the key of its profile.
+        try writer.restore(mine)
+        writer.open(sheet, version: "1", token: "t", text: "Original", for: mine)
+        writer.edit("Mine")
+        writer.store()
+        let stranger = launch(DraftVault(file: vault.file, profileKey: Data(repeating: 8, count: 32)))
+        do {
+            try stranger.restore(mine)
+            throw Failure.check
+        } catch is DriveError {}
+        guard stranger.current == nil, !stranger.unsaved else { throw Failure.check }
     }
 
     /// End the session under an edited document, then let it come back. The
@@ -247,7 +364,10 @@ import SwiftUI
         app.presentation = FilePresentation(panel: .edit(note), parent: note.parent)
         try await wait("open draft") { app.draft?.attached == true }
         guard let text = app.draft?.text else { throw Failure.check }
-        app.draft?.text = text + "\nNight train"
+        app.drafts.edit(text + "\nNight train")
+        app.drafts.store()
+        let file = try draftFile(app)
+        guard fm.fileExists(atPath: file.path) else { throw Failure.check }
         app.simulate(.status(try JSONDecoder().decode(Status.self, from: Data(signedOut.utf8))))
         stage = "draft after sign-out"
         guard app.presentation != nil, app.library.items.isEmpty, app.draft?.attached == false,
@@ -259,7 +379,7 @@ import SwiftUI
         _ = try await app.request("library")
         try await wait("restore draft") { app.presentation != nil && app.draft?.attached == true }
         stage = "save draft"
-        guard await app.saveDraft() else { throw Failure.check }
+        guard await app.saveDraft(), !fm.fileExists(atPath: file.path) else { throw Failure.check }
         app.presentation = nil
         try await wait("release saved draft") { app.draft == nil }
         try await wait("publish draft") {
@@ -305,6 +425,15 @@ import SwiftUI
         try await wait("resume") {
             app.status?.ready == true && app.library.items.contains { $0.path == "Design/Colors.txt" && $0.local }
         }
+        try await wait("recover unsaved text") { app.draft?.attached == true && app.presentation != nil }
+        let file = try draftFile(app)
+        guard let draft = app.draft, draft.item.name == "Costs.csv", draft.edited, !draft.replaced,
+              draft.text.hasSuffix(typed), fm.fileExists(atPath: file.path) else { throw Failure.check }
+        stage = "discard unsaved text"
+        app.drafts.discard()
+        app.presentation = nil
+        guard !fm.fileExists(atPath: file.path), !app.drafts.unsaved else { throw Failure.check }
+        try await Task.sleep(for: .milliseconds(650))
         stage = "offline"
         guard let item = app.library.items.first(where: { $0.path == "Design/Colors.txt" }) else { throw Failure.check }
         _ = try await app.request("pause", ["on": true])
@@ -313,6 +442,35 @@ import SwiftUI
         _ = try await app.request("pause", ["on": false])
         try await wait("resync") { app.status?.state == "synced" }
         try await shot("resumed")
+    }
+
+    /// Disconnect with unsaved text open for the next launch to find.
+    private static func signOut(_ app: DriveStore) async throws {
+        guard let sheet = app.library.items.first(where: { $0.path == "Costs.csv" }) else { throw Failure.check }
+        try await leaveDraft(sheet, app: app)
+        let file = try draftFile(app)
+        app.presentation = nil
+        try await Task.sleep(for: .milliseconds(650))
+        guard app.draft?.edited == true else { throw Failure.check }
+        for _ in 0..<40 {
+            stage = "sign out"
+            app.error = nil
+            await app.disconnect()
+            guard app.error != nil else { break }
+            // The worker refuses while it checks for changes. Nothing is lost.
+            guard app.draft?.edited == true, fm.fileExists(atPath: file.path) else { throw Failure.check }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        guard app.error == nil, app.startError == nil, app.draft == nil, !app.drafts.unsaved,
+              !fm.fileExists(atPath: file.deletingLastPathComponent().path) else { throw Failure.check }
+        try await wait("signed out") { app.status?.phase == "server" }
+    }
+
+    private static func afterSignOut(_ app: DriveStore) async throws {
+        try await wait("start without an account") { app.status?.phase == "server" }
+        let file = try draftFile(app)
+        guard app.draft == nil, !app.drafts.unsaved, app.presentation == nil,
+              !fm.fileExists(atPath: file.path) else { throw Failure.check }
     }
 }
 #endif
