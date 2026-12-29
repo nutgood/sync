@@ -664,6 +664,7 @@ mod tests {
             op: 0,
             row: VersionRow {
                 derivatives: vec![],
+                author: None,
                 kind: kind.into(),
                 version_id: [seq as u8; 32],
                 parents: vec![],

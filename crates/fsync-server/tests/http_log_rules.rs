@@ -462,6 +462,102 @@ async fn derived_objects_follow_the_source_version_across_replacement_replay_and
     assert_eq!(counts().await, [0, 1, 0, 0]);
 }
 
+/// PROTOCOL.md 8.7: truncation removes the log row of a version that is still current. Its
+/// author can attach previews afterwards, and nobody else can.
+#[tokio::test]
+async fn previews_can_be_attached_after_the_source_log_row_is_truncated() {
+    use fsync_proto::op::{OpPlain, SnapshotPlain};
+    let h = H::start().await;
+    let (a, s) = person(&h, "writer@example.org").await;
+    let (b, _) = person(&h, "editor@example.org").await;
+    let mut sp = create(&h, &a, &s, &[(&b, Role::Writer)]).await;
+    upgrade_tree(&h, &s, &a, &mut sp).await;
+    let e = sp.cur_epoch();
+    let space = sp.id;
+    let (src, hash) = manifest(&h, a.id, space).await;
+    let ops = [5, 6].map(|node| version_op(node, src, hash, vec![], e));
+    let ids = ops.each_ref().map(version_id_of);
+    let batch = sp.batch(&a, ops.to_vec());
+    append(&h, &s, &mut sp, batch).await.ok();
+    // Node 6 was written by an older server.
+    let author = a.id;
+    fsync_server::run_write(h.srv.server().state().meta.clone(), move |tx| {
+        let key = tables::version::key(&space, &[6; 32], 1, 1);
+        let mut row = tables::version::T.get(tx, &key)?.unwrap();
+        assert_eq!(row.author.take(), Some(author));
+        tables::version::T.put(tx, &key, &row)
+    })
+    .await
+    .unwrap();
+    let path = |i: usize| {
+        format!(
+            "/v1/spaces/{}/derived/{}/{}/0/log",
+            hex::encode(space),
+            hex::encode([5 + i as u8; 32]),
+            hex::encode(ids[i])
+        )
+    };
+    let attach = |m| {
+        vec![
+            op(OpPlain::Meta, [7; 32], e),
+            op(
+                OpPlain::Snapshot(SnapshotPlain {
+                    manifest_id: ids::ManifestId(m),
+                    edges_hash: ids::EdgesHash(hash),
+                }),
+                [0; 32],
+                e,
+            ),
+        ]
+    };
+    for node in [0, 1] {
+        let (cover, _) = manifest(&h, a.id, space).await;
+        let batch = sp.batch(&a, attach(cover));
+        h.scbor(&s, &path(node), batch.clone()).await.ok();
+        sp.committed(&batch);
+    }
+    for node in [11, 12] {
+        let batch = sp.batch(&a, vec![tree_op(node, e)]);
+        append(&h, &s, &mut sp, batch).await.ok();
+    }
+    h.sget(&s, &format!("/v1/spaces/{}/log?after=4", sp.hex()))
+        .await
+        .ok();
+    let (m, eh) = manifest(&h, a.id, space).await;
+    let head = sp.head;
+    let checkpoint = sp.checkpoint(sp.seq, head, m, eh, &a);
+    keyring(&h, &s, vec![checkpoint]).await.ok();
+    h.advance_secs(8 * 86_400);
+    h.srv.run_maintenance_once().await;
+    let gone = read(&h, move |tx| {
+        Ok(!tables::log::T.exists(tx, &tables::log::key(&space, 1))?)
+    })
+    .await;
+    assert!(gone, "the source log row was not truncated");
+
+    let (s, t) = (h.session(&a).await, h.session(&b).await);
+    let (cover, _) = manifest(&h, a.id, space).await;
+    let by_editor = sp.batch(&b, attach(cover));
+    h.scbor(&t, &path(0), by_editor)
+        .await
+        .expect(403, "not_writer");
+    let batch = sp.batch(&a, attach(cover));
+    h.scbor(&s, &path(0), batch.clone()).await.ok();
+    sp.committed(&batch);
+    // Without a recorded author no refresh can help, so this is not a conflict.
+    let (other, _) = manifest(&h, a.id, space).await;
+    let batch = sp.batch(&a, attach(other));
+    h.scbor(&s, &path(1), batch).await.expect(410, "gone");
+    let refs = read(&h, move |tx| {
+        let count = |tx: &mut dyn fsync_server::ReadTx, m| {
+            tables::space_manifest::T.get(tx, &tables::space_manifest::key(&space, m))
+        };
+        Ok((count(tx, &cover)?, count(tx, &other)?))
+    })
+    .await;
+    assert_eq!(refs, (1, 0));
+}
+
 /// spec 8.5 "versions: none" / server.md S-9.2 step 12: a superseded record is removed as
 /// soon as its successor commits; a tombstoned node loses every record.
 #[tokio::test]

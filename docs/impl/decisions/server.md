@@ -494,7 +494,8 @@ struct LeaseRow { lease_id: String, account_id: [u8;32], device_id: [u8;16], exp
 struct CheckpointRow { seq: u64, head: [u8;32], manifest_id: [u8;32], state_hash: [u8;32],
     signed_ms: Ms, released: bool }
 struct VersionRow { kind: String /* version|tombstone|moved */, version_id: [u8;32],
-    parents: Vec<[u8;32]>, manifest_id: Option<[u8;32]>, committed_ms: Ms, superseded: bool }
+    parents: Vec<[u8;32]>, manifest_id: Option<[u8;32]>, committed_ms: Ms, superseded: bool,
+    author: Option<[u8;32]> /* signing account; absent in rows of older servers */ }
 struct InviteRow { space_id: [u8;16], email: String, email_lc: String, role: String,
     with_history: bool, expires_ms: Ms, self_delivered: bool /* has verification key */,
     status: String /* pending|accepted|completed|cancelled */, inviter: [u8;32], keyring_n: u32,

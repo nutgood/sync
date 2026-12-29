@@ -17,6 +17,7 @@ pub struct NewVersion {
     pub version_id: [u8; 32],
     pub parents: Vec<[u8; 32]>,
     pub manifest_id: Option<[u8; 32]>,
+    pub author: [u8; 32],
 }
 
 /// Inserts `version[S, node_tag, seq, op]` with `superseded = false` and
@@ -55,6 +56,7 @@ pub fn insert_version(
         &tables::version::key(space, &v.node_tag, seq, op),
         &VersionRow {
             derivatives: vec![],
+            author: Some(v.author),
             kind: v.kind.to_string(),
             version_id: v.version_id,
             parents: v.parents.clone(),

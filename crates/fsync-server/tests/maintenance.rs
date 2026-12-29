@@ -304,6 +304,7 @@ fn put_version(
         &tables::version::key(s, &node, seq, 0),
         &VersionRow {
             derivatives: vec![],
+            author: None,
             kind: kind.into(),
             version_id,
             parents: vec![],
@@ -338,6 +339,7 @@ fn commit(
         version_id: hash(head.seq),
         parents: parent.map(hash).into_iter().collect(),
         manifest_id: None,
+        author: [1; 32],
     };
     insert_version(tx, s, head.seq, 0, &v, now)?;
     tables::log::T.put(

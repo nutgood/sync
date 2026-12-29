@@ -695,6 +695,10 @@ pub struct VersionRow {
     /// Optional replaceable attachments. Absent on existing installations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derivatives: Vec<DerivativeRow>,
+    /// Account that signed the version, kept after its log row is truncated.
+    /// Absent in rows of older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub author: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1398,8 +1402,9 @@ mod tests {
         ciborium::into_writer(&v, &mut b2).unwrap();
         assert_eq!(decode_row::<AccountRow>(Table::Account, &b2).unwrap(), row);
 
-        let vr = VersionRow {
+        let mut vr = VersionRow {
             derivatives: vec![],
+            author: None,
             kind: "version".into(),
             version_id: [9; 32],
             parents: vec![[1; 32], [2; 32]],
@@ -1409,6 +1414,20 @@ mod tests {
         };
         let b = encode_row(Table::Version, &vr).unwrap();
         assert_eq!(decode_row::<VersionRow>(Table::Version, &b).unwrap(), vr);
+        // Rows of older servers have no author, and stay byte for byte the same.
+        let v: ciborium::Value = ciborium::from_reader(&b[..]).unwrap();
+        assert!(
+            v.as_map()
+                .unwrap()
+                .iter()
+                .all(|(k, _)| k.as_text() != Some("author"))
+        );
+        vr.author = Some([4; 32]);
+        let named = encode_row(Table::Version, &vr).unwrap();
+        assert_eq!(
+            decode_row::<VersionRow>(Table::Version, &named).unwrap(),
+            vr
+        );
         // Byte strings (major type 2, 0x58 0x20 = 32 bytes), not arrays of ints.
         let needle = [0x58u8, 0x20, 9, 9, 9];
         assert!(b.windows(needle.len()).any(|w| w == needle));

@@ -571,6 +571,7 @@ fn apply_batch_tx(
                 version_id: vid.0,
                 parents: v.parents.iter().map(|p| p.0).collect(),
                 manifest_id: v.manifest.as_ref().map(|(m, _)| m.0),
+                author: session.account_id,
             };
             refs::insert_version(tx, &space, seq, op_index, &nv, now)?;
             if let Some(m) = &nv.manifest_id {
@@ -809,10 +810,22 @@ impl Attachment {
             .get(tx, &key)?
             .filter(|v| !v.superseded && v.kind == "version" && v.version_id == self.source)
             .ok_or_else(stale)?;
-        let source = tables::log::T
-            .get(tx, &tables::log::key(space, at.seq))?
-            .ok_or_else(stale)?;
-        if source.account_id != batch.account_id.0 {
+        // Truncation removes the log row while the version is still current.
+        // Only rows of older servers depend on it. If both are gone, no
+        // refresh can help: this must not look like a conflict.
+        let author = match version.author {
+            Some(author) => author,
+            None => tables::log::T
+                .get(tx, &tables::log::key(space, at.seq))?
+                .map(|row| row.account_id)
+                .ok_or_else(|| {
+                    ApiError::with_detail(
+                        ErrorCode::Gone,
+                        "the author of this version is no longer recorded",
+                    )
+                })?,
+        };
+        if author != batch.account_id.0 {
             return Err(ApiError::new(ErrorCode::NotWriter));
         }
         let old = version.derivatives.iter().position(|d| d.slot == self.slot);
