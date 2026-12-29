@@ -92,7 +92,7 @@ ensure_wasm() {
 test_wasm() {
     ensure_wasm wasm-bindgen-test-runner
     CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
-        cargo test --locked --target "$wasm" -p fsync-client -p fsync-document -p fsync-sqlite -p fsync-prolly -p fsync-tree
+        cargo test --locked --target "$wasm" -p fsync-client -p fsync-document -p fsync-sqlite -p fsync-prolly -p fsync-tree -p fsync-playground
 }
 
 build_sdk() {

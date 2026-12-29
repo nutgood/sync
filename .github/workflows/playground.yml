@@ -65,6 +65,8 @@ jobs:
         run: |
           cargo test --locked -p fsync-crypto --features playground-meter
           cargo clippy --locked --target wasm32-unknown-unknown -p fsync-playground -- -D warnings
+      - name: Test the playground and its dependencies in WebAssembly
+        run: ./drive.sh test-wasm
       - name: Build the offline file and static site once
         run: ./drive.sh playground
       - name: Install browsers

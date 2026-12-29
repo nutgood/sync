@@ -104,7 +104,7 @@ node -e 'new WebAssembly.Module(require("node:fs").readFileSync(process.argv[1])
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
   cargo test --locked --target wasm32-unknown-unknown \
   -p fsync-client -p fsync-document -p fsync-sqlite \
-  -p fsync-prolly -p fsync-tree
+  -p fsync-prolly -p fsync-tree -p fsync-playground
 ```
 
 [Drive's launcher](../../drive.sh) also provides `./drive.sh test-wasm`,
