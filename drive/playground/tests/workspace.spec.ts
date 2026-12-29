@@ -93,3 +93,38 @@ test("let only the owner of a shared space empty its trash", async ({ page }) =>
   await dialog.getByRole("button", { name: "Discard permanently" }).click();
   await expect(dialog.getByText("Trash is empty.")).toBeVisible();
 });
+
+test("upload to the device that was open when the reader chose the file", async ({ page }) => {
+  await page.addInitScript(() => {
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function () {
+      if (this instanceof File) {
+        await new Promise<void>(resolve => window.addEventListener("read-file", () => resolve(), { once: true }));
+        if (this.name === "broken.txt") throw new Error("The disk is gone.");
+      }
+      return read.call(this);
+    };
+  });
+  const read = () => page.evaluate(() => window.dispatchEvent(new Event("read-file")));
+  await page.goto(offline + "#playground");
+  await network(page, dialog => dialog.getByRole("checkbox").uncheck());
+  const dialog = page.getByRole("dialog");
+  const choose = async (name: string) => {
+    await button(page, "Browse files").click();
+    await dialog.getByLabel("Select local file").setInputFiles({ name, mimeType: "text/plain", buffer: Buffer.from("Pack a coat.") });
+    await expect(dialog.getByRole("button", { name: "Phone", exact: true })).toBeDisabled();
+  };
+  await choose("broken.txt");
+  await read();
+  await expect(dialog.getByRole("alert")).toHaveText("Could not read the file. The disk is gone.");
+  await expect(dialog.getByRole("button", { name: "Phone", exact: true })).toBeEnabled();
+  await button(page, "Close").click();
+
+  await choose("trip.txt");
+  await button(page, "Close").click();
+  await page.getByLabel("Write from").selectOption({ label: "Phone" });
+  await read();
+  const device = (name: string) => page.locator(".topology .node").filter({ has: button(page, "Inspect " + name) });
+  await expect(device("Laptop")).toContainText("1 pending");
+  await expect(device("Phone")).toContainText("1 item");
+});

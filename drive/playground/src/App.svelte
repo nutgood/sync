@@ -131,15 +131,12 @@
     if(files.some(f=>f.size>8*1024*1024)||files.length>12||files.reduce((n,f)=>n+f.size,0)>16*1024*1024){
       lab.error="Choose up to 12 files of at most 8 MiB each and 16 MiB combined.";return;
     }
-    const session=lab.session;
     const instance=lab;
     const target={device:lab.device,space:lab.sid};
-    try{
-      const items=await Promise.all(files.map(async f=>({path:"/"+f.name,base64:await encode(f)})));
-      if(instance!==lab||session!==lab.session)return;
-      if(items.length===1)await lab.mutate("Upload "+files[0].name,{op:"put",...target,...items[0]});
-      else await lab.mutate("Upload "+quantity(files.length,"file"),{op:"put-many",...target,files:items});
-    }catch(e){if(instance===lab&&session===lab.session)lab.error=String(e)}
+    const title="Upload "+(files.length===1?files[0].name:quantity(files.length,"file"));
+    const items=await instance.prepare(title,()=>Promise.all(files.map(async f=>({path:"/"+f.name,base64:await encode(f)}))));
+    if(!items)return;
+    await instance.mutate(title,items.length===1?{op:"put",...target,...items[0]}:{op:"put-many",...target,files:items});
   }
   onMount(()=>{
     route();

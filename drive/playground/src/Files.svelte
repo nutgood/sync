@@ -70,7 +70,13 @@
     const f=upload.files?.[0];if(!f)return;
     upload.value="";
     if(f.size>8*1024*1024){lab.error="Choose a file up to 8 MiB.";return}
-    const v=await write("Upload "+f.name,{op:"put",path:pathFor(f.name),base64:await encode(f)});
+    // Reading the file takes time. Keep the folder that was open before.
+    const instance=lab,title="Upload "+f.name;
+    const target={...base,path:pathFor(f.name)};
+    const base64=await instance.prepare(title,()=>encode(f));
+    if(base64===undefined)return;
+    const v=await instance.mutate(title,{...target,op:"put",base64});
+    if(device!==target.device||space?.id!==target.space)return;
     const added=nodes.find(n=>n.id===v?.[0]?.node);if(added)focus(added);
   }
   async function read(range=false){

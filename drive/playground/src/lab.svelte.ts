@@ -302,6 +302,20 @@ export class Lab {
       return result.values;
     }finally{if(this.session===session)this.busy=""}
   }
+  // Read local files before a command starts. The controls stay busy, so the
+  // caller can run the command next without losing it to another action.
+  async prepare<T>(title:string,work:()=>Promise<T>):Promise<T|undefined>{
+    if(this.busy||!this.ready)return;
+    const session=this.session;
+    this.error="";this.last="";this.progress=[];
+    this.busy=title;
+    try{
+      const value=await work();
+      return this.session===session?value:undefined;
+    }catch(e){
+      if(this.session===session)this.error="Could not read the file. "+(e instanceof Error?e.message:String(e));
+    }finally{if(this.session===session)this.busy=""}
+  }
   async one(title:string,c:Command,animate=true){
     return (await this.run(title,c,animate))?.[0];
   }
