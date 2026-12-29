@@ -1,28 +1,19 @@
 #!/usr/bin/env bash
 # Run only in the trusted publishing job, after both native builds succeed.
+# This uploads and checks the images without moving any public tag. The job
+# attests the digests next, then promote.sh releases them.
 set -euo pipefail
-# Each registry operation is idempotent for a given revision. Registries can
-# briefly report missing blobs on a concurrent upload or index read.
-registry() {
-    local attempt
-    for attempt in 1 2 3 4; do
-        if "$@"; then return 0; fi
-        echo "Registry operation failed, retrying in $((attempt * 5)) seconds" >&2
-        sleep "$((attempt * 5))"
-    done
-    "$@"
-}
+dir=$(cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=deploy/images/registry.sh
+source "$dir/registry.sh"
 
+aliases=$(release_aliases)
+echo "Publishing for ${aliases//$'\n'/, }"
 owner=${GITHUB_REPOSITORY_OWNER,,}
 echo "owner=$owner" >> "$GITHUB_OUTPUT"
-revision=sha-$GITHUB_SHA
-case "$GITHUB_REF" in
-    refs/heads/main) aliases=(main latest) ;;
-    refs/tags/v*)
-        [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.-]+)?$ ]] || exit 1
-        aliases=("$GITHUB_REF_NAME") ;;
-    *) echo "Only main and version tags can publish" >&2; exit 1 ;;
-esac
+# A push to main and a version tag can build the same commit at once. Only
+# this attempt uses this name, so neither run can replace the other's images.
+staging=build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
 
 : > images.txt
 for image in sync drive sync-host; do
@@ -33,13 +24,13 @@ for image in sync drive sync-host; do
         platform=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$local_tag")
         sha=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_tag")
         [[ "$platform" == "linux/$arch" && "$sha" == "$GITHUB_SHA" ]]
-        docker tag "$local_tag" "$ref:$revision-$arch"
-        registry docker push "$ref:$revision-$arch"
+        docker tag "$local_tag" "$ref:$staging-$arch"
+        registry docker push "$ref:$staging-$arch"
     done
 
-    registry docker buildx imagetools create --tag "$ref:$revision" \
-        "$ref:$revision-amd64" "$ref:$revision-arm64"
-    digest=$(registry docker buildx imagetools inspect "$ref:$revision" | awk '/^Digest:/ { print $2 }')
+    registry docker buildx imagetools create --tag "$ref:$staging" \
+        "$ref:$staging-amd64" "$ref:$staging-arm64"
+    digest=$(registry docker buildx imagetools inspect "$ref:$staging" | awk '/^Digest:/ { print $2 }')
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
     registry docker buildx imagetools inspect --raw "$ref@$digest" |
         jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
@@ -49,12 +40,7 @@ for image in sync drive sync-host; do
     registry docker pull --platform linux/amd64 "$ref@$digest"
 done
 
-# Promote only after all three published indexes can be pulled and run.
+# Release only after all three published indexes can be pulled and run.
 mapfile -t refs < images.txt
 SYNC_API_IMAGE=${refs[0]} DRIVE_WEB_IMAGE=${refs[1]} SYNC_HOST_IMAGE=${refs[2]} \
-    "$(dirname "$0")/check.sh"
-for pin in "${refs[@]}"; do
-    tags=()
-    for alias in "${aliases[@]}"; do tags+=(--tag "${pin%@*}:$alias"); done
-    registry docker buildx imagetools create "${tags[@]}" "$pin"
-done
+    "$dir/check.sh"

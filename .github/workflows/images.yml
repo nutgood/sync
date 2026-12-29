@@ -31,6 +31,7 @@ jobs:
           deploy/compose/check.sh
           deploy/helm/check.sh
           deploy/images/test-pins.sh
+          python3 deploy/images/test-publish.py
       - name: Test storage and transaction boundaries
         run: |
           python3 scripts/test-plan-capacity.py
@@ -188,7 +189,7 @@ jobs:
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Publish, verify and promote image indexes
+      - name: Upload and verify image indexes
         id: publish
         working-directory: dist
         run: |
@@ -228,6 +229,13 @@ jobs:
             dist/images.txt
             dist/SHA256SUMS
           if-no-files-found: error
+          overwrite: true
+      # Users can only pull a public tag once its attestations exist.
+      - name: Point the public tags at the attested images
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ../deploy/images/promote.sh
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

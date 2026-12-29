@@ -1,8 +1,8 @@
 # Container images
 
-The [image workflow](../../.github/workflows/images.yml) builds Linux amd64 and arm64 on native runners. It runs [smoke tests](check.sh) against the actual non-root, read-only runtime images. A pull request can build and test. Only main and version tags can publish from the repository. The publishing job imports the exact tested images, creates registry indexes, verifies both platforms and runs the pulled amd64 images before promotion.
+The [image workflow](../../.github/workflows/images.yml) builds Linux amd64 and arm64 on native runners. It runs [smoke tests](check.sh) against the actual non-root, read-only runtime images. A pull request can build and test. Only main and version tags can publish from the repository. The publishing job imports the exact tested images, creates registry indexes, verifies both platforms and runs the pulled amd64 images. It [moves the public tags](promote.sh) after attesting every image.
 
-The image checks cover the Drive media worker, Office routes and the separation of API, web and admin assets. Publication also requires the [PostgreSQL recovery drills](../../scripts/test-postgres-failover.py), [FoundationDB conformance and recovery](../../scripts/test-foundationdb-failover.py) and deployment checks. The amd64 job runs [browser tests](../compose/README.md#rehearse-recovery-and-replica-handoff) on the built images before exporting them. Those tests restore a matched backup and replace the elected worker in a three-API installation.
+The image checks cover the Drive media worker, Office routes and the separation of API, web and admin assets. Publication also requires the Rust workspace tests, the [live PostgreSQL tests](../../scripts/test-postgres.py), the [PostgreSQL recovery drills](../../scripts/test-postgres-failover.py), [FoundationDB conformance and recovery](../../scripts/test-foundationdb-failover.py) and deployment checks. A separate job runs the WebAssembly tests, builds the SDK package and runs the complete browser suite against the programs from the amd64 images. The amd64 job runs [browser tests](../compose/README.md#rehearse-recovery-and-replica-handoff) on the built images before exporting them. Those tests restore a matched backup and replace the elected worker in a three-API installation.
 
 | Image | Port | Contents |
 | --- | --- | --- |
@@ -11,6 +11,10 @@ The image checks cover the Drive media worker, Office routes and the separation 
 | `ghcr.io/nutgood/sync-host` | 8080 | Combined server for a single origin |
 
 Main builds publish `main`, `latest` and `sha-<40-character-commit>`. Version tags add their own tag. An index digest works for both architectures.
+
+The `main` and `latest` tags only move to newer commits. Repeating a job for an older commit publishes its `sha-` tag and leaves the others in place. The `build-<run>-<attempt>` tags hold uploads that a job has yet to check and attest. Don't deploy them.
+
+Each image lists its dependencies and their terms in `/app/THIRD-PARTY.txt`, with the Rust standard library in `/app/RUST-LIBRARY.html`. The FoundationDB client license is in `/usr/share/doc/foundationdb/LICENSE`.
 
 ## Pin verified images
 
