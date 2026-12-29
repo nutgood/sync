@@ -2546,6 +2546,15 @@ fn native_batch() {
             )
             .unwrap();
         }
+        // Each folder needs its own commit, unlike files next to each other.
+        let folders =
+            std::env::var("FSYNC_TEST_BATCH_FOLDERS").map_or(0, |v| v.parse::<usize>().unwrap());
+        assert!(folders <= 10_000);
+        for i in 0..folders {
+            let dir = root.join(format!("projects/{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("note.txt"), format!("note {i}")).unwrap();
+        }
         let start = Instant::now();
         let committed = published(&env, &space).await;
         assert!(committed.head > baseline.head);
@@ -2582,7 +2591,7 @@ fn native_batch() {
         device.flush().await;
         assert_eq!(n.read_all().await.unwrap(), b"changed");
         println!(
-            "NATIVE_BATCH files={count} bytes=4096 import_ms={:.2} idle_ms={:.2} scan_ms={:.2}",
+            "NATIVE_BATCH files={count} folders={folders} bytes=4096 import_ms={:.2} idle_ms={:.2} scan_ms={:.2}",
             import.as_secs_f64() * 1000.,
             idle.as_secs_f64() * 1000.,
             scan.as_secs_f64() * 1000.

@@ -201,3 +201,8 @@ timer starts after the client flush. Median publication fell from 2.21 s
 with caching to 0.94 s with concurrent direct reads. Rerunning the checks
 on the current code measures the grouped import and concurrent publication
 paths. These local timings exclude any WAN delay.
+
+Files next to each other share one commit, but every new folder needs its
+own. Set `FSYNC_TEST_BATCH_FOLDERS` to add that many folders with one file
+each to the import. Set `TMPDIR` to a directory in memory to leave out
+the time the disk takes to make each commit durable.
