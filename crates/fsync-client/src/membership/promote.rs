@@ -30,82 +30,48 @@ use crate::keyring::change::signer;
 use crate::keyring::keys::{Deriver, EpochKeys};
 use crate::log::build::{build_batch, build_batch_in_epoch, plain_tree};
 use crate::objects::{Material, plain_op};
-use crate::store::{PlainOp, SpaceRecord, put_rec, table};
+use crate::store::{PlainOp, Promotion, SpaceRecord, put_rec, table};
 
 /// What one attempt built.
 struct Plan {
     body: Vec<u8>,
     child: SpaceId,
     child_batches: u64,
-    parent_device_seq: u64,
+    reservation: Promotion,
     namespace: String,
     owner: AccountId,
 }
 
-fn request_key(parent: SpaceId) -> Vec<u8> {
-    [b"promotion\0".as_slice(), &parent.0].concat()
-}
-
-/// Hold the state lock from signing until publication. Cancellation, a crash
-/// or a lost POST and probe reply leave a durable fence on the next signature.
-/// The original bytes bind the child, all batch IDs and the expected parent
-/// head. Reusing those bytes cannot create a second child.
-async fn prepare(inner: &Inner, cell: &SpaceCell, body: &[u8]) -> Result<(), Error> {
+/// Save a small receipt under the state lock before sending the request.
+/// A timeout says nothing about whether the append will reach the server.
+/// Each attempt at this exact head remains possible until that head changes.
+async fn prepare(inner: &Inner, cell: &SpaceCell, attempt: Promotion) -> Result<(), Error> {
     let mut rec = cell.rec();
-    rec.pending_promotion = Some(rec.seq);
-    let mut b = WriteBatch::default();
-    b.put(table::META, request_key(cell.id), body.to_vec());
-    put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
-    inner.db.commit(b).await?;
-    *cell.rec.borrow_mut() = rec;
-    Ok(())
+    let pending = rec.pending_promotion.get_or_insert_default();
+    pending.retain(|p| p.base == rec.seq);
+    pending.push(attempt);
+    save(inner, cell, rec).await
 }
 
-/// Called under the parent's state lock after a definitive rejection or
-/// after verifying the parent through the outcome of an ambiguous write.
-pub(crate) async fn clear(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+/// A rejection rules out only this request. An earlier timed-out request
+/// may still be in flight at the same head.
+async fn reject(inner: &Inner, cell: &SpaceCell, attempt: &Promotion) -> Result<(), Error> {
     let mut rec = cell.rec();
-    let mut b = WriteBatch::default();
-    rec.pending_promotion = None;
-    b.delete(table::META, request_key(cell.id));
-    put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
-    inner.db.commit(b).await?;
-    *cell.rec.borrow_mut() = rec;
-    Ok(())
-}
-
-/// A read of the original head cannot rule out an in-flight POST. If the
-/// verified head has not advanced, retry the same conditional request.
-/// A success must be visible in the next covering pull before we can sign.
-pub(crate) async fn replay(inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
-    let body = inner
-        .db
-        .get(table::META, &request_key(cell.id))
-        .await?
-        .ok_or_else(|| Error::Protocol("missing pending promotion".into()))?;
-    match inner.api.keyring_append(body).await {
-        Ok(_) => Ok(true),
-        Err(Error::Server { code, .. })
-            if matches!(
-                code,
-                ErrorCode::HeadConflict
-                    | ErrorCode::StaleKeyring
-                    | ErrorCode::InvalidRequest
-                    | ErrorCode::BatchTooLarge
-                    | ErrorCode::PolicyChanged
-                    | ErrorCode::NotFound
-                    | ErrorCode::KeyNotHeld
-                    | ErrorCode::NotMember
-                    | ErrorCode::NotWriter
-                    | ErrorCode::NotAdmin
-                    | ErrorCode::QuotaExceeded
-                    | ErrorCode::BadDeviceSeq
-            ) =>
-        {
-            Ok(false)
+    if let Some(pending) = &mut rec.pending_promotion {
+        pending.retain(|p| p != attempt);
+        if pending.is_empty() {
+            rec.pending_promotion = None;
         }
-        Err(e) => Err(e),
     }
+    save(inner, cell, rec).await
+}
+
+async fn save(inner: &Inner, cell: &SpaceCell, rec: SpaceRecord) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    Ok(())
 }
 
 /// C-14.2 steps 1–7 for node `x` of `parent`; returns `S'`. Retries `head_conflict` after
@@ -114,17 +80,35 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
     let id = inner.ready_identity()?;
     let pcell = inner.space_cell(&parent).ok_or(Error::NotFound)?;
     pcell.check_not_faulted()?;
+    // Catch-up can settle the earlier attempt and delete the original
+    // node. Remember only candidate mounts for this exact local request.
+    let previous = pcell.rec().pending_promotion.unwrap_or_default();
     crate::outbox::settle(inner, &pcell).await?;
     let mut conflicts = 0u32;
     let mut lease: Option<String> = None;
     loop {
-        crate::sync_loop::catch_up(inner, &pcell).await?;
+        let covered = crate::sync_loop::catch_up_covered(inner, &pcell).await?;
         let mut st = pcell.state.lock().await;
-        if pcell.rec.borrow().pending_promotion.is_some() {
+        if !covered {
             return Err(Error::server(fsync_proto::Problem::new(
                 ErrorCode::Unavailable,
                 "waiting for a previous promotion",
             )));
+        }
+        if let Some(child) = recovered_mount(&st, x, &previous).await? {
+            drop(st);
+            if inner.space_cell(&child).is_none() {
+                crate::sync_loop::refresh_spaces(inner).await?;
+            }
+            let ccell = inner.space_cell(&child).ok_or(Error::NotFound)?;
+            crate::sync_loop::catch_up(inner, &ccell).await?;
+            if ccell
+                .view()
+                .is_some_and(|v| v.state.parent() == Some(parent))
+            {
+                return Ok(child);
+            }
+            return Err(Error::NotFound);
         }
         if !crate::outbox::active_intents(inner, &parent)
             .await?
@@ -135,13 +119,13 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
             ));
         }
         let plan = build(inner, &pcell, &mut st, x, &id, lease.take()).await?;
-        prepare(inner, &pcell, &plan.body).await?;
+        prepare(inner, &pcell, plan.reservation.clone()).await?;
         match inner.api.keyring_append(plan.body).await {
             Ok(_) => {}
             Err(Error::Server { code, .. })
                 if matches!(code, ErrorCode::HeadConflict | ErrorCode::StaleKeyring) =>
             {
-                clear(inner, &pcell).await?;
+                reject(inner, &pcell, &plan.reservation).await?;
                 drop(st);
                 conflicts += 1;
                 if conflicts > crate::config::HEAD_CONFLICT_RETRIES + 1 {
@@ -157,7 +141,7 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
             }
             Err(e) if e.outcome_unknown() => {
                 // Keep new signatures behind the probe. A failed probe
-                // leaves the request for the next verified pull.
+                // leaves the receipt for the next verified pull.
                 if inner.api.space_get(&plan.child, None).await.is_err() {
                     return Err(e);
                 }
@@ -168,7 +152,7 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
                     e,
                     Error::Server { .. } | Error::QuotaExceeded | Error::TxTooLarge
                 ) {
-                    clear(inner, &pcell).await?;
+                    reject(inner, &pcell, &plan.reservation).await?;
                 }
                 return Err(e);
             }
@@ -177,11 +161,10 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
         // C-5.3 item 3. Use the sequence that was actually signed, and
         // preserve any verified child a concurrent listing already found.
         let mut prec = pcell.rec();
-        prec.device_seq = prec.device_seq.max(plan.parent_device_seq);
+        prec.device_seq = prec.device_seq.max(plan.reservation.through);
         let installing = inner.install_lock.lock().await;
         let mut b = WriteBatch::default();
         prec.pending_promotion = None;
-        b.delete(table::META, request_key(parent));
         put_rec(&mut b, table::SPACE, parent.0.to_vec(), &prec);
         let (ccell, added) = if let Some(cell) = inner.space_cell(&plan.child) {
             (cell, false)
@@ -210,6 +193,42 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
         }
         return Ok(plan.child);
     }
+}
+
+/// A retry may reuse a committed mount, never a different object that
+/// happens to have taken the same path while the caller was offline.
+async fn recovered_mount(
+    st: &SpaceState,
+    node: NodeId,
+    previous: &[Promotion],
+) -> Result<Option<SpaceId>, Error> {
+    let Some(tree) = st.tree.as_ref() else {
+        return Ok(None);
+    };
+    for p in previous.iter().filter(|p| p.node == node) {
+        if tree
+            .state
+            .record(node)
+            .await
+            .map_err(crate::tree::terr)?
+            .is_some_and(|r| r.moved_to == Some(p.child))
+            && tree
+                .state
+                .record(p.mount)
+                .await
+                .map_err(crate::tree::terr)?
+                .is_some_and(|r| r.mount == Some(p.child))
+            && tree
+                .state
+                .path(p.mount)
+                .await
+                .map_err(crate::tree::terr)?
+                .is_some()
+        {
+            return Ok(Some(p.child));
+        }
+    }
+    Ok(None)
 }
 
 fn pos(space: SpaceId, n: u32, prev: Hash32) -> Position {
@@ -550,6 +569,15 @@ async fn build(
         prec2.device_seq += 1;
         batches.push(b.batch);
     }
+    // Mount is always the first parent operation.
+    let reservation = Promotion {
+        base: prec.seq,
+        node: x,
+        child,
+        mount: mount_node,
+        first: batches[child_batches as usize].id(),
+        through: prec2.device_seq,
+    };
     // Step 6: one request, `expect` on the parent only.
     let mut expect = BTreeMap::new();
     expect.insert(parent, prec.head);
@@ -558,7 +586,7 @@ async fn build(
         body,
         child,
         child_batches,
-        parent_device_seq: prec2.device_seq,
+        reservation,
         namespace: pview.state.namespace().to_string(),
         owner: pview.state.owner(),
     })

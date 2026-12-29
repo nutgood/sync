@@ -41,6 +41,10 @@ pub(crate) struct VerifiedRecord {
     pub bytes: Vec<u8>,
     /// The intent this batch commits (C-9.2 step 8).
     pub own_intent: Option<u64>,
+    /// An exact match for a timed-out promotion consumes its whole range
+    /// and can displace the next ordinary outbox signature at that head.
+    pub promotion_through: Option<u64>,
+    pub displaced_intent: Option<u64>,
     /// `anchor_check` rows satisfied by this record (C-9.2 step 7).
     pub anchors_done: Vec<Vec<u8>>,
 }
@@ -111,6 +115,12 @@ impl GroupCtx {
         if Some(v.batch.device_id) == self.me && v.own_intent.is_none() {
             // Own batch without an `own_batch` row: local store restored from a backup.
             self.rec.device_seq = self.rec.device_seq.max(v.batch.device_seq);
+        }
+        // All candidates require the same parent head. The first record
+        // past it determines the outcome, even for a multi-page append.
+        self.rec.pending_promotion = None;
+        if let Some(through) = v.promotion_through {
+            self.rec.device_seq = self.rec.device_seq.max(through);
         }
         self.dev_seqs.insert(v.batch.device_id, v.batch.device_seq);
         self.heads.insert(v.seq, v.head);
@@ -335,7 +345,16 @@ pub(crate) async fn verify_record(
     }
     // Step 8: own batches.
     let mut own_intent = None;
+    let mut displaced_intent = None;
+    let mut promotion_through = None;
     if Some(batch.device_id) == ctx.me {
+        if let Some(pending) = &ctx.rec.pending_promotion {
+            let first = batch.id();
+            promotion_through = pending
+                .iter()
+                .find(|p| p.base == ctx.rec.seq && p.first == first)
+                .map(|p| p.through);
+        }
         let row: Option<OwnBatch> = inner
             .db
             .get_rec(
@@ -345,6 +364,7 @@ pub(crate) async fn verify_record(
             .await?;
         match row {
             Some(o) if o.batch_id == batch.id() => own_intent = Some(o.intent_id),
+            Some(o) if promotion_through.is_some() => displaced_intent = Some(o.intent_id),
             // Implementation note e2e-8: the server refused this device's batch with
             // `bad_device_seq` at or above this `device_seq`, and the log holds another
             // batch genuinely signed by this device there: the local store was restored
@@ -374,6 +394,8 @@ pub(crate) async fn verify_record(
         batch,
         bytes: bytes.to_vec(),
         own_intent,
+        promotion_through,
+        displaced_intent,
         anchors_done,
     })))
 }

@@ -241,6 +241,9 @@ async fn commit_group(
         documents
             .before_batch(inner, cell, &mut tree.state, v.seq, epoch)
             .await?;
+        if let Some(id) = v.displaced_intent {
+            crate::outbox::displace(inner, &mut b, &s, id, v.batch.device_seq).await?;
+        }
         let intents = match v.own_intent {
             Some(id) => {
                 receipts::matching_intents(inner, &mut b, &s, v.batch.device_seq, id).await?

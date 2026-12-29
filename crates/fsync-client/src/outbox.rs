@@ -786,17 +786,21 @@ async fn sign(
     let s = cell.id;
     let mut st = cell.state.lock().await;
     cell.check_not_faulted()?;
-    if cell.rec.borrow().pending_promotion.is_some() {
-        // The compact path can sign before its first pull. Never assign a
-        // sequence that a committed promotion may have already consumed.
+    let needs_pull = {
+        let rec = cell.rec.borrow();
+        // A child created by a listing or discovered after a restart
+        // can have a seq-0 checkpoint but still lack its initial batches.
+        rec.pending_promotion.is_some() || (rec.device_seq == 0 && rec.parent.is_some())
+    };
+    if needs_pull {
         drop(st);
-        crate::sync_loop::catch_up_covered(inner, cell).await?;
+        let covered = crate::sync_loop::catch_up_covered(inner, cell).await?;
         st = cell.state.lock().await;
         cell.check_not_faulted()?;
-        if cell.rec.borrow().pending_promotion.is_some() {
+        if !covered {
             return Err(Error::server(fsync_proto::Problem::new(
                 ErrorCode::Unavailable,
-                "waiting for a previous promotion",
+                "waiting for the current log before signing",
             )));
         }
     }
@@ -963,22 +967,55 @@ async fn unsign(
         Some(f) => f,
         None => signed.device_seq.saturating_sub(1),
     };
+    let mut b = WriteBatch::default();
+    queue_unsigned(inner, &mut b, &s, intent, signed).await?;
+    put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+    inner.db.commit(b).await?;
+    *cell.rec.borrow_mut() = rec;
+    Ok(true)
+}
+
+/// A delayed conditional share won this device position. Release the
+/// newer signature in the same commit that verifies the share. Never
+/// rewind the counter or report a receipt for the displaced intent.
+pub(crate) async fn displace(
+    inner: &Inner,
+    b: &mut WriteBatch,
+    s: &SpaceId,
+    id: u64,
+    device_seq: u64,
+) -> Result<(), Error> {
+    if let Some(mut intent) = load_intent(inner, s, id).await?
+        && !recovery_only(&intent)
+        && let Some(signed) = intent.signed.take()
+        && signed.device_seq == device_seq
+    {
+        return queue_unsigned(inner, b, s, intent, signed).await;
+    }
+    b.delete(table::OWN_BATCH, own_batch_key(s, device_seq));
+    Ok(())
+}
+
+async fn queue_unsigned(
+    inner: &Inner,
+    b: &mut WriteBatch,
+    s: &SpaceId,
+    mut intent: Intent,
+    signed: SignedBatch,
+) -> Result<(), Error> {
+    let id = intent.id;
     intent.state = if signed.commit_after.is_some() && !intent.uploads.is_empty() {
         IntentState::Queued
     } else {
         IntentState::Ready
     };
-    let mut b = WriteBatch::default();
-    b.delete(table::OWN_BATCH, own_batch_key(&s, signed.device_seq));
-    for mut row in compact::members(inner, &s, id, &signed).await? {
+    b.delete(table::OWN_BATCH, own_batch_key(s, signed.device_seq));
+    for mut row in compact::members(inner, s, id, &signed).await? {
         row.state = IntentState::Queued;
-        put_rec(&mut b, table::OUTBOX, outbox_key(&s, row.id), &row);
+        put_rec(b, table::OUTBOX, outbox_key(s, row.id), &row);
     }
-    put_rec(&mut b, table::OUTBOX, outbox_key(&s, id), &intent);
-    put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
-    inner.db.commit(b).await?;
-    *cell.rec.borrow_mut() = rec;
-    Ok(true)
+    put_rec(b, table::OUTBOX, outbox_key(s, id), &intent);
+    Ok(())
 }
 
 /// Remove a provisional version. A confirmed batch writes its durable

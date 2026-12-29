@@ -579,6 +579,32 @@ impl Decode for OpPosRecord {
     }
 }
 
+/// A conditional folder share that might still reach the server. The first
+/// signed parent batch identifies the whole atomic append at this head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Promotion {
+    /// Parent log sequence used to build the request.
+    pub base: u64,
+    /// The original node, its new space and its replacement mount.
+    pub node: NodeId,
+    /// New space ID.
+    pub child: SpaceId,
+    /// Node that now links the parent to the child.
+    pub mount: NodeId,
+    /// First parent batch, including its device and sequence.
+    pub first: BatchId,
+    /// Last device sequence in the same atomic request.
+    pub through: u64,
+}
+cbor_record!(Promotion {
+    base: "base",
+    node: "node",
+    child: "child",
+    first: "first",
+    mount: "mount",
+    through: "through"
+});
+
 /// `SpaceRecord` (table 5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceRecord {
@@ -617,9 +643,9 @@ pub struct SpaceRecord {
     /// Documents with `doc` payloads since their last snapshot (PT-9.2 `StateParts`;
     /// client.md "Implementation note client-2").
     pub pending_docs: Vec<NodeId>,
-    /// Parent log position before an unresolved promotion. The exact
-    /// signed request lives in META, out of the hot space record.
-    pub pending_promotion: Option<u64>,
+    /// Possible shares at the current parent head. A later verified
+    /// record settles all of them, including timeouts and cancellations.
+    pub pending_promotion: Option<Vec<Promotion>>,
 }
 cbor_record!(SpaceRecord {
     api: "api",

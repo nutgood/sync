@@ -2313,18 +2313,20 @@ the C-8.2 account-key reference check of the record this device builds.
    `HEAD_CONFLICT_RETRIES`, `POST /v1/spaces/{parent}/lease` and retry with `lease_id`
    within its 5 s.
 
-   Before the POST, save the exact signed request under `promotion\0 || parent`
-   in `meta` and the original parent sequence in `space.pending_promotion` in one
-   commit. Clear both on a definite rejection or in the commit that installs
-   the signed sequence numbers. An interrupted request can otherwise leave
-   the next write using the same device sequence number.
+   Before the POST, save a receipt in `space.pending_promotion` with the
+   parent sequence, first signed parent batch ID, final device counter and
+   original node, mount and child IDs. A definite rejection removes only
+   that attempt. More than one timed-out request can target the same head.
 
-   If the reply and the child lookup both fail, or the app stops, pull and
-   verify the parent through its current head before signing another batch.
-   A changed head settles the old request because the server checks `expect`
-   atomically with the promotion. If the head is unchanged, retry the saved
-   bytes and verify the outcome with a fresh pull. Only the promotion can
-   resume this way. Inviting a new member is a separate operation.
+   After an interruption, verify the current parent head before signing.
+   Never resend the share during ordinary sync. The server tests `expect`
+   atomically. The next verified batch settles all attempts at that head.
+   If the first batch of a recorded attempt arrives late, reserve its full
+   counter range and requeue any displaced local write in the same commit.
+   No other batch gains an exception to the collision check. Before the
+   first write in a newly discovered mounted space, cover its initial log
+   as well as its sequence-zero checkpoint. A user who explicitly retries
+   can reuse the verified mount. Inviting a member is a separate operation.
 7. Follow `S'`. Then `share` proceeds with C-13.1 on `S'`.
 
 ### C-14.3 Removing a member or link (spec 7.7)

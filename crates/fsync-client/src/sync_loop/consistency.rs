@@ -405,20 +405,25 @@ fn poll_verification_failures_honor_retry_after_and_keep_backing_off() {
 // probes the new child. The next compact write signs before the usual pull.
 #[test]
 fn lost_promotion_cannot_reuse_a_signed_sequence() {
-    uncertain_promotion(false, true);
+    uncertain_promotion(false, true, false);
 }
 
 #[test]
 fn restart_after_losing_promotion_and_probe_replies() {
-    uncertain_promotion(true, true);
+    uncertain_promotion(true, true, false);
 }
 
 #[test]
-fn restart_after_losing_the_promotion_request_replays_the_exact_body() {
-    uncertain_promotion(true, false);
+fn restart_after_a_timed_out_promotion_does_not_repeat_it() {
+    uncertain_promotion(true, false, false);
 }
 
-fn uncertain_promotion(restart: bool, received: bool) {
+#[test]
+fn late_promotion_after_reopen_requeues_the_displaced_intent() {
+    uncertain_promotion(true, false, true);
+}
+
+fn uncertain_promotion(restart: bool, received: bool, late: bool) {
     use crate::store::memory::MemoryStore;
     use crate::testing::flows::open;
     let srv = server();
@@ -461,13 +466,14 @@ fn uncertain_promotion(restart: bool, received: bool) {
     assert!(!posted.borrow().is_empty());
     assert_eq!(srv.log_len(&parent) > before, received);
     srv.set_break_after(|_| false);
-    let replayed = Rc::new(Cell::new(false));
-    let seen = replayed.clone();
-    srv.set_intercept(move |r| {
-        if r.method == Method::Post && r.url.ends_with("/v1/keyring") {
-            assert_eq!(posted.borrow()[0], r.body);
-            seen.set(true);
-        }
+    let original = posted.borrow()[0].clone();
+    // A slow uplink may never be able to send this large request in
+    // time. Ordinary sync must make progress without resending it.
+    srv.set_intercept(|r| {
+        assert!(
+            !(r.method == Method::Post && r.url.ends_with("/v1/keyring")),
+            "catch-up unexpectedly resubmitted the share"
+        );
         None
     });
     drop(dir);
@@ -485,14 +491,22 @@ fn uncertain_promotion(restart: bool, received: bool) {
         .unwrap()
         .remove(0);
     block_on(crate::outbox::sign_intent(&sync.inner, &cell, intent.id)).unwrap();
+    if late {
+        // A delayed request may reach the server after a successful
+        // read of the unchanged head and a new local signature.
+        srv.set_intercept(|_| None);
+        block_on(sync.inner.api.keyring_append(original)).unwrap();
+    }
     block_on(catch_up(&sync.inner, &cell)).unwrap();
     block_on(sync.flush()).unwrap();
     assert!(!cell.is_faulted());
     assert_eq!(sync.status().pending_batches, 0);
     assert!(block_on(space.node("/after")).unwrap().is_some());
     assert_eq!(cell.rec().device_seq, srv.log_len(&parent) as u64);
-    assert_eq!(srv.state.borrow().spaces.len(), 2);
-    assert_eq!(replayed.get(), !received);
+    assert_eq!(
+        srv.state.borrow().spaces.len(),
+        if received || late { 2 } else { 1 }
+    );
     assert!(cell.rec().pending_promotion.is_none());
     assert!(
         block_on(sync.inner.db.scan_prefix(table::META, b"promotion\0"))
@@ -536,4 +550,84 @@ fn cancelled_promotion_keeps_its_sequence_reserved() {
         assert!(space.node("/new").await.unwrap().is_some());
         assert_eq!(sync.status().pending_batches, 0);
     });
+}
+
+fn interrupted_share() -> (
+    crate::testing::fake::FakeServer,
+    crate::Sync,
+    crate::Space,
+    crate::Node,
+    SpaceId,
+) {
+    let (srv, sync, space) = setup("partial-child@example.org");
+    let dir = block_on(space.mkdir("/share")).unwrap();
+    block_on(space.put(
+        "/share/before.txt",
+        crate::PutSource::Bytes(b"before".to_vec()),
+        crate::PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(sync.flush()).unwrap();
+    let posted = Cell::new(false);
+    srv.set_break_after(move |r| {
+        if r.method == Method::Post && r.url.ends_with("/v1/keyring") {
+            posted.set(true);
+        }
+        posted.get()
+    });
+    let res = block_on(crate::membership::promote::promote(
+        &sync.inner,
+        space.id(),
+        dir.id(),
+    ));
+    assert!(res.is_err());
+    srv.set_break_after(|_| false);
+    let child = *srv
+        .state
+        .borrow()
+        .spaces
+        .keys()
+        .find(|s| **s != space.id())
+        .unwrap();
+    (srv, sync, space, dir, child)
+}
+
+#[test]
+fn listed_child_does_not_sign_over_its_initial_batches() {
+    let (srv, sync, _, _, child) = interrupted_share();
+    let path = format!("/v1/spaces/{}/log?", child.to_hex());
+    srv.set_break_after(move |r| r.method == Method::Get && r.url.contains(&path));
+    block_on(resume::list(&sync.inner)).unwrap();
+    let cell = sync.inner.space_cell(&child).unwrap();
+    assert!(block_on(catch_up(&sync.inner, &cell)).is_err());
+    assert!(cell.rec().tree_base.is_some());
+    assert_eq!(cell.rec().device_seq, 0);
+    let space = sync.handle(child);
+    block_on(space.mkdir("/after")).unwrap();
+    let intent = block_on(crate::outbox::active_intents(&sync.inner, &child))
+        .unwrap()
+        .remove(0);
+    assert!(block_on(crate::outbox::sign_intent(&sync.inner, &cell, intent.id)).is_err());
+    srv.set_break_after(|_| false);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(sync.status().pending_batches, 0);
+    assert!(!cell.is_faulted());
+    assert_eq!(cell.rec().device_seq, srv.log_len(&child) as u64);
+    assert!(block_on(space.node("/after")).unwrap().is_some());
+    assert!(block_on(space.node("/before.txt")).unwrap().is_some());
+}
+
+#[test]
+fn sharing_again_after_a_lost_reply_finds_the_original_mount() {
+    let (srv, sync, parent, dir, child) = interrupted_share();
+    let retried = block_on(crate::membership::promote::promote(
+        &sync.inner,
+        parent.id(),
+        dir.id(),
+    ))
+    .unwrap();
+    assert_eq!(retried, child);
+    assert_eq!(srv.state.borrow().spaces.len(), 2);
+    let mounted = block_on(sync.space_by_id(child)).unwrap();
+    assert!(block_on(mounted.node("/before.txt")).unwrap().is_some());
 }

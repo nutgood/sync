@@ -108,26 +108,18 @@ async fn catch_up_listed(
     cell.check_not_faulted()?;
     let mut st = cell.state.lock().await;
     let mut inventory = None;
-    let pending = cell.rec.borrow().pending_promotion;
-    let listed = listed.filter(|_| pending.is_none());
-    let r = catch_up_locked(inner, cell, &mut st, listed, &mut inventory).await;
-    let mut covered = guard(inner, cell, r).await?;
-    if let Some(base) = pending
-        && covered
-    {
-        // A promotion has an exact parent-head precondition. If the
-        // verified head has advanced, either the batches already count
-        // toward device_seq or the request can no longer take effect.
-        if cell.rec.borrow().seq == base {
-            let applied = crate::membership::promote::replay(inner, cell).await?;
-            inventory = None;
-            let r = catch_up_locked(inner, cell, &mut st, None, &mut inventory).await;
-            covered = guard(inner, cell, r).await? && (!applied || cell.rec.borrow().seq > base);
-        }
-        if covered {
-            crate::membership::promote::clear(inner, cell).await?;
-            inner.wake(Wake::Refresh);
-        }
+    let pending = cell.rec.borrow().pending_promotion.is_some();
+    let r = catch_up_locked(
+        inner,
+        cell,
+        &mut st,
+        listed.filter(|_| !pending),
+        &mut inventory,
+    )
+    .await;
+    let covered = guard(inner, cell, r).await?;
+    if pending && cell.rec.borrow().pending_promotion.is_none() {
+        inner.wake(Wake::Refresh);
     }
     drop(st);
     if let Some(seq) = inventory {
