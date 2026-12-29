@@ -1235,6 +1235,55 @@ pub(crate) async fn sync_trash_deletes(
     }
 }
 
+/// A restored backup can sign at an occupied sequence. A concurrent
+/// pull must neither accept the different record nor fault the space
+/// while the response deciding between those cases is still in flight.
+#[derive(Clone, Copy)]
+pub(crate) struct Appending {
+    pub intent: u64,
+    pub device_seq: u64,
+    pub refused: bool,
+}
+
+pub(crate) struct AppendGuard<'a>(&'a SpaceCell);
+
+impl<'a> AppendGuard<'a> {
+    pub(crate) fn start(cell: &'a SpaceCell, intent: u64, device_seq: u64) -> Self {
+        debug_assert!(cell.append.get().is_none());
+        cell.append.set(Some(Appending {
+            intent,
+            device_seq,
+            refused: false,
+        }));
+        Self(cell)
+    }
+
+    pub(crate) fn received(&self, result: &Result<bool, Error>) {
+        let Some(mut current) = self.0.append.get() else {
+            return;
+        };
+        // Only the refusal for this exact append permits reconciliation.
+        // Publish it before looking up the current row or awaiting any lock.
+        if let Err(Error::Server {
+            code: ErrorCode::BadDeviceSeq,
+            problem,
+        }) = result
+            && problem.seq.is_some_and(|seq| seq >= current.device_seq)
+        {
+            current.refused = true;
+            self.0.append.set(Some(current));
+        } else {
+            self.0.append.set(None);
+        }
+    }
+}
+
+impl Drop for AppendGuard<'_> {
+    fn drop(&mut self) {
+        self.0.append.set(None);
+    }
+}
+
 // C-16.3: the caller holds the space's outbox lock.
 async fn flush_locked(
     inner: &Inner,
@@ -1411,6 +1460,7 @@ async fn flush_locked(
         let Some(signed) = first.signed.clone() else {
             return Err(Error::Protocol("sent intent without a signed batch".into()));
         };
+        let append = AppendGuard::start(cell, first.id, signed.device_seq);
         let r = if signed.commit_after.is_some() {
             compact::send(inner, cell, &first, &signed).await
         } else {
@@ -1426,6 +1476,7 @@ async fn flush_locked(
                 .await
                 .map(|_| false)
         };
+        append.received(&r);
         match r {
             Ok(verified) => {
                 inner.set_online(true);
@@ -1643,12 +1694,7 @@ async fn handle_append_error(
             // may have been restored from a copy, so a different batch of this device at
             // this `device_seq` is adopted instead of being a collision (Implementation
             // note e2e-8, replacing e2e-2); the bytes decide, not the server's claim.
-            if server >= signed.device_seq {
-                cell.restored_seq.set(Some(signed.device_seq));
-            }
-            let r = crate::sync_loop::catch_up_covered(inner, cell).await;
-            cell.restored_seq.set(None);
-            if !r? {
+            if !crate::sync_loop::catch_up_covered(inner, cell).await? {
                 return Ok(Some(Flushed::RetryAfter(backoff.next_delay())));
             }
             if reconciled(inner, cell, intent.id, signed).await? {

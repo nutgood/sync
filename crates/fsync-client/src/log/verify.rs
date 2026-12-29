@@ -30,6 +30,8 @@ pub(crate) enum Stop {
     KeyUnavailable,
     /// The policy needs a newer tree engine (C-9.3 step 1a).
     UnsupportedEngine,
+    /// The current device is waiting for the server to settle this sequence.
+    AwaitingAppend,
 }
 
 /// A record that passed C-9.2.
@@ -366,20 +368,24 @@ pub(crate) async fn verify_record(
         match row {
             Some(o) if o.batch_id == batch.id() => own_intent = Some(o.intent_id),
             Some(o) if promotion.is_some() => displaced_intent = Some(o.intent_id),
-            // Implementation note e2e-8: the server refused this device's batch with
-            // `bad_device_seq` at or above this `device_seq`, and the log holds another
-            // batch genuinely signed by this device there: the local store was restored
-            // from an older copy. Adopt it (as with no row); the outbox re-signs the intent.
-            Some(_)
-                if inner
-                    .space_cell(&ctx.space)
-                    .is_some_and(|c| c.restored_seq.get() == Some(batch.device_seq)) => {}
-            Some(_) => {
-                return Err(ctx.tamper(
-                    seq,
-                    TamperCheck::DeviceSeqCollision,
-                    "a batch this device did not sign uses its device_seq",
-                ));
+            Some(o) => {
+                let append = inner.space_cell(&ctx.space).and_then(|c| c.append.get());
+                if let Some(a) = append
+                    && a.device_seq == batch.device_seq
+                    && a.intent == o.intent_id
+                {
+                    if !a.refused {
+                        return Ok(Outcome::Stop(Stop::AwaitingAppend));
+                    }
+                    // e2e-8: after bad_device_seq, adopt the already verified
+                    // signature from the restored device's newer history.
+                } else {
+                    return Err(ctx.tamper(
+                        seq,
+                        TamperCheck::DeviceSeqCollision,
+                        "a batch this device did not sign uses its device_seq",
+                    ));
+                }
             }
             None => {
                 // Local store restored from a backup: `GroupCtx::advance` raises

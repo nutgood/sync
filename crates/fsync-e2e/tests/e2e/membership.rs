@@ -510,7 +510,13 @@ fn stale_keyring_and_device_seq_recovery() {
             });
         let s = restored.sync.space_by_id(sid).await.unwrap();
         put(&s, "/z.txt", b"after restore").await;
-        restored.flush().await;
+        if let Err(e) = restored.try_flush().await {
+            panic!(
+                "restored flush failed {e:?}, bad seq replies {}, space {:?}",
+                bad.get(),
+                s.status()
+            );
+        }
         assert!(bad.get() >= 1, "bad_device_seq");
         assert!(s.pending().await.unwrap().is_empty(), "committed");
         assert!(restored.sync.debug_state(sid).await.unwrap().device_seq > ds);

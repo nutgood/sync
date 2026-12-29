@@ -587,6 +587,17 @@ fn own_batches() {
     );
     block_on(env.inner.db.commit(b)).unwrap();
     let r = env.serve(env.next(1));
+    // A pull overtaking the reply waits without accepting the record.
+    // Dropping the request must not leave collision detection disabled.
+    {
+        let cell = env.cell();
+        let _request = crate::outbox::AppendGuard::start(&cell, 1, 1);
+        assert_eq!(
+            env.apply(vec![r.clone()]).unwrap(),
+            Applied::Stopped(verify::Stop::AwaitingAppend)
+        );
+        assert_eq!(cell.rec().seq, 0);
+    }
     assert_eq!(
         env.tamper_check(env.apply(vec![r])),
         TamperCheck::DeviceSeqCollision

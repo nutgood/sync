@@ -205,6 +205,7 @@ async fn apply_inner(
                 return Ok(Applied::Stopped(Stop::KeyringAhead));
             }
             Some(Stop::Gap) => return Ok(Applied::Gap),
+            Some(Stop::AwaitingAppend) => return Ok(Applied::Stopped(Stop::AwaitingAppend)),
             Some(Stop::KeyUnavailable) => {
                 *cell.status.borrow_mut() = SpaceStatus::KeyUnavailable;
                 return Ok(Applied::Stopped(Stop::KeyUnavailable));
