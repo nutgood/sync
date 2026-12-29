@@ -666,6 +666,67 @@ fn editor_rename_over_original_and_moves_out_of_missing_parents_preserve_ids() {
 }
 
 #[test]
+fn a_rename_after_an_atomic_save_keeps_the_original_history() {
+    for (history, stale) in [
+        ("managed", false),
+        ("full", false),
+        ("managed", true),
+        ("full", true),
+    ] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let db = open(d, &cfg.replace("full", history), ManualClock::new(100)).unwrap();
+        let root = d.join("photos");
+        let sub = db.mkdir(0, "sub".into()).unwrap().node;
+        let user = &[1; 48];
+        let key = start(&db, "report.txt", 5, None);
+        db.part(user, key.clone(), 0, b"first").unwrap();
+        let first = db.finish(user, key, None).unwrap();
+        let key = start(&db, "report.txt", 6, Some(&first));
+        db.part(user, key.clone(), 0, b"second").unwrap();
+        let second = db.finish(user, key, None).unwrap();
+        for (temporary, target) in [
+            (".report.tmp", "final.txt"),
+            // The scanner reaches the new folder before the original's
+            // row is known to be gone, and the other way around.
+            ("sub/.report.tmp", "sub/moved.txt"),
+        ] {
+            let name = db.item(first.node).unwrap().entry.name;
+            fs::write(root.join(temporary), format!("saved as {target}")).unwrap();
+            db.scan(0).unwrap();
+            db.scan(sub).unwrap();
+            fs::rename(root.join(temporary), root.join(&name)).unwrap();
+            db.scan(0).unwrap();
+            let saved = db.named(0, &name).unwrap().unwrap();
+            assert_eq!(saved.entry.node, first.node);
+            if stale {
+                // Rows written by an earlier server still share the inode.
+                db.scan(sub).unwrap();
+                db.db
+                    .execute(
+                        "UPDATE items SET identity=? WHERE identity LIKE 'retired:%'",
+                        [&saved.stamp.identity],
+                    )
+                    .unwrap();
+            }
+            fs::rename(root.join(&name), root.join(target)).unwrap();
+            db.scan(0).unwrap();
+            db.scan(sub).unwrap();
+            let moved = db.item(first.node).unwrap().entry;
+            assert_eq!(moved.deleted, None, "{history} {stale} {target}");
+            assert_eq!(root.join(target).file_name().unwrap(), &*moved.name);
+            assert_eq!(moved.version, saved.entry.version);
+            assert_eq!(content(&db, &moved), format!("saved as {target}"));
+            assert!(db.retained(first.node, first.version).is_ok());
+            assert_eq!(
+                db.retained(first.node, second.version).is_ok(),
+                history == "full"
+            );
+        }
+    }
+}
+
+#[test]
 fn only_full_reads_of_small_uncaptured_live_files_request_history() {
     for full in [true, false] {
         let (t, cfg) = setup();

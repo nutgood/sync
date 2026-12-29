@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs::File;
 
 use fsync_proto::filesystem::{Kind, ROOT, SkipReason, Skipped, Target};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use super::catalog::{Catalog, FIELDS, Item};
 use super::error::{Fault, Result};
@@ -201,44 +201,65 @@ impl Catalog {
     /// File IDs survive renames, even when the old directory was observed
     /// first. Without a birth time accept a very recent deletion only when
     /// inode, kind, size, mtime and mode all match the vacated item.
+    /// A live row is more certain than a deleted one, and the last row to
+    /// change is more certain than one which held the inode before it.
     fn relocated(&self, stamp: &Stamp, parent: u64) -> Result<Option<Item>> {
         let mut stmt = self.db.prepare_cached(&format!(
-            "SELECT {FIELDS} FROM items WHERE identity IN (?1,?2) AND trash IS NULL ORDER BY identity=?1 DESC,id DESC LIMIT 1"
+            "SELECT {FIELDS} FROM items WHERE identity IN (?1,?2) AND trash IS NULL
+            ORDER BY deleted IS NULL DESC,identity=?1 DESC,revision DESC LIMIT 16"
         ))?;
-        let Some(found) = stmt
-            .query_row(params![stamp.identity, stamp.without_birth()], Item::row)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let e = &found.entry;
-        let stale = e.deleted.is_some_and(|t| {
-            self.clock.now_ms().saturating_sub(t)
-                > (self.info.scan_seconds as i64 * 2000).max(30_000)
-        });
-        if e.kind != stamp.kind
-            || (!found.stamp.reliable_inode() && (stale || !found.stamp.same_after_rename(stamp)))
-        {
-            return Ok(None);
-        }
-        if e.deleted.is_none() {
-            // A missing previous parent is normal when an application
-            // moves a file and removes the now-empty directory.
-            match self.directory(e.parent) {
-                Ok(old) => match paths::inspect(&old, &e.name) {
-                    Err(Fault::Missing) => {}
-                    Ok(Some(other)) if other.identity != stamp.identity => {}
-                    Ok(_) => return Ok(None),
-                    Err(e) => return Err(e),
-                },
-                Err(Fault::Missing | Fault::Conflict | Fault::Bad(_)) => {}
-                Err(e) => return Err(e),
+        let candidates = stmt
+            .query_map(params![stamp.identity, stamp.without_birth()], Item::row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for found in candidates {
+            let e = &found.entry;
+            let stale = e.deleted.is_some_and(|t| {
+                self.clock.now_ms().saturating_sub(t)
+                    > (self.info.scan_seconds as i64 * 2000).max(30_000)
+            });
+            if e.kind != stamp.kind
+                || (!found.stamp.reliable_inode()
+                    && (stale || !found.stamp.same_after_rename(stamp)))
+            {
+                continue;
             }
+            if e.deleted.is_none() {
+                // A missing previous parent is normal when an application
+                // moves a file and removes the now-empty directory.
+                match self.directory(e.parent) {
+                    Ok(old) => match paths::inspect(&old, &e.name) {
+                        Err(Fault::Missing) => {}
+                        Ok(Some(other)) if other.identity != stamp.identity => {}
+                        // The file is still under its old name.
+                        Ok(Some(_)) => return Ok(None),
+                        Ok(None) => continue,
+                        Err(e) => return Err(e),
+                    },
+                    Err(Fault::Missing | Fault::Conflict | Fault::Bad(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if e.kind == Kind::Folder {
+                self.exclude_descendant(parent, e.node)?;
+            }
+            return Ok(Some(found));
         }
-        if e.kind == Kind::Folder {
-            self.exclude_descendant(parent, e.node)?;
-        }
-        Ok(Some(found))
+        Ok(None)
+    }
+
+    /// An atomic save hands the temporary file's inode to the item it
+    /// replaced. The temporary row must not claim that inode again on a
+    /// later rename, or the original would lose its ID and history. A
+    /// folder can only be ambiguous after deletion. Physical Trash still
+    /// needs the identity to verify its own files.
+    fn claim(&self, node: u64, stamp: &Stamp) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "UPDATE items SET identity='retired:'||id WHERE identity IN (?1,?2)
+                AND id<>?3 AND trash IS NULL AND (deleted IS NOT NULL OR NOT folder)",
+            )?
+            .execute(params![stamp.identity, stamp.without_birth(), node])?;
+        Ok(())
     }
 
     /// Record an observed create, content replacement, rename, or restoration.
@@ -297,6 +318,7 @@ impl Catalog {
         self.db.prepare_cached("UPDATE items SET parent=?,name=?,identity=?,stamp=?,mode=?,size=?,modified=?,revision=?,version=?,
             deleted=NULL,trash=NULL,backed=0,unsupported=0 WHERE id=?")?.execute(params![parent,name,stamp.identity,stamp.change,stamp.mode,
                 stamp.size,stamp.modified,revision,version,id])?;
+        self.claim(id, stamp)?;
         if let Some(key) = object {
             self.record(id, version, key, stamp)?;
         }
