@@ -74,6 +74,17 @@ impl std::fmt::Debug for DatabaseConfig {
     }
 }
 
+/// Server-side limits for every session, before the operator's own options.
+///
+/// The client's TCP settings do not tell PostgreSQL that a node has vanished. With the
+/// usual system defaults its admission and maintenance locks could survive for two hours.
+/// These settings release them after about 16 seconds without any sign of the peer. A
+/// partitioned server stops serving on its own within 10 seconds, before that. Unix
+/// sockets ignore them.
+const SESSION: &str = "-c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000 \
+    -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=3 -c tcp_keepalives_count=3 \
+    -c tcp_user_timeout=15000";
+
 fn failure(s: impl Into<String>) -> StoreError {
     StoreError::Backend(s.into())
 }
@@ -212,10 +223,7 @@ impl DatabaseConfig {
                 parsed.keepalives_retries(3);
             }
         }
-        let options = format!(
-            "-c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000 {}",
-            parsed.get_options().unwrap_or("")
-        );
+        let options = format!("{SESSION} {}", parsed.get_options().unwrap_or(""));
         parsed
             .options(&options)
             // Have the driver verify transaction_read_only for every new
@@ -281,7 +289,11 @@ fn db_error(err: tokio_postgres::Error) -> StoreError {
             &SqlState::ADMIN_SHUTDOWN
             | &SqlState::CRASH_SHUTDOWN
             | &SqlState::CANNOT_CONNECT_NOW
-            | &SqlState::TOO_MANY_CONNECTIONS,
+            | &SqlState::TOO_MANY_CONNECTIONS
+            // A session deadline, or a primary that became read-only.
+            | &SqlState::QUERY_CANCELED
+            | &SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT
+            | &SqlState::READ_ONLY_SQL_TRANSACTION,
         ) => StoreError::Interrupted,
         Some(code) if code.code().starts_with("08") => StoreError::Interrupted,
         None if err.is_closed()
@@ -392,7 +404,16 @@ impl PostgresStore {
             manager.partitions = layout::ensure(&mut tx, options.partitions)?;
             check_schema(&mut tx)?;
             layout::check_auxiliary(&mut tx)?;
+            let durability: String = tx
+                .query_one("SELECT current_setting('synchronous_commit')", &[])?
+                .get(0);
             tx.commit()?;
+            if durability == "off" {
+                tracing::warn!(
+                    "PostgreSQL synchronous_commit is off for Sync. A database crash can lose \
+                     acknowledged changes and the records of files already removed."
+                );
+            }
         }
         let pool = r2d2::Pool::builder()
             .max_size(options.pool_size)
@@ -1417,7 +1438,12 @@ mod tests {
         guard
             .query_one("SELECT pg_advisory_xact_lock_shared($1::bigint)", &[&token])
             .unwrap();
-        assert!(matches!(pool.connect(), Err(StoreError::PoolBusy)));
+        // The store's own pool refills in the background. If it notices first, it
+        // interrupts this attempt.
+        assert!(matches!(
+            pool.connect(),
+            Err(StoreError::PoolBusy | StoreError::Interrupted)
+        ));
         assert!(lease.has_changed().unwrap());
         assert!(matches!(db.get(), Err(StoreError::PoolBusy)));
         assert!(old.batch_execute("SELECT 1").is_err());
@@ -1462,5 +1488,71 @@ mod tests {
         assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(9)));
         assert_eq!(c.get_keepalives_retries(), Some(6));
         assert!(!config("?keepalives=0").get_keepalives());
+    }
+
+    #[test]
+    fn sessions_detect_a_vanished_node_unless_the_operator_decides_otherwise() {
+        let options = |url: &str| {
+            let config = DatabaseConfig {
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            let (parsed, _) = config.connection().unwrap();
+            parsed.get_options().unwrap().to_owned()
+        };
+        let standard = options("postgresql://app@db.example/sync");
+        for setting in [
+            "tcp_keepalives_idle=10",
+            "tcp_keepalives_interval=3",
+            "tcp_keepalives_count=3",
+            "tcp_user_timeout=15000",
+        ] {
+            assert!(standard.contains(&format!("-c {setting}")), "{standard}");
+        }
+        // PostgreSQL applies options in order, so the last one wins.
+        let custom =
+            options("postgresql://app@db.example/sync?options=-c%20tcp_keepalives_idle%3D60");
+        assert!(custom.ends_with(" -c tcp_keepalives_idle=60"), "{custom}");
+    }
+
+    #[test]
+    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE reached over TCP"]
+    fn live_session_limits_and_retryable_errors() {
+        let url = std::fs::read_to_string(
+            std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").expect("test database"),
+        )
+        .unwrap();
+        let config = DatabaseConfig {
+            url: Some(url.trim().into()),
+            ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+            ..Default::default()
+        };
+        let db = PostgresStore::open(&config).unwrap();
+        for (name, value) in [
+            ("tcp_keepalives_idle", "10"),
+            ("tcp_keepalives_interval", "3"),
+            ("tcp_keepalives_count", "3"),
+            ("tcp_user_timeout", "15000"),
+        ] {
+            let mut conn = db.get().unwrap();
+            let row = conn
+                .query_one("SELECT current_setting($1)", &[&name])
+                .unwrap();
+            assert_eq!(row.get::<_, &str>(0), value, "{name}");
+        }
+        for (setting, failing) in [
+            ("SET statement_timeout = 20", "SELECT pg_sleep(5)"),
+            (
+                "SET default_transaction_read_only = on",
+                "CREATE TABLE refused()",
+            ),
+        ] {
+            let mut conn = db.get().unwrap();
+            // Separately, since the second setting starts with the next transaction.
+            conn.batch_execute(setting).unwrap();
+            let error = conn.batch_execute(failing).unwrap_err();
+            assert!(matches!(error, StoreError::Interrupted), "{error}");
+            conn.batch_execute("RESET ALL").unwrap();
+        }
     }
 }

@@ -38,6 +38,32 @@ For failover without loss of acknowledged data, require synchronous replication 
 
 For the standalone server, the corresponding configuration is under `[database]` with keys `url_file`, `url`, `password_file`, `ca_file`, `pool_size` and `partitions`. Startup creates the schema inside a transaction protected by an advisory lock. Durable protocol records use `fsync_kv` and `fsync_counter`, with the same value encodings as the SQLite store. `fsync_schema` records the storage and coordination version. Use a direct connection to the writable primary. Session-level admission and worker locks and the LIVE listener require session affinity.
 
+## Recover from a lost API node
+
+Admission and maintenance are held by locks of a PostgreSQL session. When a node loses power or its network, the session stays open until PostgreSQL notices. With common system defaults that can take about two hours. Sync therefore requests these [connection settings](https://www.postgresql.org/docs/19/runtime-config-connection.html) for its own sessions.
+
+| Setting | Value |
+| --- | --- |
+| `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count` | 10 s, 3 s, 3 |
+| `tcp_user_timeout` | 15 s |
+
+PostgreSQL then drops a vanished node after about 16 seconds. A partitioned API stops serving on its own within about 10 seconds. To choose other values add them to the connection URI, for example `?options=-c%20tcp_keepalives_idle%3D30`. They replace these defaults. Keep detection above the 10 seconds an API needs to fence itself. The keepalive parameters in the URI, such as `keepalives_idle`, only configure the API's side of the connection.
+
+These settings cover direct TCP connections on systems that support them. **Behind a TCP proxy or service mesh PostgreSQL only sees the proxy**, which can keep a session open for a node that is gone. Configure the proxy to close both sides when its client disappears. Sync does not set an idle limit on the session itself. That could release the lock of a paused server whose other connections still work.
+
+A single server that starts too early reports that another server still holds the database and exits. Have the service manager restart it. If the lock remains, first **fence the old node** so that it cannot reach the database, the file volume or the bucket. Then find its session as the Sync role.
+
+```sql
+SELECT a.pid, a.client_addr, a.backend_start, a.state_change,
+       bool_or(l.objid = 3) AS maintenance
+FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+WHERE l.locktype = 'advisory' AND l.classid = 65109 AND l.objsubid = 2
+  AND l.objid IN (2, 3) AND l.granted AND a.datname = current_database()
+GROUP BY a.pid, a.client_addr, a.backend_start, a.state_change;
+```
+
+A live server's `state_change` is at most a few seconds old. Run `SELECT pg_terminate_backend(<pid>)` for the stale session only.
+
 ## Size the metadata tables
 
 A fresh database uses a single table for maps and a single table for counters. Start there for a personal or homelab deployment. For larger installations, measure the expected number of retained chunks, versions and signed log entries. A petabyte of large media files can require much less database space than a petabyte of small files. Run the [storage measurements](scale.md) against disposable infrastructure before choosing a layout.
@@ -89,6 +115,10 @@ Schema 5 uses PostgreSQL snapshots for reads. Writers take advisory locks for ta
 A device can record its position in a shared space while other devices update theirs. Point accesses take shared intent on the space and lock the full space and device pair. This allows a single device to update unrelated spaces concurrently. A truncation scan of that space excludes position updates, including inserts. A range crossing prefixes takes the whole logical table. Locks also cover missing rows.
 
 A waiting writer temporarily prevents new readers in other write transactions from taking its slot. On a retry, the `fsync_prelock` function takes the ordered locks in a single statement under the caller’s privileges. One deadline covers the entire list. The pool discards a connection interrupted while holding a gate. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
+
+## Keep commits durable
+
+Leave [`synchronous_commit`](https://www.postgresql.org/docs/19/runtime-config-wal.html#GUC-SYNCHRONOUS-COMMIT) at `on` for the Sync role and database. With `off`, PostgreSQL acknowledges a commit before it reaches the disk. A database crash can then lose acknowledged changes and the record of a file that Sync already removed. Sync logs a warning at startup in this case and does not change the setting. The value `local` protects against a crash of the primary only. A failover without data loss needs `on` or `remote_apply` and a synchronous standby.
 
 ## Handle a missing synchronous standby
 
