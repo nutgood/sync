@@ -509,7 +509,12 @@ KeyringKind = &( genesis: 1, invite: 2, member: 3, epoch: 4, account-key: 5, pol
 ```cddl
 role       = "reader" / "writer" / "admin"
 time       = uint            ; seconds since 1970-01-01T00:00:00Z (UTC)
-MemberKind = "link" / "person" / "machine"
+MemberKind = "link" / "person" / "machine" / "server"
+
+; "server" is the all-users grant on an imported plaintext root. It uses
+; the all-zero member ID and a nonzero key ID. It is a direct reader or
+; writer with key_gen, chain_len and first_epoch set to zero. It cannot
+; checkpoint, expire, inherit access or have a byte limit.
 
 ; Membership record: the state of one member. Used in genesis and member entries.
 MemberRecord = {
@@ -973,13 +978,14 @@ PayloadHeader = {
                                    ; payloads; null for every other payload
   engine:         tstr,            ; "fsync-tree" for every non-doc kind; "loro" for doc payloads
   payload_type:   OpKind,          ; MUST equal the envelope kind
-  engine_version: u32,             ; 1 for "fsync-tree"; Loro binary format major (1) for "loro"
+  engine_version: u32,             ; 1 or 2 for "fsync-tree", Loro binary format major (1) for "loro"
 }
 ```
 
 - Non-doc kinds (`version`, `rewrap`, `meta`, `tree`, `mount`, `moved`, `tombstone`,
-  `snapshot`, `view`, `objection`) carry `engine = "fsync-tree"`, `engine_version = 1`
-  in v1. A `doc` payload has a non-null `doc_id`. A document `snapshot`
+  `snapshot`, `view`, `objection`) carry `engine = "fsync-tree"`. Writers use
+  version 1 by default. Once a signed policy requires version 2, writers use
+  version 2. Both versions remain readable on a version 2 client. A `doc` payload has a non-null `doc_id`. A document `snapshot`
   has a present `doc_id` equal to the body's `node_id`, including the
   all-zero ID for a promoted document root. Other payloads have null `doc_id`.
 - **Engine version rule** (spec 6.8; normative here, prolly-tree.md PT-7.1 rule 4 cites

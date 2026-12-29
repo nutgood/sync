@@ -1089,7 +1089,7 @@ The API uses HTTP under `/v1` and one realtime channel. The draft defines 40 cor
 
 ## Status
 
-A first full draft. Nothing has been implemented against it. Still undefined: the signed bytes of a manifest grant, and the body of each `KeyringEntry` kind in CDDL.
+The Rust client and server implement this draft. The [encoding rules](docs/impl/decisions/encoding.md) define the signed records. The [test vectors](testvectors/) give examples for other implementations.
 
 # Conventions
 
@@ -1182,8 +1182,15 @@ Returns the instance document. A client fetches it once per instance and again w
 **Response:** `InstanceDocument`.
 
 ```ts
+interface SpacePolicy {
+  home: "e2ee" | "plaintext"
+  allow_e2ee: boolean
+  allow_plaintext: boolean
+  plaintext_login: boolean
+}
 interface InstanceDocument {
   versions: string[]
+  spaces?: SpacePolicy   // if absent, create encrypted roots only
   api: string
   realtime: string
   profile: "single-node" | "small" | "hosted"
@@ -1431,6 +1438,8 @@ Returns the account the session belongs to.
 ```ts
 interface Me {
   account_id: Hex
+  kind?: "person" | "machine"   // default "person"
+  owner?: Hex | null             // account that owns this machine
   issuer: string
   subject: string
   email: string
@@ -1500,7 +1509,7 @@ interface EnrollmentCreateRequest {
 **Response**
 
 ```ts
-interface EnrollmentCreateResponse { enrollment_id: string; code: string; expires_at: Time }
+interface EnrollmentCreateResponse { enrollment_id: string; code: string; expires_at: Time; account_id?: Hex }
 ```
 
 **Example**
@@ -1565,7 +1574,7 @@ interface IdTokenRequest { id_token: string }
 **Response**
 
 ```ts
-interface MasterBlob { blob: B64; updated_at: Time }
+interface MasterBlob { blob: B64; updated_at: Time; account_id?: Hex }
 ```
 
 ## `PUT /v1/me/master-blob`
@@ -2298,6 +2307,7 @@ Downloads chunks of one manifest. The server checks that the space holds an op r
 ```ts
 interface ReadRequest {
   manifest_id: Hex
+  via?: Hex[]   // path of parent manifests, up to 64 IDs
   chunks: {
     chunk_id: Hex
     first_segment?: number   // default 0

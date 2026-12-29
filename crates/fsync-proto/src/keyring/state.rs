@@ -56,7 +56,7 @@ pub trait SignerLookup {
     /// encoding) under `pk`, e.g. on a read snapshot before the same bytes are applied
     /// again inside a single writer (server.md implementation note server-review-1,
     /// DOS-2). The signature is a pure function of `entry` and `pk`, so `apply` and
-    /// `genesis` then skip only the ML-DSA/Ed25519 check; device validity, key holding and
+    /// `genesis` then skip only the ML-DSA/P-384 check; device validity, key holding and
     /// every rule still run. Default: never.
     fn sig_preverified(&self, _entry: &[u8], _pk: &SigPublicKey) -> bool {
         false

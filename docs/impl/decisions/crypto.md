@@ -561,6 +561,11 @@ build these bytes.
 | `0x08` | `AccountKeyToPrimary` | account-key seed (recoverable key) | `account_id ‖ key_id ‖ u32_be(generation) ‖ u32_be(primary_generation)` | `wrapped_to_primary`, `RecoveryWrap.wrapped` | 4.2 `wrapped_to_primary` |
 | `0x09` | `InviteMacKeyToAdmin` | `K_inv` | `space_id ‖ invite_id(16) ‖ member(32) ‖ key_id(32) ‖ u32_be(key_gen)` | `InviteCreate.secret` (C-20) | 7.4 Trust |
 | `0x0A` | `AccountKeyToMaster` | primary account-key seed | `account_id ‖ key_id ‖ u32_be(generation)` | master blob (C-18.4) | 4.6 |
+| `0x0B` | `ReferenceRecovery` | descriptor key | `binding(32)` | owner recovery | shared references |
+| `0x0C` | `ReferenceGenerationRecovery` | distribution key | `binding(32)` | owner recovery | shared references |
+| `0x0D` | `ReferenceCurrent` | current descriptor key | `binding(32)` | approved audience | shared references |
+| `0x0E` | `ReferenceGeneration` | distribution key | `binding(32)` | approved audience | shared references |
+| `0x0F` | `ServerShareToDevice` | native import audience key | `space_id(16) ‖ key_id(32) ‖ account_id(32) ‖ device_id(16)` | enrolled device | native imports |
 
 `epoch`, `generation`, `key_gen` and `primary_generation` are `u32`. `generation` is the
 generation of the wrapped key; `primary_generation` is the generation of the primary key the
@@ -587,6 +592,8 @@ first (encoding.md `bstr .size 73`).
 | `0x14` | `MetaMountSeed` | `K_meta` | mount key seed (C-5.5) | `space_id ‖ u32_be(e)` | `EpochBody.mount_wrap` | 4.3, 7.5 |
 | `0x15` | `History` | `K_hist(SEK_e)` | `SEK_{e-1}` | `space_id ‖ u32_be(e)` | `HistoryWrap.box` | 4.4 |
 | `0x16` | `Bridge` | bridge key `B_e` (random, used only here) | `SEK_{e-1}` | `space_id ‖ u32_be(e)` | `HistoryBridge.box` | 4.4 |
+| `0x17` | `ReferenceAudience` | epoch key | audience seed | `binding(32)` | reference audience | shared references |
+| `0x18` | `ReferenceRevision` | distribution key | descriptor key | `binding(32)` | object revision | shared references |
 
 `EpochBody` carries `stk_wrap`, `dk_wrap` and `mount_wrap` (73 B each) instead of a CBOR
 secrets box. The mount wrap holds the 32-byte seed of the mount key pair current after the
@@ -1141,12 +1148,18 @@ pub mod wrap {
         AccountKeyToPrimary { account_id: [u8; 32], key_id: [u8; 32], generation: u32, primary_generation: u32 },
         InviteMacKeyToAdmin { space_id: [u8; 16], invite_id: [u8; 16], member: [u8; 32], key_id: [u8; 32], key_gen: u32 },
         AccountKeyToMaster { account_id: [u8; 32], key_id: [u8; 32], generation: u32 },
+        ReferenceRecovery { binding: [u8; 32] },
+        ReferenceGenerationRecovery { binding: [u8; 32] },
+        ReferenceCurrent { binding: [u8; 32] },
+        ReferenceGeneration { binding: [u8; 32] },
+        ServerShareToDevice { space_id: [u8; 16], key_id: [u8; 32], account_id: [u8; 32], device_id: [u8; 16] },
     }
     pub enum SymWrapAd {                                               // C-12.3
         FileKey { space_id: [u8; 16], epoch: u32, version_id: [u8; 32] },
         MetaStk { space_id: [u8; 16], epoch: u32 }, MetaDk { space_id: [u8; 16], epoch: u32 },
         MetaMountSeed { space_id: [u8; 16], epoch: u32 },
         History { space_id: [u8; 16], epoch: u32 }, Bridge { space_id: [u8; 16], epoch: u32 },
+        ReferenceAudience { binding: [u8; 32] }, ReferenceRevision { binding: [u8; 32] },
     }
     pub const KEM_WRAP_LEN: usize = 1234; pub const SYM_WRAP_LEN: usize = 73;
     pub fn kem_wrap(to: &KemPublicKey, secret: &[u8; 32], ad: &KemWrapAd) -> Result<Vec<u8>, CryptoError>;

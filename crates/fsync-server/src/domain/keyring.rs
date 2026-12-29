@@ -540,7 +540,7 @@ pub fn accounts_with_email(
 
 /// Keyring entries whose signatures [`precheck`] verified, as `(entry hash, signer key
 /// fingerprint)` (DOS-2, implementation note server-review-1): the writer applies the same
-/// bytes without repeating the ML-DSA/Ed25519 check (proto `SignerLookup::sig_preverified`).
+/// bytes without repeating the ML-DSA/P-384 check (proto `SignerLookup::sig_preverified`).
 /// Device validity, key holding and every rule still run in the writer.
 #[derive(Clone, Debug, Default)]
 pub struct SigCache(BTreeSet<([u8; 32], [u8; 32])>);

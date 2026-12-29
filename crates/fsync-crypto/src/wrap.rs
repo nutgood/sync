@@ -644,6 +644,12 @@ pub(crate) mod tests {
             KemWrapAd::ReferenceGeneration {
                 binding: [0x59; 32],
             },
+            KemWrapAd::ServerShareToDevice {
+                space_id: s,
+                key_id: k,
+                account_id: m,
+                device_id: [0x55; 16],
+            },
         ]
     }
 
@@ -691,7 +697,7 @@ pub(crate) mod tests {
         let kp = KemKeyPair::from_seed(&KeySeed::from_bytes([1; 32]));
         let fp = kp.public_key().fingerprint();
         let ads = all_kem_ads();
-        let field_lens = [88, 52, 68, 88, 52, 68, 84, 72, 100, 68, 32, 32, 32, 32];
+        let field_lens = [88, 52, 68, 88, 52, 68, 84, 72, 100, 68, 32, 32, 32, 32, 96];
         for (i, ad) in ads.iter().enumerate() {
             let b = ad.to_bytes(kp.public_key());
             assert_eq!(ad.purpose(), i as u8 + 1);
@@ -710,6 +716,13 @@ pub(crate) mod tests {
         assert_eq!(&f[20..52], &[0x22; 32]);
         assert_eq!(&f[52..84], &[0x33; 32]);
         assert_eq!(&f[84..88], &2u32.to_be_bytes());
+        // 0x0F: swapping the two same-width IDs must fail this check.
+        let b = ads[14].to_bytes(kp.public_key());
+        let f = &b[ctx::KEM_WRAP_AD.len() + 34..];
+        assert_eq!(&f[..16], &[0x11; 16]);
+        assert_eq!(&f[16..48], &[0x33; 32]);
+        assert_eq!(&f[48..80], &[0x22; 32]);
+        assert_eq!(&f[80..], &[0x55; 16]);
     }
 
     /// crypto.md C-12.3: exact AD layouts.
