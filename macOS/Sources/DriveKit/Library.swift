@@ -172,9 +172,11 @@ package struct ConnectedDevice: Decodable, Identifiable {
     package let id, label, clientId: String
     package let current: Bool
     package let recoveryUnavailable: Bool?
+    /// Name the device. “This device” is the one in the user's hands. Tell the
+    /// worker if the user saw this, so it can refuse an outdated decision.
     package var removalWarning: String? {
         guard recoveryUnavailable == true else { return nil }
-        return "This device may be the only one that can open some app data. Your recovery key could not open it. Save a copy before you remove this device."
+        return "“\(title)” may be the only device that can open some app data. Your recovery key could not open it. Save a copy of that data before you remove “\(title)”."
     }
     package var title: String { label.isEmpty ? (clientId.isEmpty ? "Device" : clientId) : label }
     package var subtitle: String {

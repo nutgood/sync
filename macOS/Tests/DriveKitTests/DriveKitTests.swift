@@ -8,7 +8,9 @@ final class DriveKitTests: XCTestCase {
         let legacy = #"{"id":"abc","label":"Phone","clientId":"drive","current":false}"#
         let warned = #"{"id":"abc","label":"Phone","clientId":"drive","current":false,"recoveryUnavailable":true}"#
         XCTAssertNil(try decoder.decode(ConnectedDevice.self, from: Data(legacy.utf8)).removalWarning)
-        XCTAssertNotNil(try decoder.decode(ConnectedDevice.self, from: Data(warned.utf8)).removalWarning)
+        let device = try decoder.decode(ConnectedDevice.self, from: Data(warned.utf8))
+        XCTAssertTrue(device.removalWarning?.contains(device.title) == true)
+        XCTAssertFalse(device.removalWarning?.localizedCaseInsensitiveContains("this device") == true)
         XCTAssertNil(try decoder.decode(Reply.self, from: Data("{}".utf8)).recoveryWarning)
         let reply = try decoder.decode(Reply.self, from: Data(#"{"unrecoverable":1}"#.utf8))
         XCTAssertNotNil(reply.recoveryWarning)

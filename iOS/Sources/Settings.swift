@@ -141,7 +141,7 @@ struct DevicesView: View {
             }
         } message: {
             if let removal {
-                Text(removal.lossWarning
+                Text(removal.removalWarning
                      ?? "“\(removal.title)” will lose access to future updates. It may keep local copies.")
             }
         }
@@ -151,27 +151,12 @@ struct DevicesView: View {
         if let list = await drive.run("devices")?.devices { devices = list }
     }
 
-    /// A device can need the warning after this list was loaded. Check again,
-    /// and don't remove a device whose warning the user hasn't seen.
+    /// The worker refuses if the device needs a warning that wasn't shown.
+    /// Load the list again either way, so that the next attempt shows it.
     private func remove(_ device: ConnectedDevice) async {
-        guard let list = await drive.run("devices")?.devices else { return }
-        devices = list
-        guard let current = list.known.first(where: { $0.id == device.id }) else { return }
-        if let warning = current.lossWarning, device.lossWarning == nil {
-            drive.error = "Drive didn’t remove “\(device.title)”. " + warning
-            return
-        }
-        guard let reply = await drive.run("removeDevice", ["device": device.id]) else { return }
-        if let warning = reply.recoveryWarning { drive.error = warning }
+        let fields: [String: Any] = ["device": device.id, "warned": device.removalWarning != nil]
+        if let warning = await drive.run("removeDevice", fields)?.recoveryWarning { drive.error = warning }
         await load()
-    }
-}
-
-private extension ConnectedDevice {
-    /// Name the device. The list already calls the one in hand “This device”.
-    var lossWarning: String? {
-        guard recoveryUnavailable == true else { return nil }
-        return "“\(title)” may be the only device that can open some app data. Your recovery key could not open it. Save a copy of that data before you remove “\(title)”."
     }
 }
 

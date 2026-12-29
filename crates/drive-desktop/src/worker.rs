@@ -94,6 +94,8 @@ enum Command {
     },
     RemoveDevice {
         device: fsync_client::DeviceId,
+        #[serde(default)]
+        warned: bool,
     },
     Recover {
         key: String,

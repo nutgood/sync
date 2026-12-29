@@ -187,7 +187,9 @@ impl Worker {
             Devices => return Ok(Some(self.list_devices().await?)),
             ApproveDevice { request } => self.approve_device(request).await?,
             DeclineDevice { enrollment } => self.devices()?.decline(&enrollment).await?,
-            RemoveDevice { device } => return Ok(Some(self.remove_device(device).await?)),
+            RemoveDevice { device, warned } => {
+                return Ok(Some(self.remove_device(device, warned).await?));
+            }
             Recover { key } => {
                 let text = Zeroizing::new(key);
                 self.phase_is(&["device"])?;

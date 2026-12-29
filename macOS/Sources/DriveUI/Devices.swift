@@ -71,7 +71,7 @@ struct DevicesView: View {
 
     private func remove(_ device: ConnectedDevice) {
         Task {
-            if let result = await model.run("removeDevice", ["device": device.id]) {
+            if let result = await model.run("removeDevice", ["device": device.id, "warned": device.removalWarning != nil]) {
                 notice = result.recoveryWarning ?? "Device removed."
             }
             await reload()
