@@ -5,7 +5,7 @@ import { maxFile, formats, type Extension } from "./formats";
 import { crc32 } from "../reader/crc";
 
 const scope=self as unknown as DedicatedWorkerGlobalScope;
-const xml=/^(word\/document|xl\/(workbook|sharedStrings|worksheets\/sheet[0-9]+)|ppt\/(presentation|slides\/slide[0-9]+)|content)\.xml$|^(xl\/_rels\/workbook|ppt\/_rels\/presentation)\.xml\.rels$/;
+const xml=/^(word\/document|xl\/(workbook|sharedStrings|worksheets\/sheet[0-9]+|tables\/[^/]+)|ppt\/(presentation|slides\/slide[0-9]+)|content)\.xml$|^(xl\/_rels\/workbook|xl\/worksheets\/_rels\/sheet[0-9]+|ppt\/_rels\/presentation)\.xml\.rels$/;
 const unsupported="Drive can’t open this package. Download the original to use a desktop editor.";
 const large="This file is too complex for the browser editor. Download it to open it on your device.";
 const decoder=new TextDecoder("utf-8",{fatal:true});
@@ -70,7 +70,8 @@ async function open(blob:Blob, ext:Extension,template=false) {
       if(length<=10*1024*1024 && source.length<=6*1024*1024) parts[path]=source;
     }
   }
-  return {parts,readonly,limited:length>10*1024*1024 || !parts[main]};
+  const styles=ext==="xlsx" && files["xl/styles.xml"]?.length<=4*1024*1024 ? decoder.decode(files["xl/styles.xml"]) : undefined;
+  return {parts,styles,readonly,limited:length>10*1024*1024 || !parts[main]};
 }
 
 function save(changes:Record<string,string>){

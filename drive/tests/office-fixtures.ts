@@ -58,6 +58,30 @@ export function xlsx(){
   });
 }
 
+// A dated table with a phonetic name, a hidden first sheet and a formula
+// that names one of the columns.
+export function tableXlsx(extra:Record<string,string>={}){
+  const cell=(ref:string,text:string)=>'<c r="'+ref+'" t="inlineStr"><is><t>'+text+'</t></is></c>';
+  return packageBytes("xl/workbook.xml",{
+    "xl/workbook.xml":'<workbook xmlns="'+xls+'" xmlns:r="'+rels+'"><workbookPr/><sheets><sheet name="Lookup" sheetId="1" state="hidden" r:id="a"/><sheet name="Log" sheetId="2" r:id="b"/><sheet name="Notes" sheetId="3" r:id="c"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels":links(rel("a","worksheet","worksheets/sheet1.xml")+rel("b","worksheet","worksheets/sheet2.xml")+rel("c","worksheet","worksheets/sheet3.xml")+
+      rel("strings","sharedStrings","sharedStrings.xml")+rel("styles","styles","styles.xml")),
+    "xl/sharedStrings.xml":'<sst xmlns="'+xls+'"><si><r><t>東京</t></r><r><t>港</t></r><rPh sb="0" eb="2"><t>トウキョウ</t></rPh><phoneticPr fontId="1"/></si></sst>',
+    "xl/styles.xml":'<styleSheet xmlns="'+xls+'"><numFmts count="2"><numFmt numFmtId="164" formatCode="[$-409]d&quot; day &quot;mmm\\ yyyy;@"/><numFmt numFmtId="165" formatCode="[h]:mm"/></numFmts>'+
+      '<cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="20"/><xf numFmtId="165"/><xf numFmtId="22"/></cellXfs></styleSheet>',
+    "xl/worksheets/sheet1.xml":'<worksheet xmlns="'+xls+'"><sheetData><row r="1"><c r="A1"><f>SUM(Tides[Height])</f><v>16</v></c></row></sheetData></worksheet>',
+    "xl/worksheets/sheet3.xml":'<worksheet xmlns="'+xls+'"><sheetData><row r="1">'+cell("A1","Remarks")+'</row></sheetData></worksheet>',
+    "xl/worksheets/sheet2.xml":'<worksheet xmlns="'+xls+'" xmlns:r="'+rels+'"><sheetData>'+
+      '<row r="1">'+cell("A1","Harbor")+cell("B1","Height")+cell("C1","Observed")+'</row>'+
+      '<row r="2"><c r="A2" t="s"><v>0</v></c><c r="B2"><v>0.30000000000000004</v></c><c r="C2" s="1"><v>46027</v></c><c r="D2" s="2"><v>0.5</v></c><c r="E2" s="3"><v>1.5</v></c><c r="F2" s="4"><v>46027.75</v></c></row>'+
+      '<row r="3"><c r="B3"><v>4</v></c><c r="C3" s="1"/><c r="D3"/></row></sheetData><tableParts count="1"><tablePart r:id="t"/></tableParts></worksheet>',
+    "xl/worksheets/_rels/sheet2.xml.rels":links(rel("t","table","../tables/table1.xml")),
+    "xl/tables/table1.xml":'<table xmlns="'+xls+'" id="1" name="Tides" displayName="Tides" ref="A1:C3"><autoFilter ref="A1:C3"/><tableColumns count="3">'+
+      '<tableColumn id="1" name="Harbor"/><tableColumn id="2" name="Height"/><tableColumn id="3" name="Observed"/></tableColumns></table>',
+    ...extra,
+  });
+}
+
 export function pptx(){
   const slide=(s:string)=>'<p:sld xmlns:p="'+slides+'" xmlns:a="'+drawing+'"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>'+s+'</a:t></a:r></a:p><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>';
   return packageBytes("ppt/presentation.xml",{

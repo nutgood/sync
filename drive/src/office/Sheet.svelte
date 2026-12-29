@@ -10,6 +10,16 @@
   let offset=$state(0);
   let selection=$state("");
   let table:HTMLTableElement;
+  let before="";
+  let notice=$state<{label:string;text:string;error:boolean}>();
+  function edit(cell:Cell,field:HTMLInputElement,label:string){
+    const {error,note}=cell.check?.(field.value)??{};
+    notice=error||note?{label,text:(error??note)!,error:!!error}:undefined;
+    field.setAttribute("aria-invalid",String(!!error));
+    // Each keystroke is saved. Don't leave the start of a rejected value.
+    if(!error) change?.(cell,field.value);
+    else if(cell.text!==before) change?.(cell,before);
+  }
   function move(e:KeyboardEvent,row:number,col:number){
     const step=e.key==="ArrowUp"?-1:e.key==="Enter"||e.key==="ArrowDown"?1:0;
     if(!step) return;
@@ -22,7 +32,11 @@
   {#if change}
     <div class="note">
       <span>{selection || "Select a cell"}</span>
-      <small>Formulas are read-only. Open the full editor to recalculate.</small>
+      {#if notice}
+        <strong role="alert" class={{error:notice.error}}>{notice.label}{notice.error?" wasn’t changed":""}: {notice.text}</strong>
+      {:else}
+        <small>Formulas are read-only. Open the full editor to recalculate.</small>
+      {/if}
     </div>
   {/if}
   <table bind:this={table} style:min-width={(columns*10+3.5)+"em"}>
@@ -40,8 +54,9 @@
             <td class={{numeric:c?.numeric,formula:!!c?.formula}} title={c?.formula??c?.text}>
               {#if c && change && c.write}
                 <input size="1" value={c.text} aria-label={label} data-cell={r+"-"+i} maxlength="32767"
-                  oninput={e=>change?.(c,e.currentTarget.value)} onkeydown={e=>move(e,r,i)}
-                  onfocus={()=>selection=label}/>
+                  oninput={e=>edit(c,e.currentTarget,label)} onkeydown={e=>move(e,r,i)}
+                  onfocus={()=>{selection=label;before=c.text;}}
+                  onblur={e=>{e.currentTarget.value=c.text;e.currentTarget.removeAttribute("aria-invalid");}}/>
               {:else}<span>{change && c?.formula ? c.formula : c?.text || c?.formula || ""}</span>{/if}
             </td>
           {/each}
@@ -68,6 +83,9 @@
   thead th:first-child{z-index:3}
   .sheet td span,.sheet td input{box-sizing:border-box;min-width:0;display:block;padding:.55em .85em;height:100%;margin:0;font:inherit;color:inherit;background:transparent;border:0;border-radius:0;text-align:inherit;width:100%;max-width:38em;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
   .sheet td input:focus{background:#fbfffe;box-shadow:inset 0 0 0 2px #0c8665}
+  .sheet td input:global([aria-invalid="true"]):focus{box-shadow:inset 0 0 0 2px #b3261e}
+  .note strong{font-size:.86em;font-weight:560;color:#7c500c}
+  .note strong.error{color:#b3261e}
   td.numeric,td.formula{text-align:right}
   td.formula{font-weight:600;background:#edf8f2}
   tbody tr:first-child td{font-weight:650;color:#1b5946;background:#f3f9f6}

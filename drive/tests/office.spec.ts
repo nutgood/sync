@@ -1,5 +1,5 @@
 import { unzipSync } from "fflate";
-import { docx, odf, pptx, xlsx } from "./office-fixtures";
+import { docx, odf, pptx, tableXlsx, xlsx } from "./office-fixtures";
 import { credentials, expect, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import manifest from "../src/office/engine.json" with { type: "json" };
@@ -386,6 +386,54 @@ test("quick editing keeps other package parts, slide order, shared strings and f
   await sync(page);
   await expect(page.locator("img.office-cover")).toHaveCount(3);
   await screenshot(page,"office-grid");
+});
+
+test("Quick edit explains a rejected number and keeps the previous value",async({drive,page})=>{
+  await register(page,drive.setup);
+  await add(page,"Tides.xlsx",tableXlsx(),"application/octet-stream");
+  await open(page,"Tides.xlsx").click();
+  await button(page,"Edit").click();
+  await expect(field(page,"A2")).toHaveValue("東京港");
+  await expect(field(page,"C2")).toHaveValue("2026-01-05");
+  await field(page,"B3").click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("1,250");
+  await expect(page.getByRole("alert")).toContainText("B3 wasn’t changed");
+  await field(page,"C2").fill("2026-1-6");
+  await expect(field(page,"B3")).toHaveValue("4");
+  await field(page,"A1").fill("Port");
+  await expect(field(page,"C2")).toHaveValue("2026-01-06");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  const parts=await downloadParts(page,"Tides.xlsx");
+  expect(parts["xl/worksheets/sheet2.xml"]).toContain('<c r="B3"><v>4</v></c>');
+  expect(parts["xl/worksheets/sheet2.xml"]).toContain("<v>46028</v>");
+  expect(parts["xl/tables/table1.xml"]).toContain('name="Port"');
+});
+
+test("Calc opens on the sheet being read, past a hidden one",async({page,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  await host.start();
+  try {
+    await saveData(page);
+    await register(page,host.setup);
+    await add(page,"Tides.xlsx",tableXlsx(),"application/octet-stream");
+    await open(page,"Tides.xlsx").click();
+    await field(page,"Sheet").selectOption("Notes");
+    await button(page,"Edit").click();
+    await field(page,"A1").fill("Read later");
+    await button(page,"Get Office").click();
+    await button(page,"Install Office").click();
+    await expect(page.frameLocator('iframe[title="Office editor"]').locator("canvas")).toBeFocused({timeout:60_000});
+    await page.keyboard.type("Typed in Calc");
+    await page.keyboard.press("Enter");
+    const parts=await downloadParts(page,"Tides.xlsx");
+    const strings=[...parts["xl/sharedStrings.xml"].matchAll(/<si>(.*?)<\/si>/gs)].map(m=>m[1].replace(/<[^>]*>/g,""));
+    const index=strings.indexOf("Typed in Calc");
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(parts["xl/worksheets/sheet3.xml"]).toContain("<v>"+index+"</v>");
+  } finally {await host.cleanup();}
 });
 
 test("OpenDocument line breaks, hidden metadata and dependent cell values survive quick edits",async({page,drive})=>{

@@ -1,7 +1,8 @@
 import { Archive, type PackageParts } from "./archive";
 import { formats, type Extension } from "./formats";
-import { all, attr, create, documentPages, drawNS, first, parse, slide, tableNS, type Line, type Page } from "./xml";
-import { grid, inlineText, invalidate, protectMatrices, table } from "./sheets";
+import { all, attr, create, documentPages, drawNS, first, parse, slide, tableNS, type Cell, type Line, type Page } from "./xml";
+import { dateStyles, grid, inlineText, invalidate, protectMatrices, table } from "./sheets";
+import { columnUses, linkTable, slicers, tablePaths } from "./tables";
 
 function ordered(meta:Document,relations:Document|undefined,presentation:boolean){
   const nodes=all(meta,presentation?"sldId":"sheet");
@@ -15,7 +16,7 @@ function ordered(meta:Document,relations:Document|undefined,presentation:boolean
     const id=Array.from(n.attributes).find(a=>a.localName==="id" && !!a.namespaceURI);
     const path=map.get(id?.value??"") ?? (presentation?"slides/slide":"worksheets/sheet")+(index+1)+".xml";
     const title=attr(n,"name")||"Sheet "+(index+1);
-    return [{path:(presentation?"ppt/":"xl/")+path,title,hidden}];
+    return [{path:(presentation?"ppt/":"xl/")+path,title,hidden,index}];
   });
 }
 
@@ -42,7 +43,7 @@ export class Basic {
       return this;
     } catch(error){this.dispose();throw error;}
   }
-  private read({parts}:PackageParts){
+  private read({parts,styles}:PackageParts){
     let budget=35_000;
     const doc=(path:string)=>{
       const xml=parts[path];
@@ -81,16 +82,17 @@ export class Basic {
     }
     const accept=(path:string,pages:Page[])=>{
       for(const page of pages){
-        const watch=(line:Line)=>{
+        const watch=(line:Line & Pick<Cell,"check">)=>{
           const write=line.write;
           if(!write || this.readonly) {line.write=undefined;return;}
           line.write=value=>{
             if(value===line.text) return;
             const clean=value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,"");
-            write(clean);
+            if(line.check?.(clean)?.error) return;
+            const stored=write(clean);
             dirty();
             this.changes.add(path);
-            line.text=clean;
+            line.text=stored??clean;
           };
         };
         for(const line of page.lines) watch(line);
@@ -105,8 +107,8 @@ export class Basic {
       const content=doc(path);
       if(!content) return;
       const safe=ext!=="ods" || protectMatrices(content,true,results);
-      const pages=ext==="odp" ? all(content,"page",drawNS).map((p,i)=>slide(p,i+1,true)) :
-        ext==="ods" ? all(content,"table",tableNS).map((t,i)=>table(t,i+1,results)) : documentPages(content,ext==="odt");
+      const pages=ext==="odp" ? all(content,"page",drawNS).map((p,i)=>({...slide(p,i+1,true),index:i})) :
+        ext==="ods" ? all(content,"table",tableNS).map((t,i)=>({...table(t,i+1,results),index:i})) : documentPages(content,ext==="odt");
       if(!safe) disableCells(pages);
       accept(path,pages);
       return;
@@ -118,14 +120,26 @@ export class Basic {
     const refs=doc(presentation?"ppt/_rels/presentation.xml.rels":"xl/_rels/workbook.xml.rels");
     const shared=parts["xl/sharedStrings.xml"] && doc("xl/sharedStrings.xml");
     const strings=shared ? all(shared,"si").map(inlineText) : [];
+    // Styles have no effect on the size budget. A workbook with too many of
+    // them still opens, with its dates shown as serial numbers.
+    const dates=presentation?undefined:dateStyles(styles && styles.split("<",100_001).length<=100_000 ? parse(styles) : undefined,meta);
+    const used=columnUses(this.docs.values());
     let incomplete=false;
-    for(const {path,title,hidden} of ordered(meta,refs,presentation)){
+    for(const {path,title,hidden,index} of ordered(meta,refs,presentation)){
       const part=doc(path);
       if(!part){incomplete=true;continue;}
       if(!presentation && !protectMatrices(part,false,results)) incomplete=true;
       if(hidden) continue;
       if(presentation && attr(part.documentElement,"show")==="0") continue;
-      accept(path,[presentation?slide(part.documentElement,this.pages.length+1,false):grid(part,title,strings,results)]);
+      if(!dates){accept(path,[{...slide(part.documentElement,this.pages.length+1,false),index}]);continue;}
+      const page={...grid(part,title,strings,results,dates),index};
+      const tables=tablePaths(part,path,()=>doc(path.replace(/[^/]+$/,"_rels/$&.rels")));
+      for(const name of tables??[]){
+        const table=doc(name);
+        if(!table || !linkTable(table.documentElement,page,used,slicers(meta),()=>this.changes.add(name))) incomplete=true;
+      }
+      if(!tables) incomplete=true;
+      accept(path,[page]);
     }
     // Don't edit inputs if we couldn't inspect every dependent sheet.
     if(!presentation && incomplete) disableCells(this.pages);

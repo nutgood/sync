@@ -1,6 +1,6 @@
 import type { Extension } from "./formats";
 
-export type PackageParts={parts:Record<string,string>;readonly:boolean;limited:boolean};
+export type PackageParts={parts:Record<string,string>;styles?:string;readonly:boolean;limited:boolean};
 const failed="The browser couldn’t process this file. Download the original to open it on your device.";
 export class Archive {
   private worker=new Worker(new URL("./archive.worker.ts",import.meta.url),{type:"module",name:"Drive Office file"});

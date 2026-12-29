@@ -1,3 +1,4 @@
+import { dateKind, showDate, typedDate, typedNumber, type DateKind, type Typed } from "./values";
 import { type Cell, type Row, type Page, all, first, create, attr, officeNS, textNS, tableNS, paragraph } from "./xml";
 
 export function letter(col:number){
@@ -10,25 +11,58 @@ function column(cell:Element,next:number){
   const ref=attr(cell,"r")?.match(/^[A-Z]{1,3}/)?.[0];
   return ref ? colNumber(ref) : next;
 }
-const decimal=(s:string)=>/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s) && s.replace(/[^0-9]/g,"").length<=15;
-export const inlineText=(el:Element)=>all(el,"t").map(t=>t.textContent??"").join("");
+// A phonetic guide repeats the text in kana. It isn't part of the value.
+export const inlineText=(el:Element)=>all(el,"t").filter(t=>t.parentElement?.localName!=="rPh").map(t=>t.textContent??"").join("");
 
-function cell(el:Element,col:number,strings:string[],matrix:boolean):Cell{
+export type Dates={kinds:(DateKind|undefined)[];from1904:boolean};
+// Dates are ordinary numbers. Only the cell format tells them apart.
+export function dateStyles(styles:Document|undefined,workbook:Document):Dates {
+  const codes=new Map(styles?all(styles,"numFmt").map(el=>[attr(el,"numFmtId"),attr(el,"formatCode")??""]):[]);
+  const formats=styles && first(styles,"cellXfs");
+  return {from1904:["1","true"].includes(attr(first(workbook,"workbookPr"),"date1904")??""),
+    kinds:formats?Array.from(formats.children).map(el=>{
+      const id=attr(el,"numFmtId");
+      return dateKind(Number(id),codes.get(id));
+    }):[]};
+}
+
+// Typing over a value and changing it back must restore the stored cell,
+// including digits and character styles that Quick edit doesn't show.
+function keep(el:Element){
+  const source=el.cloneNode(true) as Element;
+  return ()=>{
+    for(const {name} of [...el.attributes]) el.removeAttribute(name);
+    for(const a of [...source.attributes]) el.setAttributeNodeNS(a.cloneNode() as Attr);
+    el.replaceChildren(...(source.cloneNode(true) as Element).childNodes);
+  };
+}
+
+function cell(el:Element,col:number,strings:string[],matrix:boolean,{kinds,from1904}:Dates):Cell{
   const type=attr(el,"t");
   const raw=first(el,"v")?.textContent??"";
   const formula=first(el,"f");
   const text=type==="s"?strings[Number(raw)]??"":type==="inlineStr"?inlineText(el):type==="b"?(raw==="1"?"TRUE":"FALSE"):raw;
   const numeric=!!raw && (type===undefined||type==="n");
+  const kind=numeric || !text ? kinds[Number(attr(el,"s")??0)] : undefined;
+  const date=numeric && kind ? showDate(raw,kind,from1904) : undefined;
+  const calendar=!!kind && (!!date || !text);
+  const typed=(value:string):Typed=>value===shown || (text && !numeric) ? {}
+    : calendar ? typedDate(value,kind,from1904) : typedNumber(value,numeric);
+  const shown=date??text;
+  let restore:(()=>void)|undefined;
   const protectedCell=formula || matrix || type==="b" || type==="e" || type==="d";
-  return {text,col,numeric,formula:formula ? "="+formula.textContent : matrix?"Array result":undefined,
+  return {text:shown,col,numeric,check:protectedCell?undefined:typed,formula:formula ? "="+formula.textContent : matrix?"Array result":undefined,
     write:protectedCell ? undefined : value=>{
+      restore??=keep(el);
+      if(value===shown){restore();return;}
+      const {number}=typed(value);
       // An edit to a shared string belongs to this cell only. Always
       // treat text beginning with '=' as literal text in the basic editor.
       for(const child of [...el.children]) if(["is","v"].includes(child.localName)) child.remove();
       if(!value) el.removeAttribute("t");
-      else if((numeric || !text) && decimal(value)){
+      else if(number!==undefined){
         el.setAttribute("t","n");
-        create(el,"v").textContent=value;
+        create(el,"v").textContent=number;
       } else {
         el.setAttribute("t","inlineStr");
         const t=create(create(el,"is"),"t");
@@ -37,10 +71,11 @@ function cell(el:Element,col:number,strings:string[],matrix:boolean):Cell{
       }
       const ext=first(el,"extLst");
       if(ext) el.appendChild(ext);
+      return number!==undefined && calendar ? showDate(number,kind,from1904) : number;
     }};
 }
 
-export function grid(doc:Document,title:string,strings:string[],results:Set<Element>):Page{
+export function grid(doc:Document,title:string,strings:string[],results:Set<Element>,dates:Dates):Page{
   const rows:Row[]=[];
   const sheet=first(doc,"sheetData");
   if(!sheet) throw Error("This worksheet is missing its grid.");
@@ -52,7 +87,7 @@ export function grid(doc:Document,title:string,strings:string[],results:Set<Elem
     for(const c of all(el,"c")){
       const col=column(c,position);
       position=col+1;
-      if(col<256 && cells.length<256) cells.push(cell(c,col,strings,results.has(c)));
+      if(col<256 && cells.length<256) cells.push(cell(c,col,strings,results.has(c),dates));
     }
     if(cells.length) rows.push({index,cells});
     if(rows.length>=2000) break;
@@ -103,7 +138,7 @@ const repeat=(el:Element,axis:string)=>{
 // Only the anchor of a matrix or spilled result carries the formula.
 // Track rectangles in sheet coordinates without expanding a sparse sheet.
 type Rect={left:number;right:number;top:number;bottom:number};
-function reference(value:string){
+export function reference(value:string){
   const match=value.replaceAll("$","").match(/^([A-Z]{1,3})([1-9]\d{0,6})$/);
   if(!match) return;
   return {x:colNumber(match[1]),y:Number(match[2])};
@@ -181,8 +216,18 @@ export function table(sheet:Element,n:number,results:Set<Element>):Page{
       const text=numeric ? attr(c,"value")??"" : lines.map(l=>l.text).join(" ") || attr(c,"string-value") || "";
       const canWrite=!formula && count===1 && many===1 && c.localName==="table-cell" && p.length<=1 &&
         (!type || type==="string" || numeric) && (!p.length || !!line?.write);
-      if(text || canWrite || formula) cells.push({col,text,numeric,formula,write:canWrite ? value=>{
-        const number=(numeric||!text) && decimal(value);
+      const typed=(value:string):Typed=>value===text || (text && !numeric) ? {} : typedNumber(value,numeric);
+      let restore:(()=>void)|undefined;
+      if(text || canWrite || formula) cells.push({col,text,numeric,formula,check:canWrite?typed:undefined,write:canWrite ? value=>{
+        restore??=keep(c);
+        if(value===text){
+          restore();
+          const [first]=paragraphs(c);
+          line=first && paragraph(first,false,true);
+          return;
+        }
+        const {number}=typed(value);
+        const type=number===undefined?"string":"float";
         const extended=c.hasAttributeNS(extension,"value-type");
         clearValue(c);
         if(!value){
@@ -190,11 +235,12 @@ export function table(sheet:Element,n:number,results:Set<Element>):Page{
           line=undefined;
           return;
         }
-        c.setAttributeNS(officeNS,"office:value-type",number?"float":"string");
-        if(extended) c.setAttributeNS(extension,"calcext:value-type",number?"float":"string");
-        if(number) c.setAttributeNS(officeNS,"office:value",value);
+        c.setAttributeNS(officeNS,"office:value-type",type);
+        if(extended) c.setAttributeNS(extension,"calcext:value-type",type);
+        if(number!==undefined) c.setAttributeNS(officeNS,"office:value",number);
         line??=paragraph(create(c,"p",textNS),false,true);
-        line.write!(value);
+        line.write!(number??value);
+        return number;
       } : undefined});
       col+=count;
       if(col>=256) break;

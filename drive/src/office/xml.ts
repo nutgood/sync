@@ -1,5 +1,7 @@
 // XML is data only. No parsed element, link, style or external reference
 // from an Office file is inserted into Drive's DOM.
+import type { Verdict } from "./values";
+
 export const textNS="urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 export const officeNS="urn:oasis:names:tc:opendocument:xmlns:office:1.0";
 export const tableNS="urn:oasis:names:tc:opendocument:xmlns:table:1.0";
@@ -10,11 +12,13 @@ export type Line={
   bold?:boolean;
   italic?:boolean;
   tableCell?:Element;
-  write?:(value:string)=>void;
+  // Returns the stored form when it differs from what was typed.
+  write?:(value:string)=>string|void;
 };
-export type Cell=Line & {col:number;numeric?:boolean;formula?:string};
+export type Cell=Line & {col:number;numeric?:boolean;formula?:string;check?:(value:string)=>Verdict|undefined};
 export type Row={index:number;cells:Cell[]};
-export type Page={title:string;lines:Line[];rows?:Row[]};
+// The index counts every sheet or slide in the file, including hidden ones.
+export type Page={title:string;lines:Line[];rows?:Row[];index?:number};
 export const all=(el:Document|Element,tag:string,ns="*")=>Array.from(el.getElementsByTagNameNS(ns,tag));
 export const first=(el:Document|Element,tag:string)=>el.getElementsByTagNameNS("*",tag)[0];
 export const attr=(el:Element|undefined,name:string)=>el && Array.from(el.attributes).find(a=>a.localName===name)?.value;
