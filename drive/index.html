@@ -12,6 +12,11 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- The stylesheet hides this at first. main.ts removes it or explains a failure. -->
+    <div id="slow-start" class="auth-content">
+      <h1>Still loading</h1>
+      <p>This is taking longer than usual. Check your connection, then reload this page.</p>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

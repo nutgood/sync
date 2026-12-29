@@ -3,9 +3,19 @@
 import { getDocument, GlobalWorkerOptions, PDFDataRangeTransport, type PDFDocumentProxy } from "pdfjs-dist";
 import worker from "pdfjs-dist/build/pdf.worker.min.mjs?worker&url";
 import { previewRange } from "../preview-range";
+import { assetError } from "../release";
 
 GlobalWorkerOptions.workerSrc=worker;
 const pixels=6_000_000;
+
+// PDF.js never starts a worker again after its script once failed to load.
+let started:Promise<void>|undefined;
+function startable() {
+  return started??=fetch(worker,{redirect:"error"}).then(async r=>{
+    if(!r.ok) throw Error();
+    await r.arrayBuffer();
+  }).catch(async()=>{started=undefined;throw await assetError();});
+}
 
 const chunk=256*1024;
 type Read=(start:number,end:number,signal:AbortSignal)=>Promise<Blob>;
@@ -79,6 +89,8 @@ export async function openPdf(source:Blob|RangeSource) {
   const bytes=new Uint8Array(await first.arrayBuffer());
   file?.signal.throwIfAborted();
   if(file && bytes.length!==Math.min(chunk,file.size)) throw Error("The PDF changed. Reopen it to continue.");
+  await startable();
+  file?.signal.throwIfAborted();
   const range=file?new Ranges(file,bytes):undefined;
   const task=getDocument({
     ...(range?{range,rangeChunkSize:chunk,disableAutoFetch:true,disableStream:true}:{data:bytes}),

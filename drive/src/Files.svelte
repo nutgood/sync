@@ -11,6 +11,8 @@
   } from "@lucide/svelte";
   import { canShareTabs } from "./tabs";
   import { message } from "./bridge";
+  import { load, outdated, OutdatedError } from "./release";
+  import Outdated from "./Outdated.svelte";
   import { short } from "./common";
   import { download, downloadZip, samples } from "./content";
   import { DriveState } from "./drive-state.svelte";
@@ -79,15 +81,17 @@
   let Office=$state.raw<OfficeModule>();
   let workspace=$state.raw<ReturnType<OfficeModule>>();
   async function loadOffice(){
-    Office??=(await import("./office/Workspace.svelte")).default;
+    Office??=(await load(()=>import("./office/Workspace.svelte"))).default;
     await tick();
     return workspace;
   }
+  // The page already explains an update, with a button to reload.
+  function report(err:unknown) { if (!(err instanceof OutdatedError)) drive.error=message(err); }
   async function office(run:(api:ReturnType<OfficeModule>)=>void,background=false) {
     try {
       const api=await loadOffice();
       if(api) run(api);
-    } catch(err) {if(!background) drive.error=message(err);}
+    } catch(err) {if(!background) report(err);}
   }
   async function startOffice(name:string) {
     const current=dialog;
@@ -262,7 +266,7 @@
     if (job) return;
     job = label; drive.error = "";
     try { await run(); }
-    catch (err) { if (!(err instanceof Error && err.name === "AbortError")) drive.error = message(err); }
+    catch (err) { if (!(err instanceof Error && err.name === "AbortError")) report(err); }
     finally { job = ""; drive.changed(); }
   }
 
@@ -300,7 +304,7 @@
         if (errors.length) skipped = [...skipped,...errors];
         else success(update ? "New version saved locally" : batchFiles.length === 1 ? "File saved locally" : batchFiles.length + " files saved locally");
       } catch (err) {
-        drive.error = message(err);
+        report(err);
       } finally {
         localQueues--;
         drive.changed();
@@ -486,7 +490,14 @@
       </header>
       <div class="scroller" bind:this={root}>
         <main class="drive-body">
+          {#if $outdated}<Outdated tabs={$tabs}/>{/if}
           {#if library && loc.library}
+            {#if drive.error}
+              <div class="notice error banner" role="alert">
+                <span>{drive.error}</span>
+                <IconButton label="Dismiss error" onclick={() => drive.error = ""}><X size={16}/></IconButton>
+              </div>
+            {/if}
             {#key library.id}
               <ServerLibrary bind:this={libraryView} {bridge} {library} location={loc.library} query={libraryFilter}
                 go={l=>drive.go("drive",[],l)} {success} paused={drive.paused} renew={onRenew} hold={drive.hold}

@@ -15,6 +15,7 @@
   import ReloadDrive from "./ReloadDrive.svelte";
   import { Bridge, WorkerStartError, message } from "./bridge";
   import { saveBlob } from "./common";
+  import { load, OutdatedError } from "./release";
   import { provideDraft, type Draft, type ReadDraft } from "./draft";
   import type { Phase } from "./types";
   import type { Session } from "./session";
@@ -281,9 +282,12 @@
       exporting=true;
       exportError="";
       try {
-        const file=copy.changes ? await (await import("./office/recovery")).assemble(copy,copy.blob,copy.changes) : copy.blob;
+        const file=copy.changes ? await (await load(()=>import("./office/recovery"))).assemble(copy,copy.blob,copy.changes) : copy.blob;
         if(copy===rescued) saveBlob(file,copy.name);
-      } catch(err) { exportError=message(err); }
+      } catch(err) {
+        // This tab has the only copy, so never suggest reloading it.
+        exportError=err instanceof OutdatedError ? "Couldn’t prepare this copy. Keep this tab open and try again." : message(err);
+      }
       finally { exporting=false; }
       return;
     }

@@ -2,6 +2,7 @@ import type { Item } from "../types";
 import { Basic } from "./basic";
 import { type Cover, coverOfBasic, coverOfPdf } from "./covers";
 import { extension, importFormat, isPdf } from "./formats";
+import { load } from "../release";
 import type { Pages } from "./pdf";
 import type { Runtime } from "./runtime.svelte";
 
@@ -51,7 +52,7 @@ export const office:FileHandler<Basic>={
 };
 export const pdf:FileHandler<Pages>={
   supports:isPdf,
-  async preview(_file,blob){return (await import("./pdf")).openPdf(blob);},
+  async preview(_file,blob){return (await load(()=>import("./pdf"))).openPdf(blob);},
   thumbnail:coverOfPdf,
 };
 const handlers=[office,pdf];

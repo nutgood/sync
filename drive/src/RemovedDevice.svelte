@@ -5,6 +5,7 @@
   import { date, saveBlob } from "./common";
   import { DialogTask } from "./dialogTask.svelte";
   import type { Draft, Pending } from "./types";
+  import { load as loadModule } from "./release";
   import PendingExport from "./PendingExport.svelte";
   import Button from "./ui/Button.svelte";
   import Spinner from "./ui/Spinner.svelte";
@@ -19,7 +20,7 @@
   });
   function download(draft:Draft) {
     return task.run(async () => {
-      const {readDraft}=await import("./office/recovery");
+      const {readDraft}=await loadModule(()=>import("./office/recovery"));
       const local=await readDraft(bridge,draft);
       if(!local || local.meta.revision!==draft.revision) throw Error("This draft changed. Reopen local recovery.");
       saveBlob(local.blob,draft.name);

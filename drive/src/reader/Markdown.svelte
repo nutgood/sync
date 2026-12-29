@@ -3,6 +3,7 @@
   import { ExternalLink, ImageOff } from "@lucide/svelte";
   import Spinner from "../ui/Spinner.svelte";
   import CopyButton from "../ui/CopyButton.svelte";
+  import { OutdatedError } from "../release";
   import { previewMarkdown, type Preview } from "./markdown-preview";
 
   let {text}:{text:string}=$props();
@@ -111,6 +112,8 @@
       <span role="status">Markdown preview couldn’t start. Showing source text.</span>
       <button type="button" class="button" onclick={()=>attempt++}>Retry preview</button>
     </div>
+  {:else if tokens==="outdated"}
+    <p class="notice" role="status">{new OutdatedError().message} Showing source text.</p>
   {:else}
     <p class="notice">This document is too complex for a formatted preview. Showing source text.</p>
   {/if}

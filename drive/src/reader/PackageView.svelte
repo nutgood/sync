@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { ChevronLeft, ChevronRight } from "@lucide/svelte";
   import { message } from "../bridge";
+  import { load } from "../release";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
   import ArchiveBrowser from "./ArchiveBrowser.svelte";
@@ -41,12 +42,12 @@
     {#if kind==="zip"}
       <ArchiveBrowser {archive}/>
     {:else if kind==="epub"}
-      {#await import("./BookReader.svelte")}
+      {#await load(()=>import("./BookReader.svelte"))}
         <div class="status"><Spinner/></div>
       {:then module}
         <module.default {archive}/>
-      {:catch}
-        <div class="status" role="alert">The book reader could not load.</div>
+      {:catch error}
+        <div class="status" role="alert">{message(error)}</div>
       {/await}
     {:else if pages[page]}
       <div class="bar">

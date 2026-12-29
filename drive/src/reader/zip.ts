@@ -1,4 +1,5 @@
 import { previewRange } from "../preview-range";
+import { assetError } from "../release";
 
 export type ReadRange=(start:number,end:number,signal:AbortSignal)=>Promise<Blob>;
 export type Member={
@@ -86,21 +87,22 @@ export function unavailable(entry:Member,max=maxMember) {
   if(entry.size>max || entry.packed>max+1024*1024)return "This entry is too large to open here.";
 }
 
+const unverified="This entry could not be verified.";
 function unpack(entry:Member,bytes:Uint8Array<ArrayBuffer>,signal:AbortSignal):Promise<Blob>{
   return new Promise((resolve,reject)=>{
     signal.throwIfAborted();
     const worker=new Worker(new URL("./unpack.worker.ts",import.meta.url),{type:"module"});
-    function finish(blob?:Blob){
+    function finish(result?:unknown){
       clearTimeout(timeout);
       signal.removeEventListener("abort",cancel);
       worker.terminate();
-      if(blob)resolve(blob);
-      else reject(signal.aborted?signal.reason:Error("This entry could not be verified."));
+      if(result instanceof Blob)resolve(result);
+      else reject(signal.aborted?signal.reason:result instanceof Error?result:Error(unverified));
     }
     const timeout=setTimeout(()=>finish(),10_000);
     const cancel=()=>finish();
     signal.addEventListener("abort",cancel,{once:true});
-    worker.onerror=cancel;
+    worker.onerror=()=>void assetError(Error(unverified)).then(finish);
     worker.onmessage=e=>finish(e.data);
     worker.postMessage({entry,bytes},[bytes.buffer]);
   });

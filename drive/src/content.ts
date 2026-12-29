@@ -6,13 +6,14 @@ import boat from "./art/rowboat.jpg";
 import { fileType, saveBlob } from "./common";
 import { documentBlob, documentName } from "./document";
 import { importFormat } from "./office/formats";
+import { assetError, load } from "./release";
 export async function samples(): Promise<UploadFile[]> {
   const files: UploadFile[] = [];
   const add = (name: string, data: BlobPart, type: string, ...path: string[]) =>
     files.push({ file: new File([data], name, { type }), path });
   const art = await Promise.all([plane, boat].map(async url => {
-    const r = await fetch(url, { mode: "same-origin", redirect: "error" });
-    if (!r.ok) throw new Error("Could not load sample files.");
+    const r = await fetch(url, { mode: "same-origin", redirect: "error" }).catch(() => undefined);
+    if (!r?.ok) throw await assetError(new Error("Could not load sample files. Check your connection and try again."));
     return r.blob();
   }));
   add("Field notes.txt", "Summer in the Dolomites\n\nPlan a quiet morning on the lake, then follow the trail up through the pines. Bring the wide-angle lens for the last stretch.\n\n• Meet at the boathouse at 07:30\n• Pick up a map and lunch in town\n• Photograph the ridge at sunset\n", "text/plain");
@@ -66,7 +67,7 @@ export async function saveDownload(name: string, size: number, receive: (stream?
 // a concurrent edit gives two children the same name, including on Windows.
 export async function downloadZip(bridge: Bridge, files: Item[], spaces: Map<string, Space>,
   progress?: (count:number, bytes:number)=>void) {
-  const { Zip, ZipPassThrough } = await import("fflate");
+  const { Zip, ZipPassThrough } = await load(() => import("fflate"));
   const chunks: BlobPart[] = [];
   let total = 0;
   const max = 256 * 1024 * 1024;

@@ -1,4 +1,5 @@
 import type { Extension } from "./formats";
+import { assetError } from "../release";
 
 export type PackageParts={parts:Record<string,string>;styles?:string;readonly:boolean;limited:boolean};
 const failed="The browser couldn’t process this file. Download the original to open it on your device.";
@@ -14,6 +15,7 @@ export class Archive {
   private limit=30_000;
   private request<T>(message:unknown,timeout=failed){
     if(this.stopped || this.pending) return Promise.reject<T>(Error(failed));
+    const fresh=!this.worker;
     const worker=this.worker??=new Worker(new URL("./archive.worker.ts",import.meta.url),{type:"module",name:"Drive Office file"});
     return new Promise<T>((resolve,reject)=>{
       const timer=setTimeout(()=>{
@@ -27,7 +29,13 @@ export class Archive {
         this.worker=undefined;
         reject(reason);
       };
-      worker.onerror=()=>this.pending?.(Error(timeout));
+      // An update can remove the script before the first document opens.
+      // A failed save keeps its own message, since the edits are still here.
+      worker.onerror=()=>{
+        const fail=this.pending;
+        if(!fresh || timeout!==failed) fail?.(Error(timeout));
+        else void assetError(Error(timeout)).then(error=>{if(this.pending===fail) fail?.(error as Error);});
+      };
       worker.onmessage=({data})=>{
         finish();
         if(data.error) reject(Error(data.error));

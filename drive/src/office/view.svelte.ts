@@ -3,6 +3,7 @@ import { message } from "../bridge";
 import { download } from "../content";
 import { saveBlob } from "../common";
 import { target } from "../model";
+import { load } from "../release";
 import type { Session } from "../session";
 import type { ServerDocuments } from "../filesystem/office";
 import type { Item } from "../types";
@@ -180,7 +181,7 @@ export class View {
   private async originalPdf(hold:boolean){
     const {version,size}=this.file;
     if(!version || !size || size<=2*1024*1024) return pdf.preview(this.file,await this.bytes());
-    const {openPdf}=await import("./pdf");
+    const {openPdf}=await load(()=>import("./pdf"));
     this.signal.throwIfAborted();
     const file={...target(this.file),version};
     return openPdf({size,hold,signal:this.signal,read:(start,end,signal)=>

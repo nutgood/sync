@@ -190,6 +190,31 @@ The [multi-tab tests](../../drive/tests/tabs.spec.ts) cover concurrent writes wh
 
 When a network blocks WebSocket upgrades, Drive switches to authenticated HTTP long polling. The shared queue still sends edits and receives changes automatically. **Sync details** shows **Reconnecting** for live updates. Sync retries the upgrade after 250–500 ms and increases the delay to 30–60 seconds if the gateway keeps blocking it. Successful HTTP polls do not reset that delay. Cursors resume when the live connection returns. The [proxy test](../../drive/tests/transfers.spec.ts) transfers and verifies a file while upgrades are blocked, then checks that both devices reconnect automatically.
 
+### Tabs left open during an update
+
+Each release names its scripts, styles and workers by their contents, and the
+host serves only the current ones. A tab from the previous release keeps
+working with the parts it has already loaded. When it first needs another
+part, such as a reader or the Office editor, the host returns 404.
+
+[Drive then requests its own page again](../../drive/src/release.ts). If that
+page starts a different script, the tab shows **Drive was updated** with a
+**Reload Drive** button. Any other failure counts as a connection problem.
+Drive asks you to try again, and that works without a reload once the host
+can be reached. This also covers a rollout where one replica lacks a file.
+
+Drive never reloads by itself. **Reload Drive** first checks for open edits,
+running transfers and unsynced changes. If it finds any, the tab stays open
+and offers **Reload anyway**. Save and close your editors first, since the
+banner is behind them.
+
+If a page loads while its app is missing, Drive and Admin show a button to
+reload. Shared links, invitations and sign-in responses stay in the address
+until then. If the first script is missing too, the page shows **Still
+loading** after 10 seconds. The [update tests](../../drive/tests/outdated.spec.ts)
+replace a whole release under open tabs. Admin loads all of its code at once,
+so an open console cannot lose a part later.
+
 ### Refreshing a tab
 
 During a Drive update, a refreshed tab may show **Finish updating Drive**.

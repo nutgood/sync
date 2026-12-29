@@ -1,6 +1,7 @@
 import { collect, frame, installed, source, type Source } from "./assets";
 import type { Extension } from "./formats";
 import { message } from "../bridge";
+import { assetError } from "../release";
 
 export type Notice="input"|"accepted"|"modified"|"save"|"closed";
 type Command="commit"|"open"|"close"|"save"|"pdf"|"render"|"convert";
@@ -209,7 +210,9 @@ export class Runtime {
       this.ready=true;
     } catch(err){
       if(!this.disposed) this.cached=await installed();
-      throw err;
+      if(this.disposed || err instanceof DOMException && err.name==="AbortError") throw err;
+      // The host serves the engine that matches its current release.
+      throw await assetError(err);
     } finally {
       this.phase="";
       this.downloaded=undefined;

@@ -9,6 +9,8 @@
   import Spinner from "./ui/Spinner.svelte";
   import type { Bridge } from "./bridge";
   import { target } from "./model";
+  import { load } from "./release";
+  import { message } from "./bridge";
   import { packageType } from "./reader/packed";
   import type { ReadRange } from "./reader/zip";
 
@@ -47,12 +49,12 @@
     {#key file.id+"/"+file.version}<TextView {file} text={data.text.body}/>{/key}
   {:else if kind && file.version && file.size && !file.deleted}
     {#key file.id+"/"+file.version}
-      {#await import("./reader/PackageView.svelte")}
+      {#await load(()=>import("./reader/PackageView.svelte"))}
         <Spinner/>
       {:then module}
         <module.default {kind} size={file.size} {read}/>
-      {:catch}
-        <p role="alert">The reader could not load. Reopen this file to try again.</p>
+      {:catch error}
+        <p role="alert">{message(error)}</p>
       {/await}
     {/key}
   {:else}

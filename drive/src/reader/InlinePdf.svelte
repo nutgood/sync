@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ChevronLeft, ChevronRight, Minus, Plus } from "@lucide/svelte";
   import { message } from "../bridge";
+  import { load } from "../release";
   import IconButton from "../ui/IconButton.svelte";
   import Spinner from "../ui/Spinner.svelte";
   import PdfPage from "../office/PdfPage.svelte";
@@ -20,7 +21,7 @@
     const value=source;
     let closed=false;
     let opened:Pages|undefined;
-    void import("../office/pdf").then(async({openPdf})=>{
+    void load(()=>import("../office/pdf")).then(async({openPdf})=>{
       if(closed)return;
       opened=await openPdf(value);
       if(closed)opened.dispose();

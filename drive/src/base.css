@@ -78,6 +78,10 @@ summary { cursor:pointer }
 .auth-content input:not([type=checkbox]) { padding:13px 14px; font-size:15px; min-height:48px }
 .auth-content form .primary { margin-top:4px; gap:10px }
 .auth-content label { font-size:14px; gap:8px }
+#slow-start { max-width:425px; padding:0 20px }
+#slow-start { visibility:hidden; animation:slow-start 0s 10s forwards }
+#slow-start.failed { visibility:visible; animation:none }
+@keyframes slow-start { to{ visibility:visible } }
 .input-icon { position:relative; display:block }
 .auth-content label + .input-icon { margin-top:-9px }
 .auth-content .input-icon input:not([type=checkbox]) { padding-right:44px }
