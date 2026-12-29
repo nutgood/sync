@@ -3217,3 +3217,71 @@ fn a_deleted_new_audience_does_not_hold_up_other_drafts() {
         assert_eq!((result.accepted, result.pending), (3, 0));
     })
 }
+
+#[test]
+fn changes_for_other_audiences_and_long_sessions_keep_a_reader_in_place() {
+    use std::sync::{Arc, Mutex};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = Connection::open_in_memory().unwrap();
+        let log = writes.clone();
+        conn.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if matches!(table, "assets" | "albums" | "album_assets") {
+                log.lock().unwrap().push(table.to_owned());
+            }
+        }))
+        .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let (mut lib, mut db, reader, mut view, policy) =
+            albums_with_db(&owner, &guest, [Role::Reader; 2], conn).await;
+        let hidden = space(&owner, "Private", &[]).await;
+        let take = || std::mem::take(&mut *writes.lock().unwrap());
+        assert_eq!(take().len(), 8);
+        // Any replacement of the view would write every row again.
+        macro_rules! unaffected {
+            () => {
+                consume(&mut view, &reader).await;
+                assert_eq!(take(), Vec::<String>::new());
+            };
+        }
+        let album = lib.collection(hidden, b"Private").await.unwrap();
+        unaffected!();
+        let unshared = lib.create(b"Never shared").await.unwrap();
+        lib.trash(&unshared).await.unwrap();
+        unaffected!();
+        let photo = lib.create(b"Shared elsewhere").await.unwrap();
+        lib.link(policy, &album, &photo, b"", vec![]).await.unwrap();
+        lib.grant(&photo, hidden).await.unwrap();
+        lib.trash(&photo).await.unwrap();
+        unaffected!();
+        lib.restore(&photo).await.unwrap();
+        lib.declare(Sharing::IndexOnly, vec![]).await.unwrap();
+        unaffected!();
+        // Stay connected for more than the lifetime of one cursor.
+        for _ in 0..4 {
+            env.advance(Duration::from_secs(13 * 3600));
+            unaffected!();
+        }
+        lib.purge(&unshared).await.unwrap();
+        unaffected!();
+        // The view stays readable through a long delta even though its
+        // window also contains a control change for somebody else.
+        change(&mut db, "UPDATE assets SET revision=zeroblob(16000)");
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+        lib.collection(hidden, b"Another").await.unwrap();
+        assert!(!view.follow(&reader, 49152).await.unwrap().complete);
+        assert!(view.status().unwrap().ready);
+        assert!(take().is_empty());
+        while !view.follow(&reader, 1_048_576).await.unwrap().complete {}
+        assert_eq!(take(), ["assets", "assets"]);
+        // Deleting something this reader can see still takes effect.
+        change(&mut db, "DELETE FROM assets WHERE id=x'10'");
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        while !view.follow(&reader, 1_048_576).await.unwrap().complete {}
+        assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(1));
+    })
+}

@@ -423,10 +423,10 @@ impl Subscription {
                         && (self.policy == page.policy || page.cut > self.progress.cut)
                         && page.base == self.progress.cut =>
                 {
-                    if self.policy != page.policy {
-                        self.changes = None;
-                        self.retained = None;
-                    } else if self.progress.complete {
+                    // A delta means our own access is unchanged, even if
+                    // the policy advanced for others. Keep the readable cut
+                    // and the exact rows that differ from it.
+                    if self.progress.complete {
                         if !page.done {
                             self.retained = Some((self.progress, self.catalog.clone()));
                         }

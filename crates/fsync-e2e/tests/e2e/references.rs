@@ -2073,3 +2073,41 @@ fn grouped_generation_delivery_is_idempotent_and_captions_are_scoped() {
         assert!(single.progress().verified);
     })
 }
+
+#[test]
+fn a_connected_reader_renews_its_cursor_only_up_to_its_own_expiry() {
+    use fsync_client::machine::MachineGrant;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let s = owner.sync.space("Automation").await.unwrap();
+        put(&s, "/probe", b"ok").await;
+        owner.flush().await;
+        let (machine, account) = crate::machines::service(&env, &owner).await;
+        let hour = 3_600_000;
+        let g = MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(env.clock(0).now_ms() + 30 * hour)
+        };
+        s.delegate_machine(account, g).await.unwrap();
+        machine.flush().await.unwrap();
+        let mut lib = create(&owner).await;
+        let photo = lib.create(b"One").await.unwrap();
+        lib.grant(&photo, s.id()).await.unwrap();
+        let m = machine.reference_library(lib.scope()).unwrap();
+        let mut sub = m.subscribe(None, [s.id()]).await.unwrap();
+        assert_eq!(follow(&m, &mut sub, 65536).await, (1, 1, 1));
+        // The first renewal reaches the end of the membership. The second
+        // finds nothing to extend. Neither replaces the local journal.
+        for pages in [2, 2] {
+            env.advance(Duration::from_secs(13 * 3600));
+            assert_eq!(follow(&m, &mut sub, 65536).await, (0, 0, 1));
+            assert_eq!(sub.stored_pages(), pages);
+            assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+            assert!(m.follow(&mut sub, 65536).await.unwrap().idle);
+        }
+        env.advance(Duration::from_secs(5 * 3600));
+        follow(&m, &mut sub, 65536).await;
+        assert!(sub.catalog().unwrap().objects.is_empty());
+    });
+}

@@ -129,6 +129,49 @@ pub(super) fn control(
     put_cbor(tx, pointer, &next)
 }
 
+// The one audience whose readers could observe this object's removal. More than
+// one, or too many paths to inspect here, needs the library-wide barrier.
+// Include indexed links: they grant nothing, but do bound the owner's queries.
+// Rows still awaiting cleanup can only widen the result.
+fn sole_audience(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    lib: &Library,
+    object: &Endpoint,
+) -> DbResult<Option<SpaceId>> {
+    let mut found = None;
+    for kind in [BY_OBJECT, DIRECT_OBJECT] {
+        let prefix = endpoint(kind, id, object);
+        let mut end = Vec::new();
+        let range = KeyRange::prefix(prefix.as_slice(), &mut end);
+        let rows = tx.scan(T, range, CHANGE_LIMIT + 1, Dir::Asc)?;
+        if rows.len() > CHANGE_LIMIT {
+            return Ok(None);
+        }
+        for (k, _) in rows {
+            let tail = &k[prefix.as_slice().len()..];
+            let space = if kind == DIRECT_OBJECT {
+                SpaceId(tail.try_into().map_err(|_| bad())?)
+            } else {
+                // The policy precedes the collection.
+                let album = tail
+                    .get(16..32)
+                    .and_then(|b| b.try_into().ok())
+                    .ok_or_else(bad)?;
+                load::<Album>(tx, alias(ALBUM, id, RefId(album)))?
+                    .ok_or_else(bad)?
+                    .audience
+            };
+            if found.is_some_and(|other| other != space) {
+                return Ok(None);
+            }
+            found = Some(space);
+        }
+    }
+    // Nobody reaches an unshared object. Its source still sees the change.
+    Ok(Some(found.unwrap_or(lib.source)))
+}
+
 pub(super) fn record_change(
     tx: &mut dyn WriteTx,
     id: LibraryId,
@@ -150,6 +193,10 @@ pub(super) fn record_change(
                 let row = load::<Association>(tx, alias(DIRECT, id, r.id))?.ok_or_else(bad)?;
                 Some(grant(tx, id, row.event)?.audience.space)
             }
+            Action::Trash(t) => sole_audience(tx, id, lib, &t.object)?,
+            // A new policy or a restored incarnation has no associations, and
+            // only an already hidden object can be purged.
+            Action::Declare(_) | Action::Restore(_) | Action::Purge(_) => Some(lib.source),
             _ => None,
         };
         control(tx, id, lib, space)?;
@@ -271,6 +318,19 @@ struct Cursor {
     object: Option<(RefId, Hash32)>,
     part: u32,
     ack: bool,
+    // When every audience was last authorized, and progress on doing it again.
+    #[serde(default)]
+    renewed: Ms,
+    #[serde(default)]
+    renewal: Option<Renewal>,
+}
+
+// The earliest expiry found so far. It replaces the cursor's own bound only
+// once the pass has visited every audience.
+#[derive(Serialize, Deserialize, Clone)]
+struct Renewal {
+    after: Vec<u8>,
+    expires: Ms,
 }
 
 fn token_key(token: &Bytes) -> K {
@@ -732,6 +792,8 @@ fn follow_inner(
     let mut base = 0;
     let mut published = lib.published;
     let mut expires = req.now.saturating_add(TTL);
+    let mut renewed = req.now;
+    let mut renewal = None;
     if compact {
         let old = prior.take().ok_or_else(expired)?;
         if old.filter != q.filter
@@ -744,6 +806,8 @@ fn follow_inner(
             return Err(expired());
         }
         expires = old.expires;
+        renewed = old.renewed;
+        renewal = old.renewal;
     }
     if let Some(c) = &mut prior {
         if c.filter != q.filter || c.cut > lib.cut || c.published > lib.published {
@@ -761,7 +825,12 @@ fn follow_inner(
         }
         let same = (c.cut, c.published) == (lib.cut, lib.published);
         if c.stage == COMPLETE {
-            if same {
+            let checked = c.renewed;
+            let extended = unchanged && c.renew(tx, &req, &lib)?;
+            if same && !extended {
+                if c.renewal.is_some() || c.renewed != checked {
+                    c.save(tx, q.cursor.as_ref().ok_or_else(expired)?)?;
+                }
                 return Ok(Page {
                     library: id,
                     kind: FeedKind::Idle,
@@ -783,6 +852,8 @@ fn follow_inner(
                 delta = Some(targets);
                 base = c.cut;
                 expires = c.expires;
+                renewed = c.renewed;
+                renewal = c.renewal.take();
             }
         } else if !unchanged {
             return Err(expired());
@@ -821,6 +892,8 @@ fn follow_inner(
             object: None,
             part: 0,
             ack: false,
+            renewed,
+            renewal,
         },
     };
     let checkpoint = (c.part == 0
@@ -922,6 +995,59 @@ impl Cursor {
             self.checked = sequence;
         }
         Ok(true)
+    }
+
+    // A connected reader keeps its place. Once half the lifetime has passed,
+    // authorize every audience again in bounded steps, then extend the bound
+    // to the earliest membership expiry. The caller has already established
+    // that no access change separates these steps. The old bound applies until
+    // the last one, so it still covers any membership that ends in between.
+    fn renew(&mut self, tx: &mut dyn WriteTx, req: &Request<'_>, lib: &Library) -> ApiResult<bool> {
+        if req.now.saturating_sub(self.renewed) < TTL / 2 {
+            return Ok(false);
+        }
+        let pass = self.renewal.take().unwrap_or(Renewal {
+            after: Vec::new(),
+            expires: req.now.saturating_add(TTL),
+        });
+        let mut scan = Scan {
+            req,
+            lib,
+            epochs: BTreeMap::new(),
+            head: None,
+            usable: false,
+            records: None,
+            expires: pass.expires,
+        };
+        let prefix = key(AUDIENCES, self.library);
+        let mut end = Vec::new();
+        let mut range = KeyRange::prefix(prefix.as_slice(), &mut end);
+        if !pass.after.is_empty() {
+            range = range.with_start(std::ops::Bound::Excluded(&pass.after));
+        }
+        let limit = tx.maintenance_page(SCAN_LIMIT).clamp(1, SCAN_LIMIT);
+        let rows = tx.scan(T, range, limit, Dir::Asc)?;
+        let last = (rows.len() == limit)
+            .then(|| rows.last().map(|(k, _)| k.clone()))
+            .flatten();
+        for (_, v) in rows {
+            if let Err(e) = scan.member(tx, decode::<Epoch>(&v)?.space) {
+                hidden(e)?;
+            }
+        }
+        if let Some(after) = last {
+            self.renewal = Some(Renewal {
+                after,
+                expires: scan.expires,
+            });
+            return Ok(false);
+        }
+        // A membership can be what bounds this cursor. Checking again on every
+        // poll would not extend it.
+        self.renewed = req.now;
+        let extended = scan.expires > self.expires;
+        self.expires = scan.expires;
+        Ok(extended)
     }
 
     // More than one batch of distinct audiences changed. Advance only the
