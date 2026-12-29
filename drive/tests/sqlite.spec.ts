@@ -650,6 +650,52 @@ test("a shared database keeps both duplicate inserts and repairs an invisible ro
   } finally {await phone.close();}
 });
 
+test("repairing a REAL column accepts a whole number",async({page,browser,drive})=>{
+  await register(page,drive.setup,"rowan");
+  const phone=await browser.newPage({viewport:{width:1440,height:920}});
+  try {
+    await app(page);
+    await button(page,"New database").click();
+    await field(page,"Database name").fill("Price list");
+    await field(page,"Schema SQL").fill("CREATE TABLE item(id TEXT PRIMARY KEY, price REAL, discount REAL, CHECK(discount<=price));");
+    await button(page,"Check schema").click();
+    await button(page,"Create database").click();
+    await sql(page,"INSERT INTO item VALUES ('Lamp',9,2)");
+    await expect(dialog(page)).toContainText("Transaction saved");
+    await button(page,"Close").click();
+    await sync(page);
+    await pair(page,phone,drive.origin,"rowan");
+    for(const p of [page,phone]){
+      await app(p);
+      await dialog(p).locator(".db-row").filter({hasText:"Price list"}).click();
+      await button(p,"Review merge rules").click();
+      await button(p,"Open database").click();
+      await expect(grid(p)).toContainText("Lamp");
+    }
+    await drive.stop();
+    for(const [p,change] of [[page,"price=5"],[phone,"discount=8"]] as const){
+      await sql(p,"UPDATE item SET "+change);
+      await expect(dialog(p)).toContainText("Transaction saved");
+    }
+    await drive.start(false);
+    await dialog(page).getByRole("button",{name:/^Conflicts/}).click();
+    await expect(button(page,"Repair row")).toBeVisible({timeout:30000});
+    await button(page,"Repair row").click();
+    await expect(field(page,"Value of price")).toHaveValue("5");
+    await expect(field(page,"Type of price")).toHaveValue("REAL");
+    await field(page,"Value of price").fill("10");
+    // The declared type also applies to a value entered as an INTEGER.
+    await field(page,"Type of price").selectOption("INTEGER");
+    await button(page,"Save repair").click();
+    for(const p of [page,phone]){
+      await dialog(p).getByRole("button",{name:/^Conflicts/}).click();
+      await expect(heading(p,"No unresolved conflicts")).toBeVisible({timeout:30000});
+      await sql(p,"SELECT price,typeof(price),discount FROM item");
+      await expect(grid(p).locator("td")).toHaveText(["10","real","8"]);
+    }
+  } finally {await phone.close();}
+});
+
 test("an offline writer privately recovers drafts after a current-only invitation",async({page,browser,drive})=>{
   await register(page,drive.setup,"darwin");
   const guest=await browser.newPage({viewport:{width:1440,height:920}});

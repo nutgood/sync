@@ -54,7 +54,7 @@ mod timeline;
 pub use timeline::{Change, Changes};
 
 use fsync_client::{EventStream, Space, streams::EventLog};
-use model::{Atom, Delta, Model};
+use model::{Delta, Model};
 use projection::Projection;
 use schema::Layout;
 
@@ -387,27 +387,24 @@ impl Database {
 
     /// Write a chosen or new value, observing all current alternatives. Use
     /// this when the intended value already matches the displayed winner.
+    /// SQLite converts the value to the column's type, as in an UPDATE.
     pub async fn resolve(&mut self, row: &RowId, column: &str, value: Value) -> Result<Revision> {
         self.recover().await?;
         let key = row.internal(&self.layout)?;
-        let t = &self.layout.tables[key.table];
-        let index = t
+        let index = self.layout.tables[key.table]
             .columns
             .iter()
             .position(|c| c.name == column)
             .ok_or(Error::Stale)?;
-        let delta = self.model.resolve(
-            &self.layout,
-            self.log.device_id()?,
-            key,
-            index,
-            &t.canonical(index, Atom::from_value(&value)?),
-        )?;
+        let delta = self
+            .model
+            .resolve(&self.layout, self.log.device_id()?, key, index, &value)?;
         self.commit(delta).await
     }
 
     /// Repair non-key columns of a row suppressed by a constraint or
     /// counter overflow. Every named column uses its configured merge rule.
+    /// SQLite converts each value to its column's type, as in an UPDATE.
     /// The row must pass constraints and become visible before the change
     /// can be saved. Like other conflict resolutions, this does not fire
     /// application triggers. A normal INSERT never replaces a hidden row.

@@ -16,7 +16,7 @@
   const original=untrack(()=>item.kind==="insert"?item.options.at(-1)!.values:item.values);
   const fields=untrack(()=>table.columns.flatMap((c,i)=>{
     if(moving !== !!c.key) return [];
-    const value=field(original[i]);
+    const value=field(original[i],c);
     // A suppressed counter may be larger than i64. The worker exports
     // that diagnostic as decimal text, but a repair must supply an integer.
     if(c.merge==="counter")value.kind="INTEGER";

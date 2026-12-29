@@ -691,7 +691,7 @@ impl Model {
             if !touched.insert(index) {
                 return Err(Error::Policy("Supply each repair column only once"));
             }
-            let value = table.canonical(index, Atom::from_value(value)?);
+            let value = table.convert(index, value)?;
             cells.push((index, row[index].change(author, &value)?));
         }
         if cells.is_empty() {
@@ -716,7 +716,7 @@ impl Model {
         author: DeviceId,
         key: Key,
         index: usize,
-        value: &Atom,
+        value: &Value,
     ) -> Result<Delta> {
         let aliases = Aliases::new(layout, self);
         let (key, birth, row) = aliases.target(&key, self).ok_or(Error::Stale)?;
@@ -724,7 +724,8 @@ impl Model {
         if !matches!(cell, Cell::Register(_)) || layout.tables[key.table].columns[index].key != 0 {
             return Err(Error::Policy("Only a non-key register can be resolved"));
         }
-        let cell = cell.change(author, value)?;
+        let value = layout.tables[key.table].convert(index, value)?;
+        let cell = cell.change(author, &value)?;
         Delta::make(
             layout,
             vec![Mutation::Modify {

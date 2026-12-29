@@ -449,7 +449,9 @@ together. Only that row is hidden, and `values` holds its exact content.
 Prefer separate columns or a register for JSON that the schema evaluates.
 
 Supply the non-key columns that need fixing together. Each retains its
-configured merge rule. The repair must make the row visible. For a
+configured merge rule. SQLite converts a value to the declared type of its
+column, as in an `UPDATE`. The integer 10 becomes `10.0` in a `REAL` column.
+The same applies to `db.resolve`. The repair must make the row visible. For a
 `UNIQUE` collision, correcting the other row may be enough. For a foreign
 key, restore the missing parent. The projection rechecks candidate rows
 deterministically as the data changes.

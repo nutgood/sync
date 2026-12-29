@@ -106,3 +106,76 @@ fn a_key_keeps_its_identity_when_it_becomes_a_negative_zero() {
         .unwrap();
     assert!(m.rows.contains_key(&id));
 }
+
+/// An application repairs a row with the values it would bind in an UPDATE.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn explicit_repairs_and_choices_convert_values_like_an_update() {
+    let int = Value::Integer;
+    let real = Value::Real;
+    let blob = || Value::Blob(vec![b'7']);
+    for (ty, options, given) in [
+        (
+            "REAL",
+            "",
+            vec![int(10), strv("10"), strv(" 1e1 "), real(2.5)],
+        ),
+        ("REAL", "STRICT", vec![int(10), strv("10"), real(-0.0)]),
+        ("DOUBLE", "", vec![int(i64::MAX), strv("ten"), blob()]),
+        ("TEXT", "", vec![int(10), real(10.0), real(2.5), blob()]),
+        ("TEXT", "STRICT", vec![int(10), real(1e300)]),
+        (
+            "NUMERIC",
+            "",
+            vec![int(10), real(10.0), strv("10"), strv("x")],
+        ),
+        ("DECIMAL(9,2)", "", vec![real(2.5), real(-0.0), strv("1e2")]),
+        ("INTEGER", "", vec![real(10.0), strv("10.0"), real(2.5)]),
+        ("INTEGER", "STRICT", vec![real(10.0), strv("10")]),
+        ("ANY", "STRICT", vec![real(10.0), int(10), strv("10")]),
+        ("", "", vec![real(10.0), strv("10"), blob(), Value::Null]),
+    ] {
+        // Two valid edits hide the row until `open` is one again.
+        let (l, base) = initial(
+            Schema::new(format!(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, x {ty}, a INTEGER, b INTEGER,
+                     CHECK(a+b<2)) {options}"
+            )),
+            "INSERT INTO t VALUES(1,NULL,0,0)",
+        );
+        let a = change(&l, &base, A, "UPDATE t SET a=1").unwrap();
+        let b = change(&l, &base, B, "UPDATE t SET b=1").unwrap();
+        let (hidden, p) = merged(&l, &base, &[(A, &a), (B, &b)]);
+        assert_eq!(p.conflicts.len(), 1);
+        let key = base.rows.keys().next().unwrap();
+        for value in given {
+            let sql = "UPDATE t SET x=?1 RETURNING x";
+            let expected = Projection::build(&l, &base)
+                .unwrap()
+                .db
+                .one(sql, [value.clone()], false)
+                .unwrap()
+                .rows;
+            // Only a replica turns a negative zero into zero.
+            let expected = expected
+                .into_iter()
+                .map(|row| {
+                    let stored = Atom::from_value(&row[0]).unwrap();
+                    vec![l.tables[0].canonical(1, stored).value()]
+                })
+                .collect::<Vec<_>>();
+            let repair = [("x", value.clone()), ("a", strv("0"))];
+            let repair = hidden.repair(&l, A, key.clone(), &repair).unwrap();
+            let choice = base.resolve(&l, A, key.clone(), 1, &value).unwrap();
+            for (model, delta) in [(&hidden, repair), (&base, choice)] {
+                let (_, p) = merged(&l, model, &[(A, &delta.encode().unwrap())]);
+                assert!(p.conflicts.is_empty(), "{ty}: {value:?}");
+                assert_eq!(
+                    p.db.one("SELECT x FROM t", [], true).unwrap().rows,
+                    expected,
+                    "{ty} {options}: {value:?}"
+                );
+            }
+        }
+    }
+}

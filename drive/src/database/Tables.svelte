@@ -47,12 +47,12 @@
 
   function select(row?:Cell[]) {
     failure="";
-    if(row && keys.some(i=>field(row[i]).locked)) {
+    if(row && keys.some(i=>field(row[i],columns[i]).locked)) {
       failure="This row has a key that cannot be edited in the grid. Use the SQL console.";
       return;
     }
     original=row;
-    values=columns.map((c,i)=>field(row?.[i]));
+    values=columns.map((c,i)=>field(row?.[i],c));
     deleting=false;
     edited=true;
   }
@@ -64,7 +64,7 @@
     try {
       const name=quote(table.name);
       const fields=values.flatMap((f,i)=>{
-        const before=field(original?.[i]);
+        const before=field(original?.[i],columns[i]);
         if(f.locked || f.kind==="DEFAULT" || (original && columns[i].key) ||
           (f.kind===before.kind && f.raw===before.raw)) return [];
         return [i];
@@ -77,7 +77,7 @@
         if(!deleting && !fields.length){cancel();return;}
         sql=(deleting?"DELETE FROM "+name:"UPDATE "+name+" SET "+fields.map(i=>col(i)+"="+marker(i)).join(", "))+
           " WHERE "+keys.map(i=>col(i)+" IS ?").join(" AND ");
-        for(const i of keys)params.push(parameter(field(original[i]),columns[i].name));
+        for(const i of keys)params.push(parameter(field(original[i],columns[i]),columns[i].name));
       } else {
         const names=fields.map(col);
         const markers:string[]=fields.map(marker);

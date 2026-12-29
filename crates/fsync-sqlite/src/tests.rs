@@ -4,6 +4,7 @@ mod triggers;
 mod values;
 
 use super::*;
+use crate::model::Atom;
 use fsync_client::DeviceId;
 
 const A: DeviceId = DeviceId([1; 16]);
@@ -98,7 +99,7 @@ fn concurrent_crdts_in_one_atomic_row() {
     assert_eq!(alternatives.len(), 2);
     let key = row.internal(&layout).unwrap();
     let bytes = model
-        .resolve(&layout, A, key, 1, &Atom::Text("B".into()))
+        .resolve(&layout, A, key, 1, &strv("B"))
         .unwrap()
         .encode()
         .unwrap();

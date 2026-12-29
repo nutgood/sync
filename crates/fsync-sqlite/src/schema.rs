@@ -2,7 +2,10 @@
 //! always come from SQLite's own catalogue, never directly from an event.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, types::ValueRef};
+use rusqlite::{
+    Connection,
+    types::{Value, ValueRef},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -106,9 +109,9 @@ pub struct Column {
     pub required: bool,
     /// Effective merge policy.
     pub merge: Merge,
-    /// SQLite converts a REAL to the integer it equals. See [Atom::integral].
+    /// How SQLite converts a value that it stores in this column.
     #[serde(skip)]
-    pub(crate) integral: bool,
+    pub(crate) affinity: Affinity,
 }
 
 /// A synchronized base table. Views are queried normally through SQLite.
@@ -143,11 +146,24 @@ impl Table {
         indices.into_iter().map(|(_, i)| i).collect()
     }
     pub(crate) fn canonical(&self, column: usize, value: Atom) -> Atom {
-        if self.columns.get(column).is_some_and(|c| c.integral) {
-            value.integral()
-        } else {
-            value
+        match self.columns.get(column).map(|c| c.affinity) {
+            // SQLite converts a REAL to the integer it equals.
+            Some(Affinity::Integer | Affinity::Numeric) => value.integral(),
+            _ => value,
         }
+    }
+    /// The stored form of a value that does not pass through a statement on
+    /// this table. For example, 10 becomes 10.0 in a REAL column. Ask SQLite,
+    /// which also decides what text is a number and how to write one.
+    pub(crate) fn convert(&self, column: usize, value: &Value) -> Result<Atom> {
+        let affinity = self.columns[column].affinity.name();
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(&format!("CREATE TABLE cell(value {affinity})"))?;
+        db.execute("INSERT INTO cell VALUES(?)", [value])?;
+        let stored = db.query_row("SELECT value FROM cell", [], |r| {
+            Ok(Atom::read(r.get_ref(0)?))
+        })??;
+        Ok(self.canonical(column, stored))
     }
     /// Read the replicated columns. The flag tells whether SQLite holds a
     /// value that no replica could load again, such as a negative zero.
@@ -311,8 +327,11 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
             validate_affinity(&name, &field, affinity, merge)?;
             columns.push(Column {
                 // A STRICT table stores any value in an ANY column as it is.
-                integral: matches!(affinity, Affinity::Integer | Affinity::Numeric)
-                    && !(strict && datatype.eq_ignore_ascii_case("ANY")),
+                affinity: if strict && datatype.eq_ignore_ascii_case("ANY") {
+                    Affinity::Blob
+                } else {
+                    affinity
+                },
                 name: field,
                 datatype,
                 key,
@@ -338,7 +357,7 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
                     key: 1,
                     required: true,
                     merge: Merge::Register,
-                    integral: true,
+                    affinity: Affinity::Integer,
                 },
             );
         }
@@ -428,13 +447,26 @@ fn actions(conn: &Connection, tables: &[Table]) -> Result<(BTreeSet<usize>, bool
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Affinity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Affinity {
     Integer,
     Text,
     Blob,
     Real,
     Numeric,
+}
+
+impl Affinity {
+    /// A declared type with this affinity.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Integer => "INTEGER",
+            Self::Text => "TEXT",
+            Self::Blob => "BLOB",
+            Self::Real => "REAL",
+            Self::Numeric => "NUMERIC",
+        }
+    }
 }
 
 /// SQLite looks for these parts of a declared type in the same order.
@@ -517,7 +549,11 @@ mod tests {
                     false,
                 )
                 .is_ok_and(|q| q.rows == [[rusqlite::types::Value::Text("integer".into())]]);
-            assert_eq!(tables[0].columns[1].integral, stored, "{ty} {options}");
+            let integral = matches!(
+                tables[0].columns[1].affinity,
+                Affinity::Integer | Affinity::Numeric
+            );
+            assert_eq!(integral, stored, "{ty} {options}");
         }
     }
 
