@@ -328,8 +328,9 @@ before writing documents close to the limits.
   them. That includes a reserved bit in operation tags and an unused table of
   tree positions. The one difference is a table that would expand to more than
   the cost limit in bytes, which is too large.
-- Two devices that already recorded different results keep them until they
-  adopt a common checkpoint. Replaying a log with new rules cannot repair that.
+- An upgrade [replays the retained log](document-checkpoints.md#after-an-upgrade)
+  with the new rules. If the devices already disagree in their base
+  checkpoints, they need a common checkpoint to agree on those older edits.
 - Loading a history near the cost limit takes well over 100 MiB on a 64-bit
   host, and up to about 370 MiB if its last change took it over the limit. An
   edit of an older revision holds two engines.
