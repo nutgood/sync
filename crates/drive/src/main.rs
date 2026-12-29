@@ -228,12 +228,39 @@ fn configure_storage(cli: &Cli, cfg: &mut Config) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn run(mut cli: Cli) -> Result<(), Failure> {
+async fn run(cli: Cli) -> Result<(), Failure> {
+    if cli.command.is_some() {
+        // A signal keeps its default action. A script must not take an interrupted
+        // command for a finished one.
+        return prepare(cli).await.map(drop);
+    }
+    let mut stop = Box::pin(fsync_server::shutdown_signal());
+    // In its own task, so that a mount that does not answer cannot delay the signal.
+    let ready = tokio::select! {
+        ready = tokio::spawn(prepare(cli)) => ready??,
+        () = &mut stop => return Ok(()),
+    };
+    let Some((server, app, listener)) = ready else {
+        return Ok(());
+    };
+    let state = server.state().clone();
+    tokio::select! {
+        result = server.serve_router(app, listener, stop) => result?,
+        _ = host::housekeeping(state) => unreachable!(),
+    }
+    Ok(())
+}
+
+type Ready = (Server, axum::Router, tokio::net::TcpListener);
+
+/// Completes a one-shot command, or everything before the server asks for admission.
+/// The latter is safe to abandon at any point, like after a crash.
+async fn prepare(mut cli: Cli) -> Result<Option<Ready>, Failure> {
     #[cfg(target_os = "linux")]
     if let Some(Command::PrepareNativeSource { mount, root }) = cli.command {
         fsync_server::pools::prepare_native_source(&root, &mount)?;
         println!("Source ready. Keep .sync-staging private and include it in volume backups.");
-        return Ok(());
+        return Ok(None);
     }
     if let Some(Command::AdminKey { out }) = cli.command {
         use std::io::Write;
@@ -247,10 +274,11 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         let mut target = options.open(out)?;
         writeln!(target, "{}", identity::token()?)?;
         target.sync_all()?;
-        return Ok(());
+        return Ok(None);
     }
     if let Some(Command::Healthcheck { connect }) = cli.command {
-        return health::check(connect.unwrap_or_else(|| cli.listen.to_string())).await;
+        health::check(connect.unwrap_or_else(|| cli.listen.to_string())).await?;
+        return Ok(None);
     }
     let mut database = fsync_server::store::DatabaseConfig::default();
     database.apply_env(|k| std::env::var(k).ok())?;
@@ -293,7 +321,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         println!(
             "Metadata migrated to PostgreSQL. Keep this data directory and database together."
         );
-        return Ok(());
+        return Ok(None);
     }
     if let Some(Command::VerifyNativeRestore { space, confirm }) = &cli.command {
         let lock = fs::OpenOptions::new()
@@ -316,7 +344,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             fsync_server::pools::verify_native_restore(&cfg, meta, space, confirm.as_deref())
                 .await?;
         println!("{}", serde_json::to_string_pretty(&report)?);
-        return Ok(());
+        return Ok(None);
     }
     if cli.command.is_some() {
         let meta = fsync_server::open_metadata(&Config {
@@ -337,7 +365,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         if let Some(code) = id.invite(false, system_ms()).await? {
             println!("{}/#setup={code}", site.drive);
         }
-        return Ok(());
+        return Ok(None);
     }
     // Held until the process exits. After a shutdown, blocking file work can briefly
     // outlive this function and must not overlap with the next process.
@@ -412,12 +440,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
         println!("Create your first account (private, single use, expires in 24 hours)");
         println!("{origin}/#setup={code}");
     }
-    let state = server.state().clone();
-    tokio::select! {
-        result = server.serve_router(app, listener, fsync_server::shutdown_signal()) => result?,
-        _ = host::housekeeping(state) => unreachable!(),
-    }
-    Ok(())
+    Ok(Some((server, app, listener)))
 }
 
 fn main() -> Result<(), Failure> {

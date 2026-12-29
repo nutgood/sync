@@ -188,7 +188,9 @@ async fn live_foundation_cluster_graceful_restart_reuses_address_and_exclusive_s
             // A new server instance and connection, just as on a process
             // restart. Never wait for an eight-second stale peer expiry.
             let shutdown = async move {
-                assert!(state.serving() && state.worker_leader());
+                while !(state.serving() && state.worker_leader()) {
+                    sleep(Duration::from_millis(5)).await;
+                }
             };
             timeout(SECOND * 4, server.serve(listener, shutdown))
                 .await

@@ -65,7 +65,7 @@ Use a distinct label of 1–128 ASCII letters, digits, dots, hyphens or undersco
 
 ### Stop a server
 
-These steps apply to every metadata backend, including a single server with SQLite. On `SIGTERM` or Ctrl-C the process:
+These steps apply to every metadata backend, including a single server with SQLite. During startup, for example while it waits for the database or admission, the server exits within a few seconds of the signal. An interrupted migration rolls back and runs again on the next start. Once running, on `SIGTERM` or Ctrl-C the process:
 
 1. Stops accepting connections and answers new requests on open connections with 503. It closes realtime sockets with code 1001 and ends long polls with an empty page. It stops periodic maintenance. [Native storage passes](space-storage.md#when-sync-checks-a-tree) stop before their next change.
 2. Keeps its database admission while running uploads, downloads and commits finish, for up to `FSYNC_SHUTDOWN_TIMEOUT_SECS`, 40 by default. This includes commits whose client has already disconnected. Realtime sockets stay open for at most 5 seconds after the last HTTP connection. A commit sent over one still finishes, but its reply can be lost. The standalone server also accepts `shutdown_timeout_secs` at the top of its configuration file. A database session lost during this time interrupts the remaining requests.

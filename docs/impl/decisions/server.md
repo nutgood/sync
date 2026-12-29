@@ -139,7 +139,8 @@ impl Server {
     pub fn router(&self) -> axum::Router;                 // complete app incl. /oidc
     pub fn workers(&self) -> Workers;                     // cheap clone
     /// Binds nothing itself; serves on `listener` until `shutdown` resolves.
-    /// Starts the periodic worker scheduler iff cfg.workers.enabled.
+    /// Starts the periodic worker scheduler iff cfg.workers.enabled. Polls `shutdown`
+    /// from the start, so that it also ends the wait for admission.
     pub async fn serve(self, listener: tokio::net::TcpListener,
                        shutdown: impl Future<Output = ()> + Send + 'static) -> std::io::Result<()>;
 }
@@ -2573,6 +2574,11 @@ small-op threshold 4,096 B; enrollment lifetime 15 min.
 
 Create `data_dir`, `tmp/` (emptied), `blobs/`; open SQLite and create tables; load or
 create the dev issuer key; build deps; spawn workers when enabled.
+
+`serve` handles SIGTERM and Ctrl-C before any of these steps, since the first process of a
+container has no default action for them. A signal abandons the startup like a crash would,
+so every step MUST be safe to repeat. One-shot commands keep the default action, so that an
+interrupted command never reports success.
 
 ### S-15.4 Binary
 

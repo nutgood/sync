@@ -192,6 +192,21 @@ fn sign_grant(
 }
 
 async fn serve(config: Option<PathBuf>) -> Result<(), String> {
+    let mut stop = Box::pin(fsync_server::shutdown_signal());
+    // In its own task, so that a mount that does not answer cannot delay the signal.
+    let (server, listener) = tokio::select! {
+        ready = tokio::spawn(prepare(config)) => ready.map_err(|e| e.to_string())??,
+        () = &mut stop => return Ok(()),
+    };
+    server
+        .serve(listener, stop)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Everything before the server asks for admission. Safe to abandon at any point, like
+/// after a crash.
+async fn prepare(config: Option<PathBuf>) -> Result<(Server, tokio::net::TcpListener), String> {
     let cfg = Config::load(config).map_err(|e| e.to_string())?;
     let filter = tracing_subscriber::EnvFilter::try_new(&cfg.log_filter)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -204,10 +219,7 @@ async fn serve(config: Option<PathBuf>) -> Result<(), String> {
         .map_err(|e| format!("binding {}: {e}", cfg.listen))?;
     tracing::info!(listen = %cfg.listen, public_url = %cfg.public_url, "fsync-server starting");
     let server = Server::new(cfg, deps).await.map_err(|e| e.to_string())?;
-    server
-        .serve(listener, fsync_server::shutdown_signal())
-        .await
-        .map_err(|e| e.to_string())
+    Ok((server, listener))
 }
 
 fn main() -> ExitCode {

@@ -12,6 +12,8 @@ use tower::ServiceExt;
 
 struct Scripted {
     db: Arc<dyn MetaStore>,
+    /// Whether the coordination service answers at all.
+    silent: bool,
     /// Whether the coordination service currently grants a session.
     up: watch::Sender<bool>,
     attempts: AtomicU32,
@@ -35,6 +37,9 @@ impl MetaStore for Scripted {
 impl ClusterStore for Scripted {
     async fn participate(&self, state: &AppState, started: &mut Option<Startup>) -> io::Result<()> {
         self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.silent {
+            std::future::pending::<()>().await;
+        }
         let mut up = self.up.subscribe();
         if !*up.borrow_and_update() {
             return Err(io::Error::other("refused"));
@@ -82,6 +87,7 @@ impl ClusterStore for Scripted {
 #[derive(Clone, Copy)]
 struct Setup {
     coordinated: bool,
+    silent: bool,
     workers: bool,
     shutdown_timeout_secs: u64,
 }
@@ -103,6 +109,7 @@ impl Node {
     async fn start(coordinated: bool, shutdown_timeout_secs: u64) -> Self {
         let node = Self::launch(Setup {
             coordinated,
+            silent: false,
             workers: false,
             shutdown_timeout_secs,
         })
@@ -128,6 +135,7 @@ impl Node {
         let script = setup.coordinated.then(|| {
             Arc::new(Scripted {
                 db: deps.meta.clone(),
+                silent: setup.silent,
                 up: watch::channel(true).0,
                 attempts: AtomicU32::new(0),
                 released: AtomicBool::new(false),
@@ -294,6 +302,7 @@ async fn shutdown_waits_for_a_commit_whose_client_disconnected() {
 async fn maintenance_stops_when_a_single_server_drains() {
     let mut node = Node::launch(Setup {
         coordinated: false,
+        silent: false,
         workers: true,
         shutdown_timeout_secs: 30,
     })
@@ -321,6 +330,25 @@ async fn maintenance_stops_when_a_single_server_drains() {
     node.release.notify_one();
     assert_eq!(held.await.unwrap().0, 200);
     node.ended().await;
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_wait_for_admission() {
+    let mut node = Node::launch(Setup {
+        coordinated: true,
+        silent: true,
+        workers: true,
+        shutdown_timeout_secs: 30,
+    })
+    .await;
+    let script = node.script.clone().unwrap();
+    node.until("joining", |_| script.attempts.load(Ordering::SeqCst) == 1)
+        .await;
+    node.signal().await;
+    let state = node.state.clone();
+    node.ended().await;
+    assert!(script.released.load(Ordering::SeqCst));
+    assert!(!state.serving() && state.activity().reconnects == 0);
 }
 
 #[tokio::test]

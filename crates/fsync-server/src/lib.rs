@@ -268,7 +268,8 @@ impl Server {
 
     /// Serves on `listener` until `shutdown` resolves (S-1.3). Starts the periodic
     /// workers iff `workers.enabled`. At shutdown realtime connections and long polls
-    /// end at once and other requests get `shutdown_timeout_secs` to finish.
+    /// end at once and other requests get `shutdown_timeout_secs` to finish. A shutdown
+    /// while the server still waits for admission ends that wait.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn serve(
         self,
@@ -289,7 +290,20 @@ impl Server {
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let metrics = metrics::Listener::bind(&self.state.cfg.metrics).await?;
-        let tasks = cluster::start(&self.state).await?;
+        let mut shutdown = Box::pin(shutdown);
+        let tasks = tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                // The database may have granted the admission already.
+                self.state.coordination.stop();
+                if let Some(db) = self.state.meta.cluster_store() {
+                    db.disconnect();
+                    db.shutdown().await;
+                }
+                return Ok(());
+            }
+            tasks = cluster::start(&self.state) => tasks?,
+        };
         let app = app.layer(axum::middleware::from_fn_with_state(
             self.state.clone(),
             cluster::available,
@@ -345,18 +359,39 @@ impl Server {
 }
 
 /// Resolves on the first request to stop the process: Ctrl-C, or SIGTERM from a
-/// service manager or container runtime.
+/// service manager or container runtime. Handles signals from the call on, not only once
+/// polled. Until then Linux discards a SIGTERM to the first process of a container, so
+/// call this before any slow part of the startup. Must run inside a Tokio runtime.
 #[cfg(not(target_arch = "wasm32"))]
-pub async fn shutdown_signal() {
+pub fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
-    if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = sig.recv() => {},
+    let signals = {
+        use tokio::signal::unix::{SignalKind, signal};
+        [SignalKind::interrupt(), SignalKind::terminate()].map(|kind| {
+            signal(kind)
+                .inspect_err(|error| tracing::warn!(%error, "could not handle a stop signal"))
+                .ok()
+        })
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            let [interrupt, terminate] = signals.map(async |signal| match signal {
+                Some(mut signal) => {
+                    signal.recv().await;
+                }
+                None => std::future::pending().await,
+            });
+            tokio::select! {
+                () = interrupt => {}
+                () = terminate => {}
+            }
         }
-        return;
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
-    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// How long abandoned blocking work may delay the exit of a stopped process. A file
