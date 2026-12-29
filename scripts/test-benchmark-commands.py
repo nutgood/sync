@@ -73,6 +73,22 @@ class Commands(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fallback_application_name"):
                 driver["client_env"]({"fallback_application_name": "other"})
 
+    def test_driver_and_pgbench_ignore_inherited_libpq_options(self):
+        driver = load("benchmark-postgres.py", psycopg=(), psycopg_conninfo=("conninfo_to_dict",))
+        libpq = mock.Mock()
+        libpq.Conninfo.get_defaults.return_value = [
+            mock.Mock(keyword=b"options", envvar=b"PGOPTIONS"),
+        ]
+        with (mock.patch.object(driver["psycopg"], "pq", libpq, create=True),
+              mock.patch.dict(driver["client_env"].__globals__, conninfo_to_dict=dict),
+              mock.patch.dict(os.environ, PGOPTIONS="-c synchronous_commit=off")):
+            with driver["explicit_settings"]():
+                self.assertNotIn("PGOPTIONS", os.environ)
+                self.assertNotIn("PGOPTIONS", driver["client_env"]({}))
+                setting = "-c synchronous_commit=on"
+                self.assertEqual(driver["client_env"]({"options": setting})["PGOPTIONS"], setting)
+            self.assertEqual(os.environ["PGOPTIONS"], "-c synchronous_commit=off")
+
     def test_existing_reports_are_kept(self):
         postgres = load("benchmark-postgres.py", psycopg=(), psycopg_conninfo=("conninfo_to_dict",))
         storage = load("test-storage.py")

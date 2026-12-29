@@ -6,6 +6,7 @@ its own scratch schema. Use a dedicated local database. The write tests
 consume disk, issue notifications and do not measure application traffic.
 """
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,18 @@ import time
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
+
+
+@contextmanager
+def explicit_settings():
+    """Run the driver and its worker threads with only the DSN's libpq settings."""
+    inherited = {k: v for k, v in os.environ.items() if k.startswith("PG")}
+    try:
+        for name in inherited:
+            del os.environ[name]
+        yield
+    finally:
+        os.environ.update(inherited)
 
 
 def client_env(dsn):
@@ -110,6 +123,13 @@ def main():
     if args.output.exists():
         parser.error(f"{args.output} exists, choose a new --output")
     dsn = Path(os.environ["FSYNC_TEST_DATABASE_URL_FILE"]).read_text().strip()
+    # libpq also reads PG* for options missing from the DSN. Keep the
+    # environment stable until the last snapshot worker has disconnected.
+    with explicit_settings():
+        measure(args, dsn)
+
+
+def measure(args, dsn):
     env = client_env(dsn)
     schema = "syncbench_" + secrets.token_hex(8)
     data = {"seconds": args.seconds, "samples": []}
