@@ -76,6 +76,20 @@ export async function connectWindow(channel:string) {
   catch (e) { deliver(channel,{error:e instanceof Error?e.message:"Couldn’t reach the provider."}); throw e; }
 }
 
+// True in the separate window that signs in on behalf of an open tab.
+export function inSignInWindow() {
+  const saved=sessionStorage.getItem(storageKey);
+  return !!saved && !!(JSON.parse(saved) as Pending).channel;
+}
+
+// Tell the original tab when this window gives up on the provider's response.
+export function abandonSignIn() {
+  if (!inSignInWindow()) return;
+  const {channel}:Pending=JSON.parse(sessionStorage.getItem(storageKey)!);
+  sessionStorage.removeItem(storageKey);
+  deliver(channel!,{error:"Sign-in was cancelled. Try again."});
+}
+
 export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|null> {
   const saved=sessionStorage.getItem(storageKey);
   sessionStorage.removeItem(storageKey);

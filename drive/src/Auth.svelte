@@ -1,7 +1,7 @@
 <script lang="ts">
   import { restoreText } from "./recovery";
   import { onDestroy, onMount } from "svelte";
-  import { configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
+  import { abandonSignIn, configuration, connectInWindow, connectWindow, discardGrant, finishSignIn, inSignInWindow, nativeReturn, redirectToProvider, type ServerConfig } from "./oidc";
   import { observeOpen, openSessions } from "./tabs";
   import { browserLock, type BrowserLock } from "./store";
   import { ArrowLeft, ArrowRight, Server, Eye, EyeOff, KeyRound, MonitorSmartphone, ShieldCheck } from "@lucide/svelte";
@@ -76,15 +76,21 @@
       await action("login");
     }
   }
-  async function load(url:URL|null) {
+  // The provider's response, until this page starts to redeem it. Its code
+  // works once, so a failure before that point must not lose it.
+  let callback=$state.raw<URL|null>(null);
+  async function load() {
     error="";
     loading=true;
+    const url=callback;
     try {
       if (url?.pathname==="/drive/oidc/connect") {
+        callback=null;
         await connectWindow(url.hash.slice(1));
         return;
       }
       options=await configuration();
+      callback=null;
       if (url) {
         if (options.oidc && (appCallback=nativeReturn(url.searchParams,options.oidc.issuer))) return;
         const grant=await finishSignIn(url.searchParams);
@@ -95,9 +101,10 @@
     finally { loading=false; }
   }
   onMount(()=>{
-    const callback=takeHandoff();
-    void load(callback);
-    if (callback || !onOpen) return;
+    callback=takeHandoff();
+    const returning=!!callback;
+    void load();
+    if (returning || !onOpen) return;
     // Don't replace an invitation, password, or in-progress sign-in. After a
     // deliberate sign-out, only rejoin the same account on a fresh sign-in.
     let listening=true;
@@ -244,6 +251,7 @@
   <button type="button" class="text-button" onclick={back}><ArrowLeft size={15}/> Back to sign in</button>
 {/snippet}
 
+<svelte:window onpagehide={()=>{if (callback) abandonSignIn();}}/>
 <AuthFrame>
   {#if loading}
     <p class="inline"><Spinner/>Connecting to Drive…</p>
@@ -263,7 +271,8 @@
   {:else if !options}
     <h1>Drive is unavailable</h1>
     {@render feedback()}
-    <Button class="primary wide" onclick={()=>void load(null)}>Try again</Button>
+    <Button class="primary wide" onclick={()=>void load()}>Try again</Button>
+    {#if callback && inSignInWindow()}<Button class="wide" onclick={()=>{callback=null;abandonSignIn();}}>Cancel sign-in</Button>{/if}
   {:else if stale}
     <ReloadDrive path={join ?? (invite ? "/#setup=" + encodeURIComponent(invite) : "/")}/>
   {:else if phase?.phase === "removed" && client}

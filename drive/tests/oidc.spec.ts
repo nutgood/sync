@@ -404,6 +404,59 @@ test("public OIDC clients can require provider login, cancel and recover from st
   }finally{await close();}
 });
 
+test("a brief outage on return from the provider doesn’t discard the sign-in",async({page,context})=>{
+  const {drive,provider,close}=await start();
+  let failures=0;
+  await context.route("**/v1/identity/config",async route=>{
+    if (failures && new URL(route.request().headers().referer ?? drive.origin).origin===drive.origin) {
+      failures--;
+      return route.fulfill({status:503,body:""});
+    }
+    await route.continue();
+  });
+  try {
+    // A first-time user keeps the setup link that started this sign-in.
+    await page.goto(drive.setup);
+    await expect(authButton(page)).toBeEnabled();
+    failures=2;
+    await authButton(page).click();
+    await expect(heading(page,"Drive is unavailable")).toBeVisible();
+    await expect(button(page,"Cancel sign-in")).toHaveCount(0);
+    await button(page,"Try again").click();
+    await expect(page.getByRole("alert")).toContainText("unavailable");
+    expect(provider.exchanges).toBe(0);
+    await button(page,"Try again").click();
+    await finishSetup(page);
+    expect([provider.authorizations,provider.exchanges]).toEqual([1,1]);
+    await sync(page);
+    await signOut(page);
+
+    // Signing in for an invitation uses a separate window.
+    await page.goto(drive.origin+"/join/test#key");
+    const separate=async()=>{
+      await expect(authButton(page)).toBeEnabled();
+      failures=1;
+      const [popup]=await Promise.all([page.waitForEvent("popup"),authButton(page).click()]);
+      await expect(heading(popup,"Drive is unavailable")).toBeVisible();
+      await expect(heading(page,"Continue signing in")).toBeVisible();
+      return popup;
+    };
+    const cancelled=await separate();
+    await button(cancelled,"Cancel sign-in").click();
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    const closed=await separate();
+    // Close it as the browser does, which still fires pagehide.
+    await closed.close({runBeforeUnload:true});
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    expect(provider.exchanges).toBe(1);
+    const retried=await separate();
+    await button(retried,"Try again").click();
+    await expect(heading(page,"Continue signing in")).toHaveCount(0);
+    await expect.poll(()=>provider.exchanges).toBe(2);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally {await close();}
+});
+
 test("a reload waits briefly for the previous writer without starting a second one",async({page,context})=>{
   const {drive,provider,close}=await start({only:true,open:true});
   try {
