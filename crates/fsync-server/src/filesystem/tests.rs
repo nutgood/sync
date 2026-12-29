@@ -734,6 +734,80 @@ fn a_rename_after_an_atomic_save_keeps_the_original_history() {
 }
 
 #[test]
+fn a_backup_made_by_an_atomic_save_leaves_the_history_with_the_original() {
+    for history in ["managed", "full"] {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let db = open(d, &cfg.replace("full", history), ManualClock::new(100)).unwrap();
+        let root = d.join("photos");
+        let sub = db.mkdir(0, "sub".into()).unwrap().node;
+        // One sorts before the original and the other one after it.
+        for (case, (backup, indexed)) in [
+            (".bak", false),
+            (".bak", true),
+            (".dwg~", false),
+            (".dwg~", true),
+            ("sub", false),
+            ("sub", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("drawing {case}.dwg");
+            let (parent, saved) = match backup {
+                "sub" => (sub, name.clone()),
+                suffix => (0, format!("drawing {case}{suffix}")),
+            };
+            let old_path = if parent == sub {
+                root.join("sub").join(&saved)
+            } else {
+                root.join(&saved)
+            };
+            let context = format!("{history} {backup} {indexed}");
+            let user = &[1; 48];
+            let key = start(&db, &name, 5, None);
+            db.part(user, key.clone(), 0, b"first").unwrap();
+            let first = db.finish(user, key, None).unwrap();
+            let key = start(&db, &name, 6, Some(&first));
+            db.part(user, key.clone(), 0, b"second").unwrap();
+            let second = db.finish(user, key, None).unwrap();
+            for contents in ["third save", "a fourth save"] {
+                fs::write(root.join("drawing.tmp"), contents).unwrap();
+                if indexed {
+                    db.scan(0).unwrap();
+                }
+                fs::rename(root.join(&name), &old_path).unwrap();
+                fs::rename(root.join("drawing.tmp"), root.join(&name)).unwrap();
+                db.scan(sub).unwrap();
+                db.scan(0).unwrap();
+                let live = db.named(0, &name).unwrap().unwrap().entry;
+                assert_eq!(live.node, first.node, "{context}");
+                assert_eq!(content(&db, &live), contents);
+            }
+            assert!(db.retained(first.node, first.version).is_ok());
+            assert_eq!(
+                db.retained(first.node, second.version).is_ok(),
+                history == "full",
+                "{context}"
+            );
+            let old = db.named(parent, &saved).unwrap().unwrap().entry;
+            assert_ne!(old.node, first.node);
+            assert_eq!(content(&db, &old), "third save");
+            // Purging the backup leaves the history alone, and it still
+            // follows a later rename.
+            let gone = db.delete(old.target()).unwrap();
+            db.purge(Some(gone.target()), None).unwrap();
+            let renamed = format!("final {case}.dwg");
+            fs::rename(root.join(&name), root.join(&renamed)).unwrap();
+            db.scan(0).unwrap();
+            let moved = db.named(0, &renamed).unwrap().unwrap().entry;
+            assert_eq!(moved.node, first.node, "{context}");
+            assert!(db.retained(first.node, first.version).is_ok());
+        }
+    }
+}
+
+#[test]
 fn only_full_reads_of_small_uncaptured_live_files_request_history() {
     for full in [true, false] {
         let (t, cfg) = setup();

@@ -229,9 +229,15 @@ impl Catalog {
                 match self.directory(e.parent) {
                     Ok(old) => match paths::inspect(&old, &e.name) {
                         Err(Fault::Missing) => {}
-                        Ok(Some(other)) if other.identity != stamp.identity => {}
                         // The file is still under its old name.
-                        Ok(Some(_)) => return Ok(None),
+                        Ok(Some(other)) if other.identity == stamp.identity => return Ok(None),
+                        // An application kept the previous file as a backup
+                        // and saved a new one. The history belongs to the
+                        // name in use, however the backup's name is sorted.
+                        Ok(Some(other)) if e.kind == Kind::File && other.kind == Kind::File => {
+                            continue;
+                        }
+                        Ok(Some(_)) => {}
                         Ok(None) => continue,
                         Err(e) => return Err(e),
                     },
