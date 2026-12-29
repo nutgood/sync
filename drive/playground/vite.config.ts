@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { fileURLToPath } from "node:url";
@@ -7,11 +8,26 @@ import { calls,extensions,appCalls,sources,derivations } from "./source-index.ts
 
 import {purposes} from "./src/purposes.ts";
 import {terms,named} from "./src/guide/terms/index.ts";
+import {steps} from "./src/guide/key-paths.ts";
+import {sourcesByStep} from "./src/guide/sources.ts";
 
-for(const term of terms) {
-  if(term.source && !Object.hasOwn(sources.index,term.source)) {
-    throw new Error("No Rust source for "+term.name+" ("+term.source+")");
+// The page leaves out the link to a topic without any source. Find a wrong
+// topic here so that no link goes missing.
+function checkSource(owner:string,topic:string){
+  if(!Object.hasOwn(sources.index,topic)){
+    throw new Error("No Rust source for "+owner+" ("+topic+")");
   }
+}
+for(const term of terms)if(term.source)checkSource(term.name,term.source);
+for(const step of Object.values(steps))checkSource("the key map step "+step.title,step.source);
+for(const [lesson,topics] of Object.entries(sourcesByStep)){
+  for(const topic of topics)checkSource("the lesson "+lesson,topic);
+}
+const pages=new URL("./src/",import.meta.url);
+for(const name of readdirSync(pages,{recursive:true,encoding:"utf8"})){
+  if(!name.endsWith(".svelte"))continue;
+  const page=readFileSync(new URL(name.replaceAll("\\","/"),pages),"utf8");
+  for(const [,topic] of page.matchAll(/<Source topic="([^"]+)"/g))checkSource(name,topic);
 }
 
 const jobs=new Set(purposes.map(p=>p.context));

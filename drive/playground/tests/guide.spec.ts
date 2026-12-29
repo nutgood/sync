@@ -1,8 +1,12 @@
 import type { Page } from "@playwright/test";
 import { test, expect, offline, button } from "./browser";
+import { sourcesByStep } from "../src/guide/sources";
 
 type Choice = "first" | "last" | "middle";
+const lessonId = (page: Page) => new URL(page.url()).hash.split("/")[1] ?? "start";
 async function readLesson(page: Page, pick: Choice, phone = false) {
+  const code = page.locator(".proof").getByRole("button", { name: "Read the Rust code" });
+  const links = sourcesByStep[lessonId(page)] ? 1 : 0;
   const task = page.locator(".task");
   await expect(task).toBeVisible();
   async function checkWidth() {
@@ -37,6 +41,7 @@ async function readLesson(page: Page, pick: Choice, phone = false) {
     await expect(after.or(task.getByRole("alert"))).toBeVisible();
     expect(await task.getByRole("alert").allTextContents()).toEqual([]);
     await expect(page.locator(".proof h2")).not.toBeEmpty();
+    await expect(code).toHaveCount(links);
     await checkWidth();
   }
   await expect(task.locator(".complete")).toBeVisible();
@@ -49,8 +54,10 @@ test("complete every chapter and replay every SQLite transaction offline", async
   await expect(button(page, "Open both copies")).toBeVisible();
   const count = await lessons.count();
   expect(count).toBeGreaterThanOrEqual(37);
+  const visited: string[] = [];
   for (let i = 0; i < count; i++) {
     await test.step(await lessons.nth(i).innerText(), async () => {
+      visited.push(lessonId(page));
       await expect(lessons.nth(i)).toHaveAttribute("aria-current", "page");
       await readLesson(page, "first");
       await expect(lessons.nth(i)).toHaveClass(/\bdone\b/);
@@ -58,6 +65,8 @@ test("complete every chapter and replay every SQLite transaction offline", async
     });
   }
   await expect(page.locator(".progress")).toContainText(count + " of " + count + " done");
+  // A misspelled lesson ID would leave out its links to the code.
+  expect(Object.keys(sourcesByStep).filter(id => !visited.includes(id))).toEqual([]);
   const { problems, requests, rollbacks } = await page.evaluate(() => window.audit);
   expect(problems).toEqual([]);
   expect(requests).toBeGreaterThan(100);

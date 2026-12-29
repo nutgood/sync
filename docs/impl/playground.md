@@ -109,6 +109,6 @@ DRIVE_BROWSER=firefox ./drive.sh test-playground
 DRIVE_BROWSER=webkit ./drive.sh test-playground
 ```
 
-The first command uses Chromium. The tests compare the rows after replay with the rows the server saved. They also try the lesson choices, the key map, all three API tours and the offline file.
+The first command uses Chromium. The build stops if a link to the Rust code has no source. The tests compare the rows after replay with the rows the server saved, and check that each request arrives with its reply. They also try the lesson choices, the key map, all three API tours and the offline file.
 
 The [Svelte page](../../drive/playground/src/) sends commands to the [Rust demo](../../crates/fsync-playground/src/). After the first build, run `npm run dev:playground` in `drive/` to work on the page. If you change the Rust code, run `./drive.sh playground` again from the repository root.
