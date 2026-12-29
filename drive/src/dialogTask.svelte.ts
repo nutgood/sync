@@ -9,7 +9,8 @@ export class DialogTask {
     this.busy = true;
     this.error = "";
     try { await action(); }
-    catch (err) { this.error = message(err); }
+    // Closing a save picker is a choice, not a failure.
+    catch (err) { if (!(err instanceof Error && err.name === "AbortError")) this.error = message(err); }
     finally { this.busy = false; }
   }
 }

@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { unzipSync } from "fflate";
-import { writeFile } from "node:fs/promises";
+import { truncate, writeFile } from "node:fs/promises";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
@@ -437,4 +437,47 @@ test("a response from before a disconnect cannot clear the offline indicator",as
   } finally { await probe.evaluate(s=>{s.first();s.rest();}); }
   await sync(page);
   await expect(status).toHaveText("Synced");
+});
+
+test("a stalled disk save leaves other tabs downloading, and closing the save dialog is not an error",async({page,context,drive},info)=>{
+  test.skip(!await page.evaluate(()=>"SharedWorker" in window),"Requires shared workers");
+  await context.addInitScript(()=>{
+    Object.defineProperty(window,"showSaveFilePicker",{configurable:true,value:async()=>{
+      if (document.documentElement.dataset.cancel) throw new DOMException("Closed","AbortError");
+      return {createWritable:async()=>new WritableStream({
+        async write() {
+          document.documentElement.dataset.writing="yes";
+          await new Promise<void>(done=>window.addEventListener("resumeOutput",()=>done(),{once:true}));
+          throw new Error("The disk was removed.");
+        },
+      })};
+    }});
+  });
+  await register(page,drive.setup);
+  const name="Long voyage.bin";
+  const file=info.outputPath(name);
+  await writeFile(file,"");
+  await truncate(file,65*1024*1024);
+  await add(page,"Notes.txt","Launch before the wind");
+  await field(page,"Select files to upload").setInputFiles(file);
+  await expect(open(page,name)).toBeVisible({timeout:60_000});
+  await sync(page);
+  const second=await context.newPage();
+  await second.goto(drive.origin);
+  await expect(open(second,"Notes.txt")).toBeVisible();
+
+  await page.evaluate(()=>{document.documentElement.dataset.cancel="yes";});
+  await action(page,name,"Version history");
+  await button(page,"Download").click();
+  await expect(button(page,"Download")).toBeEnabled();
+  await expect(dialog(page).getByRole("alert")).toHaveCount(0);
+  await button(page,"Close").click();
+
+  await page.evaluate(()=>{delete document.documentElement.dataset.cancel;});
+  await action(page,name,"Download");
+  await expect(page.locator("html")).toHaveAttribute("data-writing","yes");
+  const small=await bytes(second,()=>action(second,"Notes.txt","Download"));
+  expect(small.data.toString()).toBe("Launch before the wind");
+  await page.evaluate(()=>window.dispatchEvent(new Event("resumeOutput")));
+  await expect(page.getByRole("alert")).toContainText("The disk was removed.");
 });

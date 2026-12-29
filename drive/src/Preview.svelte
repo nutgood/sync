@@ -18,12 +18,6 @@
   const data = $derived(content());
   const task = new DialogTask();
 
-  function save() {
-    void task.run(async () => {
-      try { await download(bridge,file); }
-      catch (e) { if ((e as Error).name !== "AbortError") throw e; }
-    });
-  }
 </script>
 
 {#if editing}
@@ -39,7 +33,7 @@
         {#if history}<Button icon={History} onclick={history}>Versions</Button>{/if}
         {#if canEdit && data.text?.newline}<Button icon={FilePenLine} onclick={() => editing = true}>Edit</Button>{/if}
         {#if share}<Button icon={Share2} onclick={share}>Share</Button>{/if}
-        <Button icon={Download} class="primary" disabled={task.busy} onclick={save}>Download</Button>
+        <Button icon={Download} class="primary" disabled={task.busy} onclick={() => task.run(() => download(bridge,file))}>Download</Button>
       </div>
     </div>
   </Modal>
