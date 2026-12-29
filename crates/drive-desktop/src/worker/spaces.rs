@@ -1,8 +1,17 @@
 //! Storage choice and optional in-place vault enrollment. The SDK verifies
 //! existing roots. Operator defaults only apply when a home is first created.
 use super::*;
-use fsync_client::{Confidentiality, ImportPlan, SpaceId};
+use fsync_client::{Confidentiality, ImportPlan, ReviewCommand, SpaceId};
 use fsync_tree::ROOT;
+
+/// What to read about a space's external storage.
+pub(super) enum Inspection {
+    Status,
+    /// Wait for the complete check of an offered source.
+    Plan(SpaceId),
+    /// Start, stop or follow that check.
+    Review(SpaceId, Option<ReviewCommand>),
+}
 
 impl Worker {
     pub(super) async fn needs_readable_consent(&self) -> Result<bool> {
@@ -137,19 +146,27 @@ impl Worker {
         &self,
         id: u64,
         root: NodeId,
-        review: Option<SpaceId>,
+        inspection: Inspection,
     ) -> Result<()> {
-        let space = self.storage_target(root, review)?;
+        let expected = match &inspection {
+            Inspection::Status => None,
+            Inspection::Plan(space) | Inspection::Review(space, _) => Some(*space),
+        };
+        let space = self.storage_target(root, expected)?;
         let tx = self.tx.clone();
         tokio::task::spawn_local(async move {
-            let result = if review.is_some() {
-                space
+            let result = match inspection {
+                Inspection::Plan(_) => space
                     .review_native()
                     .await
                     .map(|plan| json!({"plan": plan}))
-                    .map_err(Error::from)
-            } else {
-                match space.storage_status().await {
+                    .map_err(Error::from),
+                Inspection::Review(_, command) => space
+                    .import_review(command)
+                    .await
+                    .map(|review| json!({"review": review}))
+                    .map_err(Error::from),
+                Inspection::Status => match space.storage_status().await {
                     Ok(status) => Ok(json!({"publication": status})),
                     // Older Sync servers have no storage endpoint.
                     Err(fsync_client::Error::Server {
@@ -157,7 +174,7 @@ impl Worker {
                         ..
                     }) => Ok(json!({})),
                     Err(e) => Err(Error::from(e)),
-                }
+                },
             };
             let _ = tx.send(Notice::StorageRead(id, root, space.id(), result));
         });

@@ -175,11 +175,19 @@ impl Worker {
             OpenReadable => self.open_readable().await?,
             UnlockSpaces => return Ok(Some(self.unlock_spaces().await?)),
             StorageStatus { node } => {
-                self.inspect_storage(id, node, None)?;
+                self.inspect_storage(id, node, spaces::Inspection::Status)?;
                 return Ok(None);
             }
             ReviewNative { node, space } => {
-                self.inspect_storage(id, node, Some(space))?;
+                self.inspect_storage(id, node, spaces::Inspection::Plan(space))?;
+                return Ok(None);
+            }
+            ImportReview {
+                node,
+                space,
+                command,
+            } => {
+                self.inspect_storage(id, node, spaces::Inspection::Review(space, command))?;
                 return Ok(None);
             }
             EnableNative { node, space, plan } => {

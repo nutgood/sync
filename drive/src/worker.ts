@@ -573,7 +573,7 @@ function lane({request, blob, preview, stream, libraryEdit}: Packet):Lane|Lane[]
     // these apart from other changes, and removing one has to stop its save.
     case "pin": return;
     case "wait": case "cancelPair": case "signOut": case "renew": case "defer":
-    case "reviewNative": case "storageStatus": case "usage": case "pending": case "cancel": case "spaces": case "entry": case "offline":
+    case "reviewNative": case "importReview": case "storageStatus": case "usage": case "pending": case "cancel": case "spaces": case "entry": case "offline":
     case "approve": case "decline": case "devices": case "invitations":
     case "versions": case "checkpoints": case "access": case "sync": case "trashPlan":
       return;

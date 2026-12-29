@@ -17,6 +17,8 @@ export interface Offline {
 export type Role = "reader" | "writer" | "admin" | "owner";
 export type Confidentiality = "e2ee" | "plaintext";
 export type ImportPlan = import("../../crates/fsync-web/browser/index").ImportPlan;
+export type ImportReview = import("../../crates/fsync-web/browser/index").ImportReview;
+export type ReviewCommand = import("../../crates/fsync-web/browser/index").ReviewCommand;
 export type ServerAccess = import("../../crates/fsync-web/browser/index").ServerAccess;
 export type ServerSharing = import("../../crates/fsync-web/browser/index").ServerSharing;
 export type StorageStatus = import("../../crates/fsync-web/browser/index").StorageStatus;
@@ -219,6 +221,7 @@ export type CallMap = {
   storageStatus: [{space:Id}, StorageStatus];
   enableNative: [{space:Id}, StorageStatus];
   reviewNative: [{space:Id}, ImportPlan];
+  importReview: [{space:Id;command?:ReviewCommand}, ImportReview];
   adoptNative: [{space:Id;plan:ImportPlan}, StorageStatus];
   setServerAccess: [{space:Id;access:ServerAccess}, StorageStatus];
   forgetRemoved: [None, void];

@@ -119,6 +119,10 @@ enum Command {
     ReviewNative {
         space: SpaceId,
     },
+    ImportReview {
+        space: SpaceId,
+        command: Option<fsync_client::ReviewCommand>,
+    },
     SetServerAccess {
         space: SpaceId,
         access: fsync_client::ServerAccess,
@@ -506,6 +510,9 @@ impl BrowserClient {
                     .await?
             )),
             ReviewNative { space } => Ok(json!(s.space_by_id(space).await?.review_native().await?)),
+            ImportReview { space, command } => Ok(json!(
+                s.space_by_id(space).await?.import_review(command).await?
+            )),
             AdoptNative { space, plan } => {
                 Ok(json!(s.space_by_id(space).await?.adopt_native(plan).await?))
             }

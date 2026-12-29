@@ -81,6 +81,11 @@ enum Command {
         node: NodeId,
         space: fsync_client::SpaceId,
     },
+    ImportReview {
+        node: NodeId,
+        space: fsync_client::SpaceId,
+        command: Option<fsync_client::ReviewCommand>,
+    },
     EnableNative {
         node: NodeId,
         space: fsync_client::SpaceId,

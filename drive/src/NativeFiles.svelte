@@ -4,7 +4,7 @@
   import ServerSharing from "./ServerSharing.svelte";
   import StorageIssues from "./StorageIssues.svelte";
   import { audienceLabel } from "./serverAccess";
-  import type { ImportPlan, Space, StorageStatus, ServerAccess } from "./types";
+  import type { ImportReview, ReviewCommand, Space, StorageStatus, ServerAccess } from "./types";
   import { readable } from "./common";
   import Button from "./ui/Button.svelte";
   import CopyButton from "./ui/CopyButton.svelte";
@@ -15,7 +15,8 @@
     bridge:Bridge; space:Space; online:boolean; pending:boolean; changed:()=>void;
   } = $props();
   let status=$state.raw<StorageStatus>();
-  let plan=$state.raw<ImportPlan>();
+  let check=$state.raw<ImportReview>();
+  const plan=$derived(check?.state==="ready" ? check.plan : undefined);
   let reviewing=$state(false);
   let importHelp=$state(false);
   let scan=0;
@@ -76,22 +77,59 @@
     return ()=>{ stopped=true; clearTimeout(timer); document.removeEventListener("visibilitychange",read); };
   });
 
-  function close() { open=false; importHelp=false; error=""; notice=""; plan=undefined; reviewing=false; scan++; }
+  function close() { open=false; importHelp=false; error=""; notice=""; check=undefined; reviewing=false; scan++; }
 
-  async function review() {
+  const pause=(ms:number)=>new Promise(done=>setTimeout(done,ms));
+
+  // The server keeps checking after this window closes. Opening it again
+  // joins the same run, so only follow it here.
+  async function review(action:"start"|"restart"="start") {
     if (!source || busy || !online || stale) return;
     const ticket=++scan;
-    reviewing=true; error=""; plan=undefined;
+    reviewing=true; error=""; check=undefined;
+    let command:ReviewCommand|undefined={action};
+    let failures=0;
     try {
-      const value=await bridge.call("reviewNative",{space:space.id});
-      if (scan!==ticket) return;
-      if (value.space_id!==space.id || value.name!==source) {
-        error="The selected source changed. Close this window and check again.";
-        refresh++;
-      } else plan=value;
-    } catch (err) {
-      if (scan===ticket) error=message(err);
-    } finally { if (scan===ticket) reviewing=false; }
+      while (true) {
+        try {
+          const value:ImportReview=await bridge.call("importReview",{space:space.id,command});
+          if (scan!==ticket) return;
+          if (value.space_id!==space.id || value.name!==source) {
+            check=undefined;
+            error="The selected source changed. Close this window and check again.";
+            refresh++;
+            return;
+          }
+          check=value;
+          failures=0;
+          command=value.state==="interrupted" ? {action:"start"} : undefined;
+          if (value.state==="failed" || value.state==="cancelled") {
+            error=value.reason || "The check stopped. Check again to continue.";
+          }
+          if (value.state!=="running" && value.state!=="interrupted") return;
+        } catch (err) {
+          if (scan!==ticket) return;
+          // Nothing started yet, or the offer was withdrawn meanwhile.
+          if (!check || online && ++failures>5) { check=undefined; throw err; }
+        }
+        await pause(failures || !online ? 2000 : 1000);
+        if (scan!==ticket) return;
+      }
+    } catch (err) { error=message(err); }
+    finally { if (scan===ticket) reviewing=false; }
+  }
+
+  async function stop() {
+    const id=check?.id;
+    if (!id || !reviewing) return;
+    try {
+      const value=await bridge.call("importReview",{space:space.id,command:{action:"cancel",id}});
+      if (check?.id!==id) return;
+      // It may have finished just before the request arrived.
+      check=value;
+      if (value.state==="cancelled") error=value.reason || "The check was stopped.";
+      if (value.state!=="running") { scan++; reviewing=false; }
+    } catch (err) { if (check?.id===id) error=message(err); }
   }
 
   function details() {
@@ -119,7 +157,7 @@
         : await bridge.call("enableNative",{space:space.id});
       changed();
       close();
-    } catch (err) { plan=undefined; error=message(err); }
+    } catch (err) { check=undefined; error=message(err); }
     finally { busy=false; }
   }
 </script>
@@ -147,12 +185,22 @@
           <p class="route"><bdi>{source}</bdi> → <bdi>{space.root?.name || "My Drive"}</bdi></p>
           {#if reviewing}
             <p role="status" class="reviewing"><Spinner size={16}/> Checking files and folders…</p>
+            {#if check && (check.files || check.folders)}
+              <p class="found">{check.files.toLocaleString()} files · {check.folders.toLocaleString()} folders · {readable(check.bytes)} so far</p>
+            {/if}
+            {#if check?.reason}<p>{check.reason}</p>{/if}
+            {#if check && check.elapsed_ms>5000}
+              <p>This can take a while for a large folder. You can close this window. The check continues on the server.</p>
+            {/if}
           {:else if plan}
             <dl aria-label="Import summary">
               <dt>Files</dt><dd>{plan.files.toLocaleString()}</dd>
               <dt>Folders</dt><dd>{plan.folders.toLocaleString()}</dd>
               <dt>Total size</dt><dd title={plan.bytes.toLocaleString()+" bytes"}>{readable(plan.bytes)}</dd>
             </dl>
+            {#if check?.skipped.length}
+              <p>Left out: {check.skipped.map(s=>s.name+" ("+s.count.toLocaleString()+")").join(", ")}. The file server or other apps use these items. They stay in the original folder.</p>
+            {/if}
           {/if}
           {#if status.reason && !error}<p role="status">{status.reason}</p>{/if}
         {:else}
@@ -208,10 +256,11 @@
         {#if error}<p role="alert">{error}</p>{/if}
         {#if !editingShare}
         <footer>
-          <Button onclick={close} disabled={busy}>{approval ? "Cancel" : "Close"}</Button>
+          {#if reviewing && check?.id}<Button onclick={stop}>Stop checking</Button>{/if}
+          <Button onclick={close} disabled={busy}>{approval && !reviewing ? "Cancel" : "Close"}</Button>
           {#if approval && !importHelp}
             {#if source && !plan}
-              <Button class="primary" onclick={review} disabled={!online || busy || stale || reviewing}>Check again</Button>
+              <Button class="primary" onclick={()=>review("restart")} disabled={!online || busy || stale || reviewing}>Check again</Button>
             {:else}
               <Button class="primary" onclick={enable} disabled={!online || busy || stale || reviewing}>
                 {#if busy}<Spinner size={15}/>{/if}{source ? "Import and allow access" : "Allow external access"}
@@ -243,6 +292,7 @@
   details p { margin-top:10px }
   details code { display:block; margin:10px 0; user-select:all; font-size:12px }
   .details .route { color:inherit; font-size:16px; font-weight:600 }
+  .details .found { font-variant-numeric:tabular-nums }
   .reviewing { display:flex; gap:8px; align-items:center }
   dd { text-align:right; margin:0; font-weight:600; font-variant-numeric:tabular-nums }
   footer { display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-top:6px }

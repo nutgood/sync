@@ -56,6 +56,27 @@ export interface ImportPlan {
   bytes: number;
   ticket: string;
 }
+/** The server's check behind an ImportPlan. It continues without this page.
+ * Read it about once a second while running. Start it again if interrupted. */
+export interface ImportReview {
+  space_id: string;
+  name: string;
+  id: string;
+  state: "running" | "interrupted" | "ready" | "failed" | "cancelled";
+  files: number;
+  folders: number;
+  bytes: number;
+  /** Items left out, by the fixed name or pattern that matched. */
+  skipped: { name: string; count: number }[];
+  elapsed_ms: number;
+  /** Present once ready. Pass it unchanged to adoptNative after approval. */
+  plan?: ImportPlan;
+  reason?: string;
+}
+/** Start joins a running check. Restart also discards the last result. */
+export type ReviewCommand =
+  | { action: "start" | "restart" }
+  | { action: "cancel"; id: string };
 export interface SpacePolicy {
   home: Confidentiality;
   allow_e2ee: boolean;
@@ -253,7 +274,10 @@ function openSpace(invoke: Invoke, space: string, watches: Watches, lifetime: Ab
     /** Ask for explicit owner consent before calling. Grants a long-lived service
      * write access and history, including use by external storage writers. */
     enableNative: () => call<StorageStatus>("enableNative"),
-    /** Present counts, label and two-way write access to the primary owner. */
+    /** Start, stop or read the check of the offered source. Imports nothing. */
+    importReview: (command?: ReviewCommand) => call<ImportReview>("importReview", {command}),
+    /** Present counts, label and two-way write access to the primary owner.
+     * Waits for the whole check. Use importReview to show its progress. */
     reviewNative: () => call<ImportPlan>("reviewNative"),
     /** Call only after explicit approval of the reviewed source. */
     adoptNative: (plan: ImportPlan) => call<StorageStatus>("adoptNative", {plan}),

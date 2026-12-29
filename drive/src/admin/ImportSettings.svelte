@@ -1,8 +1,11 @@
 <script module lang="ts">
-  import type { ServerAccess, ServerSharing } from "../types";
+  import type { ImportReview, ServerAccess, ServerSharing } from "../types";
 
   export type Source = {id:string; name:string; pool:string};
-  export type Selected = {name:string; limit:ServerAccess; withdraw:string|null};
+  export type Selected = {
+    name:string; limit:ServerAccess; withdraw:string|null;
+    review?:{state:ImportReview["state"]; items:number; reason:string|null}|null;
+  };
   export type ImportChange =
     | {action:"attach"; source:string; limit:ServerAccess}
     | {action:"withdraw"; source:string}
@@ -24,6 +27,13 @@
   const resuming=$derived(sharing && paused(sharing) && !paused({access:sharing.access,limit:next}));
   const pausing=$derived(sharing && !paused(sharing) && paused({access:sharing.access,limit:next}));
   let confirmed=$state(false);
+
+  function reviewLabel({state,items,reason}:NonNullable<Selected["review"]>) {
+    if (state==="running") return "The owner’s check is running · "+items.toLocaleString()+" items so far"+(reason ? " · "+reason : "");
+    if (state==="ready") return "The owner’s check found "+items.toLocaleString()+" items. They can approve the import.";
+    if (state==="failed") return "The owner’s check failed. "+(reason ?? "");
+    return "The owner’s check stopped before it finished.";
+  }
 </script>
 
 {#snippet chooseLimit()}
@@ -59,6 +69,9 @@
       {/if}
     {:else}
       <small>{limitLabel[selected.limit]} · The owner approves the import in Drive under External files. Sharing stays off until the owner turns it on.</small>
+      {#if selected.review}
+        <small>{reviewLabel(selected.review)}</small>
+      {/if}
       {#if selected.withdraw}
         <Button disabled={busy} onclick={()=>submit({action:"withdraw",source:selected!.withdraw!})}>Withdraw offer</Button>
       {/if}
