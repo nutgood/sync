@@ -521,14 +521,19 @@ package final class DriveModel: ObservableObject {
         dialog.nameFieldStringValue = item.name
         dialog.canCreateDirectories = true
         guard dialog.runModal() == .OK, let url = dialog.url else { return }
-        var args: [String: Any] = ["node": item.id, "destination": url.path]
+        let copy: SavedCopy
+        do { copy = try SavedCopy(url, protecting: dataDirectory) }
+        catch { self.error = error.localizedDescription; return }
+        var args: [String: Any] = ["node": item.id, "destination": copy.download.path]
         if let version { args["version"] = version.id }
         saving = item.name
         Task {
-            defer { saving = nil }
-            if await run("download", args, quiet: true) != nil {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
+            defer { copy.discard(); saving = nil }
+            guard await run("download", args, quiet: true) != nil else { return }
+            do {
+                try copy.commit()
+                reveal([url])
+            } catch { self.error = error.localizedDescription }
         }
     }
 
@@ -601,14 +606,6 @@ package final class DriveModel: ObservableObject {
         library = Library()
         clearPreview()
         go(.drive)
-        do {
-            try enrollment.remove()
-            UserDefaults.standard.removeObject(forKey: finderPreference)
-            UserDefaults.standard.removeObject(forKey: Self.signedOut(enrollment))
-            self.enrollment = nil
-            disconnected = true
-        } catch { offlineError = error.localizedDescription }
-    }
         await retire(enrollment)
     }
 
@@ -630,6 +627,14 @@ package final class DriveModel: ObservableObject {
         domain = nil
         finder = FinderDomain.State()
         if let kept { reveal([kept]) }
+        do {
+            try enrollment.remove()
+            UserDefaults.standard.removeObject(forKey: finderPreference)
+            UserDefaults.standard.removeObject(forKey: Self.signedOut(enrollment))
+            self.enrollment = nil
+            disconnected = true
+        } catch { offlineError = error.localizedDescription }
+    }
 
     package func stop() async {
         closing = true
@@ -641,8 +646,8 @@ package final class DriveModel: ObservableObject {
         watched = nil
         await worker?.waitForExit()
         worker = nil
+        forgetWorkerState()
         clearPreview()
         closing = false
     }
 }
-        forgetWorkerState()

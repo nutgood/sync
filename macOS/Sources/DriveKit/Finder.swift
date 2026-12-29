@@ -124,6 +124,52 @@ package struct FolderIdentity: Decodable, Sendable {
     }
 }
 
+/// A destination chosen in a save panel, which asks before replacing a file.
+/// The helper never overwrites, so download next to an existing file and swap
+/// it in only after every byte has arrived.
+package struct SavedCopy {
+    package let download: URL
+    private let destination: URL
+    private let staging: URL?
+
+    package init(_ destination: URL, protecting data: URL? = nil) throws {
+        self.destination = destination
+        let fm = FileManager.default
+        guard let info = try? fm.attributesOfItem(atPath: destination.path) else {
+            download = destination
+            staging = nil
+            return
+        }
+        guard info[.type] as? FileAttributeType == .typeRegular else {
+            throw DriveError.message("Drive can only replace a regular file. Choose a new name for your copy.")
+        }
+        if let data {
+            let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath().path + "/"
+            guard !parent.hasPrefix(data.resolvingSymlinksInPath().path + "/") else {
+                throw DriveError.message("Choose a folder outside Drive’s application data.")
+            }
+        }
+        let folder = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                appropriateFor: destination, create: true)
+        staging = folder
+        download = folder.appendingPathComponent(destination.lastPathComponent)
+    }
+
+    package func commit() throws {
+        guard staging != nil else { return }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: download, options: .usingNewMetadataOnly)
+        } else {
+            try fm.moveItem(at: download, to: destination)
+        }
+    }
+
+    package func discard() {
+        if let staging { try? FileManager.default.removeItem(at: staging) }
+    }
+}
+
 package enum FinderFiles {
     private static let missing = DriveError.message("This file moved or changed. Sync Drive and try again.")
 
