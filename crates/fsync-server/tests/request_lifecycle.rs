@@ -109,6 +109,21 @@ async fn a_stalled_commit_is_charged() {
     assert!(limited > 0);
 }
 
+// A valid client must be able to retry a stalled body without unblocking
+// the outbox by hand. A malformed *complete* body remains a 400.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authenticated_stalled_commit_is_retryable() {
+    let h = H::start_with(options(true, 1)).await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let sp = create(&h, &a, &s).await;
+    let target = format!("/v1/spaces/{}/commit", sp.hex());
+    let mut conn = h.raw_part(&s, "POST", &target, &[0xa0; 100], CBOR, 1).await;
+    assert_eq!(status(&mut conn, Duration::from_secs(10)).await, Some(503));
+    h.scbor(&s, &target, vec![0xa0])
+        .await
+        .expect(400, "invalid_request");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unfinished_body_times_out() {
     let h = H::start_with(options(false, 1)).await;

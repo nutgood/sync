@@ -173,17 +173,15 @@ impl CommitAuth {
                 state.commit_slots.verified(session.ctx.account_id)?
             }
         };
-        let data = crate::runtime::time::timeout(
-            std::time::Duration::from_secs(state.cfg.uploads.idle_timeout_secs),
-            read_body(
-                state,
-                &parts.headers,
-                body,
-                BodyLimit::new(COMMIT_BYTES as usize),
-            ),
+        // Use the same size-adjusted deadline and retryable refusal as
+        // other buffered requests. Account for timed-out bodies below.
+        let data = read_body(
+            state,
+            &parts.headers,
+            body,
+            BodyLimit::new(COMMIT_BYTES as usize),
         )
-        .await
-        .unwrap_or_else(|_| Err(ApiError::invalid("commit body timed out")));
+        .await;
         let decoded = data.and_then(|body| {
             let media = parts
                 .headers

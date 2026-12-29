@@ -130,6 +130,44 @@ fn conditional_commit_revalidates_an_intervening_write() {
 }
 
 #[test]
+fn a_stalled_commit_retries_the_same_write_without_manual_unblocking() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let d = env
+            .account(&env.person("uplink@example.org"), "Desktop", manual())
+            .await;
+        let space = d.sync.space("photos").await.unwrap();
+        d.flush().await;
+        put(&space, "/one", b"first").await;
+        let start = space.info().await.unwrap().seq;
+        d.net.clear_calls();
+        let requests = capture(&d.net, Matcher::call(calls::COMMIT));
+        d.net.on_request(Matcher::call(calls::COMMIT), |_| {
+            Some(Pre::Respond(HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: vec![],
+            }))
+        });
+        // The background loop owns backoff. Do not flush or retry the
+        // write by hand while waiting for it to recover.
+        let worker = tokio::task::spawn_local(d.sync.run());
+        fsync_e2e::eventually(&[], "retry after an upload timeout", || async {
+            space.pending().await.unwrap().is_empty().then_some(())
+        })
+        .await;
+        worker.abort();
+        assert_eq!(d.net.count(calls::COMMIT), 2);
+        assert_eq!(space.info().await.unwrap().seq, start + 1);
+        assert!(space.pending().await.unwrap().is_empty());
+        assert_eq!(read(&space, "/one").await.unwrap(), b"first");
+        let sent = requests.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body);
+    })
+}
+
+#[test]
 fn unsupported_commit_falls_back_to_staging_after_verification() {
     run_local(async {
         let env = TestEnv::default_env().await;
