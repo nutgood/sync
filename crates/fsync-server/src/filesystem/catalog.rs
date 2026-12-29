@@ -15,6 +15,8 @@ use crate::clock::Clock;
 
 const PAGE: usize = 256;
 const WINDOW: u64 = 50_000;
+/// Listing scope of the library Trash, next to the folder node numbers.
+const TRASH: i64 = -1;
 pub(super) const FIELDS: &str = "id,parent,name,folder,identity,stamp,mode,size,modified,revision,version,deleted,trash, \
   backed OR EXISTS(SELECT 1 FROM versions v WHERE v.node=items.id AND v.version=items.version)";
 
@@ -247,6 +249,12 @@ impl Catalog {
               node INTEGER PRIMARY KEY, stamp TEXT NOT NULL,
               slot INTEGER NOT NULL DEFAULT 1 REFERENCES pending(slot) ON DELETE CASCADE
             );
+            -- The last change to each listing. Unlike the change log it is never
+            -- pruned, and it does not move when an unrelated folder changes.
+            CREATE TABLE IF NOT EXISTS scopes(listing INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS drop_scope AFTER DELETE ON items WHEN old.folder BEGIN
+              DELETE FROM scopes WHERE listing=old.id;
+            END;
             CREATE TEMP TABLE transferring(key TEXT PRIMARY KEY,history INTEGER NOT NULL,size INTEGER NOT NULL) WITHOUT ROWID;
             CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
             key TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, PRIMARY KEY(node,version)) WITHOUT ROWID;",
@@ -329,11 +337,38 @@ impl Catalog {
         if revision > MAX_SIZE {
             return Err(Fault::State("space cursor exhausted"));
         }
+        for listing in [from, to].into_iter().flatten() {
+            self.touch(listing as i64, revision)?;
+        }
+        if to.is_none() {
+            self.touch(TRASH, revision)?;
+        }
         if revision > WINDOW && revision.is_multiple_of(256) {
             self.db
                 .execute("DELETE FROM changes WHERE revision<=?", [revision - WINDOW])?;
         }
         Ok(revision)
+    }
+    fn touch(&self, listing: i64, revision: u64) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT INTO scopes(listing,revision) VALUES(?1,?2)
+                ON CONFLICT(listing) DO UPDATE SET revision=?2",
+            )?
+            .execute(params![listing, revision])?;
+        Ok(())
+    }
+    /// An item left Trash without a deletion or a purge.
+    pub fn untrashed(&self, revision: u64) -> Result<()> {
+        self.touch(TRASH, revision)
+    }
+    fn scope(&self, listing: i64) -> Result<u64> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT revision FROM scopes WHERE listing=?")?
+            .query_row([listing], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
     }
     pub fn cursor(&self) -> Result<u64> {
         Ok(self
@@ -409,6 +444,7 @@ impl Catalog {
         };
         Ok(Reply::Page {
             revision: self.cursor()?,
+            scope: Some(self.scope(if trash { TRASH } else { parent as i64 })?),
             entries,
             next,
             skipped,

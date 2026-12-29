@@ -306,6 +306,9 @@ impl Catalog {
         }
         let from = previous.filter(|e| e.deleted.is_none()).map(|e| e.parent);
         let revision = self.change(id, from, Some(parent), false)?;
+        if previous.is_some_and(|e| e.deleted.is_some()) {
+            self.untrashed(revision)?;
+        }
         let version = if stamp.kind == Kind::Folder {
             0
         } else if content_changed {

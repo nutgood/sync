@@ -378,9 +378,10 @@ pub enum Action {
         /// The exact deleted entry.
         target: Target,
     },
-    /// Discard only an unchanged snapshot of Trash, owner only.
+    /// Discard exactly the items seen in a Trash listing, owner only. A
+    /// later deletion causes a conflict. Changes outside Trash do not.
     EmptyTrash {
-        /// Space cursor returned by the Trash listing.
+        /// Space cursor returned by the first page of the Trash listing.
         revision: u64,
     },
     /// Create a private staging file, bound to the issuing account and device.
@@ -469,6 +470,11 @@ pub enum Reply {
     Page {
         /// Space change cursor.
         revision: u64,
+        /// Last change to this listing alone. Pages with the same scope
+        /// belong to one snapshot, even while other folders change. Older
+        /// servers omit it, so compare `revision` instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<u64>,
         /// Visible items.
         entries: Vec<Entry>,
         /// Exclusive cursor for the next page.

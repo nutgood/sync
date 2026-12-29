@@ -40,7 +40,8 @@ export type Action =
   | {op:"begin";parent:number;name:string;size:number;modified?:number;replace?:Target}
   | {op:"finish";upload:string;copyAs?:string}
   | {op:"uploadStatus"|"cancel";upload:string};
-export type Page={kind:"page";revision:number;entries:NativeEntry[];next:number|null;skipped:number;notices?:SkipNotice[]};
+// Only this listing advances scope. Older servers have the library-wide revision alone.
+export type Page={kind:"page";revision:number;scope?:number;entries:NativeEntry[];next:number|null;skipped:number;notices?:SkipNotice[]};
 export type Response =
   | Page
   | {kind:"usage";usage:Usage}

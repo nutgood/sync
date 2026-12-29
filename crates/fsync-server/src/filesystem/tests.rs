@@ -275,6 +275,13 @@ fn folder_moves_history_restore_and_owner_purge() {
     let removed = db.delete(restored.target()).unwrap();
     let cursor = db.cursor().unwrap();
     let another = db.mkdir(0, "new".into()).unwrap();
+    assert!(matches!(
+        db.purge(None, Some(db.cursor().unwrap() + 1)),
+        Err(Fault::Conflict)
+    ));
+    let extra = db.mkdir(0, "late".into()).unwrap();
+    db.delete(extra.target()).unwrap();
+    // A deletion the owner has not seen blocks the confirmed snapshot.
     assert!(matches!(db.purge(None, Some(cursor)), Err(Fault::Conflict)));
     assert!(matches!(
         db.purge(Some(another.target()), None),
@@ -2711,4 +2718,68 @@ fn migration_reports_legacy_blockers_without_mutating_the_source_or_index() {
     assert_eq!(fs::read(root.join("existing")).unwrap(), b"changed");
     assert_eq!(fs::read(root.join(".DS_Store")).unwrap(), b"ignored");
     assert!(root.join("link").is_symlink());
+}
+
+#[test]
+fn pages_name_their_own_snapshot_and_trash_ignores_unrelated_changes() {
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(10);
+    let db = open(d, &cfg.replace("full", "managed"), clock.clone()).unwrap();
+    let root = d.join("photos");
+    let import = db.mkdir(0, "import".into()).unwrap().node;
+    let album = db.mkdir(0, "album".into()).unwrap().node;
+    for i in 0..600 {
+        fs::write(root.join("album").join(i.to_string()), "x").unwrap();
+    }
+    db.scan(album).unwrap();
+    let page = |parent, trash, after| {
+        let Reply::Page {
+            entries,
+            next,
+            scope,
+            revision,
+            ..
+        } = db.page(parent, trash, after, (0, vec![])).unwrap()
+        else {
+            panic!()
+        };
+        (entries, next, scope.unwrap(), revision)
+    };
+    let (entries, next, scope, revision) = page(album, false, 0);
+    assert_eq!(entries.len(), 256);
+    fs::write(root.join("import/one"), "1").unwrap();
+    db.scan(import).unwrap();
+    let (_, next, same, later) = page(album, false, next.unwrap());
+    assert_eq!(scope, same);
+    assert!(later > revision);
+    // Each kind of change to the folder itself is visible in its scope.
+    let file = db.named(album, "599").unwrap().unwrap().entry;
+    let mut last = scope;
+    let mut changed = |step: &str| {
+        let scope = page(album, false, next.unwrap()).2;
+        assert!(scope > last, "{step}");
+        last = scope;
+    };
+    let moved = db.relocate(file.target(), import, "599".into()).unwrap();
+    changed("move out");
+    let moved = db.relocate(moved.target(), album, "599".into()).unwrap();
+    changed("move in");
+    let gone = db.delete(moved.target()).unwrap();
+    changed("delete");
+    let trash = page(0, true, 0);
+    assert_eq!(trash.0.len(), 1);
+    let back = db.restore(gone.target(), None, None, None).unwrap();
+    changed("restore");
+    assert!(page(0, true, 0).2 > trash.2);
+    db.delete(back.target()).unwrap();
+    let (entries, _, scope, revision) = page(0, true, 0);
+    assert_eq!(entries.len(), 1);
+    // The owner confirms while an import continues in the background.
+    fs::write(root.join("import/two"), "2").unwrap();
+    db.scan(import).unwrap();
+    assert_eq!(page(0, true, 0).2, scope);
+    db.purge(None, Some(revision)).unwrap();
+    assert!(page(0, true, 0).0.is_empty());
+    assert!(page(0, true, 0).2 > scope);
 }

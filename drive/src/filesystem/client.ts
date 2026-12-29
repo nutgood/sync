@@ -79,9 +79,11 @@ export class LibraryClient {
   }
 
   async list(parent:number,trash=false,signal?:AbortSignal):Promise<Page>{
-    // Don't mix pages from different snapshots or use the last cursor to
-    // empty a Trash which changed during pagination.
-    for(let attempt=0;attempt<3;attempt++){
+    // Don't mix pages from different snapshots of this listing. If it never
+    // settles, for example during an import, show what is there. Each entry
+    // has its own revision, and the first page's cursor still reveals every
+    // later change to the next poll and to Empty trash.
+    for(let attempt=1;;attempt++){
       signal?.throwIfAborted();
       const page=await this.request({op:"list",parent,trash},"page");
       let after=0;
@@ -90,13 +92,12 @@ export class LibraryClient {
         if(page.next<=after)throw Error("The library returned an invalid page.");
         after=page.next;
         const next=await this.request({op:"list",parent,trash,after},"page");
-        if(page.revision!==next.revision)break;
+        if((page.scope??page.revision)!==(next.scope??next.revision) && attempt<3)break;
         page.entries.push(...next.entries);
         page.next=next.next;
       }
       if(page.next===null)return page;
     }
-    throw Error("This library changed while loading. Refresh to see the latest items.");
   }
 
   async read(file:NativeEntry,start:number,end:number,signal:AbortSignal,version?:Version,

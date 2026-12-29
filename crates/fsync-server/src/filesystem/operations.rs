@@ -195,10 +195,17 @@ impl Catalog {
 
     pub fn purge(&self, target: Option<Target>, revision: Option<u64>) -> Result<()> {
         self.atomic(|| {
-            if let Some(c) = revision
-                && self.cursor()? != c
-            {
-                return Err(Fault::Conflict);
+            if let Some(c) = revision {
+                // The revision of a deleted item is that of its deletion.
+                // Anything newer was not in the listing the owner confirmed.
+                let unseen: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE deleted IS NOT NULL AND revision>?)",
+                    [c],
+                    |r| r.get(0),
+                )?;
+                if unseen || c > self.cursor()? {
+                    return Err(Fault::Conflict);
+                }
             }
             let ids = if let Some(t) = target {
                 if self.matching(t)?.entry.deleted.is_none() {

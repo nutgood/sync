@@ -803,3 +803,43 @@ test("library migration reports ignored files before the owner disconnects",asyn
     await expect(open(page,"Sailing notes.md")).toBeVisible();
   } finally { await rm(base,{force:true,recursive:true}); }
 });
+
+test("a large folder opens while other folders change",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base,"managed");
+    await Promise.all(Array.from({length:600},(_,i)=>writeFile(join(root,"Itineraries","Day "+i+".txt"),"Sail")));
+    let lists=0,legacy=false;
+    await context.route("**/v1/filesystem/field",async route=>{
+      const body=route.request().postDataJSON();
+      if(body?.op!=="list" || !body.parent)return route.continue();
+      const response=await route.fetch(),reply=await response.json();
+      // The server indexes something else between every two pages.
+      lists++;
+      if(body.after)reply.revision+=lists;
+      if(legacy)delete reply.scope;
+      return route.fulfill({response,json:reply});
+    });
+    const count=page.getByText("600 items",{exact:true});
+    await open(page,"Itineraries").click();
+    await expect(count).toBeVisible();
+    expect(lists).toBe(3);
+    // An older server cannot tell which folder changed. Show it anyway.
+    await page.goBack();
+    await expect(open(page,"Itineraries")).toBeVisible();
+    lists=0;
+    legacy=true;
+    await open(page,"Itineraries").click();
+    await expect(count).toBeVisible();
+    expect(lists).toBe(7);
+    // An import elsewhere does not reload this folder.
+    const changes=()=>page.waitForResponse(r=>r.url().endsWith("/v1/filesystem/field") && r.request().postDataJSON()?.op==="changes",{timeout:20_000});
+    await writeFile(join(root,"Photo selects","New.txt"),"Imported");
+    for(let seen=0;!seen;)seen=(await (await changes()).json()).changes.length;
+    await changes();
+    expect(lists).toBe(7);
+    await writeFile(join(root,"Itineraries","Extra.txt"),"Sail");
+    await expect(page.getByText("601 items",{exact:true})).toBeVisible({timeout:20_000});
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
