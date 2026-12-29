@@ -62,7 +62,7 @@
   const here=$derived(location.path);
   const home=()=>go({id:library.id,path:[],trash:false});
   export function refresh(){error="";void browser.refresh();}
-  function close(){dialog=undefined;}
+  function close(){dialog=undefined;void browser.forget();}
   function documents(){
     return new ServerDocuments(browser,file=>dialog={kind:"versions",file});
   }

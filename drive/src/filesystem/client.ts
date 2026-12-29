@@ -78,6 +78,8 @@ const lost=(e:unknown)=>e instanceof OfflineError;
 const signedOut=(e:unknown)=>/unauthorized|signin_required|Sign in again/.test(message(e));
 // None of these say whether an earlier attempt at the request succeeded.
 const unsettled=(e:unknown)=>lost(e) || busy(e) || signedOut(e) || message(e).includes("internal");
+const unconfirmed=(upload:string,what:string,e:unknown)=>new Unconfirmed(upload,
+  "Couldn’t confirm "+what+". "+(signedOut(e)?"Sign in again":"Check your connection")+" and save again.");
 
 // Other people's transfers can keep a server busy for a few seconds, so
 // wait longer for it than for a connection, and at least as long as it asks.
@@ -136,7 +138,7 @@ export class LibraryClient {
 
   // Asking again after a lost reply repeats the first key. The server then
   // waits for that request or returns its result instead of starting another.
-  async once(action:Extract<Action,{op:"restore"}>){
+  async once(action:Extract<Action,{op:"move"|"restore"}>){
     const id=JSON.stringify(action);
     const key=this.keys.get(id)??crypto.randomUUID();
     this.keys.set(id,key);
@@ -145,7 +147,7 @@ export class LibraryClient {
     catch(e){
       open=unsettled(e);
       // Copying a large version back can outlast the connection.
-      if(open && !busy(e) && !signedOut(e))
+      if(action.op==="restore" && open && !busy(e) && !signedOut(e))
         throw Error("The server may still be restoring this item. Wait a moment, then try again to check.");
       throw e;
     }finally{if(!open)this.keys.delete(id);}
@@ -246,8 +248,7 @@ export class LibraryClient {
     try{
       return (await retry(()=>this.request({op:"finish",upload},"entry"))).entry;
     }catch(e){
-      if(e instanceof OfflineError || /unavailable|internal|rate_limited/.test(message(e)))
-        throw new Unconfirmed(upload,"Couldn’t confirm the last save. Check your connection and save again.");
+      if(unsettled(e))throw unconfirmed(upload,"the last save",e);
       await this.request({op:"cancel",upload},"done").catch(()=>{});
     }
   }
@@ -280,9 +281,9 @@ export class LibraryClient {
           const result=await retry(()=>this.request({op:"finish",upload,copyAs},"entry"));
           return result.entry;
         }catch(e){
-          if(e instanceof OfflineError || /unavailable|internal/.test(message(e)))
-            throw new Unconfirmed(upload,purpose==="edit"?"Couldn’t confirm the save. Check your connection and save again."
-              :"Couldn’t confirm the save. Refresh the folder before trying again.");
+          if(unsettled(e))
+            throw purpose==="edit"?unconfirmed(upload,"the save",e)
+              :new Unconfirmed(upload,"Couldn’t confirm the save. Refresh the folder before trying again.");
           if(!resolve || !conflict(e))throw e;
           signal.throwIfAborted();
           copyAs=await resolve(copyAs??name);
@@ -295,7 +296,9 @@ export class LibraryClient {
       // A failed connection must leave durable progress available on
       // this device. A rejected resume must not erase another tab's work.
       if(purpose==="edit" || (purpose==="upload" && (e as Error)?.name==="AbortError")){
-        await this.request({op:"cancel",upload},"done").catch(()=>{});
+        const dropped=await this.request({op:"cancel",upload},"done").then(()=>true,e=>!unsettled(e));
+        // Let the next save or closing the editor clean up instead.
+        if(!dropped && purpose==="edit" && unsettled(e))throw unconfirmed(upload,"the save",e);
       }
       throw e;
     }

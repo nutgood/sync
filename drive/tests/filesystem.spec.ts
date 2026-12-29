@@ -621,6 +621,103 @@ test("a native save whose reply was lost is confirmed before the next one",async
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("text saves whose reply was lost are confirmed before the next one",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  // Drop a reply after the server acts on it, or the request before that.
+  let lose:"reply"|"request"|"parts"|"session"|undefined,finishes=0;
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    await context.route("**/v1/filesystem/field",async route=>{
+      const op=route.request().postDataJSON()?.op;
+      if(!lose || (op!=="finish" && op!=="cancel"))return route.continue();
+      if(op==="finish" && lose==="session" && finishes++)
+        return route.fulfill({status:401,contentType:"application/problem+json",json:{
+          type:"urn:fsync:error:unauthorized",code:"unauthorized",status:401,title:"Unauthorized",
+        }});
+      if(op==="finish" && lose!=="request")expect((await route.fetch()).ok()).toBe(true);
+      return route.abort("failed");
+    });
+    await context.route("**/v1/filesystem/field/uploads/**",route=>lose==="parts"?route.abort("failed"):route.continue());
+    const alert=dialog(page).getByRole("alert");
+    const text=field(page,"File contents"),unfinished=page.getByRole("region",{name:"Unfinished uploads"});
+    const saved=async()=>{
+      await expect(dialog(page)).toHaveCount(0);
+      await expect(unfinished).toHaveCount(0);
+      // Saving also reloads the listing.
+      await expect(page.getByText("Checking folder…")).toHaveCount(0);
+    };
+    const read=(name:string)=>readFile(join(root,name),"utf8");
+
+    for(const fault of ["reply","request","parts","session"] as const){
+      await open(page,"Sailing notes.md").click();
+      await button(page,"Edit").click();
+      await text.fill("First "+fault);
+      lose=fault;
+      await button(page,"Save").click();
+      await expect(alert).toContainText("Couldn’t confirm the save",{timeout:40_000});
+      if(fault==="session")await expect(alert).toContainText("Sign in again");
+      expect(await read("Sailing notes.md")==="First "+fault).toBe(fault==="reply" || fault==="session");
+      lose=undefined;
+      await text.fill("Second "+fault);
+      await button(page,"Save").click();
+      await saved();
+      expect(await read("Sailing notes.md")).toBe("Second "+fault);
+    }
+
+    // A new file keeps one copy, also when its name changes in between.
+    for(const [first,second] of [["Log.md","Log.md"],["Draft.md","Harbour log.md"]]){
+      await button(page,"More library actions").click();
+      await choose(page,"New text file");
+      await field(page,"File name").fill(first);
+      await field(page,"Text").fill("Departed");
+      lose="reply";
+      await button(page,"Save file").click();
+      await expect(alert).toContainText("Couldn’t confirm the save");
+      expect(await read(first)).toBe("Departed");
+      lose=undefined;
+      await field(page,"File name").fill(second);
+      await field(page,"Text").fill("Arrived");
+      await button(page,"Save file").click();
+      await saved();
+      await expect(open(page,second)).toBeVisible();
+      expect(await read(second)).toBe("Arrived");
+    }
+    await expect(open(page,"Draft.md")).toHaveCount(0);
+
+    // Discarding the text also drops an upload that was never published.
+    await open(page,"Sailing notes.md").click();
+    await button(page,"Edit").click();
+    await text.fill("Never mind");
+    lose="request";
+    await button(page,"Save").click();
+    await expect(alert).toContainText("Couldn’t confirm the save");
+    lose=undefined;
+    await button(page,"Cancel").click();
+    const cancelled=page.waitForResponse(r=>r.request().postData()?.includes('"cancel"')===true);
+    await button(page,"Discard changes").click();
+    expect((await cancelled).ok()).toBe(true);
+    await saved();
+    expect(await read("Sailing notes.md")).toBe("Second session");
+
+    // Someone else's change after a lost reply is still a conflict.
+    await open(page,"Sailing notes.md").click();
+    await button(page,"Edit").click();
+    await text.fill("Mine");
+    lose="reply";
+    await button(page,"Save").click();
+    await expect(alert).toContainText("Couldn’t confirm the save");
+    lose=undefined;
+    await writeFile(join(root,"Sailing notes.md"),"Theirs");
+    await button(page,"Save").click();
+    await expect(heading(page,"Keep both files?")).toBeVisible();
+    await button(page,"Save a copy").click();
+    await saved();
+    expect(await read("Sailing notes.md")).toBe("Theirs");
+    expect(await read("Sailing notes (copy).md")).toBe("Mine");
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("a briefly busy server does not stop a folder upload",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{
