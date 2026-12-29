@@ -140,6 +140,59 @@ fn finder_works_while_a_location_is_being_added() {
     });
 }
 
+#[test]
+fn a_lost_finder_reply_does_not_duplicate_activity() {
+    fsync_e2e::run_local(async {
+        let s = Setup::new().await;
+        let (mut worker, mut rx, output) = ready(&s);
+        let file = s.data().parent().unwrap().join("incoming");
+        let create = json!({"op":"create","parent":ROOT,"name":"notes.md","folder":false});
+        fs::write(&file, b"first").unwrap();
+        for id in 1..=2 {
+            worker
+                .handle(
+                    id,
+                    finder(&id.to_string(), create.clone(), Some(file.clone())),
+                )
+                .await
+                .unwrap();
+            until(&mut worker, &mut rx, |_| output.reply(id).is_some()).await;
+        }
+        let reply = |id| output.reply(id).unwrap()["result"]["finder"].clone();
+        let first = reply(1);
+        assert!(first["item"]["version"].is_string(), "{first}");
+        assert_eq!(reply(2), first);
+        let uploads = |worker: &Worker| {
+            worker
+                .db
+                .activity()
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.detail == "Finder" && e.kind.starts_with("upload"))
+                .count()
+        };
+        assert_eq!(uploads(&worker), 1);
+
+        let item = &first["item"];
+        let query = json!({"op":"write","node":item["id"],"version":item["version"]});
+        for (id, contents) in [(3, "next"), (4, "next"), (5, "more")] {
+            fs::write(&file, contents).unwrap();
+            worker
+                .handle(
+                    id,
+                    finder(&id.to_string(), query.clone(), Some(file.clone())),
+                )
+                .await
+                .unwrap();
+            until(&mut worker, &mut rx, |_| output.reply(id).is_some()).await;
+            assert!(reply(id)["fault"].is_null(), "{}", reply(id));
+        }
+        assert_eq!(reply(3), reply(4));
+        assert_ne!(reply(4)["item"]["version"], reply(5)["item"]["version"]);
+        assert_eq!(uploads(&worker), 3);
+    });
+}
+
 /// Fill the account from this Mac until a new file cannot be sent.
 async fn full(s: &Setup, worker: &mut Worker, rx: &mut Notices) -> (u64, u64) {
     s.put("/old.bin", &noise(1, 400_000)).await;

@@ -471,7 +471,12 @@ for (const shared of [false, true]) {
       expect(edited.item?.version).not.toBe(found.version);
       const saveID = mac.activity[0].id;
       expect(mac.activity[0]).toMatchObject({ kind: "upload", path: relative, bytes: 17, detail: "Finder" });
-      expect((await request({ op: "write", node: sample, version: found.version }, file)).fault).toBe("stale");
+      // Finder may repeat a save after losing its reply. Keep one version
+      // and one activity entry even if the file provider retries it.
+      const replay = await request({ op: "write", node: sample, version: found.version }, file);
+      expect(replay.item?.version).toBe(edited.item?.version);
+      expect(replay.fault).toBeFalsy();
+      expect((await listing(today)).find(i => i.id === sample)?.version).toBe(edited.item?.version);
       expect(mac.activity.filter(e => e.path === relative && e.kind.startsWith("upload"))).toHaveLength(1);
       const nested = await request({ op: "create", parent: projects, name: "From Finder", folder: true });
       expect(mac.activity[0]).toMatchObject({ kind: "created", path: "Projects/From Finder" });
@@ -514,6 +519,21 @@ for (const shared of [false, true]) {
       expect(mac.activity).toEqual([]);
       expect(await check("Projects/Research/Today/Sample.txt", today, false)).toBe(sample);
       await expect(readFile(join(path, "Projects/Research/Today/Sample.txt"))).rejects.toThrow(/ENOENT/);
+
+      // Once another device has written, an edit based on the old Finder
+      // copy must leave that device's version intact, even after restart.
+      const choosing = page.waitForEvent("filechooser");
+      await action(page, "Sample.txt", "Upload new version");
+      await (await choosing).setFiles({ name: "Sample.txt", mimeType: "text/plain", buffer: Buffer.from("Changed on web") });
+      await sync(page);
+      const webVersion = async () => (await listing(today)).find(i => i.id === sample)?.version;
+      await expect.poll(webVersion).not.toBe(edited.item?.version);
+      const current = await webVersion();
+      expect(current).toBeTruthy();
+      await writeFile(file, "Other Finder edit");
+      expect((await request({ op: "write", node: sample, version: found.version }, file)).fault).toBe("stale");
+      expect(await webVersion()).toBe(current);
+      expect(mac.activity.some(e => e.path === relative && e.kind.startsWith("upload"))).toBe(false);
     } finally {
       await mac.stop();
       await host.cleanup();

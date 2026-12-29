@@ -392,7 +392,7 @@ impl Worker {
                 let tx = self.tx.clone();
                 tokio::task::spawn_local(async move {
                     let changes = query.changes_tree();
-                    let result = finder.run(query, file, transfer).await;
+                    let result = finder.execute(query, file, transfer).await;
                     let _ = tx.send(Notice::Finder(id, ticket, changes, result));
                 });
                 return Ok(None);

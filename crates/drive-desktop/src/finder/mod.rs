@@ -98,6 +98,33 @@ impl Query {
     }
 }
 
+/// Finder needs the same reply when it retries a request. Only the worker
+/// needs to know whether to add a new entry to Activity.
+pub(crate) struct Reply {
+    pub data: Value,
+    pub replayed: bool,
+}
+
+impl Reply {
+    fn new(data: Value) -> Self {
+        Self {
+            data,
+            replayed: false,
+        }
+    }
+
+    fn fault(name: &str) -> Self {
+        Self::new(fault(name))
+    }
+
+    fn replay(data: Value) -> Self {
+        Self {
+            data,
+            replayed: true,
+        }
+    }
+}
+
 /// How a request relates to an earlier one whose reply Finder never got.
 enum Earlier {
     /// Its content is already in Drive, as this version.
@@ -286,7 +313,7 @@ impl Finder {
         target: fsync_client::Node,
         base: Option<Frontier>,
         file: String,
-    ) -> Result<Value> {
+    ) -> Result<Reply> {
         let request = Request::Write(item.id, version);
         let hash: [u8; 32] = blake3::hash(file.as_bytes()).into();
         let earlier = self.saves.find(request, &hash)?;
@@ -299,7 +326,9 @@ impl Finder {
                 ..
             }) => match target.document().await?.read_at(frontier).await {
                 Ok(_) if *content == hash => {
-                    return Ok(self.saved_document(item, &target, &file, frontier).await);
+                    return Ok(Reply::replay(
+                        self.saved_document(item, &target, &file, frontier).await,
+                    ));
                 }
                 // The user kept typing in the text Drive already has.
                 Ok(_) => base = Some(frontier.clone()),
@@ -319,12 +348,14 @@ impl Finder {
                     let saved = Saved::Document(current.frontier.clone());
                     let _ = self.saves.record(request, &Entry::new(hash, saved));
                     let saved = &current.frontier;
-                    return Ok(self.saved_document(item, &target, &file, saved).await);
+                    return Ok(Reply::replay(
+                        self.saved_document(item, &target, &file, saved).await,
+                    ));
                 }
                 if blake3::hash(text.as_bytes()).as_bytes() != content
                     && from.as_ref().or(base.as_ref()) != Some(&current.frontier)
                 {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
                 base = Some(current.frontier);
             }
@@ -335,7 +366,7 @@ impl Finder {
             None if item.version == Some(version) => {
                 documents::read(&target, version).await?.frontier
             }
-            None => return Ok(fault("stale")),
+            None => return Ok(Reply::fault("stale")),
         };
         let started = Entry {
             from: Some(original.clone()),
@@ -347,7 +378,9 @@ impl Finder {
             // download of it must not be compared with this text.
             Ok(frontier) if frontier == original => {
                 self.saves.forget(request)?;
-                frontier
+                return Ok(Reply::replay(
+                    self.saved_document(item, &target, &file, &frontier).await,
+                ));
             }
             Ok(frontier) => {
                 // The marker above still prevents a second insertion if
@@ -364,7 +397,7 @@ impl Finder {
                 if let Error::Sync(fsync_client::Error::InvalidArgument(reason)) = &e {
                     // A merge can exceed the text limit, lose the opened
                     // revision or still wait for its sharing settings.
-                    return Ok(fault(if reason.contains("limit") {
+                    return Ok(Reply::fault(if reason.contains("limit") {
                         "size"
                     } else if reason.contains("revision") {
                         "stale"
@@ -375,7 +408,9 @@ impl Finder {
                 return Err(e);
             }
         };
-        Ok(self.saved_document(item, &target, &file, &saved).await)
+        Ok(Reply::new(
+            self.saved_document(item, &target, &file, &saved).await,
+        ))
     }
 
     /// Save a regular file on top of the version it is based on, never on
@@ -387,7 +422,7 @@ impl Finder {
         request: Request<'_>,
         path: &Path,
         transfer: &Transfer,
-    ) -> Result<Value> {
+    ) -> Result<Reply> {
         let location = self
             .catalog
             .lock()
@@ -424,7 +459,9 @@ impl Finder {
             version: Some(version),
             ..item
         };
-        Ok(self.committed(known.id, Some(version), known).await)
+        Ok(Reply::new(
+            self.committed(known.id, Some(version), known).await,
+        ))
     }
 
     /// The content already in Drive is what this request wants to save.
@@ -522,15 +559,25 @@ impl Finder {
         Ok(versions.iter().any(|v| v.id == version))
     }
 
-    pub async fn run(
+    #[cfg(test)]
+    pub(crate) async fn run(
         &self,
         query: Query,
         path: Option<PathBuf>,
         transfer: Transfer,
     ) -> Result<Value> {
+        Ok(self.execute(query, path, transfer).await?.data)
+    }
+
+    pub async fn execute(
+        &self,
+        query: Query,
+        path: Option<PathBuf>,
+        transfer: Transfer,
+    ) -> Result<Reply> {
         use Query::*;
         if query.transfers_bytes() != path.is_some() {
-            return Ok(fault("invalid"));
+            return Ok(Reply::fault("invalid"));
         }
         // Wait before looking anything up. An identical request that is still
         // running would otherwise look like a conflict with this one.
@@ -544,28 +591,28 @@ impl Finder {
         // Serialize snapshot validation only. A large Finder operation must
         // never stall enumeration, browsing or another independent download.
         match query {
-            Anchor => catalog.current(),
-            Page { parent, cursor } => catalog.list(parent, cursor.as_deref()),
-            Changes { parent, anchor } => catalog.changes(parent, &anchor),
+            Anchor => catalog.current().map(Reply::new),
+            Page { parent, cursor } => catalog.list(parent, cursor.as_deref()).map(Reply::new),
+            Changes { parent, anchor } => catalog.changes(parent, &anchor).map(Reply::new),
             Item { node, version } => {
                 let Some(item) = catalog.entry(node)? else {
-                    return Ok(fault("missing"));
+                    return Ok(Reply::fault("missing"));
                 };
                 drop(catalog);
-                Ok(self.reported(item, version).await)
+                Ok(Reply::new(self.reported(item, version).await))
             }
             Pin { nodes, on } => {
                 if nodes.is_empty() || nodes.len() > 4096 || nodes.contains(&ROOT) {
-                    return Ok(fault("invalid"));
+                    return Ok(Reply::fault("invalid"));
                 }
                 for id in &nodes {
                     if catalog.entry(*id)?.is_none() {
-                        return Ok(fault("missing"));
+                        return Ok(Reply::fault("missing"));
                     }
                 }
                 catalog.pin(&nodes, on)?;
                 catalog.refresh(&self.sync, space).await?;
-                catalog.current()
+                catalog.current().map(Reply::new)
             }
             Create {
                 parent,
@@ -573,30 +620,29 @@ impl Finder {
                 folder,
             } => {
                 if !disk::usable(&name) {
-                    return Ok(fault("invalid"));
+                    return Ok(Reply::fault("invalid"));
                 }
                 let Some(dir) = catalog.entry(parent)? else {
-                    return Ok(fault("missing"));
+                    return Ok(Reply::fault("missing"));
                 };
                 if !dir.folder || dir.read_only {
-                    return Ok(fault("readonly"));
+                    return Ok(Reply::fault("readonly"));
                 }
                 let request = Request::Create(parent, &name, folder);
                 if let Some(current) = catalog.named(parent, &name)? {
                     drop(catalog);
                     let path = path.as_deref();
-                    return Ok(match self.earlier_create(request, &current, path).await? {
-                        Earlier::Saved(version) => {
-                            self.committed(current.id, version, current).await
-                        }
+                    return match self.earlier_create(request, &current, path).await? {
+                        Earlier::Saved(version) => Ok(Reply::replay(
+                            self.committed(current.id, version, current).await,
+                        )),
                         Earlier::Continued(version) => {
                             let path = path.ok_or(Error::Changed)?;
-                            return self
-                                .replace(current, version, request, path, &transfer)
-                                .await;
+                            self.replace(current, version, request, path, &transfer)
+                                .await
                         }
-                        Earlier::Unrelated => fault("collision"),
-                    });
+                        Earlier::Unrelated => Ok(Reply::fault("collision")),
+                    };
                 }
                 let location = catalog.target(space, parent, true)?;
                 drop(catalog);
@@ -629,17 +675,19 @@ impl Finder {
                 // Losing this record only affects a repeated request.
                 let saved = Saved::Created(known.id, known.version);
                 let _ = self.saves.record(request, &Entry::new(hash, saved));
-                return Ok(self.committed(known.id, known.version, known).await);
+                return Ok(Reply::new(
+                    self.committed(known.id, known.version, known).await,
+                ));
             }
             Fetch { node, version } => {
                 let Some(item) = catalog.entry(node)? else {
-                    return Ok(fault("missing"));
+                    return Ok(Reply::fault("missing"));
                 };
                 if item.folder || item.version.is_none() {
-                    return Ok(fault("invalid"));
+                    return Ok(Reply::fault("invalid"));
                 }
                 if version.is_some() && version != item.version {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
                 let source = catalog.target(space, node, false)?;
                 drop(catalog);
@@ -661,14 +709,14 @@ impl Finder {
                         .remember(node, revision, &content.frontier)?;
                     let mut item = item;
                     item.size = bytes;
-                    return Ok(json!({"item": item, "bytes": bytes}));
+                    return Ok(Reply::new(json!({"item": item, "bytes": bytes})));
                 }
                 let (record, stream) = cloud::node(&source.space, source.node)
                     .await?
                     .read_snapshot()
                     .await?;
                 if record.version != item.version {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
                 let bytes = transfer
                     .run(save_file(
@@ -680,17 +728,17 @@ impl Finder {
                 if let Some(version) = item.version {
                     self.catalog.lock().await.downloaded(node, version)?;
                 }
-                Ok(json!({"item":item,"bytes":bytes}))
+                Ok(Reply::new(json!({"item":item,"bytes":bytes})))
             }
             Write { node, version, .. } => {
                 let Some(item) = catalog.entry(node)? else {
-                    return Ok(fault("missing"));
+                    return Ok(Reply::fault("missing"));
                 };
                 if item.folder || item.read_only {
-                    return Ok(fault("readonly"));
+                    return Ok(Reply::fault("readonly"));
                 }
                 if catalog.outdated(node, version)? {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
                 if item.document {
                     let location = catalog.target(space, node, true)?;
@@ -709,10 +757,10 @@ impl Finder {
                 } else {
                     match self.earlier_write(&item, version, &path).await? {
                         Earlier::Saved(saved) => {
-                            return Ok(self.committed(node, saved, item).await);
+                            return Ok(Reply::replay(self.committed(node, saved, item).await));
                         }
                         Earlier::Continued(saved) => saved,
-                        Earlier::Unrelated => return Ok(fault("stale")),
+                        Earlier::Unrelated => return Ok(Reply::fault("stale")),
                     }
                 };
                 let request = Request::Write(node, version);
@@ -727,32 +775,32 @@ impl Finder {
                 name,
             } => {
                 let Some(current) = catalog.entry(node)? else {
-                    return Ok(fault("missing"));
+                    return Ok(Reply::fault("missing"));
                 };
                 let Some(dest) = catalog.entry(parent)? else {
-                    return Ok(fault("missing"));
+                    return Ok(Reply::fault("missing"));
                 };
                 if node == ROOT || current.read_only || !dest.folder || dest.read_only {
-                    return Ok(fault("readonly"));
+                    return Ok(Reply::fault("readonly"));
                 }
                 if !disk::usable(&name) || current.document && !documents::is_document_name(&name) {
-                    return Ok(fault("invalid"));
+                    return Ok(Reply::fault("invalid"));
                 }
                 if current.metadata != metadata {
                     // An earlier reply may have been lost after the move.
                     if current.parent != parent || current.name != name {
-                        return Ok(fault("stale"));
+                        return Ok(Reply::fault("stale"));
                     }
                     drop(catalog);
-                    return Ok(self.reported(current, version).await);
+                    return Ok(Reply::replay(self.reported(current, version).await));
                 }
                 if catalog.collision(parent, &name, Some(node))? {
-                    return Ok(fault("collision"));
+                    return Ok(Reply::fault("collision"));
                 }
                 let source = catalog.target(space, node, true)?;
                 let destination = catalog.target(space, parent, true)?;
                 if source.anchor() || !source.same_branch(&destination) {
-                    return Ok(fault("readonly"));
+                    return Ok(Reply::fault("readonly"));
                 }
                 let listing = catalog.snapshot(node)?;
                 drop(catalog);
@@ -761,28 +809,28 @@ impl Finder {
                     .run(target.relocate_if_current(destination.node, &name, &listing))
                     .await?
                 {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
                 let known = Record {
                     parent,
                     name,
                     ..current
                 };
-                return Ok(self.committed(node, known.version, known).await);
+                return Ok(Reply::new(self.committed(node, known.version, known).await));
             }
             Delete { node, metadata } => {
                 let Some(current) = catalog.entry(node)? else {
-                    return Ok(json!({}));
+                    return Ok(Reply::replay(json!({})));
                 };
                 if node == ROOT || current.read_only {
-                    return Ok(fault("readonly"));
+                    return Ok(Reply::fault("readonly"));
                 }
                 if current.metadata != metadata {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
                 let source = catalog.target(space, node, true)?;
                 if source.anchor() {
-                    return Ok(fault("readonly"));
+                    return Ok(Reply::fault("readonly"));
                 }
                 let listing = catalog.snapshot(node)?;
                 drop(catalog);
@@ -790,9 +838,9 @@ impl Finder {
                     .run(source.space.trash_if_current(&listing, &[source.node]))
                     .await?
                 {
-                    return Ok(fault("stale"));
+                    return Ok(Reply::fault("stale"));
                 }
-                Ok(json!({}))
+                Ok(Reply::new(json!({})))
             }
         }
     }

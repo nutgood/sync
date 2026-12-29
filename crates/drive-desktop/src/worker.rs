@@ -263,7 +263,7 @@ enum Notice {
     CachedLibrary(u64, Result<(Vec<Item>, Mounts)>),
     Previewed(u64, Result<crate::disk::Candidate>),
     Linked(u64, Result<Value>),
-    Finder(u64, String, bool, Result<Value>),
+    Finder(u64, String, bool, Result<crate::finder::Reply>),
     Cancelled(u64, Result<queue::Dropped>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
@@ -897,7 +897,10 @@ impl Worker {
                 self.respond(id, checked)?;
             }
             Notice::Finder(id, ticket, write, result) => {
-                let job = self.finder_jobs.remove(&ticket);
+                let job = self
+                    .finder_jobs
+                    .remove(&ticket)
+                    .filter(|_| !matches!(&result, Ok(reply) if reply.replayed));
                 if write {
                     self.schedule(Duration::ZERO);
                 }
@@ -905,7 +908,11 @@ impl Worker {
                 let data = match result {
                     // A finished change is reported even if the session ended
                     // since. Finder would otherwise save it a second time.
-                    Ok(data) if live || (write && !self.removed && data["fault"].is_null()) => data,
+                    Ok(reply)
+                        if live || (write && !self.removed && reply.data["fault"].is_null()) =>
+                    {
+                        reply.data
+                    }
                     Err(e) if live => crate::finder::failure(&e),
                     _ => crate::finder::fault("account"),
                 };
