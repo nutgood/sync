@@ -1,7 +1,7 @@
 //! Small, origin-independent probes for container runtimes. They reveal
 //! no configuration, account counts or diagnostic details.
 use axum::{Router, extract::State, http::StatusCode, routing::get};
-use fsync_server::{AppState, Table, store::verify_volume};
+use fsync_server::{AppState, Table, readiness::Check, store::verify_volume};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -26,44 +26,57 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
     let replica = state.clone();
     let check = async {
         let Ok(permit) = gate.acquire_owned().await else {
-            return false;
+            return Err(state.readiness.current());
         };
         let shared = state.blobs.shared();
-        if (shared && state.blobs.check().await.is_err()) || state.pools.check().await.is_err() {
-            return false;
+        if shared {
+            state.readiness.enter(Check::ObjectStore);
+            if state.blobs.check().await.is_err() {
+                return Err(Check::ObjectStore);
+            }
+        }
+        state.readiness.enter(Check::Pools);
+        if state.pools.check().await.is_err() {
+            return Err(Check::Pools);
         }
         // A hard-mounted NFS operation can wait past the HTTP deadline. Keep
         // the permit in that task so probes cannot exhaust the blocking pool.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            state.readiness.enter(Check::Replication);
             if state
                 .meta
                 .cluster_store()
                 .is_some_and(|db| db.check_replication().is_err())
             {
-                return false;
+                return Err(Check::Replication);
             }
-            if !shared && verify_volume(&state.cfg, state.meta.as_ref()).is_err() {
-                return false;
+            if !shared {
+                state.readiness.enter(Check::Volume);
+                if verify_volume(&state.cfg, state.meta.as_ref()).is_err() {
+                    return Err(Check::Volume);
+                }
             }
+            state.readiness.enter(Check::Metadata);
             let mut exists = false;
-            state
-                .meta
-                .read(&mut |tx| {
-                    exists = tx.get(Table::Host, b"instance")?.is_some();
-                    Ok(())
-                })
-                .is_ok()
-                && exists
+            let read = state.meta.read(&mut |tx| {
+                exists = tx.get(Table::Host, b"instance")?.is_some();
+                Ok(())
+            });
+            if read.is_ok() && exists {
+                Ok(())
+            } else {
+                Err(Check::Metadata)
+            }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or_else(|_| Err(replica.readiness.current()))
     };
-    if timeout(Duration::from_secs(3), check)
+    let result = timeout(Duration::from_secs(3), check)
         .await
-        .unwrap_or(false)
-        && replica.serving()
-    {
+        .unwrap_or_else(|_| Err(replica.readiness.current()));
+    replica.readiness.record(result);
+    if result.is_ok() && replica.serving() {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -86,4 +99,73 @@ pub async fn check(listen: String) -> Result<(), Failure> {
         }
     };
     timeout(Duration::from_secs(5), check).await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Bytes;
+    use fsync_server::blob::BoxFut;
+    use fsync_server::{BlobError, BlobKey, BlobStore, Server, SystemClock};
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+    /// A shared object store that passes, fails or never answers its check.
+    #[derive(Default)]
+    struct Bucket(AtomicU8);
+
+    impl BlobStore for Bucket {
+        fn shared(&self) -> bool {
+            true
+        }
+        fn check(&self) -> BoxFut<'_, Result<(), BlobError>> {
+            Box::pin(async {
+                match self.0.load(Relaxed) {
+                    0 => Ok(()),
+                    1 => Err(BlobError::Unavailable("check")),
+                    _ => std::future::pending().await,
+                }
+            })
+        }
+        fn put(&self, _: BlobKey, _: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
+            unreachable!()
+        }
+        fn get_range(&self, _: BlobKey, _: u64, _: u64) -> BoxFut<'_, Result<Bytes, BlobError>> {
+            unreachable!()
+        }
+        fn len(&self, _: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+            unreachable!()
+        }
+        fn delete(&self, _: BlobKey) -> BoxFut<'_, Result<(), BlobError>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_record_the_dependency_that_failed_or_stalled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = fsync_server::Config {
+            data_dir: tmp.path().to_owned(),
+            ..Default::default()
+        };
+        let (_, mut deps) = crate::local_services(&cfg, Arc::new(SystemClock), Default::default())
+            .await
+            .unwrap();
+        let bucket = Arc::new(Bucket::default());
+        deps.blobs = bucket.clone();
+        let server = Server::new(cfg, deps).await.unwrap();
+        let state = server.state();
+        assert!(state.readiness.last().is_none());
+        let gate = Arc::new(Semaphore::new(1));
+        for (mode, status, failed) in [
+            (0, StatusCode::OK, None),
+            (1, StatusCode::SERVICE_UNAVAILABLE, Some(Check::ObjectStore)),
+            (2, StatusCode::SERVICE_UNAVAILABLE, Some(Check::ObjectStore)),
+            (0, StatusCode::OK, None),
+        ] {
+            bucket.0.store(mode, Relaxed);
+            let probe = ready(State((state.clone(), gate.clone())));
+            assert_eq!(probe.await, status, "mode {mode}");
+            assert_eq!(state.readiness.last().unwrap().1, failed, "mode {mode}");
+        }
+    }
 }

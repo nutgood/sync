@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use super::traffic::{BOUNDS_MS, CLASSES, Traffic};
 use crate::AppState;
+use crate::readiness::Check;
 
 fn family(out: &mut String, name: &str, kind: &str, help: &str) {
     writeln!(
@@ -45,6 +46,36 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
         u8::from(state.worker_leader()),
         "Whether this process runs periodic maintenance."
     );
+    // Absent until something probes readiness, so an unprobed server is not an outage.
+    if let Some((age, failed)) = state.readiness.last() {
+        metric!(
+            gauge,
+            ready,
+            u8::from(state.serving() && failed.is_none()),
+            "Whether the latest readiness probe passed and this process admits requests."
+        );
+        metric!(
+            gauge,
+            readiness_age_seconds,
+            age.as_secs_f64(),
+            "Time since the latest readiness probe finished."
+        );
+        family(
+            &mut out,
+            "readiness_failing",
+            "gauge",
+            "Whether the latest readiness probe stopped at this check.",
+        );
+        for check in Check::ALL {
+            writeln!(
+                out,
+                "fsync_readiness_failing{{check=\"{}\"}} {}",
+                check.name(),
+                u8::from(failed == Some(check))
+            )
+            .unwrap();
+        }
+    }
     if state.cfg.cluster || activity.database.is_some() {
         metric!(
             counter,

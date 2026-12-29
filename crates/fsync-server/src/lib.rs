@@ -34,6 +34,7 @@ pub mod nsmanifest;
 pub mod oidc_dev;
 pub mod pools;
 pub mod ratelimit;
+pub mod readiness;
 mod runtime;
 pub mod state;
 pub mod workers;
@@ -239,6 +240,7 @@ impl Server {
             file_batches: tokio::sync::Semaphore::new(8),
             read_ahead: Arc::new(tokio::sync::Semaphore::new(8)),
             stages: Arc::default(),
+            readiness: readiness::Readiness::default(),
             chains: domain::state::ChainCache::default(),
             keyrings: domain::state::KeyringCache::default(),
             kicks: workers::Kicks::default(),

@@ -33,6 +33,118 @@ tests:
         exp_alerts:
           - exp_labels: { job: sync, instance: api-b, severity: critical }
             exp_annotations: { summary: Sync API api-b is withholding requests }
+  - name: Failed storage withdraws every API although each is reachable and admitted
+    interval: 1m
+    input_series:
+      - series: 'up{job="sync",instance="api-a"}'
+        values: '1x9'
+      - series: 'fsync_admitted{job="sync",instance="api-a"}'
+        values: '1x9'
+      - series: 'fsync_worker_leader{job="sync",instance="api-a"}'
+        values: '1x9'
+      - series: 'fsync_readiness_age_seconds{job="sync",instance="api-a"}'
+        values: '5x9'
+      - series: 'fsync_ready{job="sync",instance="api-a"}'
+        values: '1 0 0 0 0 0 0 1 1 1'
+      - series: 'up{job="sync",instance="api-b"}'
+        values: '1x9'
+      - series: 'fsync_admitted{job="sync",instance="api-b"}'
+        values: '1x9'
+      - series: 'fsync_worker_leader{job="sync",instance="api-b"}'
+        values: '0x9'
+      - series: 'fsync_readiness_age_seconds{job="sync",instance="api-b"}'
+        values: '5x9'
+      - series: 'fsync_ready{job="sync",instance="api-b"}'
+        values: '1 1 1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SyncAdmissionLost
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SyncWorkerElection
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SyncNotReady
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: Sync API api-a failed its readiness probe or is no longer probed }
+      - eval_time: 3m
+        alertname: SyncNoneReady
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SyncNoneReady
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SyncNoneReady
+        exp_alerts:
+          - exp_labels: { job: sync, severity: critical }
+            exp_annotations: { summary: No Sync API is known to be ready }
+      - eval_time: 6m
+        alertname: SyncNotReady
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: Sync API api-a failed its readiness probe or is no longer probed }
+          - exp_labels: { job: sync, instance: api-b, severity: warning }
+            exp_annotations: { summary: Sync API api-b failed its readiness probe or is no longer probed }
+      - eval_time: 7m
+        alertname: SyncNoneReady
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: SyncNotReady
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-b, severity: warning }
+            exp_annotations: { summary: Sync API api-b failed its readiness probe or is no longer probed }
+  - name: An old probe or a failed scrape cannot vouch for readiness
+    interval: 1m
+    input_series:
+      - series: 'up{job="sync",instance="api-a"}'
+        values: '1x6'
+      - series: 'fsync_admitted{job="sync",instance="api-a"}'
+        values: '1x6'
+      - series: 'fsync_ready{job="sync",instance="api-a"}'
+        values: '1x6'
+      - series: 'fsync_readiness_age_seconds{job="sync",instance="api-a"}'
+        values: '5 65 125 185 245 305 365'
+      - series: 'up{job="sync",instance="api-b"}'
+        values: '0x6'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SyncNoneReady
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SyncNoneReady
+        exp_alerts:
+          - exp_labels: { job: sync, severity: critical }
+            exp_annotations: { summary: No Sync API is known to be ready }
+      - eval_time: 3m
+        alertname: SyncNotReady
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-a, severity: warning }
+            exp_annotations: { summary: Sync API api-a failed its readiness probe or is no longer probed }
+  - name: Servers without a readiness probe raise no readiness alert
+    interval: 1m
+    input_series:
+      - series: 'up{job="sync",instance="api-a"}'
+        values: '1x6'
+      - series: 'fsync_admitted{job="sync",instance="api-a"}'
+        values: '1x6'
+      - series: 'up{job="sync",instance="api-b"}'
+        values: '1x6'
+      - series: 'fsync_admitted{job="sync",instance="api-b"}'
+        values: '1x6'
+      - series: 'fsync_ready{job="sync",instance="api-b"}'
+        values: '0x6'
+      - series: 'fsync_readiness_age_seconds{job="sync",instance="api-b"}'
+        values: '5x6'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: SyncNoneReady
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SyncNotReady
+        exp_alerts:
+          - exp_labels: { job: sync, instance: api-b, severity: warning }
+            exp_annotations: { summary: Sync API api-b failed its readiness probe or is no longer probed }
   - name: Allow a brief handoff but flag a persistent missing or second leader
     interval: 1m
     input_series:

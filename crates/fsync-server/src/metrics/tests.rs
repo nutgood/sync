@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Config, testing::TestServer};
+use crate::{Config, readiness::Check, testing::TestServer};
 use axum::body::{Body, HttpBody, to_bytes};
 use axum::routing::post;
 use http_body_util::BodyExt;
@@ -130,7 +130,20 @@ async fn separate_listener_serves_aggregate_data_only_to_the_collector() {
     assert!(report.contains("fsync_api_stage_seconds_total{step=\"session_lookup\"} 0\n"));
     assert!(!report.contains("fsync_postgres_"));
     assert!(!report.contains(TOKEN) && !report.contains(host.origin()));
+    // Nothing has probed this server, so it makes no claim either way.
+    assert!(!report.contains("fsync_read"));
+    let report = || exposition::render(&state, &Traffic::default());
+    state.readiness.record(Ok(()));
+    assert!(report().contains("fsync_ready 1\n"));
+    assert!(report().contains("fsync_readiness_age_seconds "));
+    assert!(!report().contains("fsync_readiness_failing{check=\"metadata\"} 1\n"));
+    state.readiness.record(Err(Check::ObjectStore));
+    assert!(report().contains("fsync_admitted 1\n") && report().contains("fsync_ready 0\n"));
+    assert!(report().contains("fsync_readiness_failing{check=\"object_store\"} 1\n"));
+    assert!(report().contains("fsync_readiness_failing{check=\"pools\"} 0\n"));
+    state.readiness.record(Ok(()));
     state.coordination.stop();
+    assert!(report().contains("fsync_ready 0\n"));
     let report = client
         .get(&url)
         .bearer_auth(TOKEN)

@@ -54,6 +54,8 @@ pub struct AppInner {
     pub uploads: crate::http::storage::Uploads,
     /// Process-wide request stage timings, with no principal or object identifiers.
     pub stages: Arc<Stages>,
+    /// What the host's latest readiness probe found, for the metrics listener.
+    pub readiness: crate::readiness::Readiness,
     /// Limits and use of this process's realtime connections.
     pub realtime: crate::http::realtime::Realtime,
     /// Caps small request bodies, including disconnected commits that are

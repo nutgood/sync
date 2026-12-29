@@ -16,6 +16,29 @@ groups:
           severity: warning
         annotations:
           summary: Cannot collect measurements from {{ $labels.instance }}
+      # Count a failed scrape or an old probe as not ready. Stay silent while an
+      # admitted server reports no readiness at all, such as an earlier release.
+      - alert: SyncNoneReady
+        expr: |
+          count by (job) (up{job="sync"})
+          unless on (job)
+            (fsync_ready{job="sync"} == 1 and fsync_readiness_age_seconds{job="sync"} < 60)
+          unless on (job)
+            (fsync_admitted{job="sync"} == 1 unless on (job, instance) fsync_ready{job="sync"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: No Sync API is known to be ready
+      - alert: SyncNotReady
+        expr: |
+          fsync_ready{job="sync"} == 0
+          or fsync_readiness_age_seconds{job="sync"} >= 60
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Sync API {{ $labels.instance }} failed its readiness probe or is no longer probed
       - alert: SyncAdmissionLost
         expr: fsync_admitted{job="sync"} == 0
         for: 2m
