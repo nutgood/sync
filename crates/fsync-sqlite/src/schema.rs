@@ -187,6 +187,10 @@ pub(crate) struct Layout {
     pub schema: Schema,
     pub hash: [u8; 32],
     pub tables: Vec<Table>,
+    /// Tables whose UPDATE can run a foreign key action before it returns.
+    pub cascading: BTreeSet<usize>,
+    /// Foreign key actions can lead from a table back to itself.
+    pub cyclic: bool,
 }
 
 impl Layout {
@@ -202,7 +206,10 @@ impl Layout {
         }
         let db = Engine::new(&schema.ddl)?;
         let tables = inspect(&db.conn, schema)?;
+        let (cascading, cyclic) = actions(&db.conn, &tables)?;
         Ok(Self {
+            cascading,
+            cyclic,
             schema: schema.clone(),
             hash: schema.fingerprint(),
             tables,
@@ -344,6 +351,48 @@ fn inspect(conn: &Connection, schema: &Schema) -> Result<Vec<Table>> {
     Ok(tables)
 }
 
+/// Summarize the foreign key actions that write to a referencing table.
+fn actions(conn: &Connection, tables: &[Table]) -> Result<(BTreeSet<usize>, bool)> {
+    let writes = |action: &str| {
+        ["CASCADE", "SET NULL", "SET DEFAULT"]
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(action))
+    };
+    let mut cascading = BTreeSet::new();
+    let mut edges = BTreeSet::new();
+    let mut stmt =
+        conn.prepare("SELECT \"table\",on_update,on_delete FROM pragma_foreign_key_list(?)")?;
+    for (child, table) in tables.iter().enumerate() {
+        let mut rows = stmt.query([&table.name])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let Some(parent) = tables
+                .iter()
+                .position(|t| t.name.eq_ignore_ascii_case(&name))
+            else {
+                continue;
+            };
+            let update = writes(&row.get::<_, String>(1)?);
+            if update {
+                cascading.insert(parent);
+            }
+            if update || writes(&row.get::<_, String>(2)?) {
+                edges.insert((parent, child));
+            }
+        }
+    }
+    // Retire tables that nothing can reach. Only cycles, and whatever
+    // hangs below one, are left with an incoming edge.
+    loop {
+        let targets: BTreeSet<_> = edges.iter().map(|e| e.1).collect();
+        let before = edges.len();
+        edges.retain(|(parent, _)| targets.contains(parent));
+        if edges.len() == before {
+            return Ok((cascading, !edges.is_empty()));
+        }
+    }
+}
+
 /// A merge can change the shape of text ("a1" + "1b" -> "1"). Do not let
 /// SQLite's numeric coercion turn a valid collaborative value into another type.
 fn validate_affinity(table: &str, field: &str, datatype: &str, merge: Merge) -> Result<()> {
@@ -362,4 +411,39 @@ fn validate_affinity(table: &str, field: &str, datatype: &str, merge: Merge) -> 
     Err(Error::Schema(format!(
         "Use {required} for {table}.{field}. Its declared type may coerce merged values."
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn only_foreign_key_actions_that_return_to_a_table_are_cyclic() {
+        for (ddl, cyclic) in [
+            (
+                "CREATE TABLE a(id INTEGER PRIMARY KEY, up REFERENCES a)",
+                false,
+            ),
+            (
+                "CREATE TABLE a(id INTEGER PRIMARY KEY, up REFERENCES A ON DELETE SET NULL)",
+                true,
+            ),
+            (
+                "CREATE TABLE a(id INTEGER PRIMARY KEY);
+                 CREATE TABLE b(id INTEGER PRIMARY KEY REFERENCES a ON DELETE CASCADE);
+                 CREATE TABLE c(id INTEGER PRIMARY KEY REFERENCES b ON UPDATE CASCADE)",
+                false,
+            ),
+            (
+                "CREATE TABLE a(id INTEGER PRIMARY KEY, c REFERENCES c ON UPDATE SET DEFAULT);
+                 CREATE TABLE b(id INTEGER PRIMARY KEY REFERENCES a ON DELETE CASCADE);
+                 CREATE TABLE c(id INTEGER PRIMARY KEY REFERENCES b ON UPDATE CASCADE)",
+                true,
+            ),
+        ] {
+            let layout = Layout::compile(&Schema::new(ddl)).unwrap();
+            assert_eq!(layout.cyclic, cyclic, "{ddl}");
+        }
+    }
 }

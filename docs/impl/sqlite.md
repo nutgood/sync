@@ -133,7 +133,14 @@ Each insert creates a row identity. When `REPLACE` or `INSERT OR REPLACE`
 replaces an existing row, SQLite deletes it and inserts a new one. Even
 with the same key, the replacement has a new identity. Concurrent edits
 to the old row no longer contribute to the visible value. The same applies
-to an explicit delete and reinsert in one transaction.
+to an explicit delete and reinsert in one transaction, including when a
+cascade and its triggers delete the row or put it back.
+
+One case remains ambiguous. A `BEFORE UPDATE` trigger can make room by
+moving the row at the new key, and a trigger on a table that references it
+can then refill that key, only for `REPLACE` to remove the refill. The
+moved rows can then be taken for new ones or for each other. Avoid
+combining such triggers with `ON UPDATE CASCADE` on the same key.
 
 For a setting that other devices should keep editing, use `UPDATE` or a
 SQLite UPSERT. The `DO UPDATE` branch preserves the existing identity.
@@ -698,6 +705,8 @@ Its rows remain editable, but SQL cannot grow it until enough is deleted.
 Size for the in-memory projection, merge state and temporary copies as
 well as the database file. Eligible writes on larger simple tables track
 touched keys. Other writes may scan all rows and rebuild the projection.
+Schemas with triggers, or with foreign key actions that can lead back to
+the same table such as a tree with `ON DELETE CASCADE`, always do so.
 Opening from scratch and recovering historical views can replay substantial
 history. Benchmark realistic devices and workloads, especially on
 [WebAssembly](portability.md). Large media are usually better stored as

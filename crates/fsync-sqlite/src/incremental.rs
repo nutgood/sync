@@ -47,7 +47,9 @@ fn run<T>(
     job: impl FnOnce(&Transaction<'_>) -> Result<T>,
 ) -> Result<(T, Trace)> {
     // can_track excludes user triggers. Include implicit removals from
-    // REPLACE on other UNIQUE columns in the subset we re-read.
+    // REPLACE on other UNIQUE columns in the subset we re-read. This makes
+    // SQLite lock the updated table during each removal, so can_track also
+    // excludes foreign key actions that could write to that table again.
     db.conn.pragma_update(None, "recursive_triggers", true)?;
     let tx = db.conn.unchecked_transaction()?;
     let journal = Journal::begin(&tx, layout)?;
@@ -89,6 +91,7 @@ impl Database {
     pub(crate) fn can_track(&self) -> Result<bool> {
         if self.view.visible.len() < MIN_ROWS
             || !self.view.conflicts.is_empty()
+            || self.layout.cyclic
             || self.layout.tables.len() > 16
             || self
                 .layout

@@ -120,3 +120,98 @@ fn a_delete_or_discard_withdraws_only_the_addressed_insert() {
         }
     }
 }
+
+fn both_orders(l: &Layout, m: &Model, a: &str, b: &str, sql: &str, expected: &[Vec<Value>]) {
+    let a = change(l, m, A, a).unwrap();
+    let b = change(l, m, B, b).unwrap();
+    for order in [[(A, &a[..]), (B, &b[..])], [(B, &b[..]), (A, &a[..])]] {
+        let (_, p) = merged(l, m, &order);
+        assert!(p.conflicts.is_empty(), "{:?}", p.conflicts);
+        assert_eq!(p.db.one(sql, [], true).unwrap().rows, expected);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_row_reinserted_by_a_cascade_is_a_new_row() {
+    for (action, event, edit, expected) in [
+        (
+            "ON DELETE CASCADE",
+            "DELETE",
+            "DELETE FROM parent WHERE k='p'",
+            vec![vec![strv("p"), Value::Integer(100)]],
+        ),
+        // The old row keeps its edits at the new key.
+        (
+            "ON UPDATE CASCADE",
+            "UPDATE",
+            "UPDATE parent SET k='q' WHERE k='p'",
+            vec![
+                vec![strv("p"), Value::Integer(100)],
+                vec![strv("q"), Value::Integer(11)],
+            ],
+        ),
+    ] {
+        let schema = Schema::new(format!(
+            "CREATE TABLE parent(k TEXT PRIMARY KEY, n INTEGER);
+             CREATE TABLE child(id INTEGER PRIMARY KEY, k TEXT REFERENCES parent {action});
+             CREATE TRIGGER restore AFTER {event} ON child
+             BEGIN INSERT INTO parent VALUES(OLD.k,100); END;"
+        ))
+        .column("parent", "n", Merge::Counter);
+        let (l, m) = initial(
+            schema,
+            "INSERT INTO parent VALUES('p',10); INSERT INTO child VALUES(1,'p')",
+        );
+        both_orders(
+            &l,
+            &m,
+            edit,
+            "UPDATE parent SET n=n+1",
+            "SELECT k,n FROM parent ORDER BY k",
+            &expected,
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn skipped_and_nested_updates_of_a_referenced_key_keep_each_identity() {
+    let ddl = "CREATE TABLE slot(pos INTEGER PRIMARY KEY, n INTEGER);
+         CREATE TABLE item(id INTEGER PRIMARY KEY, pos INTEGER REFERENCES slot ON UPDATE CASCADE);";
+    // Make room at the new position before the update takes place.
+    let shift = "CREATE TRIGGER room BEFORE UPDATE OF pos ON slot
+         BEGIN UPDATE slot SET pos=pos+100 WHERE pos=NEW.pos AND pos<>OLD.pos; END;";
+    for (trigger, edit, expected) in [
+        (
+            "",
+            "UPDATE OR IGNORE slot SET pos=1 WHERE pos=2; UPDATE slot SET pos=3 WHERE pos=2",
+            [[1, 11], [3, 22]],
+        ),
+        (
+            "",
+            "UPDATE slot SET pos=9 WHERE pos=1; UPDATE slot SET pos=1 WHERE pos=2;
+             UPDATE slot SET pos=2 WHERE pos=9",
+            [[1, 22], [2, 11]],
+        ),
+        (
+            shift,
+            "UPDATE slot SET pos=1 WHERE pos=2",
+            [[1, 22], [101, 11]],
+        ),
+    ] {
+        let schema = Schema::new(format!("{ddl}{trigger}")).column("slot", "n", Merge::Counter);
+        let (l, m) = initial(
+            schema,
+            "INSERT INTO slot VALUES(1,10),(2,20); INSERT INTO item VALUES(1,1),(2,2)",
+        );
+        both_orders(
+            &l,
+            &m,
+            edit,
+            "UPDATE slot SET n=n+pos",
+            "SELECT pos,n FROM slot ORDER BY pos",
+            &expected.map(|row| row.map(Value::Integer).to_vec()),
+        );
+    }
+}
