@@ -518,11 +518,17 @@ pub trait PageSink {
 
 - The file maps share a Prolly tree. All node-map keys sort before listing
   keys. The optional application journal sorts after both. Its sealed keys
-  start with `0x03 0x02`, followed by the 64 lowercase ASCII hex digits of a
-  private index, a zero terminator, four zero bytes, a big-endian `u64` sequence
-  and a big-endian `u32` fragment index. The private index binds the space,
-  grant epoch, stream version and name (crypto C-13.1). Journal values retain
-  the encrypted operation envelopes. See [journal.rs](../../../crates/fsync-tree/src/journal.rs).
+  start with `0x03 0x02`, followed by the private index, a zero terminator,
+  four zero bytes, a big-endian `u64` sequence and a big-endian `u32` fragment
+  index. An ordinary index is a 64-digit lowercase hex token. It binds the
+  space, grant epoch, stream version and name (crypto C-13.1). Journal values
+  retain the encrypted operation envelopes.
+- Tree engine 2 groups previews by source file inside encrypted pages.
+  The index for `fsync.derived.{node_id}.{slot}` (stream version 1) has
+  98 ASCII bytes. It starts with `d`, the 32 lowercase hex digits of the
+  node ID and one digit (`0` or `1`), followed by the usual 64-digit token.
+  The length matters because an ordinary token can have the same prefix.
+  See [journal.rs](../../../crates/fsync-tree/src/journal.rs).
 - Only provisional local rows use the `0x03 0x01` prefix. Sealing or restoring
   a verified overlay containing such rows fails. Other prefixes remain
   reserved. This PoC extension requires readers with the same journal rules.
@@ -670,8 +676,12 @@ are small and padded to 256 B anyway).
 
 **Payload header of built-in kinds** (agreed with encoding.md E-9.2; PT-13 E3). Every non-doc
 kind (`version`, `rewrap`, `meta`, `tree`, `mount`, `moved`, `tombstone`, `snapshot`, `view`,
-`objection`) carries `engine = "fsync-tree"` and `engine_version = 1` (`ENGINE`,
-`ENGINE_VERSION`, PT-9.2). `doc_id` is the document's `node_id` for `doc` payloads and for
+`objection`) carries `engine = "fsync-tree"`. Writers use the current signed
+policy version, initially 1. Before publishing a discard receipt or a
+version-bound preview, raise `min_engine["fsync-tree"]` to 2. Preserve the other
+entries and keep this minimum in later policies. The document engine has its
+own version. See [the tree compatibility rule](../../../PROTOCOL.md#68-payloads-and-the-document-engine).
+`doc_id` is the document's `node_id` for `doc` payloads and for
 document `snapshot` payloads, and `null` for every other payload (including `tree` and `meta`;
 their node is in the body). `doc` payloads carry their document engine (e.g. `"loro"`).
 `PolicyBody.min_engine["fsync-tree"]` governs every `fsync-tree` payload, and
@@ -774,8 +784,8 @@ the reducer in log order. Every operation consumes its position.
      `< batch.keyring_len` (1 if none or the key is absent), where `engine` is the payload
      header's engine (`"fsync-tree"` for every non-doc kind, PT-6; the document engine
      for `doc`). A payload takes effect iff `engine_version <= V`, and is then interpreted
-     with the semantics of **its own** `engine_version` (milestone 1 defines only version 1
-     of `fsync-tree`). A payload with `engine_version > V` has no effect
+     with the semantics of **its own** `engine_version`. Both tree versions
+     share the same restore operation (PT-7.4). A payload with `engine_version > V` has no effect
      (`EngineVersion`) on every client, including clients that implement that version, so
      new op semantics cannot make old and new clients diverge. There is no lower bound:
      payloads with `engine_version < V` still apply. This is exactly encoding.md's L3 check
@@ -840,6 +850,9 @@ update listing.
   member 3, update listing (removes it). Descendants are not touched: O(1) for any subtree.
 - `restore {node}`: no effect if unknown or not deleted (`NotDeleted`); else remove member 3,
   update listing (re-adds it under its *current* parent and name, if not moved out).
+  Restore also clears `fsync.trash.discarded`. This includes version 1 restores
+  accepted after the policy changed. A later deletion starts a new stay in Trash.
+  Removed previews are recomputed on demand.
 - An op on a deleted node applies and the node stays deleted (spec 7.1); likewise for
   moved-out nodes.
 - **Tombstones are separate** (PT-12 #1): the `deleted` flag is driven only by tree
@@ -853,6 +866,11 @@ No effect if `node` is unknown. Otherwise, for each `(field, value)` in `set` (o
 irrelevant: map keys are unique): `Some(v)` sets `meta[field] = v`, `null` removes it.
 Last write in log order wins per field (spec 7.1) because ops apply in log order; no
 timestamps are stored.
+
+Setting a non-null `fsync.trash.discarded` receipt on a deleted node also
+removes all of that node's 98-byte derivative indexes from the journal, across
+both slots and all sharing periods. Clearing the receipt, setting it on a live
+node, and deleting a node without a receipt leave those indexes alone.
 
 ### PT-7.6 `version`, `tombstone`, `moved`, `rewrap`
 
@@ -1221,7 +1239,7 @@ pub const ROOT: NodeId = NodeId([0; 16]);
 pub mod kind { pub const FOLDER: u64 = 0; pub const FILE: u64 = 1; pub const DOCUMENT: u64 = 2; pub const MOUNT: u64 = 3; }
 
 pub const ENGINE: &str = "fsync-tree";
-pub const ENGINE_VERSION: u32 = 1;   // u32 as in encoding.md E-9.2
+pub const ENGINE_VERSION: u32 = 2;   // highest supported version, spaces start at 1
 pub const MAX_NAME: usize = 1024; pub const MAX_FIELD: usize = 255; pub const MAX_META_VALUE: usize = 16384;
 pub const MAX_RECORD: usize = 65536; pub const MAX_WALK: u32 = 4096;
 
@@ -1396,6 +1414,10 @@ builds natively. No `rand` crate: the generator is counter-based (PT-11.2).
 - `testvectors/tree.json` (`fsync-tree`): a fixed STK; the PT-5.4 initial state hash; a
   sequence of ~200 ops covering every rule and no-effect reason, with the outcome of each and
   the state hash after each; record encodings; a `CheckpointRoot` with fixed nonce.
+  The separate `engine_2` sequence starts from the same initial state and records
+  the private indexes and receipt after each step. It covers two sharing periods,
+  both slots, a matching prefix in an ordinary stream, a second file, discard,
+  a version 1 restore and a fresh deletion.
 - Property tests: PT-3.11 incremental = canonical; reducer replay in one go = replay split
   across a checkpoint at a random position (checkpoint + fold = full replay); the listing
   invariant (PT-5.1) and acyclicity after every op; strict decoders reject every mutated

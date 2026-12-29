@@ -2046,7 +2046,7 @@ pub mod error {
 - `TreeBody` and `MetaBody` CDDL (one CBOR item each), and the `node_tag` choice for multi-node
   tree/meta ops.
 - PT-6 / PT-13 E3 must say `doc_id = null` for `tree` and `meta` payloads (E-9.2; the
-  critic's resolution), with `engine = "fsync-tree"`, `engine_version = 1`.
+  critic's resolution), with `engine = "fsync-tree"` and version 1 or 2 (PT-6).
 - PT-6.3 `mount` fields = `MountBody` (E-9.3); PT-5.3 `Head.fk` and PT-11.2 use the 73-byte
   `FkWrap`.
 - That a checkpoint root is addressed by one `manifest_id` with an `edges_hash` (E-6.3,

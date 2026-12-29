@@ -451,6 +451,7 @@ fn generate() -> Value {
         "ops": ops,
         "final_records": records,
         "walk_limit": chain,
+        "engine_2": discard_section(&keys),
         "checkpoint": {
             "dk": x(dkb),
             "sek": x(sekb),
@@ -474,6 +475,80 @@ fn generate() -> Value {
             "edges_hash": x(eh),
         },
     })
+}
+
+/// PT-7.4–5. These are reducer inputs, after the journal layer has
+/// checked and sealed the records. The tree treats their bytes as opaque.
+fn discard_section(keys: &fsync_prolly::TreeKeys) -> Value {
+    use crate::journal::{Header, Stream};
+    let node = n(0x42);
+    let derivative = |slot, token| Stream::derivative(node, slot).unwrap().index(&[token; 32]);
+    // Put an ordinary stream in the range scanned during discard.
+    let prefix = format!("d{}0{}", node.to_hex(), "a".repeat(30));
+    let ordinary = Stream::sealed(&hex::decode(&prefix).unwrap().try_into().unwrap());
+    let streams = [
+        derivative(0, 1),
+        derivative(0, 2),
+        derivative(1, 3),
+        ordinary,
+        Stream::derivative(n(0x43), 0).unwrap().index(&[4; 32]),
+    ];
+    let mut steps = vec![
+        (1, create(node, ROOT, "photo", kind::FILE)),
+        (1, create(n(0x43), ROOT, "other", kind::FILE)),
+    ];
+    for (i, stream) in streams.iter().enumerate() {
+        let header = Header {
+            stream: stream.clone(),
+            account: Default::default(),
+            device: Default::default(),
+            id: [i as u8; 16],
+            parts: 1,
+            through: 0,
+            object: true,
+            guard: None,
+        };
+        let op = header.op(0, &[i as u8; 4]);
+        steps.push((2, meta_raw(ROOT, payload::encode_meta(&op))));
+    }
+    const RECEIPT: &str = "fsync.trash.discarded";
+    steps.extend([
+        (2, tree(TreeOp::Delete { node })),
+        (2, metas(node, &[(RECEIPT, Some(&[1]))])),
+        // A version 1 restore in a space that now requires engine 2.
+        (1, tree(TreeOp::Restore { node })),
+        (2, tree(TreeOp::Delete { node })),
+    ]);
+    let mut state = TreeState::initial(new_store(), keys.clone(), PageCache::new(1 << 20));
+    let mut ops = Vec::new();
+    for (i, (version, step)) in steps.into_iter().enumerate() {
+        let seq = i as u64 + 1;
+        let (kind, body, tag) = step.body.unwrap();
+        let out = block(state.apply(OpPos { seq, idx: 0 }, step.input)).unwrap();
+        assert_eq!(out.as_str(), "Applied");
+        let receipt = block(state.record(node))
+            .unwrap()
+            .unwrap()
+            .meta
+            .contains_key(RECEIPT);
+        assert_eq!(receipt, seq == 9);
+        let mut present = Vec::new();
+        for (index, stream) in streams.iter().enumerate() {
+            let records = block(state.stream_page(stream, 0, 1)).unwrap();
+            let expected = seq >= index as u64 + 3 && (seq < 9 || index >= 3);
+            assert_eq!(records.len(), usize::from(expected));
+            if expected {
+                present.push(stream.name());
+            }
+        }
+        ops.push(json!({
+            "seq": seq, "idx": 0, "engine_version": version, "kind": kind,
+            "node_tag": x(tag), "body": x(body), "outcome": out.as_str(),
+            "has_discard_receipt": receipt, "journal_indexes": present,
+            "state_hash": x(block(state.state_hash()).unwrap().0),
+        }));
+    }
+    json!({"min_engine": 2, "ops": ops})
 }
 
 fn chain_id(i: u32) -> NodeId {
