@@ -211,6 +211,10 @@ program, base frontier and digest, epoch, sequence and a full copy of the
 resulting visible content. Offline storage therefore grows with both document
 size and the number of pending edit groups.
 
+A queued copy has no draft. Its batch creates the document and contains the
+whole fresh history, so it stays readable, editable and available for named
+versions while it waits, including when a grant without history arrives first.
+
 When an unsigned edit predates the retained log, the client validates the
 old base against the checkpoint before regenerating the update. A later
 queued edit or tag can refer to the original operation IDs, so the client

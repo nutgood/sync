@@ -4,7 +4,7 @@
 use fsync_document::{Change, Peer, Replica};
 use fsync_proto::codec::{Bytes, from_slice};
 use fsync_proto::op::{OpPlain, PayloadBody, SnapshotBody};
-use fsync_tree::{Input, TreeState, kind};
+use fsync_tree::{Input, TreeOp, TreeState, kind};
 
 use super::{Content, Edit, Frontier, snapshot, tags, verdict};
 use crate::inner::{Inner, SpaceCell, SpaceState};
@@ -269,6 +269,12 @@ fn update(op: &PlainOp) -> Result<Bytes, Error> {
         .map_err(|_| Error::Store(StoreError::Corrupt("Invalid local document update".into())))
 }
 
+/// Whether this operation creates the document itself.
+fn creates(op: &PlainOp, id: NodeId) -> bool {
+    op.kind == "tree"
+        && matches!(tree::plain_input(op), Some(Input::Tree(TreeOp::Create { node, .. })) if node == id)
+}
+
 pub(super) async fn replay(
     inner: &Inner,
     cell: &SpaceCell,
@@ -277,7 +283,11 @@ pub(super) async fn replay(
 ) -> Result<(), Error> {
     let history = snapshot::last_break_epoch(cell);
     for intent in outbox::active_intents(inner, &cell.id).await? {
+        let mut created = false;
         for op in intent.ops {
+            if history.is_some() && !created && creates(&op, id) {
+                created = true;
+            }
             if op.kind == "doc" && op.node_id == Some(id) {
                 let unavailable = || {
                     Error::InvalidArgument(
@@ -286,7 +296,11 @@ pub(super) async fn replay(
                 };
                 // Even a self-contained insert into an empty document cannot
                 // become a base for more edits once a grant cut its history.
-                if let Some(epoch) = history
+                // A copy is different. It creates the document in the same
+                // batch, so its whole history starts wherever that batch
+                // lands. It has no draft row, and signing never withholds it.
+                if !created
+                    && let Some(epoch) = history
                     && inner
                         .db
                         .get_rec::<Draft>(table::DOCUMENT_DRAFT, &outbox_key(&cell.id, intent.id))

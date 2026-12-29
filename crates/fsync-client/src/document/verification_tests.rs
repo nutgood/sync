@@ -297,6 +297,172 @@ fn a_mismatched_snapshot_never_makes_a_document_safe_to_truncate() {
     });
 }
 
+/// Give someone access to the current content only, which starts a new
+/// history for every document in the space.
+fn grant_without_history(srv: &crate::testing::fake::FakeServer, admin: &crate::Sync, s: &Space) {
+    use crate::invites::tests::{invitee, opts};
+    let inv = block_on(s.share(
+        "/",
+        opts("reader@example.org", false, crate::Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let guest = invitee(srv, "reader@example.org", false);
+    block_on(guest.accept_invite(&inv.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&admin.inner)).unwrap();
+    assert!(snapshot::last_break_epoch(&s.cell().unwrap()).is_some());
+}
+
+async fn source(space: &Space) -> super::Document {
+    let doc = space.doc("/source").await.unwrap();
+    doc.edit(&[
+        Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "Packing list".into(),
+        },
+        Edit::Format {
+            start: 0,
+            end: 7,
+            style: fsync_document::Style::Bold,
+            enabled: true,
+        },
+        Edit::InsertItem {
+            at: 0,
+            value: "tent".into(),
+        },
+    ])
+    .await
+    .unwrap();
+    doc
+}
+
+async fn copy(space: &Space, doc: &super::Document, name: &str) -> super::Document {
+    let (revision, _) = doc.read_revision().await.unwrap();
+    let root = space.node("/").await.unwrap().unwrap();
+    let kind = space.confidentiality().unwrap();
+    doc.copy_to(revision, &root, name, kind).await.unwrap()
+}
+
+fn same(a: &super::Content, b: &super::Content) {
+    assert_eq!(
+        (&a.runs, &a.fields, &a.items),
+        (&b.runs, &b.fields, &b.items)
+    );
+}
+
+#[test]
+fn queued_copy_after_a_history_break_keeps_its_content_and_named_versions() {
+    // A new period can already have a batch, or start with the copy itself.
+    for settled in [true, false] {
+        let (srv, sync, space) = setup(USER);
+        let doc = block_on(source(&space));
+        block_on(sync.flush()).unwrap();
+        grant_without_history(&srv, &sync, &space);
+        block_on(async {
+            if settled {
+                sync.flush().await.unwrap();
+            }
+            let expected = doc.read().await.unwrap();
+            let copied = copy(&space, &doc, "copy").await;
+            assert!(!space.pending().await.unwrap().is_empty());
+            same(&copied.read().await.unwrap(), &expected);
+            copied.tag("v1").await.unwrap();
+            same(&copied.at_tag("v1").await.unwrap(), &expected);
+            // Positions refer to the copied text, not to an empty document.
+            copied
+                .edit(&[Edit::Splice {
+                    at: 12,
+                    delete: 0,
+                    insert: " 2027".into(),
+                }])
+                .await
+                .unwrap();
+            assert_eq!(copied.read().await.unwrap().text(), "Packing list 2027");
+            sync.flush().await.unwrap();
+            assert!(space.pending().await.unwrap().is_empty());
+            assert_eq!(copied.read().await.unwrap().text(), "Packing list 2027");
+            same(&copied.at_tag("v1").await.unwrap(), &expected);
+        });
+        let other = second_device(&srv, &sync, USER);
+        block_on(async {
+            let peer = other.space_by_id(space.id()).await.unwrap();
+            let remote = peer.doc("/copy").await.unwrap();
+            assert_eq!(remote.read().await.unwrap().text(), "Packing list 2027");
+            same(
+                &remote.at_tag("v1").await.unwrap(),
+                &doc.read().await.unwrap(),
+            );
+        });
+    }
+}
+
+#[test]
+fn copy_queued_before_a_history_break_stays_readable_but_an_older_edit_does_not() {
+    let (srv, sync, space) = setup(USER);
+    let doc = block_on(source(&space));
+    block_on(space.doc("/plain")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let other = second_device(&srv, &sync, USER);
+    let away = block_on(other.space_by_id(space.id())).unwrap();
+    // This device has not heard of the grant and has not sent anything.
+    let (copied, plain) = block_on(async {
+        let from = away.doc("/source").await.unwrap();
+        let copied = copy(&away, &from, "copy").await;
+        let plain = away.doc("/plain").await.unwrap();
+        plain
+            .edit(&[Edit::Splice {
+                at: 0,
+                delete: 0,
+                insert: "old draft".into(),
+            }])
+            .await
+            .unwrap();
+        (copied, plain)
+    });
+    grant_without_history(&srv, &sync, &space);
+    block_on(sync.flush()).unwrap();
+    block_on(async {
+        let expected = doc.read().await.unwrap();
+        let cell = away.cell().unwrap();
+        crate::keyring::fetch_keyring(&other.inner, &cell)
+            .await
+            .unwrap();
+        crate::sync_loop::catch_up(&other.inner, &cell)
+            .await
+            .unwrap();
+        assert!(snapshot::last_break_epoch(&cell).is_some());
+        assert_eq!(away.pending().await.unwrap().len(), 2);
+        same(&copied.read().await.unwrap(), &expected);
+        assert_eq!(plain.read().await.unwrap().text(), "");
+        copied.tag("v1").await.unwrap();
+        other.flush().await.unwrap();
+        sync.flush().await.unwrap();
+        let delivered = space.doc("/copy").await.unwrap();
+        same(&delivered.read().await.unwrap(), &expected);
+        same(&delivered.at_tag("v1").await.unwrap(), &expected);
+        // The edit to an existing document predates the grant. It is held for
+        // recovery and never becomes part of the new history.
+        let held = away.pending().await.unwrap();
+        assert_eq!(held.len(), 1);
+        let draft = other
+            .pending_document(space.id(), held[0].intent)
+            .await
+            .unwrap();
+        assert_eq!(draft.text(), "old draft");
+        assert_eq!(
+            space
+                .doc("/plain")
+                .await
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+                .text(),
+            ""
+        );
+    });
+}
+
 #[test]
 fn only_failures_shared_by_every_device_decide_the_outcome_of_an_update() {
     use fsync_document::Error as E;
