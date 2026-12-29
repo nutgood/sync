@@ -29,7 +29,7 @@ use crate::{
 };
 use fsync_proto::{
     Bytes, Decode, Encode, ErrorCode,
-    ids::{AccountId, Hash32, LibraryId, RefId, SpaceId},
+    ids::{AccountId, Hash32, LibraryId, MemberId, RefId, SpaceId},
     references::*,
 };
 
@@ -390,7 +390,7 @@ pub fn commit(
     if !matches!(s.action, Action::Annotate(_) | Action::Unlink(_)) {
         req.owner(tx, &lib)?;
     } else {
-        req.collection_rights(tx, &lib, &s.action)?;
+        req.collection_rights(tx, &lib, &s.author, &s.action)?;
     }
     if lib.head() != s.policy {
         return Err(changed());

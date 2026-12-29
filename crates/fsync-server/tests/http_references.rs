@@ -578,6 +578,51 @@ async fn index_queries_enforce_declarations_and_both_endpoints() {
     assert_eq!(empty.matched, 0);
 }
 
+#[tokio::test]
+async fn a_contributor_must_sign_with_the_chain_their_membership_names() {
+    let mut g = Graph::start(TestOptions::default()).await;
+    // Grow the contributor's chain before the owner adds them.
+    let first = fsync_proto::ids::EntryHash(g.reader.head);
+    let more = g.reader.entry(
+        common::add_key_body(&g.reader.dev.id),
+        fsync_proto::chain::Signer::Device(DeviceId(g.reader.dev.id)),
+        &g.reader.dev.sig,
+    );
+    g.h.append(&g.other, &mut g.reader, more).await.ok();
+    assert_eq!(g.reader.len, 2);
+    g.album = scope(&g.h, &g.owner, &g.session, &[(&g.reader, Role::Writer)]).await;
+    g.create_album(4).await;
+    let link = g.link(9, 4, 1);
+    let previous = g.commit(Action::Link(link.clone())).await.record;
+    let mut op = g
+        .sign(Action::Annotate(ChangeAttributes {
+            key: link.key,
+            audience: link.audience,
+            previous,
+            attributes: attrs(),
+        }))
+        .statement;
+    op.author = Author {
+        account: AccountId(g.reader.id),
+        device: DeviceId(g.reader.dev.id),
+        chain_length: 1,
+        chain_hash: first,
+    };
+    // No reader or owner replay would accept evidence older than the
+    // membership, so it cannot become part of the journal either.
+    let stale = op.clone().sign(&g.reader.dev.sig).unwrap();
+    g.h.scbor(&g.other, COMMIT, stale.to_cbor())
+        .await
+        .expect(409, "policy_changed");
+    op.author.chain_length = 2;
+    op.author.chain_hash = fsync_proto::ids::EntryHash(g.reader.head);
+    // With current evidence the index-only policy is what refuses this edit.
+    let current = op.sign(&g.reader.dev.sig).unwrap();
+    g.h.scbor(&g.other, COMMIT, current.to_cbor())
+        .await
+        .expect(404, "not_found");
+}
+
 /// Exercise the same API and session on each side of an actual standby
 /// promotion, including a replica which only joined after promotion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

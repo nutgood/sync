@@ -90,6 +90,7 @@ impl Request<'_> {
         &self,
         tx: &mut dyn WriteTx,
         lib: &Library,
+        author: &Author,
         action: &Action,
     ) -> ApiResult<()> {
         let (k, need) = match action {
@@ -113,17 +114,50 @@ impl Request<'_> {
             }
             outcome => outcome?,
         };
-        if let Action::Annotate(a) = action {
-            if self.space_epoch(tx, &auth)? != a.audience {
-                return Err(changed());
-            }
-            if self.account()? != lib.owner {
+        if let Action::Annotate(a) = action
+            && self.space_epoch(tx, &auth)? != a.audience
+        {
+            return Err(changed());
+        }
+        if self.account()? != lib.owner {
+            self.contributor(tx, &auth, author)?;
+            if matches!(action, Action::Annotate(_)) {
                 // Index-only associations require independent access to both endpoints.
                 let rel = relation(tx, self.id, k.policy)?;
                 if !rel.grants {
                     return Err(ApiError::not_found());
                 }
             }
+        }
+        Ok(())
+    }
+
+    // The owner's journal and every reader check a contributor's signature
+    // against the membership record. Hold admission to the same evidence, or
+    // one durable record that nobody can verify would block them all.
+    fn contributor(
+        &self,
+        tx: &mut dyn WriteTx,
+        auth: &SpaceAuth,
+        author: &Author,
+    ) -> ApiResult<()> {
+        let view = self
+            .state
+            .keyrings
+            .load(tx, &auth.space_id)?
+            .ok_or_else(changed)?;
+        let member = view
+            .member_at(view.len(), &MemberId::from(author.account))
+            .ok_or_else(changed)?;
+        let chain = self
+            .state
+            .chains
+            .load(tx, &author.account.0)?
+            .ok_or_else(ApiError::unauthorized)?;
+        if author.chain_length < member.chain_len
+            || !chain.device_held_key(&author.device, &member.key_id, member.key_gen)
+        {
+            return Err(changed());
         }
         Ok(())
     }
