@@ -224,7 +224,10 @@ impl core::fmt::Debug for FileStore {
 }
 
 fn io_err(what: &str, path: &Path, e: io::Error) -> StoreError {
-    StoreError::Io(format!("{what} {}: {e}", path.display()))
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => StoreError::QuotaExceeded,
+        _ => StoreError::Io(format!("{what} {}: {e}", path.display())),
+    }
 }
 
 fn kind_dir(kind: BlobKind) -> &'static str {

@@ -737,6 +737,14 @@ pub(crate) async fn pending_to_cache(
     if chunks.is_empty() {
         return Ok(());
     }
+    // The receipt is already durable. A cache failure must not strand the
+    // old staging data. release_pending protects chunks used by another job.
+    let cached = cache_pending(inner, chunks).await;
+    super::release_pending(inner, chunks.iter().map(|&(id, _)| id).collect()).await?;
+    cached
+}
+
+async fn cache_pending(inner: &Inner, chunks: &[(ChunkId, bool)]) -> Result<(), Error> {
     let mut group = Vec::new();
     let mut bytes = 0;
     for &(c, cache) in chunks {
@@ -753,7 +761,7 @@ pub(crate) async fn pending_to_cache(
     if !group.is_empty() {
         cache_acknowledged(inner, &group).await?;
     }
-    super::release_pending(inner, chunks.iter().map(|&(id, _)| id).collect()).await
+    Ok(())
 }
 
 #[cfg(test)]

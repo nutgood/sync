@@ -152,7 +152,7 @@ pub(crate) async fn reconcile(
     inner.db.commit(b).await?;
     *cell.rec.borrow_mut() = rec;
     crate::tree::invalidate(cell);
-    receipts.finish(inner, s).await?;
+    let finished = receipts.finish(inner, s).await;
     inner.wake(Wake::Outbox(s));
-    Ok(true)
+    finished.map(|()| true)
 }

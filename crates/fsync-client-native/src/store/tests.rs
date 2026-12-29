@@ -14,6 +14,21 @@ use crate::conformance;
 const T1: TableId = TableId(1);
 const T2: TableId = TableId(2);
 
+#[test]
+fn file_store_distinguishes_exhausted_space_from_other_io_errors() {
+    let path = Path::new("kv.log");
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        assert!(matches!(
+            io_err("append", path, kind.into()),
+            StoreError::QuotaExceeded
+        ));
+    }
+    assert!(matches!(
+        io_err("stage", path, io::ErrorKind::PermissionDenied.into()),
+        StoreError::Io(_)
+    ));
+}
+
 fn tmp() -> tempfile::TempDir {
     tempfile::tempdir().expect("tempdir")
 }

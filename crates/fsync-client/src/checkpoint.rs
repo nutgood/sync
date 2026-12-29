@@ -759,11 +759,11 @@ async fn install(
     *cell.rec.borrow_mut() = rec;
     st.tree = Some(tree);
     crate::tree::invalidate(cell);
-    receipts.finish(inner, s).await?;
+    let finished = receipts.finish(inner, s).await;
     inner.wake(crate::inner::Wake::Outbox(s));
     let seq = c.info.seq;
     inner.emit(crate::events::Event::SpaceUpdated { space: s, seq });
-    Ok(())
+    finished
 }
 
 // ------------------------------------------------------------------ objections (C-12.4)

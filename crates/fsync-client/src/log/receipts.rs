@@ -196,14 +196,17 @@ impl Receipts {
     }
 
     pub async fn finish(self, inner: &Inner, space: SpaceId) -> Result<(), Error> {
-        crate::objects::upload::pending_to_cache(inner, &self.moved_blobs).await?;
+        // Once the log is durable, publish the result even if a later store
+        // operation fails. Return that error after notifying observers.
+        let cached = crate::objects::upload::pending_to_cache(inner, &self.moved_blobs).await;
+        let mut counts = Ok(());
         if self.removed
             || self
                 .events
                 .iter()
                 .any(|e| matches!(e, Event::WriteBlocked { .. }))
         {
-            crate::outbox::refresh_counts(inner).await?;
+            counts = crate::outbox::refresh_counts(inner).await;
         }
         for e in self.events {
             inner.emit(e);
@@ -211,6 +214,6 @@ impl Receipts {
         for (intent, seq) in self.committed {
             inner.emit(Event::WriteCommitted { space, intent, seq });
         }
-        Ok(())
+        counts.and(cached)
     }
 }

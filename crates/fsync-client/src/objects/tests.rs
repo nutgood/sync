@@ -2246,6 +2246,45 @@ fn acknowledged_upload_survives_cache_quota() {
 }
 
 #[test]
+fn acknowledged_upload_publishes_receipt_even_after_cache_io_failure() {
+    use crate::host::{BlobKind, LocalStore, StoreError};
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone()).with_id_tokens(
+        crate::testing::TestIdTokens::new("receipt-cache@example.org"),
+    );
+    let a = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&a);
+    let s = block_on(a.create_space("files")).unwrap();
+    block_on(a.flush()).unwrap();
+    let mut events = a.events();
+    let file = put(&s, "/file", data(7, 100_000));
+    let id = block_on(s.pending()).unwrap()[0].intent;
+    store
+        .cache_put_error
+        .replace(Some(StoreError::Io("failed cache write".into())));
+    assert!(matches!(
+        block_on(a.flush()),
+        Err(Error::Store(StoreError::Io(_)))
+    ));
+    assert_eq!(a.status().pending_batches, 0);
+    assert_eq!(a.status().pending_bytes, 0);
+    assert!(
+        block_on(store.blob_list(BlobKind::Pending))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        std::iter::from_fn(|| events.try_next())
+            .filter(|ev| matches!(ev, Event::WriteCommitted{intent, ..} if *intent == id))
+            .count(),
+        1
+    );
+    store.cache_put_error.replace(None);
+    assert_eq!(block_on(file.read_all()).unwrap(), data(7, 100_000));
+}
+
+#[test]
 fn small_siblings_share_one_put_and_keep_individual_manifests() {
     let (srv, sync, space) = setup("selection@example.org");
     let parent = block_on(space.node("/")).unwrap().unwrap();

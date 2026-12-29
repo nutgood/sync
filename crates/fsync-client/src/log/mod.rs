@@ -336,10 +336,10 @@ async fn commit_group(
     *cell.rec.borrow_mut() = rec;
     inner.live.committed(inner, s, &ctx.dev_seqs);
     crate::tree::invalidate(cell);
-    receipts.finish(inner, s).await?;
+    let finished = receipts.finish(inner, s).await;
     inner.emit(Event::SpaceUpdated { space: s, seq });
     inner.wake(crate::inner::Wake::Outbox(s));
-    Ok(())
+    finished
 }
 
 #[cfg(test)]
