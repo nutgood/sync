@@ -127,11 +127,20 @@ separate database from a bound projection.
    to each reader through the application's authenticated invitation path.
    `Binding::reader` starts on empty tables. Call `follow` until a page
    completes the view. The publisher uses `checkpoint` to sign coverage.
-   Inspect `status().verified` before relying on completeness.
+   Inspect `status().verified` before relying on completeness. Writing or
+   discarding a draft clears it. It returns after the next `follow` once no
+   drafts remain.
 5. Show `pending`, `deliveries`, `preparing` and `conflicts` separately.
    An accepted edit can still be waiting for a publisher. Display rejected
    `drafts` to their author. Use `retry` after reviewing the conflict or
    `discard_drafts` for the exact drafts the author chooses to drop.
+   `Conflict::Audience` means a new album has no space, or its space was
+   deleted before the album was published. Call `bind_audience` again.
+6. A contributor's app can sign a caption in another format, or bytes that
+   do not decrypt. The link stays, with a NULL position and caption. List
+   these with `invalid_links`. Writing either column repairs the link. With
+   the object API, check `malformed` on a link, or `malformed_link` as the
+   owner.
 
 Deleting a source row captures one tombstone even when SQLite cascades
 through many joins. Losing a reader's final grant drops local results
@@ -168,6 +177,11 @@ assert_eq!(library.links_in(&second, policy).list().await?, [trip]);
 
 For files, use `create_file` with a `PutSource`, media type and descriptor.
 `replace_file` publishes a new revision without rewriting each album.
+The replaced file stays in storage and counts toward the owner's usage,
+although no reader can open it. Ten replacements of a 1 GB video hold about
+10 GB. `purge` releases every version of an object after the recovery
+interval, but first requires `trash`, which ends all of its links. There is
+no operation yet to release only the older versions.
 The [range reader](../../crates/fsync-client/src/references/media.rs)
 takes an exact `SharedObject` and a half-open range up to 32 MiB. Each
 manifest and content request is authorized at the service. The reader
@@ -252,8 +266,9 @@ results. Even a count verifies the answer against the local catalog.
   album subscription cannot establish whole-library coverage.
 - A new snapshot replaces the old projection as a unit. During an
   uninterrupted update the last complete view can remain available.
-  Invalidation suspends the old view. If the cursor expires, resume from
-  a new snapshot. Never issue source deletes in response to an incomplete
+  Invalidation suspends the old view. A reader that polls at least every
+  12 hours keeps its cursor while its memberships last. If the cursor
+  expires, resume from a new snapshot. Never issue source deletes in response to an incomplete
   page, an omitted row or loss of membership.
 - Remove one association with `unlink`. A second association or independent
   grant can still authorize a read. A membership change advances the
@@ -281,7 +296,11 @@ without blocking other work. The failed job remains queued for retry.
 The protocol authenticates history and detects contradictions with locally
 pinned state. A disconnected client cannot learn about a newer head that
 the operator withholds. Coverage does not establish global freshness.
-The shared policy head serializes access changes. An object with many
+The shared policy head serializes access changes. Adding or removing a link
+in one of a reader's audiences restarts a snapshot that is still loading.
+So does any membership change in the library, and deleting an object shared
+with several audiences. Steady sharing can delay the first complete view of
+a very large library. An object with many
 different paths can require a new distribution for each surviving path
 after a membership change. Membership changes, full snapshots, the first
 local query index and recovery should be measured on the target workload.

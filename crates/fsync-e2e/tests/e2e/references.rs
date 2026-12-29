@@ -2145,6 +2145,51 @@ fn lost_maintenance_replies_leave_no_outbox_rows() {
     });
 }
 
+/// Replaced media stays on the server until the object is purged. See the
+/// storage cost in docs/impl/references.md before changing this.
+#[test]
+fn replaced_media_is_held_once_per_manifest_until_purge() {
+    use fsync_client::PutSource;
+    use fsync_server::{StoreError, run_read, store};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let mut lib = create(&owner).await;
+        let held = async || {
+            let db = env.server.server().state().meta.clone();
+            run_read(db, |tx| {
+                let mut end = Vec::new();
+                let range = store::KeyRange::prefix(&[13], &mut end);
+                let rows = tx.scan(store::Table::Reference, range, 64, store::Dir::Asc)?;
+                Ok::<_, StoreError>(rows.len())
+            })
+            .await
+            .unwrap()
+        };
+        let file = |tag: u8| PutSource::Bytes(vec![tag; 70_000]);
+        let photo = lib
+            .create_file(file(1), "image/jpeg", b"One")
+            .await
+            .unwrap();
+        let blobs = env.server.blob_count().await;
+        for tag in [2, 3] {
+            lib.replace_file(&photo, file(tag), "image/jpeg", b"Next")
+                .await
+                .unwrap();
+        }
+        lib.update(&photo, b"New title").await.unwrap();
+        assert_eq!(held().await, 3);
+        env.advance(Duration::from_secs(8 * 86_400));
+        env.server.run_maintenance_once().await;
+        assert!(env.server.blob_count().await > blobs);
+        lib.trash(&photo).await.unwrap();
+        env.advance(Duration::from_secs(86_401));
+        lib.purge(&photo).await.unwrap();
+        env.server.run_maintenance_once().await;
+        assert_eq!(held().await, 0);
+    });
+}
+
 #[test]
 fn a_shared_read_survives_a_concurrent_storage_move() {
     use bytes::Bytes;

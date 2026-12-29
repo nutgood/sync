@@ -2452,7 +2452,24 @@ Neither path implies canonical edit authority.
 A source tombstone ends the object lifetime at commit. Cleanup can prune
 both indexes in bounded transactions. A restore within retention must start
 a fresh, private lifetime. A stale link, page or retry cannot revive a
-retired grant.
+retired grant. Measure retention from the recorded deletion. If the clock
+reads earlier than the deletion, no time has passed: a restore is allowed
+and a purge is not.
+
+An object holds one storage reference for each distinct manifest it has
+ever named, including manifests replaced by a later revision. Only `Purge`
+or deleting the source space releases them. A replaced manifest cannot be
+read through this API.
+
+Return `gone` when the owner names an audience space which was deleted,
+including one that this library never used. Link attributes are written by
+contributors, and the service cannot check whether a protected body opens.
+A reader must verify the signed record, report a body that fails to open as
+malformed for that link alone, and keep its digest in the coverage. A key
+that is not available yet is a different state. The owner copies malformed
+bytes unchanged when renewing attributes for a new epoch. A contributor
+must sign with an account chain no shorter than the length recorded in the
+current membership.
 
 ### Endpoints
 
@@ -2507,6 +2524,15 @@ including on an idle response. This lets a reader resume after a lost
 receipt. Use explicit acknowledgements for older peers and before
 `compact`, which starts a new window. Repeated acknowledgements are safe.
 A `catch_up` page requires the closing delta.
+A cursor lasts 24 hours, or until a membership it relies on expires. While
+a completed reader keeps polling, the service can authorize every audience
+again and extend this limit by sending a delta, possibly without rows.
+A control change that cannot affect any of the reader's audiences leaves
+the subscription in place. That includes the deletion of an object shared
+with a single other audience. Membership changes, a policy withdrawal and
+the deletion of an object shared with several audiences apply to everyone.
+Expect a delta to advance the policy head in these cases, and keep the
+previous complete view until it is done.
 Expose a replacement only at `done`. After an access invalidation suspend
 the affected projection. A missing row is never an instruction to delete a
 source object. Checkpoint verification requires an expected audience set,
@@ -2527,8 +2553,8 @@ continuation binds the exact selection, limit, account and device. It
 expires five minutes after issuance. A successful page with more candidates
 issues a fresh continuation.
 
-Each page rechecks access. Reject a future cut, an intervening global
-policy or object lifetime change, or an access change in the selected
+Each page rechecks access. Reject a future cut, an intervening
+library-wide change, or an access or object lifetime change in the selected
 audience. Filtered queries also restart on a change to the disclosed fields
 of this relation in the selected collection. A title edit, a private caption
 edit, a link in a different audience or a checkpoint can leave the selection
