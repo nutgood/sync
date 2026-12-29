@@ -391,12 +391,24 @@ impl BrowserClient {
             Begin => {
                 let established = matches!(s.account_status(), AccountStatus::Ready { .. });
                 if established || s.account_status() == AccountStatus::NoAccount {
+                    let mut events = s.events();
                     match s.devices().removed().await {
                         Ok(true) => return Ok(json!({"phase":"removed"})),
                         // A trusted device may keep editing its local replica
                         // through a network outage. Never ignore a rejection,
                         // an enrollment failure or a failed verification.
                         Err(Error::Offline) if established => {}
+                        // The server refused this device, but only a current
+                        // sign-in can show whether it was removed. Report
+                        // the same condition as the background loop.
+                        Err(e) if e.code() == Some(&fsync_client::ProtoErrorCode::Unauthorized) => {
+                            while let Some(event) = events.try_next() {
+                                if event == Event::DeviceVerificationRequired {
+                                    return Err(HostError::Other(host::SIGNED_OUT.into()).into());
+                                }
+                            }
+                            return Err(e);
+                        }
                         result => {
                             result?;
                         }
