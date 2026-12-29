@@ -2548,6 +2548,16 @@ impl Node {
         }
         let r = self.record().await?;
         if !r.listed(self.id) || self.path().await?.is_none() {
+            // Only the exact promoted root can be retried. A descendant
+            // marked moved_to must never grant access to the whole space.
+            let cell = self.space.cell()?;
+            let mount = cell.recovered_mounts.borrow().get(&self.id).copied();
+            if let Some((_, child)) = mount
+                && r.moved_to == Some(child)
+            {
+                return membership::promote::promote(&self.space.inner, self.space.id, self.id)
+                    .await;
+            }
             return Err(Error::NotFound);
         }
         if let Some(child) = r.mount {

@@ -128,6 +128,12 @@ pub(crate) struct SpaceCell {
     /// and `Sync::flush` may both drive it; without this lock two workers could interleave
     /// on the same intent (e2e fix).
     pub outbox: Mutex<()>,
+    /// An initial child log can span several pages with our own batches.
+    /// Require a covered pull before the first signature after open.
+    pub initial_log_covered: Cell<bool>,
+    /// Lost promotion replies resolved by a verified pull. Only a handle
+    /// from this session can still point to the original, replaced node.
+    pub recovered_mounts: RefCell<BTreeMap<crate::NodeId, (crate::NodeId, SpaceId)>>,
     /// Set by the outbox worker while it catches up after `bad_device_seq` with
     /// `problem.seq >= device_seq` (Implementation note e2e-8): the own `device_seq` whose
     /// `own_batch` row may be stale because the local store was restored from a copy.
@@ -162,6 +168,8 @@ impl SpaceCell {
             }),
             retained_base: Cell::new(None),
             outbox: Mutex::new(()),
+            initial_log_covered: Cell::new(false),
+            recovered_mounts: RefCell::new(BTreeMap::new()),
             restored_seq: Cell::new(None),
             rec: RefCell::new(rec),
             view: RefCell::new(None),

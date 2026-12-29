@@ -119,6 +119,7 @@ async fn catch_up_listed(
     .await;
     let covered = guard(inner, cell, r).await?;
     if covered {
+        cell.initial_log_covered.set(true);
         inner.document_wait(cell, false);
     }
     if pending && cell.rec.borrow().pending_promotion.is_none() {

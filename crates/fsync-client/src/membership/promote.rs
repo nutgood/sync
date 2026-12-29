@@ -80,9 +80,6 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
     let id = inner.ready_identity()?;
     let pcell = inner.space_cell(&parent).ok_or(Error::NotFound)?;
     pcell.check_not_faulted()?;
-    // Catch-up can settle the earlier attempt and delete the original
-    // node. Remember only candidate mounts for this exact local request.
-    let previous = pcell.rec().pending_promotion.unwrap_or_default();
     crate::outbox::settle(inner, &pcell).await?;
     let mut conflicts = 0u32;
     let mut lease: Option<String> = None;
@@ -95,7 +92,7 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
                 "waiting for a previous promotion",
             )));
         }
-        if let Some(child) = recovered_mount(&st, x, &previous).await? {
+        if let Some(child) = recovered_mount(&pcell, &st, x).await? {
             drop(st);
             if inner.space_cell(&child).is_none() {
                 crate::sync_loop::refresh_spaces(inner).await?;
@@ -108,6 +105,11 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
             {
                 return Ok(child);
             }
+            return Err(Error::NotFound);
+        }
+        if pcell.recovered_mounts.borrow().contains_key(&x) {
+            // The original mount is no longer visible. Fail closed even if
+            // a different item now occupies the same path.
             return Err(Error::NotFound);
         }
         if !crate::outbox::active_intents(inner, &parent)
@@ -181,8 +183,19 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
         }
         drop(installing);
         drop(st);
-        crate::sync_loop::catch_up(inner, &pcell).await?;
-        crate::sync_loop::catch_up(inner, &ccell).await?;
+        if let Err(e) = async {
+            crate::sync_loop::catch_up(inner, &pcell).await?;
+            crate::sync_loop::catch_up(inner, &ccell).await
+        }
+        .await
+        {
+            // The append succeeded, but a follow-up read failed.
+            pcell
+                .recovered_mounts
+                .borrow_mut()
+                .insert(x, (plan.reservation.mount, plan.child));
+            return Err(e);
+        }
         if added {
             inner.wake(crate::inner::Wake::Followed);
             inner.emit(crate::events::Event::SpaceAdded { space: plan.child });
@@ -198,35 +211,34 @@ pub(crate) async fn promote(inner: &Inner, parent: SpaceId, x: NodeId) -> Result
 /// A retry may reuse a committed mount, never a different object that
 /// happens to have taken the same path while the caller was offline.
 async fn recovered_mount(
+    cell: &SpaceCell,
     st: &SpaceState,
     node: NodeId,
-    previous: &[Promotion],
 ) -> Result<Option<SpaceId>, Error> {
-    let Some(tree) = st.tree.as_ref() else {
+    let candidate = cell.recovered_mounts.borrow().get(&node).copied();
+    let (Some(tree), Some((mount, child))) = (st.tree.as_ref(), candidate) else {
         return Ok(None);
     };
-    for p in previous.iter().filter(|p| p.node == node) {
-        if tree
+    if tree
+        .state
+        .record(node)
+        .await
+        .map_err(crate::tree::terr)?
+        .is_some_and(|r| r.moved_to == Some(child))
+        && tree
             .state
-            .record(node)
+            .record(mount)
             .await
             .map_err(crate::tree::terr)?
-            .is_some_and(|r| r.moved_to == Some(p.child))
-            && tree
-                .state
-                .record(p.mount)
-                .await
-                .map_err(crate::tree::terr)?
-                .is_some_and(|r| r.mount == Some(p.child))
-            && tree
-                .state
-                .path(p.mount)
-                .await
-                .map_err(crate::tree::terr)?
-                .is_some()
-        {
-            return Ok(Some(p.child));
-        }
+            .is_some_and(|r| r.mount == Some(child))
+        && tree
+            .state
+            .path(mount)
+            .await
+            .map_err(crate::tree::terr)?
+            .is_some()
+    {
+        return Ok(Some(child));
     }
     Ok(None)
 }

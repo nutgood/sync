@@ -567,7 +567,23 @@ fn interrupted_share() -> (
         crate::PutOptions::default(),
     ))
     .unwrap();
+    block_on(space.put(
+        "/share/second.txt",
+        crate::PutSource::Bytes(b"second".to_vec()),
+        crate::PutOptions::default(),
+    ))
+    .unwrap();
+    // Keep one file per initial batch so a pull can stop mid-log.
     block_on(sync.flush()).unwrap();
+    let previous_limit = {
+        let mut discovery = sync.inner.api.discovery.borrow_mut();
+        std::mem::replace(
+            &mut Rc::make_mut(discovery.as_mut().unwrap())
+                .limits
+                .max_batch_bytes,
+            5 * 1024,
+        )
+    };
     let posted = Cell::new(false);
     srv.set_break_after(move |r| {
         if r.method == Method::Post && r.url.ends_with("/v1/keyring") {
@@ -582,6 +598,9 @@ fn interrupted_share() -> (
     ));
     assert!(res.is_err());
     srv.set_break_after(|_| false);
+    Rc::make_mut(sync.inner.api.discovery.borrow_mut().as_mut().unwrap())
+        .limits
+        .max_batch_bytes = previous_limit;
     let child = *srv
         .state
         .borrow()
@@ -630,4 +649,96 @@ fn sharing_again_after_a_lost_reply_finds_the_original_mount() {
     assert_eq!(srv.state.borrow().spaces.len(), 2);
     let mounted = block_on(sync.space_by_id(child)).unwrap();
     assert!(block_on(mounted.node("/before.txt")).unwrap().is_some());
+}
+
+#[test]
+fn partly_pulled_mount_waits_for_all_initial_batches() {
+    let (srv, sync, _, _, child) = interrupted_share();
+    assert!(srv.log_len(&child) >= 2);
+    let path = format!("/v1/spaces/{}/log?", child.to_hex());
+    srv.set_break_after(move |r| r.method == Method::Get && r.url.contains(&path));
+    block_on(resume::list(&sync.inner)).unwrap();
+    let cell = sync.inner.space_cell(&child).unwrap();
+    assert!(block_on(catch_up(&sync.inner, &cell)).is_err());
+    let (head, bytes) = srv.state.borrow().spaces[&child].log[0].clone();
+    block_on(async {
+        let mut st = cell.state.lock().await;
+        apply_records(&sync.inner, &cell, &mut st, vec![(1, head, bytes)])
+            .await
+            .unwrap();
+    });
+    assert_eq!(cell.rec().device_seq, 1);
+    let space = sync.handle(child);
+    block_on(space.mkdir("/during")).unwrap();
+    let intent = block_on(crate::outbox::active_intents(&sync.inner, &child))
+        .unwrap()
+        .remove(0);
+    assert!(block_on(crate::outbox::sign_intent(&sync.inner, &cell, intent.id)).is_err());
+    srv.set_break_after(|_| false);
+    block_on(sync.flush()).unwrap();
+    assert!(block_on(space.node("/during")).unwrap().is_some());
+    assert!(block_on(space.node("/second.txt")).unwrap().is_some());
+    assert!(!cell.is_faulted());
+}
+
+#[test]
+fn first_edit_of_a_revoked_mount_is_exportable_and_blocked() {
+    let (srv, sync, _, _, child) = interrupted_share();
+    let path = format!("/v1/spaces/{}/log?", child.to_hex());
+    srv.set_break_after(move |r| r.method == Method::Get && r.url.contains(&path));
+    block_on(resume::list(&sync.inner)).unwrap();
+    let cell = sync.inner.space_cell(&child).unwrap();
+    assert!(block_on(catch_up(&sync.inner, &cell)).is_err());
+    let space = sync.handle(child);
+    Rc::make_mut(sync.inner.api.discovery.borrow_mut().as_mut().unwrap())
+        .limits
+        .commit_bytes = Some(fsync_proto::api::COMMIT_BYTES);
+    let data = b"saved while offline";
+    block_on(space.put(
+        "/queued.txt",
+        crate::PutSource::Bytes(data.to_vec()),
+        crate::PutOptions::default(),
+    ))
+    .unwrap();
+    srv.set_break_after(|_| false);
+    let get = format!("/v1/spaces/{}", child.to_hex());
+    srv.set_intercept(move |r| {
+        (r.method == Method::Get && r.url.ends_with(&get)).then(|| {
+            let p = fsync_proto::Problem::new(ErrorCode::NotMember, "no longer shared");
+            crate::host::HttpResponse {
+                status: p.status,
+                headers: vec![],
+                body: serde_json::to_vec(&p).unwrap(),
+            }
+        })
+    });
+    let mut retry = FlushRetries::new();
+    block_on(flush_all(&sync.inner, &mut retry)).unwrap();
+    let row = block_on(space.pending()).unwrap().remove(0);
+    assert_eq!(row.blocked, Some(ErrorCode::NotMember));
+    let content = block_on(sync.export_pending_files(child, row.intent)).unwrap();
+    assert_eq!(content[0].1, data);
+}
+
+#[test]
+fn sharing_the_original_handle_after_a_push_uses_its_exact_mount() {
+    let (srv, sync, parent, dir, child) = interrupted_share();
+    let file = block_on(parent.node("/share/before.txt")).unwrap().unwrap();
+    let cell = sync.inner.space_cell(&parent.id()).unwrap();
+    block_on(catch_up(&sync.inner, &cell)).unwrap();
+    let retry = block_on(dir.share_target()).unwrap();
+    assert_eq!(retry, child);
+    assert_eq!(srv.state.borrow().spaces.len(), 2);
+    assert!(matches!(
+        block_on(file.share_target()),
+        Err(Error::NotFound)
+    ));
+    let (id, _) = cell.recovered_mounts.borrow()[&dir.id()];
+    let mount = block_on(parent.node_by_id(id)).unwrap().unwrap();
+    block_on(mount.delete()).unwrap();
+    block_on(sync.flush()).unwrap();
+    block_on(parent.mkdir("/share")).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(matches!(block_on(dir.share_target()), Err(Error::NotFound)));
+    assert_eq!(srv.state.borrow().spaces.len(), 2);
 }

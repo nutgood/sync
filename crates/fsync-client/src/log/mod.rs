@@ -344,6 +344,13 @@ async fn commit_group(
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
     inner.db.commit(b).await?;
     st.tree = Some(tree);
+    for (v, _) in &group {
+        if let Some(p) = &v.promotion {
+            cell.recovered_mounts
+                .borrow_mut()
+                .insert(p.node, (p.mount, p.child));
+        }
+    }
     let seq = rec.seq;
     *cell.rec.borrow_mut() = rec;
     inner.live.committed(inner, s, &ctx.dev_seqs);

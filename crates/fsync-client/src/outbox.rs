@@ -798,6 +798,29 @@ pub(crate) async fn sign_intent(inner: &Inner, cell: &SpaceCell, id: u64) -> Res
     sign(inner, cell, id, None, &[]).await.map(|_| ())
 }
 
+/// A revoked space can refuse the pull before we ever append. Mark its
+/// first write just as we would on a refused append, and restart the
+/// queue scan. Cancellation can win while the request is in flight.
+async fn pull_before_sign(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<Option<bool>, Error> {
+    match crate::sync_loop::catch_up_covered(inner, cell).await {
+        Ok(covered) => Ok(Some(covered)),
+        Err(Error::Server {
+            code: code @ (ErrorCode::NotMember | ErrorCode::NotFound),
+            ..
+        }) => {
+            let _guard = cell.state.lock().await;
+            if let Some(current) = load_intent(inner, &cell.id, id).await?
+                && current.signed.is_none()
+                && current.state != IntentState::Blocked
+            {
+                block(inner, &cell.id, current, code).await?;
+            }
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// With a budget, return false without consuming a sequence if this write
 /// needs the staged path or fresh state before signing.
 async fn sign(
@@ -812,13 +835,14 @@ async fn sign(
     cell.check_not_faulted()?;
     let needs_pull = {
         let rec = cell.rec.borrow();
-        // A child created by a listing or discovered after a restart
-        // can have a seq-0 checkpoint but still lack its initial batches.
-        rec.pending_promotion.is_some() || (rec.device_seq == 0 && rec.parent.is_some())
+        // Even a positive sequence may be only a prefix of a promotion.
+        rec.pending_promotion.is_some() || (rec.parent.is_some() && !cell.initial_log_covered.get())
     };
     if needs_pull {
         drop(st);
-        let covered = crate::sync_loop::catch_up_covered(inner, cell).await?;
+        let Some(covered) = pull_before_sign(inner, cell, id).await? else {
+            return Ok(true);
+        };
         st = cell.state.lock().await;
         cell.check_not_faulted()?;
         if !covered {
@@ -1253,27 +1277,11 @@ async fn flush_locked(
         // Background workers and promotion can flush without a preceding pull.
         // Check guarded objects before uploading chunks and again
         // before signing. A grant can occur during a long upload.
-        if first.state == IntentState::Ready && needs_validation(&first)
+        let validate = first.state == IntentState::Ready && needs_validation(&first)
             || matches!(first.state, IntentState::Queued | IntentState::Uploading)
-                && crate::streams::guarded_intent(&first)
-        {
-            match crate::sync_loop::catch_up(inner, cell).await {
-                Ok(()) => {}
-                Err(Error::Server {
-                    code: code @ (ErrorCode::NotMember | ErrorCode::NotFound),
-                    ..
-                }) => {
-                    // A revoked space can refuse the pull before we ever append.
-                    // Cancellation may have won while the pull was in flight.
-                    let _guard = cell.state.lock().await;
-                    if let Some(current) = load_intent(inner, &s, first.id).await? {
-                        block(inner, &s, current, code).await?;
-                        return Ok(Flushed::Blocked);
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
+                && crate::streams::guarded_intent(&first);
+        if validate && pull_before_sign(inner, cell, first.id).await?.is_none() {
+            continue;
         }
         match first.state {
             IntentState::Blocked | IntentState::Queued | IntentState::Uploading => {
