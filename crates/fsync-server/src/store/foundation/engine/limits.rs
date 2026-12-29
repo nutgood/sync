@@ -41,7 +41,7 @@ impl Limits {
         }
     }
 
-    fn gate(&self, table: Table, key: &[u8]) -> Queue {
+    pub(super) fn gate(&self, table: Table, key: &[u8]) -> Queue {
         let i = self.hash.hash_one((table.id(), key)) as usize % self.queues.len();
         self.queues[i].clone()
     }
@@ -75,7 +75,9 @@ impl Tx<'_> {
             return Ok(());
         }
         plan.queue(gate.clone());
-        self.turn = Some(gate.try_lock_owned().map_err(|_| StoreError::Conflict)?);
+        let turn = gate.try_lock_owned();
+        plan.local_miss = turn.is_err();
+        self.turn = Some(turn.map_err(|_| StoreError::Conflict)?);
         Ok(())
     }
 }

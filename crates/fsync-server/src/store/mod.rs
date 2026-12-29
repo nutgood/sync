@@ -322,6 +322,16 @@ impl StoreError {
         matches!(self, StoreError::Conflict)
     }
 
+    /// A decision about this one request. The storage itself worked, so operators
+    /// should not see a storage failure.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // Only used by server metrics.
+    pub(crate) fn is_rejection(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Aborted | StoreError::TooLarge | StoreError::Superseded
+        )
+    }
+
     pub fn corrupt(table: Table, msg: impl Into<String>) -> Self {
         StoreError::Corrupt {
             table: table.name(),

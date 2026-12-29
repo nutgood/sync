@@ -249,9 +249,15 @@ pub(super) fn render(state: &AppState, traffic: &Traffic) -> String {
         );
         metric!(
             counter,
+            foundationdb_write_local_waits_total,
+            db.local_waits,
+            "Writes that waited for another write in this process. Not counted as attempts."
+        );
+        metric!(
+            counter,
             foundationdb_write_errors_total,
             db.failures,
-            "Storage failures excluding deliberate aborts and conflicts."
+            "Storage failures excluding conflicts and rejected requests."
         );
         metric!(
             counter,

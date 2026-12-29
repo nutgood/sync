@@ -170,3 +170,27 @@ fn only_reports_advance_past_their_original_snapshot() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
+fn a_busy_local_queue_counts_as_a_wait_and_not_a_conflict() -> Result<()> {
+    let store = open()?;
+    let gate = store.limits.gate(Table::AcctReserved, b"busy");
+    let turn = gate.try_lock_owned().unwrap();
+    let mut add = |tx: &mut dyn crate::WriteTx| tx.add(Table::AcctReserved, b"busy", 1);
+    let blocked = store.write_attempt(&mut WriteRetry::default(), &mut add);
+    assert!(matches!(blocked, Err(StoreError::Conflict)));
+    drop(turn);
+    store.write_attempt(&mut WriteRetry::default(), &mut add)?;
+    let seen = store.activity();
+    assert_eq!(
+        (
+            seen.attempts,
+            seen.commits,
+            seen.conflicts,
+            seen.local_waits
+        ),
+        (1, 1, 0, 1)
+    );
+    Ok(())
+}

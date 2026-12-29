@@ -65,7 +65,7 @@ impl Totals {
         let counter = match outcome {
             Ok(()) => &self.commits,
             Err(StoreError::Conflict) => &self.conflicts,
-            Err(StoreError::Aborted) => return,
+            Err(e) if e.is_rejection() => return,
             Err(_) => &self.failures,
         };
         counter.fetch_add(1, Relaxed);

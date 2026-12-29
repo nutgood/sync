@@ -9,6 +9,8 @@ pub struct DatabaseActivity {
     pub commits: u64,
     pub failures: u64,
     pub conflicts: u64,
+    /// Attempts that waited for another write in this process before a commit.
+    pub local_waits: u64,
     pub retries: u64,
     pub wait_us: u64,
     pub write_us: u64,

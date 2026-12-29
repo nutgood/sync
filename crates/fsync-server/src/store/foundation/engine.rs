@@ -254,8 +254,10 @@ impl MetaStore for FoundationStore {
 
     fn write_attempt(&self, plan: &mut WriteRetry, f: &mut WriteFn<'_>) -> Result<()> {
         let start = Instant::now();
+        plan.local_miss = false;
         let result = self.execute(Some(plan), |tx| f(tx));
-        self.shared.record(start.elapsed(), &result);
+        self.shared
+            .record(start.elapsed(), &result, plan.local_miss);
         result
     }
 }

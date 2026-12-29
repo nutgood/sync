@@ -31,6 +31,9 @@ pub struct WriteRetry {
     #[cfg(feature = "foundationdb")]
     pub(super) staged: std::collections::HashMap<blake3::Hash, ([u8; 16], i64)>,
     pub(super) needed: BTreeMap<i64, bool>,
+    /// The last attempt stopped at a busy local queue, before reaching the database.
+    #[cfg(feature = "foundationdb")]
+    pub(super) local_miss: bool,
     local: Option<Queue>,
     pub(super) local_wait: Duration,
     until: Option<Instant>,

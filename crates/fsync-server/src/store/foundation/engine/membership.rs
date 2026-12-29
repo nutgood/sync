@@ -105,6 +105,7 @@ pub(super) struct Shared {
     attempts: AtomicU64,
     commits: AtomicU64,
     conflicts: AtomicU64,
+    local_waits: AtomicU64,
     failures: AtomicU64,
     interruptions: AtomicU64,
     micros: AtomicU64,
@@ -126,12 +127,18 @@ impl Shared {
         }
     }
 
-    pub(super) fn record(&self, elapsed: Duration, result: &Result<()>) {
-        self.attempts.fetch_add(1, Relaxed);
+    /// `local_miss` marks an attempt that gave way to another write of this process. It
+    /// says nothing about the database and is not one of its conflicts.
+    pub(super) fn record(&self, elapsed: Duration, result: &Result<()>, local_miss: bool) {
         self.micros.fetch_add(elapsed.as_micros() as u64, Relaxed);
+        if local_miss && matches!(result, Err(StoreError::Conflict)) {
+            self.local_waits.fetch_add(1, Relaxed);
+            return;
+        }
+        self.attempts.fetch_add(1, Relaxed);
         let metric = match result {
             Ok(_) => &self.commits,
-            Err(StoreError::Aborted) => return,
+            Err(e) if e.is_rejection() => return,
             Err(StoreError::Conflict) => &self.conflicts,
             Err(StoreError::Interrupted) => {
                 self.interruptions.fetch_add(1, Relaxed);
@@ -180,6 +187,7 @@ impl FoundationStore {
             attempts: s.attempts.load(Relaxed),
             commits: s.commits.load(Relaxed),
             conflicts: s.conflicts.load(Relaxed),
+            local_waits: s.local_waits.load(Relaxed),
             failures: s.failures.load(Relaxed),
             timeouts: s.interruptions.load(Relaxed),
             write_us: s.micros.load(Relaxed),
@@ -727,5 +735,43 @@ mod tests {
         store.bind(&b, Instant::now())?;
         assert_eq!(store.current()?.id(), b.id());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod metrics {
+    use super::*;
+
+    #[test]
+    fn local_waits_and_rejections_are_not_database_trouble() {
+        let shared = Shared::default();
+        let totals = || {
+            [
+                &shared.attempts,
+                &shared.commits,
+                &shared.conflicts,
+                &shared.local_waits,
+                &shared.failures,
+                &shared.interruptions,
+            ]
+            .map(|n| n.load(Relaxed))
+        };
+        let record = |result, local| shared.record(Duration::ZERO, &result, local);
+        record(Err(StoreError::Conflict), true);
+        assert_eq!(totals(), [0, 0, 0, 1, 0, 0]);
+        record(Ok(()), false);
+        record(Err(StoreError::Conflict), false);
+        assert_eq!(totals(), [2, 1, 1, 1, 0, 0]);
+        for rejected in [
+            StoreError::TooLarge,
+            StoreError::Superseded,
+            StoreError::Aborted,
+        ] {
+            record(Err(rejected), false);
+        }
+        assert_eq!(totals(), [5, 1, 1, 1, 0, 0]);
+        record(Err(StoreError::Interrupted), false);
+        record(Err(StoreError::PoolBusy), false);
+        assert_eq!(totals(), [7, 1, 1, 1, 2, 1]);
     }
 }
