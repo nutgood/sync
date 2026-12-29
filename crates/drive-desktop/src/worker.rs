@@ -893,7 +893,7 @@ impl Worker {
                     self.schedule(Duration::from_millis(120));
                 } else if out.waiting {
                     self.schedule(Duration::from_secs(2));
-                } else if self.review.is_none() && self.issues.is_empty() {
+                } else if self.review.is_none() {
                     let status = self.session()?.status();
                     if status.online
                         && status.pending_batches == 0
@@ -904,7 +904,11 @@ impl Worker {
                         if self.space()?.pending().await?.is_empty() {
                             self.db.uploads_confirmed()?;
                         }
-                        self.last_good = Some(now_ms());
+                        // An open issue doesn't make finished uploads any
+                        // less stored, but the folder isn't fully synced.
+                        if self.issues.is_empty() {
+                            self.last_good = Some(now_ms());
+                        }
                     }
                 }
                 if self.items != out.items && out.listing.is_some() {
@@ -1049,6 +1053,80 @@ pub async fn serve_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drive the real command and notice loop until a scan leaves nothing due.
+    async fn idle(worker: &mut Worker, rx: &mut mpsc::UnboundedReceiver<Notice>) {
+        worker.scheduled = Some(Instant::now());
+        for _ in 0..40 {
+            worker.maintenance().await.unwrap();
+            while worker.scanning {
+                let notice = rx.recv().await.unwrap();
+                worker.notice(notice).await.unwrap();
+            }
+            let due = worker.scheduled.unwrap();
+            if due > Instant::now() + Duration::from_secs(5) {
+                return;
+            }
+            tokio::time::sleep_until(due.into()).await;
+        }
+        panic!("the worker keeps scanning");
+    }
+
+    #[test]
+    fn an_open_conflict_lets_the_worker_rest_and_can_be_resolved() {
+        fsync_e2e::run_local(async {
+            let s = crate::mirror::tests::Setup::new().await;
+            s.put("/notes.txt", b"base").await;
+            s.settle().await;
+            let web = s.other.node("/notes.txt").await.unwrap().unwrap();
+            s.mac.net.set_offline(true);
+            s.web.net.set_offline(true);
+            fs::write(s.path.join("notes.txt"), b"Mac").unwrap();
+            s.mirror.run().await.unwrap();
+            web.write(
+                fsync_client::PutSource::Bytes(b"Web".to_vec()),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            s.mac.net.set_offline(false);
+            s.mac.flush().await;
+            s.web.net.set_offline(false);
+            s.web.flush().await;
+            s.mac.flush().await;
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut worker = Worker::new(s.data(), tx, Box::new(io::sink())).unwrap();
+            worker.conn = Some(s.mac.sync.clone());
+            worker.home = Some(s.mirror.space.clone());
+            worker.key = Some(Zeroizing::new([0; 32]));
+            worker.phase = "ready";
+            // The conflict copy is uploaded first, then everything is quiet.
+            idle(&mut worker, &mut rx).await;
+            s.mac.flush().await;
+            idle(&mut worker, &mut rx).await;
+            assert!(worker.issues.iter().any(|i| i.path == "notes.txt"));
+            let uploads = worker.db.activity().unwrap();
+            assert!(uploads.iter().all(|a| a.kind != "upload"));
+
+            let node = web.id();
+            let heads = web.conflicts().await.unwrap();
+            assert_eq!(heads.len(), 2);
+            let command = Command::RestoreVersion {
+                node,
+                version: heads[1].id,
+                heads: heads.iter().map(|h| h.id).collect(),
+            };
+            worker.handle(1, command).await.unwrap().unwrap();
+            s.mac.flush().await;
+            idle(&mut worker, &mut rx).await;
+            assert!(worker.issues.is_empty(), "{:?}", worker.issues);
+            assert!(worker.last_good.is_some());
+            assert_eq!(fs::read(s.path.join("notes.txt")).unwrap(), b"Mac");
+            s.web.flush().await;
+            assert_eq!(web.conflicts().await.unwrap().len(), 1);
+        });
+    }
 
     #[test]
     fn mobile_container_move_requires_the_original_offline_directory() {

@@ -9,17 +9,17 @@ use fsync_e2e::{DeviceOpts, TestDevice, TestEnv, run_local};
 use std::{fs, path::PathBuf};
 use tempfile::TempDir;
 
-struct Setup {
+pub(crate) struct Setup {
     _tmp: TempDir,
-    path: PathBuf,
-    mac: TestDevice,
+    pub path: PathBuf,
+    pub mac: TestDevice,
     env: TestEnv,
-    web: TestDevice,
-    other: Space,
-    mirror: Mirror,
+    pub web: TestDevice,
+    pub other: Space,
+    pub mirror: Mirror,
 }
 impl Setup {
-    async fn new() -> Self {
+    pub async fn new() -> Self {
         let env = TestEnv::default_env().await;
         let opts = DeviceOpts {
             namespace: NAMESPACE.into(),
@@ -83,7 +83,7 @@ impl Setup {
             mirror,
         }
     }
-    async fn settle(&self) -> Outcome {
+    pub async fn settle(&self) -> Outcome {
         for _ in 0..15 {
             self.web.flush().await;
             self.mac.flush().await;
@@ -96,7 +96,7 @@ impl Setup {
         }
         panic!("no convergence")
     }
-    async fn put(&self, path: &str, bytes: &[u8]) {
+    pub async fn put(&self, path: &str, bytes: &[u8]) {
         self.other
             .put(path, PutSource::Bytes(bytes.to_owned()), Default::default())
             .await
@@ -362,7 +362,16 @@ fn committed_offline_edit_survives_a_later_competing_head_in_finder() {
             .expect("Finder should retain the offline Mac edit too");
         assert_eq!(fs::read(s.path.join(&copy.path)).unwrap(), b"Mac offline");
         // A rescan must not duplicate the conflict copy or resolve any heads.
-        s.mirror.run().await.unwrap();
+        // It also has to end, or nothing else could be done with this file.
+        let mut passes = 0;
+        while s.mirror.run().await.unwrap().more {
+            s.mac.flush().await;
+            passes += 1;
+            assert!(passes < 4, "an open conflict must not cause endless scans");
+        }
+        let result = s.mirror.run().await.unwrap();
+        assert!(!result.more);
+        assert!(result.issues.iter().any(|i| i.path == "notes.txt"));
         s.mac.flush().await;
         s.web.flush().await;
         assert_eq!(web.conflicts().await.unwrap().len(), 2);
@@ -437,7 +446,7 @@ fn folder_reviews_index_only_the_exact_subtree() {
 }
 
 impl Setup {
-    fn data(&self) -> PathBuf {
+    pub fn data(&self) -> PathBuf {
         self._tmp.path().join("Data")
     }
     fn preview(&self, path: &std::path::Path) -> Result<crate::disk::Candidate> {

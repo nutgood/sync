@@ -639,8 +639,10 @@ impl Mirror {
             }
             if let (Some(b), Some(s)) = (baseline, local)
                 && s == b.stamp
-                && remote.matches(b)
+                && remote.recorded(b)
             {
+                // Competing versions stay on this item until someone picks
+                // one. There is nothing left to do for the local copy.
                 p.out.verified += 1;
                 continue;
             }
@@ -997,4 +999,4 @@ pub(crate) fn options(path: &str, stamp: Stamp, media: Option<String>) -> PutOpt
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

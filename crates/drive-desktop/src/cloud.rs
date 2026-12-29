@@ -60,13 +60,17 @@ impl Item {
     pub fn document(&self) -> bool {
         self.kind == "document"
     }
-    pub fn matches(&self, b: &Base) -> bool {
+    /// The local copy was last recorded at this exact revision.
+    pub fn recorded(&self, b: &Base) -> bool {
         self.id == b.id
             && self.path == b.path
             && b.stamp.folder == self.folder()
             && self.document() == b.frontier.is_some()
             && self.version == b.version
-            && !self.conflict
+    }
+    /// Recorded, with no competing version that could still be lost.
+    pub fn matches(&self, b: &Base) -> bool {
+        self.recorded(b) && !self.conflict
     }
 }
 pub struct Cloud {
