@@ -175,3 +175,142 @@ final class DriveKitTests: XCTestCase {
         await worker.waitForExit()
     }
 }
+
+/// Wakes on demand and can report more time than was asked for, like a
+/// continuous clock after the process was suspended.
+private final class ManualClock: Clock, @unchecked Sendable {
+    struct Instant: InstantProtocol {
+        let offset: Duration
+        func advanced(by duration: Duration) -> Instant { Instant(offset: offset + duration) }
+        func duration(to other: Instant) -> Duration { other.offset - offset }
+        static func < (lhs: Instant, rhs: Instant) -> Bool { lhs.offset < rhs.offset }
+    }
+    private let lock = NSLock()
+    private var time = Duration.zero
+    private var oversleep: [Duration]
+    private var count = 0
+    init(oversleep: [Duration] = []) { self.oversleep = oversleep }
+    var now: Instant { lock.withLock { Instant(offset: time) } }
+    var minimumResolution: Duration { .zero }
+    var sleeps: Int { lock.withLock { count } }
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        try Task.checkCancellation()
+        lock.withLock {
+            time = deadline.offset + (oversleep.isEmpty ? .zero : oversleep.removeFirst())
+            count += 1
+        }
+    }
+}
+
+extension DriveKitTests {
+    func testReplyDeadlineIgnoresTimeSpentSuspended() async throws {
+        let awake = ManualClock()
+        try await ActiveTime.wait(.seconds(90), clock: awake)
+        XCTAssertEqual(awake.now.offset, .seconds(90))
+        // Two minutes asleep during one tick must not use up the limit.
+        let suspended = ManualClock(oversleep: [.zero, .seconds(120)])
+        try await ActiveTime.wait(.seconds(90), clock: suspended)
+        XCTAssertEqual(suspended.sleeps, awake.sleeps + 1)
+        XCTAssertEqual(suspended.now.offset, .seconds(215))
+        let late = ManualClock(oversleep: Array(repeating: .milliseconds(200), count: 18))
+        try await ActiveTime.wait(.seconds(90), clock: late)
+        XCTAssertEqual(late.sleeps, awake.sleeps)
+    }
+
+    private func note() throws -> Item {
+        let json = #"""
+        {"id":"n","top":"n","parent":"00000000000000000000000000000000","path":"Notes.txt","kind":"document","size":5,"version":"1",
+         "conflict":false,"starred":false,"local":false,"selected":false,"available":true}
+        """#
+        return try JSONDecoder().decode(Item.self, from: Data(json.utf8))
+    }
+
+    func testUnsavedTextSurvivesTheEndOfASession() throws {
+        var draft = TextDraft(item: try note(), version: "1", token: "first", text: "Hello")
+        XCTAssertFalse(draft.edited)
+        XCTAssertNil(TextDraft.surviving(draft))
+        XCTAssertNil(TextDraft.surviving(nil))
+        draft.text = "Hello, world"
+        var kept = try XCTUnwrap(TextDraft.surviving(draft))
+        XCTAssertEqual(kept.text, "Hello, world")
+        XCTAssertTrue(kept.edited)
+        XCTAssertFalse(kept.attached)
+        kept.text += "!"
+        kept.attach(token: "second", contents: "Hello", version: "1")
+        XCTAssertEqual(kept.token, "second")
+        XCTAssertEqual(kept.text, "Hello, world!")
+        XCTAssertTrue(kept.edited)
+        kept.saved()
+        XCTAssertFalse(kept.edited)
+    }
+
+    func testUnsavedTextNeverReplacesAnEditMadeWhileSignedOut() throws {
+        var draft = TextDraft(item: try note(), version: "1", token: "first", text: "Hello")
+        draft.text = "Mine"
+        var kept = try XCTUnwrap(TextDraft.surviving(draft))
+        kept.attach(token: "second", contents: "Theirs", version: "2")
+        XCTAssertFalse(kept.attached)
+        XCTAssertTrue(kept.replaced)
+        XCTAssertEqual(kept.text, "Mine")
+        XCTAssertTrue(kept.edited)
+        // The original text can come back, for example from version history.
+        kept.attach(token: "third", contents: "Hello", version: "3")
+        XCTAssertTrue(kept.attached)
+        XCTAssertFalse(kept.replaced)
+        // The save went through but its reply was lost with the session.
+        var sent = try XCTUnwrap(TextDraft.surviving(draft))
+        sent.attach(token: "fourth", contents: "Mine", version: "2")
+        XCTAssertTrue(sent.attached)
+        XCTAssertFalse(sent.edited)
+    }
+
+    func testOnlyUnfinishedSetupIsCleared() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: base) }
+        let folder = base.appendingPathComponent("Offline")
+        let marker = folder.appendingPathComponent(".drive-local")
+        let recovered = marker.appendingPathComponent("Recovered")
+        XCTAssertFalse(try UnfinishedFolder.remove(folder))
+        try files.createDirectory(at: recovered, withIntermediateDirectories: true)
+        try Data("marker".utf8).write(to: marker.appendingPathComponent("identity"))
+        for extra in [folder.appendingPathComponent("Letters.txt"), marker.appendingPathComponent("Transfer"),
+                      recovered.appendingPathComponent("Letters.txt")] {
+            try Data("Keep".utf8).write(to: extra)
+            XCTAssertFalse(try UnfinishedFolder.remove(folder))
+            XCTAssertTrue(files.fileExists(atPath: extra.path))
+            try files.removeItem(at: extra)
+        }
+        XCTAssertTrue(try UnfinishedFolder.remove(folder))
+        XCTAssertFalse(files.fileExists(atPath: folder.path))
+        try files.createSymbolicLink(at: folder, withDestinationURL: base)
+        XCTAssertFalse(try UnfinishedFolder.remove(folder))
+    }
+
+    func testConfirmedReplacementWaitsForTheWholeDownload() throws {
+        let files = FileManager.default
+        let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: base) }
+        let target = base.appendingPathComponent("Report.pdf")
+        let fresh = try SavedCopy(target)
+        XCTAssertEqual(fresh.download, target)
+        try Data("old".utf8).write(to: target)
+
+        let failed = try SavedCopy(target)
+        XCTAssertNotEqual(failed.download, target)
+        XCTAssertFalse(files.fileExists(atPath: failed.download.path))
+        failed.discard()
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "old")
+
+        let copy = try SavedCopy(target)
+        try Data("new".utf8).write(to: copy.download)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "old")
+        try copy.commit()
+        copy.discard()
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "new")
+        XCTAssertFalse(files.fileExists(atPath: copy.download.deletingLastPathComponent().path))
+        XCTAssertThrowsError(try SavedCopy(target, protecting: base))
+        XCTAssertThrowsError(try SavedCopy(base))
+    }
+}

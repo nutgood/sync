@@ -126,6 +126,8 @@ import SwiftUI
         try await wait("document save") { app.library.byID[launch.id]?.version != revision }
         app.trails[.files] = []
         try await wait("settled") { app.status?.state == "synced" }
+        try await keepDraft(try item("Itinerary.txt"), app: app)
+        try await cancelDownload(try item("Reference.bin"), app: app)
         stage = "pin"
         let pin = Selection(all: false, exceptions: [design.id])
         _ = try await app.request("select", ["selection": pin])
@@ -232,6 +234,49 @@ import SwiftUI
         guard app.trails[.offline] == [.folder(design.id)] else { throw Failure.check }
         stage = "final app error check"
         guard app.error == nil else { throw Failure.check }
+    }
+
+    /// End the session under an edited document, then let it come back. The
+    /// server still accepts this device, so only the app sees a sign-out.
+    private static func keepDraft(_ note: Item, app: DriveStore) async throws {
+        let signedOut = #"""
+        {"phase":"login","state":"login","label":"Simulator","unverified":false,"local":true,"hasProfile":true,
+         "busy":false,"paused":false,"askBeforeDelete":false,"realtime":false,"online":true,"uploadRate":0,
+         "downloadRate":0,"pendingBytes":0,"verified":0,"pending":0,"issues":[],"queue":[]}
+        """#
+        app.presentation = FilePresentation(panel: .edit(note), parent: note.parent)
+        try await wait("open draft") { app.draft?.attached == true }
+        guard let text = app.draft?.text else { throw Failure.check }
+        app.draft?.text = text + "\nNight train"
+        app.simulate(.status(try JSONDecoder().decode(Status.self, from: Data(signedOut.utf8))))
+        stage = "draft after sign-out"
+        guard app.presentation != nil, app.library.items.isEmpty, app.draft?.attached == false,
+              app.draft?.text == text + "\nNight train" else { throw Failure.check }
+        app.presentation = nil
+        try await Task.sleep(for: .milliseconds(650))
+        guard app.draft?.edited == true else { throw Failure.check }
+        // Every reply is preceded by the worker's real status.
+        _ = try await app.request("library")
+        try await wait("restore draft") { app.presentation != nil && app.draft?.attached == true }
+        stage = "save draft"
+        guard await app.saveDraft() else { throw Failure.check }
+        app.presentation = nil
+        try await wait("release saved draft") { app.draft == nil }
+        try await wait("publish draft") {
+            app.library.byID[note.id]?.version != note.version && app.status?.state == "synced"
+        }
+    }
+
+    private static func cancelDownload(_ large: Item, app: DriveStore) async throws {
+        stage = "cancel download"
+        let download = Task { try await app.fetch(large) }
+        for _ in 0..<10_000 where !app.transferring { await Task.yield() }
+        download.cancel()
+        do {
+            _ = try await download.value
+            throw Failure.check
+        } catch is CancellationError {}
+        guard !app.transferring else { throw Failure.check }
     }
 
     private static func play(_ movie: Item, app: DriveStore) async throws {

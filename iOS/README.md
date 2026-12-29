@@ -63,6 +63,9 @@ existing client or use your recovery file for encrypted spaces.
   formatting, fields and lists. For UTF-8 notes, Markdown and delimited
   files up to 128 KiB choose **Edit text**. A concurrent replacement of
   a regular file blocks saving over it. Share the draft before closing.
+  If your session ends while you edit, Drive keeps the text in memory.
+  Sign in again to save it, or share a copy. Quitting the app or
+  disconnecting discards it.
 - Choose **Keep Offline** on a file or folder at the top of My Drive.
   Open the downloaded files from **Offline**. The mirror is private to
   the app. A file exported to Files is a separate copy. Keep a copy
@@ -94,6 +97,11 @@ It uses Vision on a local Mac. Hosted runners use Tesseract with the same
 position and text checks because Vision can fail on headless Macs. To
 repeat the hosted check with Tesseract and its English data installed,
 run `DRIVE_IOS_TESSERACT="$(command -v tesseract)" ./iOS/test.sh tablet`.
+
+The simulator run also ends a session under an edited document, brings the
+draft back and saves it, and cancels a download by closing its task. It
+can't check the app switcher. On a device, open a preview and an editor,
+go to the app switcher and check that Drive shows only its mark.
 
 Each test creates a temporary simulator and removes it on exit. The test
 uses an isolated local server and a second SDK
