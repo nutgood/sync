@@ -75,7 +75,7 @@
   let {session,onLock,onRenew}: {session:Session; onLock:()=>void; onRenew:()=>void} = $props();
 
   const initialSession = untrack(() => session);
-  const {bridge,viewer,home,account,join} = initialSession;
+  const {bridge,viewer,link,home,account,join} = initialSession;
   const username=$derived(session.username);
   const drive = new DriveState(initialSession);
   type OfficeModule = typeof import("./office/Workspace.svelte").default;
@@ -515,7 +515,7 @@
       </header>
       <div class="scroller" bind:this={root}>
         <main class="drive-body">
-          {#if $outdated}<Outdated tabs={$tabs}/>{/if}
+          {#if $outdated}<Outdated tabs={$tabs} {link}/>{/if}
           {#if library && loc.library}
             {#if drive.error}
               <div class="notice error banner" role="alert">

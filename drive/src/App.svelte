@@ -15,7 +15,7 @@
   import ReloadDrive from "./ReloadDrive.svelte";
   import { Bridge, WorkerStartError, message } from "./bridge";
   import { saveBlob } from "./common";
-  import { load, OutdatedError } from "./release";
+  import { load, OutdatedError, reload } from "./release";
   import { provideDraft, type Draft, type ReadDraft } from "./draft";
   import type { Phase } from "./types";
   import type { Session } from "./session";
@@ -99,7 +99,7 @@
     resumePass=await client.handoff();
     await client.publish();
     bridge = client;
-    session = {bridge:client,home,username,provider,emailUnverified,account:phase.account,viewer:false,join};
+    session = {bridge:client,home,username,provider,emailUnverified,account:phase.account,viewer:false,link:null,join};
     join = null;
   }
 
@@ -176,7 +176,7 @@
     try {
       await client.call("link",{url:secret});
       const home = await client.call("home");
-      session = {bridge:client,home,username:"",account:"",viewer:true,join:null};
+      session = {bridge:client,home,username:"",account:"",viewer:true,link:secret,join:null};
     } catch (e) {
       client.stop();
       retryLink = secret;
@@ -198,7 +198,7 @@
       resumePass=undefined;
       bridge?.stop();
     }
-    function restore(e: PageTransitionEvent) { if (e.persisted) location.reload(); }
+    function restore(e: PageTransitionEvent) { if (e.persisted) reload(session?.link); }
     function capture() {
       const token = new URLSearchParams(location.hash.slice(1)).get("setup");
       if (!token) return;

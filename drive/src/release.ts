@@ -55,3 +55,11 @@ export async function load<T>(module:()=>Promise<T>):Promise<T> {
 export function unsaved() {
   return !window.dispatchEvent(new Event("beforeunload",{cancelable:true}));
 }
+
+// A shared link leaves the address bar as soon as it opens, so reloading would
+// only show the sign-in page. Navigate to the link instead. If the browser
+// asks and the visitor stays, its secret is still not in the address bar.
+export function reload(link?:string|null) {
+  if (link) location.replace(link);
+  else location.reload();
+}

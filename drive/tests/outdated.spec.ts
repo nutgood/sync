@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { strToU8, zipSync } from "fflate";
 import { expect, register, test, type Instance } from "./fixtures";
-import { add, button, createLink, dialog, heading, open, reloadDocument, screenshot, sync } from "./actions";
+import { add, button, createLink, dialog, heading, newFolder, open, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
 
 // The next release has the same app under new hashed names, like a real
@@ -239,4 +239,70 @@ test("Drive and Admin recover when a page loads without its app",async({drive,pa
     await expect(heading(visitor,"Still loading")).toBeVisible();
     await screenshot(visitor,"slow-start");
   } finally { for (const tab of [guest,admin,visitor]) await tab.close(); }
+});
+
+test("a visitor returns to a shared link after an update, and staying keeps it out of the address bar",async({drive,page,browser})=>{
+  await register(page,drive.setup);
+  await newFolder(page,"Library");
+  await open(page,"Library").click();
+  await add(page,"Tides.epub",book,"application/epub+zip");
+  await sync(page);
+  await page.goBack();
+  const link=await createLink(page,"Library");
+  const web=nextRelease();
+  const visitor=await browser.newPage();
+  const busy=await browser.newPage();
+  try {
+    for (const tab of [visitor,busy]) {
+      await tab.goto(link);
+      await expect(open(tab,"Tides.epub")).toBeVisible();
+      await mark(tab);
+    }
+    await serve(drive,web);
+    for (const tab of [visitor,busy]) {
+      await open(tab,"Tides.epub").click();
+      await expect(dialog(tab).getByRole("alert")).toHaveText(updated);
+      await button(tab,"Close").click();
+      await expect(banner(tab)).toBeVisible();
+      expect(tab.url()).toBe(drive.origin+"/");
+    }
+    const reopened=async(tab:Page)=>{
+      await expect(open(tab,"Tides.epub")).toBeVisible();
+      expect(await original(tab)).toBe(false);
+      expect(tab.url()).toBe(drive.origin+"/");
+      await open(tab,"Tides.epub").click();
+      await expect(reader(tab).getByRole("heading")).toHaveText("Low water");
+      await button(tab,"Close").click();
+    };
+    await Promise.all([visitor.waitForEvent("load"),button(visitor,"Reload Drive").click()]);
+    await reopened(visitor);
+    // Going back to a page that the browser kept in memory starts it again.
+    await mark(visitor);
+    await Promise.all([visitor.waitForEvent("load"),visitor.evaluate(()=>{
+      dispatchEvent(new PageTransitionEvent("pagehide",{persisted:true}));
+      dispatchEvent(new PageTransitionEvent("pageshow",{persisted:true}));
+    })]);
+    await reopened(visitor);
+
+    // For example, a download that is still being prepared.
+    await busy.evaluate(()=>addEventListener("beforeunload",e=>{ e.preventDefault(); e.returnValue=true; }));
+    await button(busy,"Reload Drive").click();
+    const answer=async(accept:boolean)=>{
+      const asked=busy.waitForEvent("dialog");
+      const click=button(busy,"Reload anyway").click();
+      const question=await asked;
+      expect(question.type()).toBe("beforeunload");
+      await (accept ? question.accept() : question.dismiss());
+      await click;
+    };
+    await answer(false);
+    expect(await original(busy)).toBe(true);
+    expect(busy.url()).toBe(drive.origin+"/");
+    await expect(open(busy,"Tides.epub")).toBeVisible();
+    await Promise.all([busy.waitForEvent("load"),answer(true)]);
+    await reopened(busy);
+  } finally {
+    await visitor.close();
+    await busy.close();
+  }
 });
