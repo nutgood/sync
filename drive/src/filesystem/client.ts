@@ -147,7 +147,7 @@ export class LibraryClient {
 
   // Asking again after a lost reply repeats the first key. The server then
   // waits for that request or returns its result instead of starting another.
-  async once(action:Extract<Action,{op:"move"|"restore"}>){
+  async once(action:Extract<Action,{op:"move"|"restore"|"delete"}>){
     const id=JSON.stringify(action);
     const key=this.keys.get(id)??crypto.randomUUID();
     this.keys.set(id,key);
@@ -155,9 +155,12 @@ export class LibraryClient {
     try{return (await retry(()=>this.request(action,"entry",key),undefined,busy)).entry;}
     catch(e){
       open=unsettled(e);
-      // Copying a large version back can outlast the connection.
-      if(action.op==="restore" && open && !busy(e) && !signedOut(e))
-        throw Error("The server may still be restoring this item. Wait a moment, then try again to check.");
+      // Verifying a folder or restoring a version can outlast the connection.
+      if(open && !busy(e) && !signedOut(e)){
+        const work=action.op==="restore"?"restoring this item":
+          action.op==="delete"?"moving this item to trash":"moving or renaming this item";
+        throw Error("The server may still be "+work+". Wait a moment, then try again to check.");
+      }
       throw e;
     }finally{if(!open)this.keys.delete(id);}
   }

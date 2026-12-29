@@ -875,6 +875,38 @@ test("reconnecting keeps the listing while the library is busy",async({page,driv
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("retrying a folder deletion after a lost reply reuses its receipt",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    let lose=true;
+    const keys:string[]=[];
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(route.request().postDataJSON()?.op!=="delete")return route.continue();
+      keys.push(route.request().headers()["idempotency-key"]);
+      if(!lose)return route.continue();
+      expect((await route.fetch()).ok()).toBe(true);
+      return route.abort("failed");
+    });
+    await action(page,"Itineraries","Move to trash");
+    await button(page,"Move to trash").click();
+    await expect(dialog(page).getByRole("alert")).toContainText("may still be moving");
+    lose=false;
+    await button(page,"Move to trash").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(stat(join(root,"Itineraries"))).rejects.toMatchObject({code:"ENOENT"});
+    expect(keys.length).toBeGreaterThan(1);
+    expect(keys[0]).toBeTruthy();
+    expect(new Set(keys).size).toBe(1);
+    await button(page,"Library trash").click();
+    await action(page,"Itineraries","Restore");
+    await button(page,"Restore").click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect((await stat(join(root,"Itineraries"))).isDirectory()).toBe(true);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("restoring again after a lost reply waits for the first restore",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{

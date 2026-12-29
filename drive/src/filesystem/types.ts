@@ -33,7 +33,8 @@ export type Action =
   | {op:"uploadChecksums";upload:string;offset:number;through:number}
   | {op:"list";parent:number;trash?:boolean;after?:number}
   | {op:"changes";after:number}
-  | {op:"versions"|"delete"|"purge";target:Target}
+  | {op:"versions"|"purge";target:Target}
+  | {op:"delete";target:Target}
   | {op:"mkdir";parent:number;name:string}
   | {op:"move";target:Target;parent:number;name:string}
   | {op:"restore";target:Target;version?:number;parent?:number;name?:string}

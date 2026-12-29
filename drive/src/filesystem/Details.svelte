@@ -73,13 +73,13 @@
           await client.request({op:"emptyTrash",revision:dialog.revision},"done");
           success("Library trash emptied");break;
         case "delete":
-          await client.request({op:"delete",target:target(dialog.file)},"entry");
+          await client.once({op:"delete",target:target(dialog.file)});
           success("Moved to library trash");break;
         case "purge":
           await client.request({op:"purge",target:target(dialog.file)},"done");
           success("Permanently deleted");break;
         case "rename":case "move":
-          await client.request({op:"move",target:target(dialog.file),parent:folder??dialog.file.parent,name:validate(name)},"entry");
+          await client.once({op:"move",target:target(dialog.file),parent:folder??dialog.file.parent,name:validate(name)});
           success(dialog.kind==="move"?"Moved to folder":"Name updated");break;
         case "restore":
           await client.once({op:"restore",target:target(dialog.file),parent:root?0:undefined,name:validate(name)});
