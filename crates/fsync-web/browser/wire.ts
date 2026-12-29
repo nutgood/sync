@@ -55,6 +55,9 @@ export function savesLocally({op, action}: Action) {
     (op === "sql" && changesDatabase(action));
 }
 
+/** How long (ms) the application's token callback may take. */
+export const tokenLimit = 30_000;
+
 export type ToWorker = { init: DeviceConfig; wasm: string; lease?: string } | Call | { cancel: number } | { close: true };
 export type Failure = { name: string; message: string };
 export type FromWorker =

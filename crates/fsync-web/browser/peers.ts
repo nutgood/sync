@@ -1,5 +1,5 @@
 import type { BrowserClient } from "./wasm/sync";
-import type { FromWorker, ToWorker } from "./wire";
+import { tokenLimit, type FromWorker, type ToWorker } from "./wire";
 
 type Port = MessagePort | DedicatedWorkerGlobalScope;
 export const shared = "onconnect" in self;
@@ -89,7 +89,7 @@ export class Peer {
         else reject(new Error("Could not obtain a sign-in token."));
       };
       const gone = () => finish(null);
-      const timer = setTimeout(() => finish(false), 30_000);
+      const timer = setTimeout(() => finish(false), tokenLimit);
       if (this.closed) return gone();
       this.life.signal.addEventListener("abort", gone, {once: true});
       port1.onmessage = ({data}) => finish(data);

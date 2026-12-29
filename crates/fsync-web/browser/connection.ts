@@ -4,7 +4,7 @@ import { apiOrigin } from "./origin.js";
 import { passwordKey } from "./password.js";
 import type { Transfers } from "./meter.js";
 import {
-  savesLocally, type Action, type Call, type Change, type DeviceConfig, type Failure, type FromWorker,
+  savesLocally, tokenLimit, type Action, type Call, type Change, type DeviceConfig, type Failure, type FromWorker,
   type Result, type ToWorker,
 } from "./wire.js";
 
@@ -16,9 +16,11 @@ export type Options = Omit<DeviceConfig, "password"> & {
   /** Optional local protection. Only a non-extractable key goes to the worker. */
   password?: string;
   /** Return a token for this account only. Refresh it when requested.
-   * Return null when none is available. */
-  getToken(fresh: boolean): Promise<string | null> | string | null;
-  /** Receives failures of getToken. Sync continues without an optional token. */
+   * Return null or undefined within 30 seconds when none is available.
+   * Sync rejects with SignInRequiredError if it cannot continue. */
+  getToken(fresh: boolean): Promise<string | null | undefined> | string | null | undefined;
+  /** Receives failures of getToken, including a call that takes too long.
+   * Sync continues without an optional token. */
   onTokenError?(error: unknown): void;
   onEvent?(event: Change): void;
   onActivity?(activity: Transfers): void;
@@ -105,12 +107,24 @@ export async function connect(options: Options) {
     if (!closing) notify(onError, error);
   }
   async function authenticate({auth, fresh}: {auth: MessagePort; fresh: boolean}) {
-    try { auth.postMessage(await getToken(fresh)); }
-    catch (error) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The worker gives up at the same time, but cannot reach onTokenError.
+    const late = new Promise<null>((resolve, reject) => {
+      timer = setTimeout(() => stopped ? resolve(null) :
+        reject(new DOMException("getToken did not finish in time.", "TimeoutError")), tokenLimit);
+    });
+    try {
+      const token: unknown = await Promise.race([getToken(fresh), late]);
+      if (token != null && typeof token !== "string") throw new TypeError("getToken must return a string or null.");
+      auth.postMessage(token || null);
+    } catch (error) {
       auth.postMessage(false);
       if (onTokenError) notify(onTokenError, error);
       else console.warn("Sync could not get a sign-in token.", error);
-    } finally { auth.close(); }
+    } finally {
+      clearTimeout(timer);
+      auth.close();
+    }
   }
   function receive(data: FromWorker) {
     if ("joined" in data) return;
