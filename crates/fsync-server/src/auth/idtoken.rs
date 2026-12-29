@@ -3,7 +3,8 @@
 //! ID tokens are inputs to the ID-token-level calls only; the instance never accepts them
 //! as session credentials (spec 14.2). [`JwksVerifier`] accepts the configured issuers
 //! (keys from their discovery `jwks_uri`, cached 1 h, one refetch per 60 s on an unknown
-//! `kid`) and the in-process dev issuer.
+//! `kid`) and the in-process dev issuer. While an issuer does not answer, its cached keys
+//! stay in use for up to [`JWKS_STALE_MAX`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,6 +25,11 @@ use crate::oidc_dev::DevIssuer;
 pub const JWKS_TTL: Duration = Duration::from_secs(3600);
 /// At most one refetch per issuer per this interval on an unknown `kid` (S-13.3).
 pub const JWKS_REFETCH_MIN: Duration = Duration::from_secs(60);
+/// Cached keys no longer count after this, even if the issuer cannot be reached. Bounds how
+/// long a key that the issuer withdrew meanwhile is still accepted.
+pub const JWKS_STALE_MAX: Duration = Duration::from_secs(6 * 3600);
+/// After a failed fetch, requests fail or use older keys at once for this long.
+pub const JWKS_RETRY: Duration = Duration::from_secs(10);
 /// Allowed clock skew for `exp` / `iat` (S-13.3 step 3).
 pub const SKEW_MS: Ms = 60_000;
 
@@ -61,12 +67,28 @@ struct JwksEntry {
     last_refetch: Option<Instant>,
 }
 
+/// What is known about one issuer.
+#[derive(Default)]
+struct IssuerKeys {
+    jwks: Option<JwksEntry>,
+    failed: Option<Instant>,
+}
+
+enum Cached {
+    Key(DecodingKey),
+    /// Too old to use without asking the issuer.
+    Stale(DecodingKey),
+    /// A fresh set without this key.
+    Unknown,
+    Missing,
+}
+
 /// Configured issuers plus the in-process dev issuer.
 pub struct JwksVerifier {
     issuers: Vec<OidcIssuer>,
     dev: Option<Arc<DevIssuer>>,
     http: reqwest::Client,
-    cache: std::sync::Mutex<HashMap<String, JwksEntry>>,
+    cache: std::sync::Mutex<HashMap<String, IssuerKeys>>,
     fetch_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -130,7 +152,7 @@ impl JwksVerifier {
         g.entry(issuer.to_string()).or_default().clone()
     }
 
-    fn lock_cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, JwksEntry>> {
+    fn lock_cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IssuerKeys>> {
         match self.cache.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -148,58 +170,86 @@ impl JwksVerifier {
             };
             DecodingKey::from_jwk(jwk).ok()
         };
-        // Fast path: a fresh cached set holding the key.
-        let lookup = |this: &Self| -> (bool, Option<DecodingKey>) {
-            let cache = this.lock_cache();
-            match cache.get(issuer) {
-                Some(e) if e.fetched.elapsed() < JWKS_TTL => (true, pick(&e.keys)),
-                _ => (false, None),
+        let lookup = || {
+            let cache = self.lock_cache();
+            let Some(set) = cache.get(issuer).and_then(|e| e.jwks.as_ref()) else {
+                return Cached::Missing;
+            };
+            let age = set.fetched.elapsed();
+            match pick(&set.keys) {
+                Some(k) if age < JWKS_TTL => Cached::Key(k),
+                Some(k) if age < JWKS_STALE_MAX => Cached::Stale(k),
+                None if age < JWKS_TTL => Cached::Unknown,
+                _ => Cached::Missing,
             }
         };
-        if let (true, Some(k)) = lookup(self) {
+        // Fast path: a fresh cached set holding the key.
+        let cached = lookup();
+        if let Cached::Key(k) = cached {
             return Ok(k);
         }
         let flock = self.fetch_lock(issuer);
-        let _fetching = flock.lock().await;
-        // Re-check: another caller may have fetched while we waited.
-        let (fresh, found) = lookup(self);
-        if let Some(k) = found {
+        let _fetching = match (flock.try_lock(), cached) {
+            (Ok(guard), _) => guard,
+            // One request is asking the issuer. The others need not wait for the answer.
+            (Err(_), Cached::Stale(k)) => return Ok(k),
+            (Err(_), _) => flock.lock().await,
+        };
+        // Re-check: another caller may have fetched, or failed to, while we waited.
+        let cached = lookup();
+        if let Cached::Key(k) = cached {
             return Ok(k);
         }
-        if !fresh {
-            let keys = self.fetch_jwks(issuer).await?;
-            let k = pick(&keys);
-            self.lock_cache().insert(
-                issuer.to_string(),
-                JwksEntry {
-                    keys,
-                    fetched: Instant::now(),
-                    last_refetch: None,
-                },
-            );
-            return k.ok_or(IdTokenError::UnknownKey);
-        }
-        // Unknown kid in a fresh set: one refetch, at most once per 60 s per issuer.
         {
             let mut cache = self.lock_cache();
-            let Some(entry) = cache.get_mut(issuer) else {
-                return Err(IdTokenError::UnknownKey);
-            };
-            if entry
-                .last_refetch
-                .is_some_and(|t| t.elapsed() < JWKS_REFETCH_MIN)
-            {
-                return Err(IdTokenError::UnknownKey);
+            let entry = cache.entry(issuer.to_string()).or_default();
+            if entry.failed.is_some_and(|t| t.elapsed() < JWKS_RETRY) {
+                return match cached {
+                    Cached::Stale(k) => Ok(k),
+                    _ => Err(IdTokenError::Fetch("the last attempt failed".into())),
+                };
             }
-            entry.last_refetch = Some(Instant::now());
+            // Unknown kid in a fresh set: one refetch, at most once per 60 s per issuer.
+            if let (Cached::Unknown, Some(set)) = (&cached, &mut entry.jwks) {
+                if set
+                    .last_refetch
+                    .is_some_and(|t| t.elapsed() < JWKS_REFETCH_MIN)
+                {
+                    return Err(IdTokenError::UnknownKey);
+                }
+                set.last_refetch = Some(Instant::now());
+            }
         }
-        let keys = self.fetch_jwks(issuer).await?;
-        let k = pick(&keys);
-        if let Some(e) = self.lock_cache().get_mut(issuer) {
-            e.keys = keys;
-            e.fetched = Instant::now();
+        let fetched = self.fetch_jwks(issuer).await;
+        let mut cache = self.lock_cache();
+        let entry = cache.entry(issuer.to_string()).or_default();
+        match fetched {
+            Ok(keys) => {
+                let key = pick(&keys);
+                let last_refetch = entry.jwks.as_ref().and_then(|e| e.last_refetch);
+                entry.failed = None;
+                entry.jwks = Some(JwksEntry {
+                    keys,
+                    fetched: Instant::now(),
+                    last_refetch,
+                });
+                key.ok_or(IdTokenError::UnknownKey)
+            }
+            Err(e) => {
+                entry.failed = Some(Instant::now());
+                if let Some(set) = &mut entry.jwks {
+                    // Not an answer about the key: ask again after the pause.
+                    set.last_refetch = None;
+                }
+                match cached {
+                    Cached::Stale(k) => {
+                        tracing::warn!(issuer, "using cached issuer keys: {e}");
+                        Ok(k)
+                    }
+                    _ => Err(e),
+                }
+            }
         }
-        k.ok_or(IdTokenError::UnknownKey)
     }
 
     async fn verify_inner(&self, token: &str, now: Ms) -> Result<VerifiedIdentity, IdTokenError> {
@@ -471,5 +521,91 @@ mod tests {
             .expect("verification blocked by another issuer's fetch")
             .unwrap();
         assert_eq!(id.email.as_deref(), Some("a@b.c"));
+    }
+
+    /// server.md S-13.3: while the issuer does not answer, a cached key still verifies,
+    /// requests do not queue for one attempt each, and an unknown key is a fetch error
+    /// rather than an invalid token.
+    #[tokio::test]
+    async fn unresponsive_issuer_uses_cached_keys_and_shares_a_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let d = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(1_700_000_000_000);
+        let now = clock.now_ms();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/oidc", listener.local_addr().unwrap());
+        let count = attempts.clone();
+        let _refusing = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(socket);
+            }
+        });
+        let mint = |file: &str| {
+            let dev = DevIssuer::load_or_create(&d.path().join(file), url.clone(), clock.clone())
+                .unwrap();
+            let keys = serde_json::from_value::<JwkSet>(dev.jwks_json()).unwrap();
+            (dev.mint("a@b.c", "app", true, 3600, None).unwrap(), keys)
+        };
+        let (known, keys) = mint("known.der");
+        let (unknown, _) = mint("unknown.der");
+        let cfg = OidcConfig {
+            issuers: vec![OidcIssuer {
+                issuer: url.clone(),
+                audiences: None,
+            }],
+            ..OidcConfig::default()
+        };
+        let v = Arc::new(JwksVerifier::new(&cfg, None).unwrap());
+        let cache = |age: Duration| {
+            v.lock_cache().insert(
+                url.clone(),
+                IssuerKeys {
+                    jwks: Some(JwksEntry {
+                        keys: keys.clone(),
+                        fetched: Instant::now().checked_sub(age).unwrap(),
+                        last_refetch: None,
+                    }),
+                    failed: None,
+                },
+            );
+        };
+        let all = |token: &str| {
+            let calls = (0..8).map(|_| {
+                let (v, token) = (v.clone(), token.to_string());
+                async move { v.verify(&token, now).await }
+            });
+            futures_util::future::join_all(calls)
+        };
+
+        cache(JWKS_TTL);
+        for r in all(&known).await {
+            assert_eq!(r.unwrap().email.as_deref(), Some("a@b.c"));
+        }
+        assert_eq!(attempts.swap(0, SeqCst), 1);
+
+        cache(JWKS_TTL);
+        for r in all(&unknown).await {
+            assert!(matches!(r, Err(IdTokenError::Fetch(_))), "{r:?}");
+        }
+        assert_eq!(attempts.swap(0, SeqCst), 1);
+
+        // Neither a fresh set nor its keys are lost by a failed refetch.
+        cache(Duration::ZERO);
+        for r in all(&unknown).await {
+            assert!(matches!(r, Err(IdTokenError::Fetch(_))), "{r:?}");
+        }
+        assert!(v.verify(&known, now).await.is_ok());
+        assert_eq!(attempts.swap(0, SeqCst), 1);
+
+        // Cached keys do not outlive the issuer indefinitely.
+        cache(JWKS_STALE_MAX);
+        assert!(matches!(
+            v.verify(&known, now).await,
+            Err(IdTokenError::Fetch(_))
+        ));
+        assert_eq!(attempts.load(SeqCst), 1);
     }
 }

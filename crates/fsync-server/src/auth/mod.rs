@@ -191,13 +191,20 @@ pub async fn read_body(headers: &HeaderMap, body: Body, limit: BodyLimit) -> Api
     }
 }
 
-/// Verifies an ID token (S-13.3); any failure is `unauthorized`.
+/// Verifies an ID token (S-13.3). A failure is `unauthorized`, or `unavailable` when the
+/// issuer's keys could not be obtained: the token may be fine.
 pub async fn verify_id_token(state: &AppState, token: &str) -> ApiResult<VerifiedIdentity> {
     state
         .id_tokens
         .verify(token, state.now_ms())
         .await
-        .map_err(|e| ApiError::unauthorized().detail(format!("ID token: {e}")))
+        .map_err(|e| match e {
+            IdTokenError::Fetch(e) => {
+                tracing::warn!("ID token issuer keys: {e}");
+                ApiError::unavailable().detail("the identity provider is unavailable")
+            }
+            e => ApiError::unauthorized().detail(format!("ID token: {e}")),
+        })
 }
 
 /// A session authenticated by headers only (S-7.3 steps 1-3 and 5); the MAC is checked
