@@ -22,10 +22,12 @@ pub(crate) enum Failure {
     Collision,
     Protection,
     ImportedMount,
+    Ownership,
+    Permissions,
 }
 
 impl Failure {
-    pub(super) fn reason(self) -> &'static str {
+    pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Unavailable => {
                 "The native tree is unavailable. Check the mount, credentials and available space."
@@ -34,6 +36,12 @@ impl Failure {
                 "A file changed while it was being published. Retrying with a fresh listing."
             }
             Self::Unsupported => "A file or folder cannot be represented safely on this volume.",
+            Self::Ownership => {
+                "Sync can’t keep an existing item’s owner or group. Ask the host to change the ownership or give Sync permission to keep it, then try again."
+            }
+            Self::Permissions => {
+                "Sync can’t read, create or replace an item here and keep its permissions. Ask the host to check write access and inherited access rules, then try again."
+            }
             Self::Identity => "The native root changed. Restore the original directory or bucket.",
             Self::Replica => {
                 "The native writer could not sync. Check the grant and the storage quota."

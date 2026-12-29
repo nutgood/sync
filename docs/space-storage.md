@@ -217,6 +217,11 @@ personal files in a different space.
    from the import. If an unrelated directory already has this name, setup
    stops. Repeating setup on a prepared source keeps the existing marker.
 
+   Setup also checks that Sync can replace the files and add to the folders
+   under the [permission rules](#permissions-on-the-mount). It stops at the
+   first item that fails and names it. Existing files are only read. Fix the
+   item and run the command again. A large tree can take a while.
+
 3. Set `FSYNC_ALLOW_PLAINTEXT=true` and point `FSYNC_STORAGE_FILE` at a
    private TOML file. Here the private pool is an empty directory on local
    disk. It holds the managed copy, history and publication journal.
@@ -254,6 +259,62 @@ personal files in a different space.
    paths separate and avoid aliases. You can also use a private S3 pool
    with a separate prefix as the source. In that case, leave out `mount`
    and use the [bucket rules below](#attach-an-existing-directory-or-s3-prefix).
+
+#### Permissions on the mount
+
+Sync keeps the owner, group, mode, ACL and user attributes of a file when it
+publishes a new version. Setup and the import review stop if the service user
+can't do that. Common causes:
+
+- **Files owned by other NAS users.** An ordinary service user can't give a
+  file to someone else. Run Sync with the right to change ownership on the
+  mount, or let the file server map all access to one user. You can also
+  change the owner. This lists the affected items:
+
+  ```sh
+  find /mnt/team ! -user "$(id -u)"
+  ```
+
+- **A shared group.** The service user must belong to the group of each file
+  and of each folder with the setgid bit.
+- **Inherited NFSv4 ACLs.** Sync can't reproduce these on a staged file. It
+  refuses to add items to a folder with inheritable entries.
+- **Setuid or setgid files, or files with capabilities.** Sync never
+  replaces them.
+
+The check tries one file for each combination of owner, group and mode. It
+can miss a file with an unusual ACL or capability. The same problem can also
+appear later, when another NAS user adds a file. Drive then shows the reason
+under **External files**, and publication waits until the host fixes it.
+
+New files and folders follow their parent. They get its group if the parent
+has the setgid bit, its POSIX default ACL and its group access. They never
+get access for everyone else, or more group access than the parent gives.
+
+SMB servers can keep access rules that Linux doesn't show. New folders are
+created in place, so the server applies its own inheritance. On a mount with
+POSIX extensions such a folder starts with mode `0700`. Files are staged in
+`.sync-staging` and can keep the rules of that directory. Use the same access
+rules for the whole share.
+
+#### Names left out of the import
+
+Sync skips items with these names and everything inside them: `.nfs*`,
+`.snapshot`, `.snapshots`, `#recycle`, `@eaDir`, `~$*`, `.~lock.*#` and
+`.DS_Store`. The names are case-sensitive, and the list is fixed. The review
+doesn't count these items. This applies to local, NFS and SMB folders, not
+to S3.
+
+Sync never deletes them. If you delete a folder in Drive that still contains
+such items, the folder stays on the mount and is hidden from Drive. Sync
+removes it once it is empty. It returns to Drive if someone adds another file.
+A file that someone uploads to Drive under one of these names is published
+and syncs normally.
+
+Folders connected before this rule existed keep syncing all names. To apply
+it, disconnect the folder and import it into a new space.
+
+#### Containers
 
 For containers, use the [Compose setup](../deploy/compose/README.md#import-a-mounted-folder)
 or the [Helm example](../charts/sync/README.md#import-a-mounted-folder).
@@ -386,7 +447,12 @@ A completed Sync write means its immutable bytes and revision are
 recoverable. A worker publishes afterward. On disk, Sync moves a file
 aside and checks it for outside edits before installing its replacement.
 An app reading the mount directly can briefly see a missing path between
-these steps. Retry the read before treating it as a deletion. Object
+these steps. Retry the read before treating it as a deletion. If the
+server stops between the steps, the next pass puts the file back. It
+follows a folder that was renamed in the meantime, if the filesystem
+reports creation times. Otherwise, or if the folder is gone, the file goes
+into a new private folder named `Recovered-…` in the nearest remaining
+folder. Check its permissions before you move the file. Object
 stores use a conditional PUT. Files in a batch can appear at different
 times.
 

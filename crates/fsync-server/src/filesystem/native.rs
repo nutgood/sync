@@ -1,7 +1,9 @@
 //! Native spaces reuse the same descriptor-relative filesystem primitives
 //! as server libraries. The authoritative catalogue and history are now the
 //! Sync replica. A small private intent bridges the two renames on NFS.
+mod access;
 mod mount;
+mod names;
 use super::{
     error::{Fault, token},
     paths::{self, Stamp},
@@ -18,6 +20,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 impl From<Fault> for Failure {
@@ -123,6 +126,9 @@ struct Intent {
     displaced: String,
     original: Digest,
     replacement: Option<Digest>,
+    /// Finds the folder again if another program renames it before recovery.
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 /// A restore check must not initialize a missing directory or replay a
@@ -142,6 +148,10 @@ pub(crate) struct Files {
     work: File,
     stage: File,
     medium: Option<Mount>,
+    names: names::Names,
+    /// The first listing of a new tree also tries its permissions.
+    untried: AtomicBool,
+    attached: bool,
     _guard: File,
     pub identity: String,
 }
@@ -210,6 +220,10 @@ impl Files {
         if matches!(mode, Open::Attached(s) if s != identity) {
             return Err(Failure::Identity);
         }
+        if initialize {
+            // A review stopped during a permission trial.
+            access::discard(&stage, access::PROBE)?;
+        }
         // Only reviewed imports may start with existing files. Never
         // replay an intent from an earlier placement into another tree.
         if !matches!(mode, Open::Attached(_))
@@ -218,7 +232,15 @@ impl Files {
         {
             return Err(Failure::Identity);
         }
+        let names = if initialize {
+            names::Names::create(dir)?
+        } else {
+            names::Names::load(dir)?
+        };
         let files = Self {
+            names,
+            untried: AtomicBool::new(initialize),
+            attached: matches!(mode, Open::Attached(_)),
             stage,
             medium,
             scratch,
@@ -297,8 +319,13 @@ impl Files {
 
     pub fn scan(&self) -> Checked<Snapshot> {
         self.mounted()?;
+        let mut audit = self
+            .untried
+            .swap(false, Ordering::Relaxed)
+            .then(|| access::Audit::new(&self.stage));
         let mut result = Snapshot::new();
         let mut todo = vec![String::new()];
+        let mut vacant = vec![];
         while let Some(folder) = todo.pop() {
             let dir = if folder.is_empty() {
                 self.root.try_clone()?
@@ -306,20 +333,34 @@ impl Files {
                 let (parent, name) = self.parent(&folder)?;
                 self.child_dir(&parent, name)?
             };
+            if let Some(audit) = &mut audit {
+                audit.folder(&dir)?;
+            }
             let before = Stamp::require(&dir)?;
             let (names, skipped) = paths::list(&dir)?;
             if skipped != 0 {
                 return Err(Failure::Incomplete);
+            }
+            if names.is_empty()
+                && self.attached
+                && self.names.kept(&folder)?.as_ref() == Some(&before.identity)
+            {
+                vacant.push(folder.clone());
             }
             for name in names {
                 if self.medium.is_some() && folder.is_empty() && name == mount::STAGING {
                     continue;
                 }
                 let path = tree::child(&folder, &name)?;
+                if self.names.ignored(&path)? {
+                    continue;
+                }
                 self.check_path(&path)?;
                 let stamp = paths::current(&dir, &name)?.ok_or(Failure::Incomplete)?;
                 if stamp.kind == Kind::Folder {
                     todo.push(path.clone());
+                } else if let Some(audit) = &mut audit {
+                    audit.file(&dir, &name, &stamp)?;
                 }
                 if result.insert(path, revision(&stamp)).is_some() {
                     return Err(Failure::Incomplete);
@@ -330,7 +371,49 @@ impl Files {
             }
         }
         self.mounted()?;
+        // The other program has removed its files, so an earlier deletion
+        // can finish. This only ever succeeds for an empty folder.
+        for path in vacant {
+            let (dir, name) = self.parent(&path)?;
+            if fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).is_ok() {
+                dir.sync_all()?;
+                result.remove(&path);
+            }
+        }
+        self.names.settle(&mut result)?;
         Ok(result)
+    }
+
+    /// Prepare to create a path. If another program already uses an ignored
+    /// name or a kept folder, show it in the next listing. The two sides are
+    /// then reconciled like any other independent creation.
+    fn claim(&self, path: &str, dir: &File, name: &str) -> Checked<()> {
+        if !self.names.ignored(path)? && self.names.kept(path)?.is_none() {
+            return Ok(());
+        }
+        let free = match paths::current(dir, name) {
+            Err(Fault::Missing) => true,
+            Ok(Some(_)) => false,
+            Ok(None) => return Err(Failure::Unsupported),
+            Err(e) => return Err(e.into()),
+        };
+        self.names.publish(path)?;
+        if free { Ok(()) } else { Err(Failure::Changed) }
+    }
+
+    /// Whether only files of other programs prevent the removal of a folder.
+    fn residue(&self, path: &str, dir: &File, name: &str) -> Checked<bool> {
+        let (names, skipped) = paths::list(&self.child_dir(dir, name)?)?;
+        if skipped != 0 {
+            return Ok(false);
+        }
+        for name in names {
+            let path = tree::child(path, &name)?;
+            if !self.names.ignored(&path)? && self.names.kept(&path)?.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// A listing is only a candidate set. Confirm each absence through a
@@ -375,8 +458,28 @@ impl Files {
 
     pub fn mkdir(&self, path: &str) -> Checked<Revision> {
         let (dir, name) = self.parent(path)?;
-        let folder = paths::create_dir(&dir, name)?;
-        Ok(revision(&Stamp::require(&folder)?))
+        self.claim(path, &dir, name)?;
+        if access::in_place(&dir)? {
+            let folder = paths::create_dir(&dir, name)?;
+            return Ok(revision(&Stamp::require(&folder)?));
+        }
+        paths::absent(&dir, name)?;
+        // Nobody else can open the folder until it has its final access.
+        let folder = paths::create_dir(&self.stage, "incoming")?;
+        let created = (|| {
+            access::inherit(&folder, &dir, None)?;
+            let stamp = Stamp::require(&folder)?;
+            paths::move_exclusive(&self.stage, "incoming", &dir, name, &stamp)?;
+            dir.sync_all()?;
+            self.stage.sync_all()?;
+            paths::current(&dir, name)?
+                .filter(|s| stamp.matches_identity(s))
+                .ok_or(Failure::Changed)
+        })();
+        if created.is_err() {
+            access::discard(&self.stage, "incoming")?;
+        }
+        Ok(revision(&created?))
     }
 
     fn journal(&self, intent: &Intent) -> Checked<()> {
@@ -400,7 +503,8 @@ impl Files {
         self.mounted()?;
         paths::unlink(&self.work, "preparing")?;
         // Only incoming contains our own bytes, which are durable in Sync.
-        paths::unlink(&self.stage, "incoming")?;
+        access::discard(&self.stage, "incoming")?;
+        access::discard(&self.stage, access::PROBE)?;
         let stamp = match paths::current(&self.work, "intent") {
             Ok(Some(s)) => s,
             Err(Fault::Missing) => return Ok(()),
@@ -413,32 +517,127 @@ impl Files {
         if !super::error::valid_token(key) {
             return Err(Failure::Identity);
         }
+        // An entry which is no ordinary file was moved aside in a race.
+        // It goes back as it is.
         let old = match paths::current(&self.stage, key) {
-            Ok(Some(s)) => s,
+            Ok(s) => s,
             Err(Fault::Missing) => return self.clear(),
             _ => return Err(Failure::Identity),
         };
-        let (dir, name) = self.parent(&pending.path)?;
-        match paths::current(&dir, name) {
-            Err(Fault::Missing) => paths::put_back(&self.stage, key, &dir, name)?,
-            Ok(Some(current))
-                if old.kind == Kind::File
-                    && current.kind == Kind::File
-                    && digest(&paths::regular(&self.stage, key, &old)?)? == pending.original
-                    && Some(digest(&paths::regular(&dir, name, &current)?)?)
-                        == pending.replacement =>
-            {
-                paths::unlink(&self.stage, key)?;
-            }
-            _ => {
+        let name = tree::parts(&pending.path)?.1;
+        let Some(dir) = self.original_parent(&pending)? else {
+            self.rescue(&pending.path, key)?;
+            return self.clear();
+        };
+        let current = match paths::current(&dir, name) {
+            Err(Fault::Missing) => None,
+            result => result?,
+        };
+        if let (Some(old), Some(current)) = (&old, &current)
+            && old.kind == Kind::File
+            && current.kind == Kind::File
+            && digest(&paths::regular(&self.stage, key, old)?)? == pending.original
+            && Some(digest(&paths::regular(&dir, name, current)?)?) == pending.replacement
+        {
+            paths::unlink(&self.stage, key)?;
+        } else {
+            match paths::put_back(&self.stage, key, &dir, name) {
                 // A concurrent writer won the public name. Preserve its
                 // displaced predecessor too. It will import on the next scan.
-                paths::put_back(&self.stage, key, &dir, &format!("Recovered-{key}"))?;
+                Err(Fault::Conflict) => {
+                    paths::put_back(&self.stage, key, &dir, &format!("Recovered-{key}"))?;
+                }
+                result => result?,
             }
         }
         dir.sync_all()?;
         self.stage.sync_all()?;
         self.clear()
+    }
+
+    /// Open the folder a displaced file came from, even under a new name.
+    /// Without a creation time an inode number may belong to another folder
+    /// by now, so only its original path is trusted in that case.
+    fn original_parent(&self, pending: &Intent) -> Checked<Option<File>> {
+        let direct = match self.parent(&pending.path) {
+            Ok((dir, _)) => Some(dir),
+            Err(Failure::Changed | Failure::Unsupported) => None,
+            Err(e) => return Err(e),
+        };
+        let Some(known) = &pending.parent else {
+            return Ok(direct);
+        };
+        let same = |dir: &File| -> Checked<bool> {
+            let now = Stamp::require(dir)?;
+            let was = Stamp {
+                identity: known.clone(),
+                ..now.clone()
+            };
+            Ok(was.matches_identity(&now))
+        };
+        if let Some(dir) = direct
+            && same(&dir)?
+        {
+            return Ok(Some(dir));
+        }
+        if known.ends_with(":0:0") {
+            return Ok(None);
+        }
+        let mut todo = vec![String::new()];
+        while let Some(folder) = todo.pop() {
+            let dir = if folder.is_empty() {
+                self.root.try_clone()?
+            } else {
+                match self
+                    .parent(&folder)
+                    .and_then(|(p, n)| self.child_dir(&p, n))
+                {
+                    Ok(dir) => dir,
+                    Err(Failure::Changed | Failure::Unsupported) => continue,
+                    Err(e) => return Err(e),
+                }
+            };
+            if same(&dir)? {
+                return Ok(Some(dir));
+            }
+            for name in paths::list(&dir)?.0 {
+                // A folder in a recycle bin was deleted, not renamed.
+                if names::metadata(&name)
+                    || self.medium.is_some() && folder.is_empty() && name == mount::STAGING
+                {
+                    continue;
+                }
+                match paths::inspect(&dir, &name) {
+                    Ok(Some(s)) if s.kind == Kind::Folder => {
+                        todo.push(tree::child(&folder, &name)?);
+                    }
+                    Ok(_) | Err(Fault::Missing) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The original folder is gone. Its permissions protected this file, so
+    /// give it a new private folder below the nearest one that is left.
+    fn rescue(&self, path: &str, key: &str) -> Checked<()> {
+        let (parent, name) = tree::parts(path)?;
+        let mut dir = self.root.try_clone()?;
+        for part in parent.split('/').filter(|s| !s.is_empty()) {
+            if names::metadata(part) {
+                break;
+            }
+            match self.child_dir(&dir, part) {
+                Ok(next) => dir = next,
+                Err(Failure::Changed | Failure::Unsupported) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let folder = subdir(&dir, &format!("Recovered-{key}"), true)?;
+        paths::put_back(&self.stage, key, &folder, name)?;
+        dir.sync_all()?;
+        Ok(())
     }
 
     /// Before overwriting a name, move its current occupant to a private
@@ -462,12 +661,22 @@ impl Files {
                 }
                 // Never recursively unlink an external directory. Any new
                 // or unobserved descendant prevents removal.
-                fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).map_err(|_| Failure::Changed)?;
-                dir.sync_all()?;
+                match fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).map_err(Fault::from) {
+                    Ok(()) => {
+                        dir.sync_all()?;
+                        self.names.forget(path)?;
+                    }
+                    // Not empty, but nothing in there belongs to Sync.
+                    Err(Fault::Conflict) if self.residue(path, &dir, name)? => {
+                        self.names.keep(path, &observed.identity)?;
+                    }
+                    Err(_) => return Err(Failure::Changed),
+                }
                 return Ok(None);
             }
             Some(observed)
         } else {
+            self.claim(path, &dir, name)?;
             paths::absent(&dir, name)?;
             None
         };
@@ -481,7 +690,7 @@ impl Files {
             if std::io::copy(&mut data.reader()?, &mut stage)? != data.size {
                 return Err(Failure::Changed);
             }
-            super::attributes::inherit_from(None, &stage, &dir, existing.as_ref())?;
+            access::inherit(&stage, &dir, existing.as_ref())?;
             stage.sync_all()?;
             self.stage.sync_all()?;
             Some(Stamp::require(&stage)?)
@@ -496,6 +705,7 @@ impl Files {
                 displaced: displaced.clone(),
                 original: hash,
                 replacement: next.map(|f| f.digest),
+                parent: Some(Stamp::require(&dir)?.identity),
             })?;
             if paths::current(&dir, name)?.as_ref() != Some(&original) {
                 return Err(Failure::Changed);
@@ -534,6 +744,9 @@ impl Files {
             self.stage.sync_all()?;
             self.clear()?;
         }
+        if next.is_none() {
+            self.names.forget(path)?;
+        }
         self.mounted()?;
         Ok(after)
     }
@@ -542,8 +755,9 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    fn fixture() -> (tempfile::TempDir, Disk, Files) {
+    pub(super) fn fixture() -> (tempfile::TempDir, Disk, Files) {
         let temp = tempfile::tempdir().unwrap();
         let disk = Disk::disposable(temp.path().to_owned());
         let files = Files::open(
@@ -557,7 +771,26 @@ mod tests {
         (temp, disk, files)
     }
 
-    fn data(text: &str) -> Staged {
+    pub(super) fn reopen(disk: Disk, files: Files) -> Files {
+        let known = files.identity.clone();
+        drop(files);
+        loop {
+            let scratch = tempfile::tempdir().unwrap();
+            match Files::open(disk.clone(), [9; 16], Some(&known), None, scratch) {
+                // A process started by another test can hold a copy of the
+                // released lock until it executes its program.
+                Err(Failure::Lease) => std::thread::yield_now(),
+                files => return files.unwrap(),
+            }
+        }
+    }
+
+    fn public(temp: &tempfile::TempDir) -> PathBuf {
+        let space = hex::encode([9; 16]);
+        temp.path().join("spaces").join(space).join("files")
+    }
+
+    pub(super) fn data(text: &str) -> Staged {
         Staged::from_reader(&std::env::temp_dir(), &mut text.as_bytes()).unwrap()
     }
 
@@ -638,6 +871,7 @@ mod tests {
                 displaced: displaced.clone(),
                 original: data.digest,
                 replacement: Some([1; 32]),
+                parent: None,
             })
             .unwrap();
             paths::park(&f.root, "Quarter", &f.work, &displaced).unwrap();
@@ -671,5 +905,229 @@ mod tests {
             assert_eq!(f.read(&path, &scan[&path]).unwrap().digest, data.digest);
             assert!(paths::list(&f.work).unwrap().0.is_empty());
         }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn chmod(path: &Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    #[test]
+    fn new_folders_have_the_access_of_their_parent() {
+        let (tmp, disk, f) = fixture();
+        let root = public(&tmp);
+        // Any second group of this user shows that the parent's one is used.
+        let own = std::fs::metadata(&root).unwrap().gid();
+        let team = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.as_raw())
+            .find(|g| *g != own)
+            .unwrap_or(own);
+        std::os::unix::fs::chown(&root, None, Some(team)).unwrap();
+        chmod(&root, 0o2770);
+        f.mkdir("Plans").unwrap();
+        f.mkdir("Plans/May").unwrap();
+        let note = data("note");
+        f.change("Plans/May/a.txt", None, Some(&note)).unwrap();
+        for (path, bits) in [
+            ("Plans", 0o2770),
+            ("Plans/May", 0o2770),
+            ("Plans/May/a.txt", 0o660),
+        ] {
+            assert_eq!(mode(&root.join(path)), bits, "{path}");
+            assert_eq!(std::fs::metadata(root.join(path)).unwrap().gid(), team);
+        }
+        assert_eq!(f.mkdir("Plans"), Err(Failure::Changed));
+        std::fs::write(root.join("file"), "keep").unwrap();
+        assert_eq!(f.mkdir("file"), Err(Failure::Changed));
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"keep");
+        assert!(paths::list(&f.stage).unwrap().0.is_empty());
+
+        // Never more than the parent allows, also for a different group.
+        chmod(&root, 0o750);
+        f.mkdir("Read only").unwrap();
+        let bits = if team == own { 0o750 } else { 0o700 };
+        assert_eq!(mode(&root.join("Read only")), bits);
+        chmod(&root, 0o700);
+        f.mkdir("Private").unwrap();
+        assert_eq!(mode(&root.join("Private")), 0o700);
+
+        // Stopped between creating the folder and moving it into place.
+        paths::create_dir(&f.stage, "incoming").unwrap();
+        let f = reopen(disk, f);
+        assert!(paths::list(&f.stage).unwrap().0.is_empty());
+        f.mkdir("Later").unwrap();
+    }
+
+    #[test]
+    fn new_items_respect_posix_acls_when_supported() {
+        let (tmp, _disk, f) = fixture();
+        let root = public(&tmp);
+        // Kernel format: version, then tag, permissions and ID per entry.
+        let list = |user: u8, group: u8, mask: u8| {
+            let mut bytes = 2_u32.to_le_bytes().to_vec();
+            for (tag, access, id) in [
+                (1, 7, u32::MAX),
+                (2, user, 65519),
+                (4, group, u32::MAX),
+                (0x10, mask, u32::MAX),
+                (0x20, 0, u32::MAX),
+            ] {
+                bytes.extend([tag, 0, access, 0]);
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        };
+        let set = |kind: &str, value: Vec<u8>| {
+            fs::fsetxattr(&f.root, kind, &value, fs::XattrFlags::empty())
+        };
+        let acl = |path: &Path, kind: &str| {
+            let mut bytes = [0; 256];
+            let file = File::open(path).unwrap();
+            let n = fs::fgetxattr(&file, kind, &mut bytes[..]).unwrap();
+            bytes[..n].to_vec()
+        };
+        // The mask makes the mode look group-writable. The group is not.
+        match set("system.posix_acl_access", list(7, 0, 7)) {
+            Err(rustix::io::Errno::OPNOTSUPP) => return,
+            result => result.unwrap(),
+        }
+        assert_eq!(mode(&root) & 0o070, 0o070);
+        f.mkdir("Private").unwrap();
+        f.change("private.txt", None, Some(&data("x"))).unwrap();
+        assert_eq!(mode(&root.join("Private")), 0o700);
+        assert_eq!(mode(&root.join("private.txt")), 0o600);
+        set("system.posix_acl_default", list(5, 7, 7)).unwrap();
+        f.mkdir("Shared").unwrap();
+        f.mkdir("Shared/Nested").unwrap();
+        for path in ["Shared", "Shared/Nested"] {
+            let kind = "system.posix_acl_default";
+            assert_eq!(acl(&root.join(path), kind), acl(&root, kind));
+            assert_eq!(mode(&root.join(path)) & 0o007, 0);
+        }
+        let granted = acl(&root.join("Shared"), "system.posix_acl_access");
+        assert!(granted.windows(4).any(|v| v == 65519_u32.to_le_bytes()));
+    }
+
+    /// Stop after `Reports/a.txt` was moved aside for a newer version.
+    fn interrupt(f: &Files, published: bool) -> (String, Staged) {
+        let (old, new) = (data("original"), data("edited"));
+        f.mkdir("Reports").unwrap();
+        f.change("Reports/a.txt", None, Some(&old)).unwrap();
+        let dir = paths::dir(&f.root, "Reports").unwrap();
+        let key = token().unwrap();
+        f.journal(&Intent {
+            path: "Reports/a.txt".into(),
+            displaced: key.clone(),
+            original: old.digest,
+            replacement: Some(new.digest),
+            parent: Some(Stamp::require(&dir).unwrap().identity),
+        })
+        .unwrap();
+        paths::park(&dir, "a.txt", &f.stage, &key).unwrap();
+        if published {
+            f.change("Reports/a.txt", None, Some(&new)).unwrap();
+        }
+        (key, new)
+    }
+
+    #[test]
+    fn recovery_follows_a_renamed_folder() {
+        for published in [false, true] {
+            for replaced in [false, true] {
+                let (tmp, disk, f) = fixture();
+                let root = public(&tmp);
+                f.mkdir("Archive").unwrap();
+                let (_, new) = interrupt(&f, published);
+                std::fs::rename(root.join("Reports"), root.join("Archive/2026")).unwrap();
+                if replaced {
+                    // The old name now belongs to an unrelated folder.
+                    std::fs::create_dir(root.join("Reports")).unwrap();
+                }
+                let f = reopen(disk, f);
+                let seen = f.scan().unwrap();
+                let moved = root.join("Archive/2026/a.txt");
+                let bytes = std::fs::read(&moved).unwrap();
+                if published {
+                    assert_eq!(bytes, b"edited");
+                } else {
+                    assert_eq!(bytes, b"original");
+                    let old = (
+                        &seen["Archive/2026/a.txt"],
+                        *blake3::hash(&bytes).as_bytes(),
+                    );
+                    f.change("Archive/2026/a.txt", Some(old), Some(&new))
+                        .unwrap();
+                    assert_eq!(std::fs::read(&moved).unwrap(), b"edited");
+                }
+                assert_eq!(seen.len(), 3 + usize::from(replaced));
+                assert!(paths::list(&f.work).unwrap().0.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_keeps_a_file_private_when_its_folder_is_gone() {
+        for case in ["deleted", "recycled", "file", "no birth time"] {
+            let (tmp, disk, f) = fixture();
+            let root = public(&tmp);
+            chmod(&root, 0o755);
+            let (key, new) = interrupt(&f, false);
+            let reports = root.join("Reports");
+            match case {
+                "recycled" => {
+                    std::fs::create_dir(root.join("#recycle")).unwrap();
+                    std::fs::rename(&reports, root.join("#recycle/Reports")).unwrap();
+                }
+                "no birth time" => {
+                    let path = f.work.try_clone().unwrap();
+                    let stamp = paths::current(&path, "intent").unwrap().unwrap();
+                    let file = paths::regular(&path, "intent", &stamp).unwrap();
+                    let mut intent: Intent = serde_json::from_reader(file).unwrap();
+                    let known = intent.parent.take().unwrap();
+                    let inode = known.split(':').next().unwrap();
+                    intent.parent = Some(format!("{inode}:0:0"));
+                    paths::unlink(&path, "intent").unwrap();
+                    f.journal(&intent).unwrap();
+                    std::fs::rename(&reports, root.join("Renamed")).unwrap();
+                }
+                _ => std::fs::remove_dir(&reports).unwrap(),
+            }
+            if case == "file" {
+                std::fs::write(&reports, "now a file").unwrap();
+            }
+            // Stopped again after the new folder was created.
+            std::fs::create_dir(root.join(format!("Recovered-{key}"))).unwrap();
+            chmod(&root.join(format!("Recovered-{key}")), 0o700);
+            let f = reopen(disk, f);
+            let path = format!("Recovered-{key}/a.txt");
+            let seen = f.scan().unwrap();
+            assert_eq!(std::fs::read(root.join(&path)).unwrap(), b"original");
+            assert_eq!(mode(&root.join(format!("Recovered-{key}"))), 0o700);
+            assert!(paths::list(&f.work).unwrap().0.is_empty(), "{case}");
+            // Publication works again, next to the recovered version.
+            f.change("a.txt", None, Some(&new)).unwrap();
+            assert_eq!(f.scan().unwrap().len(), seen.len() + 1);
+        }
+    }
+
+    #[test]
+    fn recovery_returns_a_link_which_replaced_the_file() {
+        let (tmp, disk, f) = fixture();
+        let root = public(&tmp);
+        let (key, _) = interrupt(&f, false);
+        let work = root.with_file_name("publication").join(key);
+        std::fs::remove_file(&work).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &work).unwrap();
+        let f = reopen(disk, f);
+        let link = std::fs::read_link(root.join("Reports/a.txt")).unwrap();
+        assert_eq!(link, Path::new("elsewhere"));
+        assert_eq!(f.scan(), Err(Failure::Incomplete));
+        std::fs::remove_file(root.join("Reports/a.txt")).unwrap();
+        assert_eq!(f.scan().unwrap().len(), 1);
     }
 }

@@ -54,6 +54,14 @@ pub fn prepare_native_source(path: &Path, medium: &str) -> Result<(), StoreError
         .map_err(|_| bad("the service user must own .sync-staging with mode 0700"))?;
     paths::write_marker(&stage, &marker).map_err(|_| bad("could not save the volume marker"))?;
     attached(&root, expected).map_err(|_| bad("could not verify the volume marker"))?;
+    if let Err((item, failure)) = access::audit(&root, &stage) {
+        // Everything in here was created above. Remove it, so that the next
+        // attempt checks the tree again instead of accepting the marker.
+        let _ = paths::unlink(&stage, "space.id");
+        drop(stage);
+        let _ = fs::unlinkat(&root, STAGING, AtFlags::REMOVEDIR);
+        return Err(bad(&format!("{item}: {}", failure.reason())));
+    }
     Ok(())
 }
 
@@ -238,6 +246,7 @@ mod tests {
                 displaced: displaced.clone(),
                 original: next.digest,
                 replacement: Some(data.digest),
+                parent: None,
             })
             .unwrap();
         paths::park(&files.root, "Note", &files.stage, &displaced).unwrap();

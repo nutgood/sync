@@ -56,6 +56,29 @@ pub(crate) struct Mapping {
     pub preserve_owner: bool,
 }
 
+/// Names which file servers, desktops and office programs keep for their
+/// own use. Native imports always leave these out.
+pub(super) const DEFAULT_IGNORE: [&str; 8] = [
+    ".nfs*",
+    ".snapshot",
+    ".snapshots",
+    "#recycle",
+    "@eaDir",
+    "~$*",
+    ".~lock.*#",
+    ".DS_Store",
+];
+
+pub(super) fn matches_name(pattern: &str, name: &str) -> bool {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        name.len() >= prefix.len() + suffix.len()
+            && name.starts_with(prefix)
+            && name.ends_with(suffix)
+    } else {
+        name == pattern
+    }
+}
+
 mod defaults {
     pub fn yes() -> bool {
         true
@@ -70,18 +93,7 @@ mod defaults {
         64 * 1024 * 1024
     }
     pub fn ignore() -> Vec<String> {
-        [
-            ".nfs*",
-            ".snapshot",
-            ".snapshots",
-            "#recycle",
-            "@eaDir",
-            "~$*",
-            ".~lock.*#",
-            ".DS_Store",
-        ]
-        .map(String::from)
-        .into()
+        super::DEFAULT_IGNORE.map(String::from).into()
     }
     pub fn stage() -> u64 {
         256 * 1024 * 1024 * 1024
@@ -114,15 +126,9 @@ impl Mapping {
         Ok(allowed)
     }
     pub fn ignored(&self, name: &str) -> bool {
-        self.ignore.iter().any(|pattern| {
-            if let Some((prefix, suffix)) = pattern.split_once('*') {
-                name.len() >= prefix.len() + suffix.len()
-                    && name.starts_with(prefix)
-                    && name.ends_with(suffix)
-            } else {
-                name == pattern
-            }
-        })
+        self.ignore
+            .iter()
+            .any(|pattern| matches_name(pattern, name))
     }
 
     pub fn verify_paths(&self) -> Result<(), String> {

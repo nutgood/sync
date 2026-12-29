@@ -89,3 +89,6 @@ fsync-server = { path = ".", features = ["testing"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 socket2 = { version = "0.6.7", features = ["all"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1.1.6", features = ["thread"] }

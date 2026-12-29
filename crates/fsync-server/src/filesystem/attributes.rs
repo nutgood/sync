@@ -186,18 +186,22 @@ pub(super) fn inherit_from(
             .or_else(|| setgid.then_some(parent_md.gid()));
         apply_owner(file, None, gid)?;
         let default = attr(parent, DEFAULT)?;
+        // A default ACL states its own access for each user and group.
+        let shared = if mapping.is_none() && default.is_none() {
+            group_access(parent, file.metadata()?.gid())?
+        } else {
+            parent_md.mode() & 0o070
+        };
         set(file, ACCESS, default.as_deref())?;
         if folder {
             set(file, DEFAULT, default.as_deref())?;
         }
         let mode = if folder {
-            mapping
-                .and_then(|m| m.dir_mode)
-                .unwrap_or(0o700 | parent_md.mode() & 0o070)
+            mapping.and_then(|m| m.dir_mode).unwrap_or(0o700 | shared)
         } else {
             mapping
                 .and_then(|m| m.file_mode)
-                .unwrap_or(0o600 | parent_md.mode() & 0o060)
+                .unwrap_or(0o600 | shared & 0o060)
         };
         // POSIX default ACL entries are limited by the creation mode.
         let mode = if default.is_some() {
@@ -213,6 +217,49 @@ pub(super) fn inherit_from(
     }
     file.sync_all()?;
     Ok(())
+}
+
+/// Group permissions which a new native item may have. With an ACL the
+/// group bits of the mode are only an upper bound for named users. A group
+/// other than the parent's gets no more than everyone else has there.
+fn group_access(parent: &File, gid: u32) -> Result<u32> {
+    let md = parent.metadata()?;
+    let mut bits = md.mode() >> 3 & 7;
+    if let Some(acl) = attr(parent, ACCESS)? {
+        bits &= owning_group(&acl)?;
+    }
+    if gid != md.gid() {
+        bits &= md.mode() & 7;
+    }
+    Ok(bits << 3)
+}
+
+// Linux stores version 2, then a tag, permissions and ID for each entry.
+fn owning_group(acl: &[u8]) -> Result<u32> {
+    let entries = acl.strip_prefix(&2_u32.to_le_bytes());
+    entries
+        .into_iter()
+        .flat_map(|e| e.chunks_exact(8))
+        .find(|e| e[..2] == [4, 0])
+        .map(|e| u32::from(e[2] & 7))
+        .ok_or(Fault::Bad("This folder has an unsupported access list."))
+}
+
+/// Everything about a folder which decides the attributes of a new child.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct Creation {
+    gid: u32,
+    mode: u32,
+    lists: [Option<Vec<u8>>; 3],
+}
+
+pub(super) fn creation(dir: &File) -> Result<Creation> {
+    let md = dir.metadata()?;
+    Ok(Creation {
+        gid: md.gid(),
+        mode: md.mode(),
+        lists: [attr(dir, ACCESS)?, attr(dir, DEFAULT)?, attr(dir, NFS4)?],
+    })
 }
 
 pub(super) fn modified(file: &File, ms: i64) -> Result<()> {
