@@ -16,6 +16,9 @@ use axum::{
 };
 use fsync_proto::{Decode, Encode, references::*};
 
+/// How long a fetch may wait for its turn. Leaves most of the client's deadline.
+const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/v1/references/commit", post(commit))
@@ -213,10 +216,9 @@ async fn current(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
 
 async fn fetch(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let q: Fetch = body(&st, &a)?;
-    let _permit = st
-        .read_ahead
-        .acquire()
+    let _permit = crate::runtime::time::timeout(FETCH_WAIT, st.reference_reads.acquire())
         .await
+        .map_err(|_| ApiError::unavailable().detail("reference reads are busy"))?
         .map_err(|_| ApiError::unavailable())?;
     let authorize = || {
         let state = st.clone();

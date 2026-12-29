@@ -64,6 +64,9 @@ pub struct AppInner {
     /// Bounded scratch for file staging and optional parallel read-ahead.
     pub(crate) file_batches: tokio::sync::Semaphore,
     pub(crate) read_ahead: Arc<tokio::sync::Semaphore>,
+    /// Reference fetches buffered in memory. Unlike read-ahead these are never held
+    /// for a client that does not read.
+    pub(crate) reference_reads: tokio::sync::Semaphore,
     pub chains: ChainCache,
     pub keyrings: KeyringCache,
     pub metering: Arc<MeteringKeys>,

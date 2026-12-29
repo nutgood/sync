@@ -1,6 +1,7 @@
 //! Shared-refs/1 over real, MAC-authenticated HTTP sessions. These server-side
 //! cases use opaque descriptor fixtures. SDK tests exercise the actual keys.
 mod common;
+mod storage_util;
 mod support;
 
 use common::{Acct, H, R, Sess};
@@ -756,4 +757,55 @@ async fn promotion_preserves_album_cursors() {
     }
     let stats = serde_json::json!({"acknowledged": 3, "verified":3, "cross_replica_resumes":4, "api_replicas":3});
     fs::write(root.join("result.json"), stats.to_string()).unwrap();
+}
+
+/// Chunk responses that nobody reads keep their read-ahead for as long as the connection
+/// lasts. That must not stop reference fetches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unread_chunk_responses_do_not_block_fetches() {
+    use std::time::Duration;
+    let g = Graph::start(TestOptions::default()).await;
+    let (h, s, space) = (&g.h, &g.session, g.album.id);
+    let mut ids = Vec::new();
+    for i in 0..12 {
+        let (chunk, id) = storage_util::chunk(i, (4 << 20) - 100);
+        storage_util::upload(h, s, &space, &[&chunk]).await;
+        ids.push(id);
+    }
+    let (manifest, id) = storage_util::chunk(99, 60);
+    storage_util::upload(h, s, &space, &[&manifest]).await;
+    storage_util::register(h, s, &space, &id, &ids).await;
+    storage_util::make_live(h, g.owner.id, space, id).await;
+    let chunks: Vec<_> = ids
+        .iter()
+        .map(|id| serde_json::json!({"chunk_id": hex::encode(id)}))
+        .collect();
+    let body = serde_json::json!({"manifest_id": hex::encode(id), "chunks": chunks}).to_string();
+    let target = format!("/v1/spaces/{}/chunks/read", hex::encode(space));
+    let json = "content-type: application/json";
+    let mut unread = Vec::new();
+    for _ in 0..8 {
+        let conn = h.raw(s, "POST", &target, body.as_bytes(), json).await;
+        // The response has started.
+        let mut first = [0; 1];
+        let started = tokio::time::timeout(Duration::from_secs(10), conn.peek(&mut first));
+        assert_eq!(started.await.unwrap().unwrap(), 1);
+        unread.push(conn);
+    }
+    let q = Fetch {
+        library: ID,
+        object: photo(1),
+        revision: g.revision,
+        path: None,
+        via: vec![],
+        range: None,
+        chunk: fsync_proto::ids::ChunkId([5; 32]),
+    };
+    let fetch = h.scbor(s, "/v1/references/fetch", q.to_cbor());
+    let r = tokio::time::timeout(Duration::from_secs(4), fetch)
+        .await
+        .expect("fetch is waiting for other clients");
+    // It got its turn. This revision has no stored chunk.
+    r.expect(404, "not_found");
+    drop(unread);
 }

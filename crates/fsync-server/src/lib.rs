@@ -239,6 +239,7 @@ impl Server {
             commit_puts: tokio::sync::Semaphore::new(64),
             file_batches: tokio::sync::Semaphore::new(8),
             read_ahead: Arc::new(tokio::sync::Semaphore::new(8)),
+            reference_reads: tokio::sync::Semaphore::new(8),
             stages: Arc::default(),
             readiness: readiness::Readiness::default(),
             chains: domain::state::ChainCache::default(),
