@@ -67,6 +67,36 @@ test("a combined server opens the console at its private hostname and links back
   } finally { await drive.cleanup(); }
 });
 
+test("a temporary failure after a reload keeps the operator signed in",async({page})=>{
+  const {drive,key}=instance();
+  try {
+    await drive.start();
+    await admin(page,drive,key);
+    await page.goto(drive.origin+"/admin/#users");
+    await expect(heading(page,"Users")).toBeVisible();
+    const unavailable="The administration service is unavailable.";
+    await page.route("**/admin/api/summary**",route=>route.fulfill({status:503,json:{error:unavailable}}));
+    // The replacement ticket also survives another reload.
+    for (let i=0;i<2;i++) {
+      await reloadDocument(page);
+      await expect(page.getByRole("alert")).toContainText(unavailable);
+      await expect(button(page,"Sign out")).toBeVisible();
+    }
+    await expect(heading(page,"Users")).toHaveCount(0);
+    await page.unroute("**/admin/api/summary**");
+    await button(page,"Retry").click();
+    await expect(heading(page,"Users")).toBeVisible();
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    // Only the server's refusal ends the session.
+    await drive.stop();
+    await drive.start(false);
+    await reloadDocument(page);
+    await expect(heading(page,"Administrator sign-in")).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText("expired");
+    await expect(heading(page,"Users")).toHaveCount(0);
+  } finally { await drive.cleanup(); }
+});
+
 test("a fresh visit in the same tab leaves admin locked",async({page})=>{
   const {drive,key}=instance();
   try {

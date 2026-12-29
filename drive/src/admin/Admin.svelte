@@ -72,9 +72,10 @@
       }
       if (!params) {
         const saved=await api.restore();
-        if (saved && id===revision) {
-          operator=saved.operator;
-          summary=saved.summary;
+        if (saved) {
+          if (id!==revision) {api.suspend();return;}
+          operator=saved;
+          await refresh();
         }
       }
       options=await loginOptions();

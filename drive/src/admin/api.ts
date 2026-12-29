@@ -191,16 +191,13 @@ export class AdminApi {
     this.touch();
     return {method:data.method,operator:data.operator,expires:data.expires};
   }
-  async restore() {
+  // Claim the ticket left by a reload. It only grants access once the server
+  // accepts it. Any other failure keeps it, so the console can try again.
+  async restore():Promise<Operator|undefined> {
     const handoff=arriving("admin");
     if (!handoff) return;
-    try {
-      const data=await claim<Ticket>("admin",handoff);
-      if (Date.now() >= data.expires) return;
-      // Authenticate against the server before revealing any console data.
-      const summary=await this.request<Summary>("/summary?refresh=true","GET",undefined,data.session);
-      return {operator:await this.accept(data),summary};
-    } catch { this.clear(); return; }
+    const data=await claim<Ticket>("admin",handoff).catch(()=>undefined);
+    if (data && Date.now()<data.expires) return this.accept(data);
   }
   suspend() {
     if (!this.#handoff || Date.now() >= this.#expires) {
