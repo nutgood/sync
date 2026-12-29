@@ -1402,6 +1402,35 @@ pub(crate) async fn check_removed(inner: &Inner) -> Result<(), Error> {
     Ok(())
 }
 
+/// Check the pinned chain and the unwrapped keys without the network.
+pub(crate) async fn holds_primary(inner: &Inner) -> Result<bool, Error> {
+    let ready = inner
+        .identity_rec
+        .borrow()
+        .as_ref()
+        .is_some_and(|rec| rec.state == IdentityState::Ready);
+    if !ready {
+        return Ok(false);
+    }
+    let id = inner.identity()?;
+    let Some(chain) = load_chain(inner, &id.account_id()).await? else {
+        return Ok(false);
+    };
+    if !chain.is_primary_holder(&id.device_id()) {
+        return Ok(false);
+    }
+    let primary = chain.primary_key_id();
+    let Some(current) = chain.current_generation(&primary) else {
+        return Ok(false);
+    };
+    if id.akey(&primary, current.generation).is_none() {
+        // Recovery can stop between saving the identity and its keys. The
+        // grant is on the pinned chain, so unwrap it again.
+        refresh_holdings(inner, &id, &chain).await?;
+    }
+    Ok(id.akey(&primary, current.generation).is_some())
+}
+
 /// The own chain, fetched and holdings refreshed (C-3.3 `Devices::list`).
 pub(crate) async fn own_chain(inner: &Inner) -> Result<std::sync::Arc<AccountState>, Error> {
     let id = inner.identity()?;

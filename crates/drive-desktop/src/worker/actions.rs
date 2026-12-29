@@ -198,7 +198,12 @@ impl Worker {
                 } else {
                     text.trim()
                 };
-                self.session()?.recover(key.trim()).await?;
+                let sync = self.session()?;
+                if let Err(e) = sync.recover(key.trim()).await
+                    && !sync.holds_primary_key().await?
+                {
+                    return Err(e.into());
+                }
                 self.approved().await?;
             }
             Configure { path, selection } => {

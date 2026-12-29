@@ -611,6 +611,13 @@ impl Sync {
         account::onboard::sign_in_plaintext(&self.inner).await
     }
 
+    /// Whether this enrolled device holds the account's current primary key.
+    /// Reads only local, verified state. An approval is saved here before the
+    /// last requests of an enrollment, so this also answers after one fails.
+    pub async fn holds_primary_key(&self) -> Result<bool, Error> {
+        account::onboard::holds_primary(&self.inner).await
+    }
+
     /// Whether this device signed in without enrolling for encrypted spaces.
     pub fn plaintext_only(&self) -> bool {
         self.inner.plaintext_only()

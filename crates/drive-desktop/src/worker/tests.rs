@@ -423,3 +423,70 @@ fn a_download_continues_after_a_pause() {
         assert!(fs::read(&destination).unwrap() == bytes);
     });
 }
+
+#[test]
+fn an_approval_saved_before_the_app_quit_is_not_restricted() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let mut desk = Desk::open(env, Rc::new(tempfile::tempdir().unwrap())).await;
+        desk.sign_in().await;
+        let sync = desk.sync();
+        sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        approve(&web).await;
+        sync.await_enrollment().await.unwrap();
+        drop(sync);
+        // The profile was never told.
+        assert!(!desk.worker.profile().unwrap().has_primary);
+        let mut desk = desk.reopen().await;
+        desk.sign_in().await;
+        assert_eq!(desk.worker.phase, "folder");
+        assert!(desk.worker.profile().unwrap().has_primary);
+        // The next start opens without signing in.
+        let desk = desk.reopen().await;
+        assert_eq!(desk.worker.phase, "folder");
+    });
+}
+
+#[test]
+fn an_upgrade_saved_before_the_app_quit_is_not_restricted() {
+    run_local(async {
+        let (env, web, _home) = environment(true).await;
+        let desk = readable(env).await;
+        let sync = desk.sync();
+        sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        approve(&web).await;
+        sync.await_enrollment().await.unwrap();
+        drop(sync);
+        assert!(!desk.worker.profile().unwrap().has_primary);
+        let desk = desk.reopen().await;
+        assert_eq!(desk.worker.phase, "ready");
+        assert!(desk.worker.profile().unwrap().has_primary);
+        assert!(!desk.sync().plaintext_only());
+    });
+}
+
+#[test]
+fn a_lost_connection_after_the_approval_completes_the_pairing() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let mut desk = Desk::open(env, Rc::new(tempfile::tempdir().unwrap())).await;
+        desk.sign_in().await;
+        // Nothing is approved yet. The person can try again.
+        desk.worker.phase = "pairing";
+        desk.worker.pairing = Some(tokio::task::spawn_local(async {}));
+        let failed = Notice::Paired(0, Err(Error::Sync(fsync_client::Error::Offline)));
+        assert!(desk.worker.notice(failed).await.is_err());
+        assert_eq!(desk.worker.phase, "device");
+
+        let sync = desk.sync();
+        sync.request_enrollment(KeyChoice::Primary).await.unwrap();
+        approve(&web).await;
+        sync.await_enrollment().await.unwrap();
+        desk.worker.phase = "pairing";
+        desk.worker.pairing = Some(tokio::task::spawn_local(async {}));
+        let failed = Notice::Paired(0, Err(Error::Sync(fsync_client::Error::Offline)));
+        desk.worker.notice(failed).await.unwrap();
+        assert_eq!(desk.worker.phase, "folder");
+        assert!(desk.worker.profile().unwrap().has_primary);
+    });
+}

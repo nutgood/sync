@@ -516,6 +516,8 @@ impl Worker {
         p.name = login.name;
         p.unverified = login.unverified;
         self.db.configure(&p)?;
+        self.repair_access().await?;
+        p = self.profile()?;
         self.detail = None;
         let s = self.session()?;
         match s.account_status() {
@@ -596,7 +598,18 @@ impl Worker {
         self.phase = "opening";
         self.activate().await
     }
+    /// The SDK saves an approval before the profile records it. Trust the
+    /// key this device holds if the app stopped in between.
+    async fn repair_access(&self) -> Result<()> {
+        let mut p = self.profile()?;
+        if !p.has_primary && self.session()?.holds_primary_key().await? {
+            p.has_primary = true;
+            self.db.configure(&p)?;
+        }
+        Ok(())
+    }
     async fn activate(&mut self) -> Result<()> {
+        self.repair_access().await?;
         let mut profile = self.profile()?;
         let sync = self.session()?.clone();
         if !(profile.has_primary || (profile.readable_home && sync.plaintext_only()))
@@ -830,10 +843,12 @@ impl Worker {
                 } else if self.phase != "ready" {
                     return Ok(());
                 }
+                // An approval is final once this device holds the key, even
+                // if the requests that follow it failed.
+                if self.session()?.holds_primary_key().await? {
+                    return self.approved().await;
+                }
                 match result? {
-                    EnrollmentOutcome::Approved {
-                        key: KeyChoice::Primary,
-                    } => self.approved().await?,
                     EnrollmentOutcome::Approved { .. } => self.phase = "restricted",
                     _ => return Err(message("This request expired or was declined. Try again.")),
                 }
