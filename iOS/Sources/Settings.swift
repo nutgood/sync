@@ -162,12 +162,7 @@ struct DevicesView: View {
             return
         }
         guard let reply = await drive.run("removeDevice", ["device": device.id]) else { return }
-        var notes = [reply.recoveryWarning].compactMap { $0 }
-        if (reply.unrotated ?? 0) > 0 || (reply.incomplete ?? 0) > 0 {
-            if notes.isEmpty { notes.append("Device removed.") }
-            notes.append("Some spaces still need key rotation. Review them on the web.")
-        }
-        if !notes.isEmpty { drive.error = notes.joined(separator: " ") }
+        if let warning = reply.recoveryWarning { drive.error = warning }
         await load()
     }
 }

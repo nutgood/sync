@@ -225,7 +225,7 @@ export type CallMap = {
   devices: [None, Devices];
   approve: [{ request: PairRequest; key: PairKey }, void];
   decline: [{ request: string }, void];
-  revoke: [{ device: Id }, { unrotated: number; incomplete: number; unrecoverable?: number }];
+  revoke: [{ device: Id }, { unrotated: number; withoutHolder?: number; incomplete: number; unrecoverable?: number }];
   home: [None, Id];
   spaces: [None, Snapshot];
   sync: [None, {offline:true} | null];

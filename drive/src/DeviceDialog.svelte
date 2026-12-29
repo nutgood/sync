@@ -45,10 +45,11 @@
   async function remove() {
     if (!revoke) return;
     try {
-      const {unrotated, incomplete, unrecoverable} = await bridge.call("revoke", {device:revoke.id});
+      const {unrotated, withoutHolder = 0, incomplete, unrecoverable} = await bridge.call("revoke", {device:revoke.id});
       const warnings: string[] = [];
       if (unrecoverable) warnings.push("Your recovery key could not open some app data. Keep any device that can still open it.");
-      if (unrotated) warnings.push("Use another device that has the affected keys to update them.");
+      if (withoutHolder && !unrecoverable) warnings.push("No active device can update some app keys. Use account recovery to restore write access.");
+      if (unrotated > withoutHolder) warnings.push("Some app keys will update when a device with access syncs.");
       if (incomplete) warnings.push("Some spaces still need to update. Drive will try again on the next sync.");
       if (warnings.length) task.error = "Device removed. " + warnings.join(" ");
       else success("Device removed");

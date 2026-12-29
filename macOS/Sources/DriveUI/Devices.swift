@@ -72,15 +72,7 @@ struct DevicesView: View {
     private func remove(_ device: ConnectedDevice) {
         Task {
             if let result = await model.run("removeDevice", ["device": device.id]) {
-                if let warning = result.recoveryWarning {
-                    notice = warning
-                } else if let unrotated = result.unrotated, unrotated > 0 {
-                    notice = "Device removed. Another key holder needs to update \(Format.count(unrotated, singular: "account key"))."
-                } else if result.incomplete == 0 {
-                    notice = "Device removed."
-                } else {
-                    notice = "Removal started. Check back to confirm all key updates finish."
-                }
+                notice = result.recoveryWarning ?? "Device removed."
             }
             await reload()
         }

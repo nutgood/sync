@@ -52,7 +52,9 @@ impl Worker {
         }
         let result = devices.revoke(device).await?;
         self.schedule(Duration::ZERO);
-        Ok(json!({"unrotated":result.unrotated.len(),
-                    "unrecoverable":result.unrecoverable.len(),"incomplete":result.incomplete_spaces.len()}))
+        Ok(
+            json!({"unrotated":result.unrotated.len(),"withoutHolder":result.without_holder.len(),
+                    "unrecoverable":result.unrecoverable.len(),"incomplete":result.incomplete_spaces.len()}),
+        )
     }
 }

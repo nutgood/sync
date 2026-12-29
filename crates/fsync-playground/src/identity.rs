@@ -169,7 +169,7 @@ impl Playground {
                     let result = devices.revoke(device_id).await?;
                     *slot = None;
                     return Ok(
-                        json!({"revoked":device_id,"incomplete":result.incomplete_spaces.len(),"unrotated":result.unrotated.len(),"unrecoverable":result.unrecoverable.len()}),
+                        json!({"revoked":device_id,"incomplete":result.incomplete_spaces.len(),"unrotated":result.unrotated.len(),"withoutHolder":result.without_holder.len(),"unrecoverable":result.unrecoverable.len()}),
                     );
                 }
                 if tablet.approved {

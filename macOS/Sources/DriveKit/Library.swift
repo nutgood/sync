@@ -344,10 +344,21 @@ package struct Reply: Decodable {
     package let snapshot: String?
     package let deletion: TrashDeletion?
     package let devices: DeviceList?
-    package let unrotated, incomplete, unrecoverable: Int?
+    package let unrotated, withoutHolder, incomplete, unrecoverable: Int?
     package var recoveryWarning: String? {
-        guard (unrecoverable ?? 0) > 0 else { return nil }
-        return "Device removed. Your recovery key could not open some app data. Keep any device that can still open it."
+        var details: [String] = []
+        if (unrecoverable ?? 0) > 0 {
+            details.append("Your recovery key could not open some app data. Keep any device that can still open it.")
+        } else if (withoutHolder ?? 0) > 0 {
+            details.append("No active device can update some app keys. Use account recovery to restore write access.")
+        }
+        if (unrotated ?? 0) > (withoutHolder ?? 0) {
+            details.append("Some app keys will update when a device with access syncs.")
+        }
+        if (incomplete ?? 0) > 0 {
+            details.append("Some spaces still need to update. Drive will try again on the next sync.")
+        }
+        return details.isEmpty ? nil : "Device removed. " + details.joined(separator: " ")
     }
     package let bytes: UInt64?
 }

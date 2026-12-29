@@ -921,9 +921,11 @@ impl Drive {
             Decline { request } => self.device()?.devices().decline(&request).await?,
             Revoke { device } => {
                 let result = self.device()?.devices().revoke(device).await?;
-                return Ok(json!({"unrotated":result.unrotated.len(),
+                return Ok(
+                    json!({"unrotated":result.unrotated.len(),"withoutHolder":result.without_holder.len(),
                     "unrecoverable":result.unrecoverable.len(),
-                    "incomplete":result.incomplete_spaces.len()}));
+                    "incomplete":result.incomplete_spaces.len()}),
+                );
             }
             Home => {
                 let id = match &self.session {

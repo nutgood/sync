@@ -12,6 +12,11 @@ final class DriveKitTests: XCTestCase {
         XCTAssertNil(try decoder.decode(Reply.self, from: Data("{}".utf8)).recoveryWarning)
         let reply = try decoder.decode(Reply.self, from: Data(#"{"unrecoverable":1}"#.utf8))
         XCTAssertNotNil(reply.recoveryWarning)
+        let pending = try decoder.decode(Reply.self, from: Data(#"{"unrotated":1}"#.utf8))
+        XCTAssertTrue(pending.recoveryWarning?.contains("syncs") == true)
+        let orphaned = try decoder.decode(Reply.self, from: Data(#"{"unrotated":1,"withoutHolder":1}"#.utf8))
+        XCTAssertTrue(orphaned.recoveryWarning?.contains("account recovery") == true)
+        XCTAssertFalse(orphaned.recoveryWarning?.contains("syncs") == true)
     }
 
     func testExternalStorageApprovalBindsTheReviewedSpaceAndSource() throws {
