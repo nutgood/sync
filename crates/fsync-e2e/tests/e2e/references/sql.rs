@@ -3092,6 +3092,7 @@ fn a_malformed_caption_affects_only_its_own_link() {
         let garbled = vec![0xa5; 40];
         // Text sealed by the object API, no body, then bytes nobody can open.
         for raw in [None, Some(vec![]), Some(garbled)] {
+            let other_format = raw.is_none();
             let opaque = encrypted(&lib) && raw.as_ref().is_some_and(|b| !b.is_empty());
             let mut sub = reader.subscribe(None, []).await.unwrap();
             follow(&reader, &mut sub, 1_048_576).await;
@@ -3123,6 +3124,31 @@ fn a_malformed_caption_affects_only_its_own_link() {
             assert_eq!(scalar(&db, captions), V::Integer(3));
             assert_eq!(db.invalid_links(&lib).unwrap(), [(vec![2], vec![16])]);
             assert_eq!(lib.malformed_link(&key).unwrap(), opaque);
+            if other_format {
+                // A position-only edit must preserve an SDK caption which
+                // has no SQLite representation, from either side.
+                for (binding, handle) in [(&mut view, &mut reader), (&mut db, &mut lib)] {
+                    change(
+                        binding,
+                        "UPDATE album_assets SET position=7 WHERE caption IS NULL",
+                    );
+                    let report = binding.flush(handle, 1).await.unwrap();
+                    assert_eq!((report.accepted, report.conflicts), (0, 1));
+                    let draft = binding.drafts(0, 1).unwrap().pop().unwrap();
+                    assert_eq!(
+                        draft.conflict,
+                        Some(fsync_sqlite::references::Conflict::Changed)
+                    );
+                    assert_eq!(draft.position, Some(7));
+                    assert!(draft.operation.is_none());
+                    binding.discard_drafts(handle, &[draft]).await.unwrap();
+                }
+                db.refresh(&mut lib).await.unwrap();
+                assert_eq!(
+                    lib.link_attributes(&key).unwrap(),
+                    Some(b"Just text".to_vec())
+                );
+            }
             // The signed head stays in the coverage of the whole library.
             lib.checkpoint().await.unwrap();
             consume(&mut view, &reader).await;

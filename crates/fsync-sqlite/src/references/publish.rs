@@ -165,6 +165,16 @@ impl Draft {
     fn asset_id(&self) -> Result<&[u8]> {
         self.asset.as_deref().ok_or(Error::InvalidChange)
     }
+    // An unrecognized caption projects to NULL. Moving this row would
+    // replace the original bytes with that placeholder. Require a caption
+    // to explicitly replace them, or let the user undo the move.
+    fn check_caption(&self, body: Option<&[u8]>) -> Result<()> {
+        if self.caption.is_none() && body.is_some_and(|b| payload::read_link(b).is_err()) {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
     fn payload(&self) -> Result<Vec<u8>> {
         use Operation::*;
         match self.kind {
@@ -374,7 +384,10 @@ impl Binding {
                 return Err(Error::Stale);
             }
             return Ok(match d.kind {
-                Annotate => sub.prepare_annotation(lib, link, &data, vec![])?,
+                Annotate => {
+                    d.check_caption(current.attributes.as_deref())?;
+                    sub.prepare_annotation(lib, link, &data, vec![])?
+                }
                 Unlink => sub.prepare_removal(lib, link)?,
                 _ => return Err(OWNER_ONLY),
             });
@@ -435,6 +448,9 @@ impl Binding {
                     return Err(Error::Stale);
                 }
                 if d.kind == Annotate {
+                    if d.caption.is_none() {
+                        d.check_caption(lib.link_attributes(&key)?.as_deref())?;
+                    }
                     lib.prepare_annotation(&key, &data, vec![])?
                 } else {
                     lib.prepare_unlink(&key)?

@@ -138,8 +138,10 @@ separate database from a bound projection.
    deleted before the album was published. Call `bind_audience` again.
 6. A contributor's app can sign a caption in another format, or bytes that
    do not decrypt. The link stays, with a NULL position and caption. List
-   these with `invalid_links`. Writing either column repairs the link. With
-   the object API, check `malformed` on a link, or `malformed_link` as the
+   these with `invalid_links`. Set a new caption to replace the old bytes,
+   or delete the link. If the bytes open but use another format, moving
+   the link alone raises `Conflict::Changed` to preserve the original.
+   With the object API, check `malformed` on a link, or `malformed_link` as the
    owner.
 
 Deleting a source row captures one tombstone even when SQLite cascades

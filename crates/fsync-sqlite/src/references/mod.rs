@@ -398,8 +398,8 @@ impl Binding {
 
     /// Album and asset IDs of links whose signed attributes this adapter
     /// cannot read. Their position and caption are NULL in the local table.
-    /// A contributor signed other bytes, or used another format. Writing
-    /// either column, or deleting the row, repairs the link.
+    /// Supply a caption to replace foreign attributes, or delete the row.
+    /// Moving the row alone cannot overwrite another app's caption format.
     pub fn invalid_links(&self, lib: &Library) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.check(lib)?;
         self.ready()?;

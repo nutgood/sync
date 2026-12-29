@@ -75,7 +75,7 @@ pub fn read_link(body: &[u8]) -> Result<LinkFields> {
 
 /// Link attributes come from any contributor, who may use another format or
 /// none at all. Show a link we cannot read without an order or caption. Its
-/// signed head still guards edits, so writing either field repairs it.
+/// signed head still guards edits. A new caption replaces the old bytes.
 pub fn show_link(body: Option<&[u8]>) -> LinkFields {
     body.and_then(|b| read_link(b).ok()).unwrap_or_default()
 }
