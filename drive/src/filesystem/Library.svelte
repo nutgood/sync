@@ -46,6 +46,7 @@
   let error=$state("");
   let drag=$state(0);
   let gathering=$state(false);
+  let unreadable=$state.raw<string[]>([]);
   const writable=$derived(browser.writable && !busy && !gathering && !!page);
   const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:"base"});
   const rows=$derived.by(()=>{
@@ -109,8 +110,11 @@
       const start=location;
       gathering=true;
       try{
-        const files=await fromDrop(data);
-        if(location===start)await browser.upload(files);
+        const skipped:string[]=[];
+        const files=await fromDrop(data,skipped);
+        if(location!==start)return;
+        unreadable=skipped;
+        await browser.upload(files);
       }finally{gathering=false;}
     });
   }
@@ -120,6 +124,7 @@
     menu=undefined;
     dialog=undefined;
     error="";
+    unreadable=[];
     drag=0;
   });
   $effect(()=>{void location;void query;limit=160;});
@@ -185,6 +190,15 @@
 {:else if browser.problem || error}
   <div class="notice banner error" role="alert">{error || browser.problem}
     <Button icon={RefreshCw} onclick={refresh}>Refresh</Button>
+  </div>
+{/if}
+{#if unreadable.length}
+  <div class="notice banner" role="status">
+    <details class="skipped">
+      <summary>{unreadable.length} {unreadable.length===1?"file was":"files were"} skipped</summary>
+      {#each unreadable as reason}<p><bdi>{reason}</bdi></p>{/each}
+    </details>
+    <IconButton label="Dismiss skipped files" onclick={()=>unreadable=[]}><X size={16}/></IconButton>
   </div>
 {/if}
 {#if page?.skipped}

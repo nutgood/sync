@@ -562,6 +562,11 @@ impl Node {
                 if !r.listed(node) {
                     return Err(Error::NotFound);
                 }
+                // A multi-selection can include items already in the destination.
+                // Do not sign a redundant rename for them.
+                if name.is_none() && parent.is_some() && parent == r.parent {
+                    return Ok(true);
+                }
                 let parent = parent.or(r.parent).ok_or(Error::NotFound)?;
                 let name = name.or(r.name.as_deref()).ok_or(Error::NotFound)?;
                 check_target(st, parent, name, Some(node)).await?;

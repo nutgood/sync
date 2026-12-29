@@ -144,3 +144,19 @@ export async function clearCache(page: Page, marker: string) {
     } finally { db.close(); }
   },marker);
 }
+
+// Exercise the browser drop handlers with a mix of readable and missing files.
+export async function dropItems(page: Page, files: boolean) {
+  return page.evaluate(files => {
+    const data = new DataTransfer();
+    if (files) {
+      for (const name of ["Coast.txt","Lost.txt"]) data.items.add(new File([name],name));
+      Object.defineProperty(DataTransferItem.prototype,"webkitGetAsEntry",{configurable:true,value(this:DataTransferItem) {
+        const file = this.getAsFile()!;
+        return {name:file.name,isDirectory:false,file:(done:(file:File)=>void, fail:(err:Error)=>void) =>
+          file.name==="Lost.txt" ? fail(new DOMException("Missing","NotFoundError")) : done(file)};
+      }});
+    } else data.setData("text/plain","A paragraph from another window");
+    window.dispatchEvent(new DragEvent("drop",{dataTransfer:data,bubbles:true,cancelable:true}));
+  },files);
+}

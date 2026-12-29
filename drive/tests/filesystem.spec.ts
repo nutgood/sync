@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { diagnose, expect, inspectWorker, Instance, register, test } from "./fixtures";
-import { action, button, bytes, choose, dialog, field, heading, newFolder, open, screenshot } from "./actions";
+import { action, button, bytes, choose, dialog, dropItems, field, heading, newFolder, open, screenshot } from "./actions";
 import { relay } from "./benchmark/link";
 import { receive } from "./benchmark/download";
 import { fingerprints } from "./benchmark/verify";
@@ -50,6 +50,20 @@ async function configure(page:Page,drive:Instance,base:string,history="full",bac
   await expect(open(page,"Sailing notes.md")).toBeVisible();
   return root;
 }
+
+test("a server library reports unreadable drops and uploads the other files",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    const root=await configure(page,drive,base);
+    await dropItems(page,true);
+    await expect(open(page,"Coast.txt")).toBeVisible();
+    expect(await readFile(join(root,"Coast.txt"),"utf8")).toBe("Coast.txt");
+    await page.getByText("1 file was skipped").click();
+    await expect(page.locator(".skipped")).toContainText("Lost.txt — Could not read this item");
+    await button(page,"Dismiss skipped files").click();
+    await expect(page.getByText("1 file was skipped")).toHaveCount(0);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
 
 test("native folder, browser edits, outside changes and copy on conflict",async({page,drive})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));

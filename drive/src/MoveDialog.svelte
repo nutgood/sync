@@ -53,8 +53,10 @@
         close();
         return;
       }
+      // A second device can move any selection while the picker is open.
+      // Compare the destination with the current parent inside the SDK.
       for (const f of files) {
-        if (f.parent !== parent) await bridge.call("relocate", {...reference(f), parent});
+        await bridge.call("relocate", {...reference(f), parent});
       }
       close();
       success(files.length > 1 ? "Items moved" : "Moved to " + destination.name);
@@ -101,7 +103,7 @@
   <div class="modal-actions">
     <Button disabled={task.busy} onclick={close}>Cancel</Button>
     <Button class="primary" disabled={task.busy || !folders ||
-      (copy ? !copyName.trim() || !roots.some(s=>s.id===destinationID) : files.every(f => f.parent === destination.id))}
+      (copy && (!copyName.trim() || !roots.some(s=>s.id===destinationID)))}
       onclick={() => task.run(move)}>
       {#if task.busy}<Spinner/>{/if}
       {copy ? downgrade ? "Create server-readable copy" : "Copy here" : "Move here"}

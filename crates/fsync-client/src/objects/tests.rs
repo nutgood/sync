@@ -1857,6 +1857,11 @@ fn relocation_keeps_changes_from_another_device() {
         other.flush().await.unwrap();
         let remote = other.space_by_id(s.id()).await.unwrap();
         let remote = remote.node_by_id(file.id()).await.unwrap().unwrap();
+        let a = s.node("/A").await.unwrap().unwrap();
+        let before = s.verified_info().unwrap().seq;
+        file.relocate_with(Some(a.id()), None).await.unwrap();
+        sync.flush().await.unwrap();
+        assert_eq!(s.verified_info().unwrap().seq, before);
         remote.relocate(b.id(), "draft").await.unwrap();
         other.flush().await.unwrap();
         sync.flush().await.unwrap();
