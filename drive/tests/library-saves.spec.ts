@@ -71,6 +71,59 @@ test("saving a copy again after a lost reply doesn’t make another copy",async(
   expect(result).toEqual({"Log.odt":"original","Log (copy).odt":"b"});
 });
 
+for(const reported of ["before","by"]) test("an Office edit is saved once after signing in again, with the session lost "+reported+" the save",async({sources:page})=>{
+  const lib=await start(page,"Log.odt");
+  const doc=await lib.evaluateHandle(lib=>lib.edit("Log.odt"));
+  await lib.evaluate((lib,{doc,reported})=>{
+    lib.lose.session=true;
+    if(reported==="before")lib.pause(true);
+    doc.type("Edited");
+  },{doc,reported});
+  await page.clock.runFor(6_000);
+  const error=()=>doc.evaluate(({editor})=>editor.error);
+  await expect.poll(error).toBe("Sign in again to use this library. Drive saves your changes once you’re connected again.");
+  await lib.evaluate(lib=>lib.pause(true));
+  await page.clock.runFor(300_000);
+  const begun=()=>lib.evaluate(lib=>lib.calls.filter(op=>op==="begin").length);
+  const before=await begun();
+  await lib.evaluate(lib=>{lib.lose.session=false;lib.pause(false);});
+  // No other edit, manual save or network change is needed.
+  await expect.poll(()=>lib.evaluate(lib=>lib.contents())).toEqual({"Log.odt":"Edited"});
+  await expect.poll(()=>doc.evaluate(({editor})=>[editor.error,editor.dirty,editor.draft])).toEqual(["",false,null]);
+  await page.clock.runFor(300_000);
+  await lib.evaluate(lib=>{lib.pause(true);});
+  await lib.evaluate(lib=>{lib.pause(false);});
+  await page.clock.runFor(300_000);
+  expect(await begun()).toBe(before+1);
+});
+
+test("signing in again doesn’t save while asking about discarding, or without write access",async({sources:page})=>{
+  const lib=await start(page,"Log.odt");
+  const doc=await lib.evaluateHandle(lib=>lib.edit("Log.odt"));
+  await lib.evaluate(async(lib,{editor,type})=>{
+    lib.pause(true);
+    type("Edited");
+    await editor.save();
+    editor.hold();
+    lib.pause(false);
+  },doc);
+  await page.clock.runFor(300_000);
+  expect(await lib.evaluate(lib=>lib.calls.filter(op=>op==="begin"))).toEqual([]);
+  // This time the account comes back as a reader.
+  await lib.evaluate((lib,{editor})=>{
+    lib.pause(true);
+    lib.grant("reader");
+    editor.resume();
+  },doc);
+  await page.clock.runFor(6_000);
+  await expect.poll(()=>doc.evaluate(({editor})=>editor.error)).toContain("Sign in again");
+  expect(await doc.evaluate(({server})=>[server.writable,server.editable])).toEqual([false,false]);
+  await lib.evaluate(lib=>lib.pause(false));
+  await expect.poll(()=>doc.evaluate(({editor})=>editor.error)).toBe("This library is not writable right now.");
+  await page.clock.runFor(300_000);
+  expect(await lib.evaluate(async lib=>[lib.calls.filter(op=>op==="begin"),await lib.contents()])).toEqual([[],{"Log.odt":"original"}]);
+});
+
 test("discarding an Office edit drops its unconfirmed upload without holding up closing",async({sources:page})=>{
   const lib=await start(page,"Log.odt");
   const doc=await lib.evaluateHandle(lib=>lib.edit("Log.odt"));

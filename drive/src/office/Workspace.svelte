@@ -96,7 +96,7 @@
   }
   export function open(file:Item,edit=false,server?:ServerDocuments){
     if(!alive || view) return;
-    const v=view=new View(session,file,{engine,server,edit:server?server.writable:canEdit(file),
+    const v=view=new View(session,file,{engine,server,edit:server?server.editable:canEdit(file),
       change:server?.changed??change,copied});
     desk.showModal();
     void v.start(edit).then(async()=>{

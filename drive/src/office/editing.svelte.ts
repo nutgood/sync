@@ -1,3 +1,4 @@
+import { untrack } from "svelte";
 import { message } from "../bridge";
 import { saveBlob } from "../common";
 import type { FileDraft } from "../draft";
@@ -75,6 +76,7 @@ export class Editing {
   landed=$state(false);
   // The server may have a save whose reply was lost.
   unconfirmed=$state(false);
+  private unwatch=()=>{};
   private readonly media:string;
   private base:string;
 
@@ -86,9 +88,15 @@ export class Editing {
     if(!editor.checkpoint) this.delay=this.interval(file.size??0,0);
     this.base=draft?.meta.version??file.version!;
     if(this.base!==file.version) this.changedElsewhere();
-    if(hooks.server) window.addEventListener("online",this.online);
+    const {server}=hooks;
+    if(!server) return;
+    window.addEventListener("online",this.reconnected);
+    // Signing in again doesn't change the network.
+    this.unwatch=$effect.root(()=>{
+      $effect(()=>{if(!server.paused) untrack(this.reconnected);});
+    });
   }
-  private online=()=>{
+  private reconnected=()=>{
     if(!this.attempts) return;
     this.attempts=1;
     if(!this.held) void this.save(false);
@@ -261,7 +269,8 @@ export class Editing {
       if(e.unconfirmed) this.unconfirmed=true;
       this.attempts++;
       this.autosave();
-      throw Error(e.message+" Drive keeps trying while this file is open.");
+      throw Error(e.message+(e.signedOut?" Drive saves your changes once you’re connected again."
+        :" Drive keeps trying while this file is open."));
     }finally{this.upload=undefined;}
     if(copy){
       const release=await reserve(this.session,file);
@@ -398,7 +407,8 @@ export class Editing {
   }
   dispose(){
     this.closed=true;
-    window.removeEventListener("online",this.online);
+    window.removeEventListener("online",this.reconnected);
+    this.unwatch();
     this.release();
     clearTimeout(this.timer);
     clearTimeout(this.publish);

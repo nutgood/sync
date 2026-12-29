@@ -1,7 +1,7 @@
 import { untrack } from "svelte";
 import { message, type Bridge } from "../bridge";
 import type { UploadFile } from "../model";
-import { conflict, copyName, gone, LibraryClient, reason, retry, validate } from "./client";
+import { conflict, copyName, gone, LibraryClient, reason, retry, signIn, validate } from "./client";
 import { Saves } from "./saves";
 import type { Change, Library, Location, NativeEntry, Page, PendingUpload, Version } from "./types";
 
@@ -21,7 +21,9 @@ export class Browser {
   });
   location=$derived.by(()=>this.current());
   parent=$derived.by(()=>this.location.path.at(-1)?.node??0);
-  writable=$derived.by(()=>this.library().access!=="reader" && !this.location.trash && !this.paused());
+  // Signing in again restores this, unlike access to a read-only library.
+  editable=$derived.by(()=>this.library().access!=="reader" && !this.location.trash);
+  writable=$derived.by(()=>this.editable && !this.paused());
   snapshot=$state.raw<Page>();
   problem=$state("");
   loading=$state(false);
@@ -161,6 +163,13 @@ export class Browser {
     return this.run(signal=>this.api.download(file,signal,progress,version));
   }
 
+  get signedOut(){return this.paused();}
+
+  private check(){
+    if(this.signedOut)throw Error(signIn);
+    if(!this.writable)throw Error("Choose a writable server folder first.");
+  }
+
   // The open editor was closed or its text discarded.
   async forget(){
     const saves=this.edits?.saves;
@@ -169,7 +178,7 @@ export class Browser {
   }
 
   async write(name:string,data:Blob,old?:NativeEntry){
-    if(!this.writable)throw Error("Choose a writable server folder first.");
+    this.check();
     const {api,parent}=this;
     const progress=this.meter("Uploading",name);
     const key=api.library.id+" "+(old?old.node+"@"+old.revision:"new in "+parent);
@@ -188,7 +197,7 @@ export class Browser {
   }
 
   async resume(item:PendingUpload,data:File){
-    if(!this.writable)throw Error("Choose a writable server folder first.");
+    this.check();
     const api=this.api;
     try{
       const file=await this.run(signal=>api.resume(item,data,signal,

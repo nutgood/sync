@@ -1,4 +1,4 @@
-import { conflict,copyName,display,reason,Unconfirmed,unsettled,type LibraryClient } from "./client";
+import { conflict,copyName,display,reason,signedOut,signIn,Unconfirmed,unsettled,type LibraryClient } from "./client";
 import { Saves } from "./saves";
 import type { NativeEntry } from "./types";
 import type { Browser } from "./browser.svelte";
@@ -17,7 +17,10 @@ export class ServerDocuments {
     this.folder={space:"filesystem:"+id,node:String(browser.parent),
       name:browser.location.path.at(-1)?.name??name};
   }
-  get writable(){return this.browser.writable && this.browser.api.library.id===this.api.library.id;}
+  private get open(){return this.browser.api.library.id===this.api.library.id;}
+  get writable(){return this.open && this.browser.writable;}
+  get editable(){return this.open && this.browser.editable;}
+  get paused(){return this.browser.signedOut;}
   item(entry:NativeEntry):Item{
     const item=display(entry);
     this.entries.set(item.id,entry);
@@ -37,6 +40,7 @@ export class ServerDocuments {
   }
   private async write(key:string,name:(saves:Saves)=>string|Promise<string>,data:Blob,old?:NativeEntry,
     signal=new AbortController().signal){
+    if(this.paused)throw new DocumentUnreachable(signIn,false,true);
     if(!this.writable)throw Error("This library is not writable right now.");
     const saves=this.saves.get(key)??new Saves(this.api);
     this.saves.set(key,saves);
@@ -49,7 +53,7 @@ export class ServerDocuments {
         throw Error("That name is already used. Choose a different name.");
       }
       if(e instanceof Unconfirmed || unsettled(e))
-        throw new DocumentUnreachable(reason(e),e instanceof Unconfirmed);
+        throw new DocumentUnreachable(reason(e),e instanceof Unconfirmed,signedOut(e));
       throw Error(reason(e));
     }
   }
@@ -73,9 +77,10 @@ export class ServerDocuments {
 }
 
 // The same save can succeed later without anyone changing anything. When
-// it is unconfirmed, the server may already have it.
+// it is unconfirmed, the server may already have it. When signed out, it
+// can only succeed after signing in again.
 export class DocumentUnreachable extends Error {
-  constructor(text:string,readonly unconfirmed:boolean){super(text);}
+  constructor(text:string,readonly unconfirmed:boolean,readonly signedOut=false){super(text);}
 }
 
 export class DocumentConflict extends Error {

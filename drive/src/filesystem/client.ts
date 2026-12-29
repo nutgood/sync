@@ -27,7 +27,7 @@ const refusals:Record<string,string>={
   too_many_entries:"This folder has too many items. Ask the library’s operator to split it into smaller folders.",
   unsupported_entries:"This folder contains links, excluded files or other items the library can’t manage. Remove them on the server first.",
 };
-const signIn="Sign in again to use this library.";
+export const signIn="Sign in again to use this library.";
 export function reason(e:unknown) {
   if (e instanceof Unconfirmed) return e.message;
   if (conflict(e)) return "The item changed or that name is taken. Refresh the folder before trying again.";
@@ -84,7 +84,7 @@ type Progress=(done:number,total:number)=>void;
 // The server had no room for the request and hasn't started it.
 const busy=(e:unknown)=>/unavailable|rate_limited/.test(message(e));
 const lost=(e:unknown)=>e instanceof OfflineError;
-const signedOut=(e:unknown)=>/unauthorized|signin_required|Sign in again/.test(message(e));
+export const signedOut=(e:unknown)=>/unauthorized|signin_required|Sign in again/.test(message(e));
 // None of these say whether an earlier attempt at the request succeeded.
 export const unsettled=(e:unknown)=>lost(e) || busy(e) || signedOut(e) || message(e).includes("internal");
 const unconfirmed=(upload:string,what:string,e:unknown)=>new Unconfirmed(upload,
