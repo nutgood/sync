@@ -1991,7 +1991,10 @@ than the caller's device, namespace fetch kick. Response 200 `{space_id}`. Error
 **S-10.5.2 `GET /v1/spaces`** — Auth: Session. Query `namespace` (optional filter),
 `after`, `limit`. By default list active spaces where the device holds the membership
 key and any machine membership is still current. With `recoverable=true` include
-the extra read-only app spaces described in S-8. Filter before pagination.
+the extra read-only app spaces described in S-8. The response may also
+include `account_chain_len`, the length of this account's chain. Clients
+use it as a hint to refresh their signed chain before checking for pending
+key rotations. It grants no authority. Filter before pagination.
 Response `Page<SpaceSummary>`
 (S-10.5.3), cursor = space_id hex. A background client may request
 `partial=true`. If an authorized space has no log head, return its ID in

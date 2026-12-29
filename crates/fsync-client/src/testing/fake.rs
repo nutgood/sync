@@ -643,7 +643,14 @@ impl FakeServer {
                     })
                     .map(|(id, sp)| summary(id, sp, &t.account))
                     .collect();
-                Ok(paged(items, &q, self.state.borrow().list_max))
+                let mut response = paged(items, &q, st.list_max);
+                if q.get("recoverable") == Some(&"true") {
+                    let mut page: fsync_proto::api::SpacePage =
+                        serde_json::from_slice(&response.body).unwrap();
+                    page.account_chain_len = Some(st.accounts[&t.account].0.len());
+                    response = json(&page);
+                }
+                Ok(response)
             }
             (Method::Get, ["v1", "spaces", s]) => {
                 let s = SpaceId::from_hex(s).ok_or_else(|| problem(ErrorCode::NotFound, "id"))?;

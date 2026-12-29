@@ -217,11 +217,15 @@ fn device_revoke_rotation() {
         let d3_key = devs.iter().find(|d| d.label == "D3").unwrap().keys[0];
         let chain = capture(&d1.net, Matcher::call(calls::CHAIN_APPEND));
         let keyring = capture(&d1.net, Matcher::call(calls::KEYRING_APPEND));
+        let app_chain = capture(&d3.net, Matcher::call(calls::CHAIN_APPEND));
         let own_before = d1.sync.debug_state(own.id()).await.unwrap().keyring_n;
         let bob_before = bob.sync.debug_state(bsid).await.unwrap().keyring_n;
 
         let out = d1.sync.devices().revoke(d2_id).await.expect("revoke");
-        assert!(out.unrotated.is_empty(), "D1 holds every key D2 held");
+        // D2 could read the recoverable app key via the primary. D1 cannot
+        // sign for that key. Only D3 has the direct app grant.
+        assert_eq!(out.unrotated, [d3_key]);
+        assert!(out.without_holder.is_empty());
         let entries: Vec<ChainEntry> = chain
             .borrow()
             .iter()
@@ -283,14 +287,27 @@ fn device_revoke_rotation() {
         .await;
         assert!(d2.sync.space_by_id(own.id()).await.is_err());
 
-        // D3 verifies the new chain and keeps working in its own space.
+        // D3 discovers the removal on a normal sync and rotates exactly
+        // once without an explicit visit to the device settings.
+        d3.flush().await;
+        d3.flush().await;
+        let rotations: Vec<ChainEntry> = app_chain
+            .borrow()
+            .iter()
+            .map(|r| from_slice(&r.body).expect("app chain entry"))
+            .filter(
+                |e: &ChainEntry| matches!(&e.body, ChainBody::RotateKey(k) if k.key_id == d3_key),
+            )
+            .collect();
+        assert_eq!(rotations.len(), 1);
         let devs3 = d3.sync.devices().list().await.unwrap();
         assert!(!devs3.iter().any(|d| d.device_id == d2_id));
         put(&d3_space, "/d3-after.txt", b"still works").await;
         d3.flush().await;
         assert!(d3_space.pending().await.unwrap().is_empty());
 
-        // The RecoveryWrap opens with the new primary seed to D3's current seed.
+        // The primary rotation initially rewrapped D3's original generation.
+        // The direct holder has since replaced it.
         let d3_gen = rot.rewraps[0].generation;
         drop((own, abs, d3_space));
         let s1 = d1.stop().await;
@@ -298,6 +315,11 @@ fn device_revoke_rotation() {
         let new_primary = stored_akey(s1.dir.path(), &primary, rot.generation)
             .await
             .expect("D1 holds the new primary generation");
+        assert!(
+            stored_akey(s3.dir.path(), &d3_key, d3_gen + 1)
+                .await
+                .is_some()
+        );
         let d3_seed = stored_akey(s3.dir.path(), &d3_key, d3_gen)
             .await
             .expect("D3 seed");

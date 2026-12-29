@@ -177,8 +177,10 @@ pub struct EnrollmentRequest {
 /// Result of a device revocation (C-3.3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RevokeOutcome {
-    /// Keys the device held that this device does not hold.
+    /// Keys affected by this removal that this device could not rotate.
     pub unrotated: Vec<KeyId>,
+    /// Subset of unrotated keys with no remaining direct holder.
+    pub without_holder: Vec<KeyId>,
     /// App keys with no usable recovery copy. A direct holder may still repair them.
     pub unrecoverable: Vec<KeyId>,
     /// Spaces that failed to update. The next sync retries these changes.

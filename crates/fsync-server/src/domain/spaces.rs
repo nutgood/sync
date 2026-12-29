@@ -121,7 +121,7 @@ pub(crate) async fn list_space_page(
         ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
         session: session.clone(),
     };
-    let rows = run_read(state.meta.clone(), move |tx| {
+    let (rows, account_chain_len) = run_read(state.meta.clone(), move |tx| {
         let now = st.now_ms();
         let chain = st
             .chains
@@ -212,7 +212,7 @@ pub(crate) async fn list_space_page(
             }
             cursor = last;
         }
-        Ok::<_, ApiError>(out)
+        Ok::<_, ApiError>((out, recoverable.then(|| chain.len())))
     })
     .await?;
     let pg = Pagination {
@@ -221,6 +221,7 @@ pub(crate) async fn list_space_page(
     };
     let Page { items, next } = pg.page(rows);
     let mut result = SpacePage {
+        account_chain_len,
         page: Page {
             items: Vec::with_capacity(items.len()),
             next,

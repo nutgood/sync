@@ -1077,6 +1077,81 @@ fn app_copy_error_is_reported_without_blocking_revocation_or_recovery() {
 }
 
 #[test]
+fn app_holder_rotates_and_updates_its_spaces_on_sync() {
+    check_holder_rotation(true);
+}
+
+#[test]
+fn app_holder_checks_for_removals_against_an_older_server() {
+    check_holder_rotation(false);
+}
+
+fn check_holder_rotation(hint: bool) {
+    let email = "holder-rotation@example.org";
+    let (srv, owner, _) = setup(email);
+    let phone = crate::testing::flows::second_device(&srv, &owner, email);
+    let app = open(&srv, &MemoryStore::new(), email, "app");
+    let pair = block_on(app.request_enrollment(KeyChoice::Own)).unwrap();
+    block_on(owner.devices().approve(&pair.enrollment_id, KeyChoice::Own)).unwrap();
+    block_on(app.await_enrollment()).unwrap();
+    let root = block_on(app.create_space("private")).unwrap();
+    let cell = app.inner.space_cell(&root.id()).unwrap();
+    let epoch = cell.view().unwrap().state.current_epoch().unwrap();
+    let me = MemberId::from(account_of(&app));
+    let key = {
+        let view = cell.view().unwrap();
+        view.state.key_at(view.state.len(), &me).unwrap().0
+    };
+    let result = block_on(owner.devices().revoke(device_of(&phone))).unwrap();
+    assert_eq!(result.unrotated, [key]);
+    assert!(result.without_holder.is_empty());
+    if !hint {
+        srv.set_tamper(|req, resp| {
+            if req.url.contains("/v1/spaces?") {
+                let mut page: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                page.as_object_mut().unwrap().remove("account_chain_len");
+                resp.body = serde_json::to_vec(&page).unwrap();
+            }
+        });
+        srv.clock.advance(61_000);
+    }
+    // No explicit device listing or separate user action on the app.
+    block_on(app.flush()).unwrap();
+    let view = cell.view().unwrap();
+    assert_eq!(view.state.key_at(view.state.len(), &me), Some((key, 1)));
+    assert_eq!(view.state.current_epoch(), Some(epoch + 1));
+    block_on(app.flush()).unwrap();
+    assert_eq!(cell.view().unwrap().state.len(), view.state.len());
+    let again = block_on(owner.devices().revoke(device_of(&phone))).unwrap();
+    assert!(again.unrotated.is_empty());
+}
+
+#[test]
+fn later_removals_do_not_report_unrelated_orphaned_app_keys() {
+    let email = "orphaned-app@example.org";
+    let (srv, owner, _) = setup(email);
+    let mut keys = Vec::new();
+    for label in ["one", "two"] {
+        let app = open(&srv, &MemoryStore::new(), email, label);
+        let pair = block_on(app.request_enrollment(KeyChoice::Own)).unwrap();
+        block_on(owner.devices().approve(&pair.enrollment_id, KeyChoice::Own)).unwrap();
+        block_on(app.await_enrollment()).unwrap();
+        let key = block_on(app.devices().list())
+            .unwrap()
+            .into_iter()
+            .find(|d| d.this_device)
+            .unwrap()
+            .keys[0];
+        keys.push((device_of(&app), key));
+    }
+    for (device, key) in keys {
+        let result = block_on(owner.devices().revoke(device)).unwrap();
+        assert_eq!(result.unrotated, [key]);
+        assert_eq!(result.without_holder, [key]);
+    }
+}
+
+#[test]
 fn app_copy_is_repaired_when_a_direct_grant_is_available() {
     let email = "repair-copy@example.org";
     let (srv, owner, _) = setup(email);

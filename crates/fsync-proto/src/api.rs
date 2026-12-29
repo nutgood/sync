@@ -1172,6 +1172,10 @@ pub struct SpacePage {
     /// Readable spaces and the cursor across both groups.
     #[serde(flatten)]
     pub page: Page<SpaceSummary>,
+    /// Optional refresh hint for account key maintenance. Only a verified
+    /// account chain authorizes changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_chain_len: Option<u32>,
     /// Authorized spaces whose log position is unavailable. Returned
     /// only for `partial=true`. Each entry counts toward the page limit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

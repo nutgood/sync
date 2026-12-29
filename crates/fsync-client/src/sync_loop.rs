@@ -456,6 +456,9 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
                 true,
             )
             .await?;
+        if let Some(len) = page.account_chain_len {
+            inner.account_hint.set(Some((len, inner.now_ms())));
+        }
         // A temporarily unavailable space is not a revocation. Preserve
         // its existing record without inventing one for an unseen space.
         for id in page.unavailable {

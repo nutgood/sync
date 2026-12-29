@@ -576,7 +576,8 @@ impl Devices {
     pub async fn revoke(&self, device: DeviceId) -> Result<RevokeOutcome, Error>;
 }
 pub struct RevokeOutcome {
-    pub unrotated: Vec<KeyId>,                       // held by D but not by this device
+    pub unrotated: Vec<KeyId>,                       // still pending for this removal
+    pub without_holder: Vec<KeyId>,                   // subset with no direct holder
     pub unrecoverable: Vec<KeyId>,                   // app keys without a usable recovery copy
     pub incomplete_spaces: Vec<SpaceId>,             // pending keyring updates
 }
@@ -2363,8 +2364,14 @@ member of its parent can still rotate `S'` alone: its `parent_wrap` targets the 
    Include recoverable app keys that a removed primary device could read.
    Recheck previous removals too. A device enrolled by the master may be the
    first to receive a grant for a key after the last holder was removed.
-   Report keys this device cannot rotate in `RevokeOutcome.unrotated`.
-   A remaining direct holder must rotate those keys.
+   Report only keys affected by the requested removal in
+   `RevokeOutcome.unrotated`. The subset in `without_holder` has
+   no remaining direct grant. A remaining direct holder rotates an app
+   key on sync and saves a duty before it starts so a restart can finish
+   updating the affected spaces. A recoverable app waits for the primary
+   rotation first. Space listings can signal a new account chain. An app
+   holder also checks once a minute when that hint is unavailable. Always
+   use the verified chain to decide whether a rotation is due.
    **Primary rotation and `rewraps`** (encoding.md E-5.2, L2 enforced by
    `AccountState::apply` on server and client): when `K` is the primary key, its
    `rotate-key` is appended first and carries `RotateKeyBody.rewraps`, exactly one
@@ -4035,9 +4042,10 @@ C-10 to C-14 are implemented and `Error::Unimplemented` is removed from `Error` 
 - `account-key` entries go to every followed space whose record for this account (direct
   or inherited) names a rotated key; the epoch rotation is added where this account is a
   direct admin, together with every mounted descendant (C-14.3 without the removal).
-- `RotateKeyBody.rewraps` of a primary rotation use the current `wrapped_to_primary` of each
-  recoverable key, which must target the old primary generation (else `Protocol`, nothing
-  sent).
+- A primary rotation rewraps each recoverable key with a verified local
+  copy or its current `wrapped_to_primary`. If neither opens, keep the
+  opaque copy so removal can finish and report the missing key in
+  `RevokeOutcome.unrecoverable`. A direct holder can repair it.
 - The C-14.4 step 5 rotations scheduled after another member's `account-key` entry are kept
   in memory with a uniform delay in `[0, 60 s)`; a restart before they run drops them
   (spec 7.3 says SHOULD).

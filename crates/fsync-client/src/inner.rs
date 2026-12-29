@@ -276,6 +276,9 @@ pub(crate) struct Inner {
     pub ceremony_groups: core::cell::Cell<Option<[u8; 2]>>,
     pub reset_at_ms: RefCell<Option<u64>>,
     pub account_lock: Mutex<()>,
+    /// Last account chain length hint and time of the check. Avoid a
+    /// separate account request for every unchanged space listing.
+    pub account_hint: Cell<Option<(u32, u64)>>,
     /// Serializes space creation and its resumption (Implementation note client-6), so a
     /// space-list refresh never resumes a creation that is still in flight.
     pub create_lock: Mutex<()>,
@@ -356,6 +359,7 @@ impl Inner {
             ceremony_groups: core::cell::Cell::new(None),
             reset_at_ms: RefCell::new(None),
             account_lock: Mutex::new(()),
+            account_hint: Cell::new(None),
             create_lock: Mutex::new(()),
             lookup_lock: Mutex::new(()),
             list_lock: Mutex::new(()),

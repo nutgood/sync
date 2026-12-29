@@ -10,6 +10,7 @@ use fsync_crypto::master::{MasterBlobHeader, seal_blob};
 use fsync_crypto::secret::LinkSecret;
 use fsync_crypto::wrap::{KemWrapAd, kem_wrap};
 use fsync_proto::ErrorCode;
+use fsync_proto::chain::state::AccountState;
 use fsync_proto::chain::{ChainBody, HolderGrant, RecoveryWrap, RotateKeyBody};
 use fsync_proto::codec::Bytes;
 use fsync_proto::ids::{self, DeviceId, Hash32, KeyId, MemberId, SpaceId, VersionId};
@@ -934,7 +935,7 @@ async fn revoke_devices(inner: &Inner, devices: &[DeviceId]) -> Result<RevokeOut
     duty.devices.sort();
     duty.put_blob = true;
     save_revoke_duty(inner, Some(&duty)).await?;
-    run_revoke(inner, &id, duty).await
+    run_revoke(inner, &id, duty, devices).await
 }
 
 /// Resumes a revocation left unfinished (C-14.4; Implementation note client-21): run from
@@ -943,17 +944,100 @@ pub(crate) async fn resume_revocation(inner: &Inner) -> Result<(), Error> {
     let Ok(id) = inner.ready_identity() else {
         return Ok(());
     };
-    if load_revoke_duty(inner).await?.is_none() {
-        return Ok(());
-    }
-    let _g = inner.account_lock.lock().await;
-    let Some(duty) = load_revoke_duty(inner).await? else {
+    let Some(_guard) = inner.account_lock.try_lock() else {
+        // The foreground owner of the account is already doing its work.
         return Ok(());
     };
-    match run_revoke(inner, &id, duty).await {
+    let duty = match load_revoke_duty(inner).await? {
+        Some(duty) => duty,
+        None => match app_rotation_duty(inner, &id).await {
+            Ok(Some(duty)) => duty,
+            Err(Error::Store(e)) => return Err(Error::Store(e)),
+            _ => return Ok(()),
+        },
+    };
+    match run_revoke(inner, &id, duty, &[]).await {
         Err(Error::Store(e)) => Err(Error::Store(e)),
         _ => Ok(()),
     }
+}
+
+/// Use the signed chain to identify work left for another device. A
+/// recoverable app generation is also exposed to the old primary until
+/// the first primary rotation after removal, even if enrolled in between.
+fn rotations_due(chain: &AccountState) -> Vec<KeyId> {
+    let primary = chain.primary_key_id();
+    let last_removal = chain
+        .devices()
+        .filter_map(|d| {
+            d.removed_n
+                .filter(|_| chain.device_held_key(&d.device_id, &primary, 0))
+        })
+        .max();
+    let safe_primary = last_removal.and_then(|removed| {
+        chain
+            .key(&primary)?
+            .generations
+            .iter()
+            .find(|g| g.introduced_n > removed)
+            .map(|g| g.introduced_n)
+    });
+    let mut order: Vec<_> = chain
+        .keys()
+        .filter(|k| {
+            if k.plaintext_only() {
+                return false;
+            }
+            let current = k.current();
+            current.holders.keys().any(|d| !chain.device_current(d))
+                || (k.recoverable
+                    && !k.primary
+                    && last_removal.is_some()
+                    && safe_primary.is_none_or(|n| current.introduced_n < n))
+        })
+        .map(|k| k.key_id)
+        .collect();
+    order.sort_by_key(|k| (*k != primary, *k));
+    order
+}
+
+/// A primary reader may lack permission to sign an app rotation.
+/// The app itself finishes it, including reconciliation after a crash.
+async fn app_rotation_duty(inner: &Inner, id: &Identity) -> Result<Option<RevokeDuty>, Error> {
+    let me = id.device_id();
+    let Some(mut chain) = inner.chain(&id.account_id()) else {
+        return Ok(None);
+    };
+    let now = inner.now_ms();
+    let hint = inner.account_hint.get();
+    let needs_refresh = hint.is_some_and(|(len, _)| len > chain.len());
+    // Older servers omit the hint. Poll at most once per minute, only
+    // for devices holding an app key, including when realtime is idle.
+    let stale = hint.is_none_or(|(_, at)| now.saturating_sub(at) >= 60_000);
+    if needs_refresh
+        || (stale
+            && chain
+                .keys()
+                .any(|k| !k.primary && !k.plaintext_only() && chain.holds_key(&me, &k.key_id)))
+    {
+        chain = crate::account::onboard::own_chain(inner).await?;
+        inner.account_hint.set(Some((chain.len(), now)));
+    }
+    let primary = chain.primary_key_id();
+    let due = rotations_due(&chain);
+    if due.contains(&primary) || !due.iter().any(|key| chain.holds_key(&me, key)) {
+        return Ok(None);
+    }
+    let duty = RevokeDuty {
+        devices: Vec::new(),
+        put_blob: false,
+        primary_gen: chain
+            .current_generation(&primary)
+            .ok_or_else(|| Error::Protocol("no primary key".into()))?
+            .generation,
+    };
+    save_revoke_duty(inner, Some(&duty)).await?;
+    Ok(Some(duty))
 }
 
 /// C-14.4 steps 1–4 for the devices of `duty`, under the account lock. Every step is
@@ -967,6 +1051,7 @@ async fn run_revoke(
     inner: &Inner,
     id: &Rc<Identity>,
     mut duty: RevokeDuty,
+    requested: &[DeviceId],
 ) -> Result<RevokeOutcome, Error> {
     let account = id.account_id();
     let me = id.device_id();
@@ -988,42 +1073,45 @@ async fn run_revoke(
     }
     // Step 2: keys a removed device holds at their current generation; primary first.
     let primary = chain.primary_key_id();
-    // Every primary holder could read a recoverable app key, even
-    // without a signing grant. Include older removals too: a replacement
-    // enrolled by the master may now hold a previously unrotatable key.
-    // A generation introduced after the removal needs no further work.
-    let last_primary_removal = chain
-        .devices()
-        .filter_map(|d| d.removed_n.map(|n| (n, d.device_id)))
-        .filter(|(_, d)| chain.device_held_key(d, &primary, 0))
-        .map(|(n, _)| n)
-        .max();
-    let mut order: Vec<KeyId> = chain
-        .keys()
-        // The enrollment signer never wraps an encrypted space. Revocation
-        // invalidates the removed device's session and signatures immediately.
-        .filter(|k| !k.plaintext_only())
-        .filter(|k| {
-            let current = k.current();
-            current.holders.keys().any(|d| !chain.device_current(d))
-                || (k.recoverable
-                    && !k.primary
-                    && last_primary_removal.is_some_and(|n| current.introduced_n < n))
-        })
-        .map(|k| k.key_id)
-        .collect();
-    order.sort_by_key(|k| (*k != primary, *k));
     let mut unrotated = Vec::new();
-    for k in order {
-        let cur = chain
-            .current_generation(&k)
+    let mut without_holder = Vec::new();
+    for k in rotations_due(&chain) {
+        let info = chain
+            .key(&k)
             .ok_or_else(|| Error::Protocol("unknown account key".into()))?;
-        if !chain.holds_key(&me, &k) {
-            unrotated.push(k);
+        let cur = info.current();
+        // An app must wait for a fresh primary before making a new copy.
+        // Do not let a background app duty take over a primary rotation.
+        if (k == primary && !duty.put_blob)
+            || (k != primary
+                && info.recoverable
+                && chain
+                    .current_generation(&primary)
+                    .is_some_and(|g| g.holders.keys().any(|d| !chain.device_current(d))))
+        {
             continue;
         }
-        let Some(old) = id.akey(&k, cur.generation) else {
-            unrotated.push(k);
+        let Some(old) = id
+            .akey(&k, cur.generation)
+            .filter(|_| chain.holds_key(&me, &k))
+        else {
+            // A previous, unrelated removal can still need another
+            // holder's help. Report only what the caller just removed.
+            if requested.iter().any(|d| {
+                cur.holders.contains_key(d)
+                    || (info.recoverable
+                        && !info.primary
+                        && chain.device_held_key(d, &primary, 0)
+                        && chain
+                            .device(d)
+                            .and_then(|device| device.removed_n)
+                            .is_some_and(|n| cur.introduced_n < n))
+            }) {
+                unrotated.push(k);
+                if !cur.holders.keys().any(|d| chain.device_current(d)) {
+                    without_holder.push(k);
+                }
+            }
             continue;
         };
         let new_kp = Rc::new(KemKeyPair::generate()?);
@@ -1086,6 +1174,7 @@ async fn run_revoke(
         .collect();
     Ok(RevokeOutcome {
         unrotated,
+        without_holder,
         unrecoverable,
         incomplete_spaces,
     })
@@ -1192,8 +1281,8 @@ async fn reconcile_space(
     if !rotated && !removed_valid {
         return Ok(());
     }
-    if chain.reads_via_primary(&id.device_id(), &r.key_id) {
-        // A primary reader cannot sign a membership update for this app.
+    if !chain.holds_key(&id.device_id(), &r.key_id) {
+        // A reader without a direct grant cannot update this membership.
         return Ok(());
     }
     if id.akey(&r.key_id, cur.generation).is_none() {
