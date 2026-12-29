@@ -18,4 +18,10 @@ out="$(pwd)/target/storage-compat"
     cd "$tmp"
     cargo build --locked -p fsync-e2e --example legacy-reader --target-dir "$out"
 )
-FSYNC_LEGACY_READER="$out/debug/examples/legacy-reader" cargo test --locked -p fsync-e2e --test e2e -- --ignored --exact storage::legacy_reader --nocapture
+FSYNC_LEGACY_READER="$out/debug/examples/legacy-reader" cargo test --locked -p fsync-e2e --test e2e -- \
+    --ignored --exact storage::legacy_reader --nocapture | tee "$tmp/result"
+# Cargo also succeeds when a renamed test matches nothing.
+grep -q '1 passed;' "$tmp/result" || {
+    echo 'The test storage::legacy_reader did not run' >&2
+    exit 1
+}

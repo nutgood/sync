@@ -28,6 +28,16 @@ def e2e_binary(foundationdb):
     )
 
 
+def run_exact(executable, case, *args, env):
+    """Run one test by its full name. A renamed test matches nothing and exits successfully."""
+    proc = subprocess.run(
+        [executable, *args, "--exact", case, "--nocapture"],
+        env=env, stdout=subprocess.PIPE, text=True,
+    )
+    print(proc.stdout, flush=True)
+    return proc.returncode == 0 and "1 passed;" in proc.stdout
+
+
 def docker(*args, check=True, quiet=False):
     return subprocess.run(
         ["docker", *map(str, args)],

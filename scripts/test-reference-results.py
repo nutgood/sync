@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Check benchmark exports without starting servers."""
+"""Check benchmark exports and the shared test runners without starting servers."""
 import csv
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
+
+import drill_support
 
 
 bench = runpy.run_path(str(Path(__file__).with_name("benchmark-references.py")))
@@ -161,6 +164,17 @@ class ReferenceResults(unittest.TestCase):
                 bench["main"]()
             self.assertIn("multiple of 8 paired trials", errors.getvalue())
             self.assertFalse(out.exists())
+
+    def test_exact_runs_need_one_passing_test(self):
+        for code, output, expected in [
+            (0, "test result: ok. 1 passed; 0 failed;", True),
+            (0, "test result: ok. 0 passed; 0 failed;", False),
+            (1, "test result: FAILED. 1 passed; 1 failed;", False),
+        ]:
+            with (self.subTest(output=output), patch("subprocess.run") as child,
+                  redirect_stdout(StringIO())):
+                child.return_value = subprocess.CompletedProcess([], code, output)
+                self.assertEqual(drill_support.run_exact("e2e", "storage::case", env={}), expected)
 
     def test_recorded_index(self):
         data = Path(__file__).resolve().parents[1] / "docs/impl/benchmarks/reference-index.csv"

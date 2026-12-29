@@ -7,11 +7,10 @@ import csv
 import itertools
 import os
 import secrets
-import subprocess
 import tempfile
 from pathlib import Path
 
-from drill_support import containers, docker, e2e_binary, provision_s3, wait_for
+from drill_support import containers, docker, e2e_binary, provision_s3, run_exact, wait_for
 
 
 def check(executable, env, metadata, medium, layout, mode, assignment):
@@ -32,12 +31,7 @@ def check(executable, env, metadata, medium, layout, mode, assignment):
         case = layout + "_external"
         args = ["--ignored"]
     print(f"{layout} / {metadata} / {medium} / {mode} / {assignment}", flush=True)
-    proc = subprocess.run(
-        [executable, *args, "--exact", f"storage::{case}", "--nocapture"],
-        env=env, stdout=subprocess.PIPE, text=True,
-    )
-    print(proc.stdout, flush=True)
-    return proc.returncode == 0 and "1 passed;" in proc.stdout
+    return run_exact(executable, f"storage::{case}", *args, env=env)
 
 
 def run():
@@ -59,7 +53,8 @@ def run():
         if not k.startswith(("FSYNC_", "DRIVE_", "AWS_"))
     }
     for case in ["native_approval", "native_disk_roundtrip"]:
-        subprocess.run([executable, "--exact", "storage::" + case], env=clean, check=True)
+        if not run_exact(executable, "storage::" + case, env=clean):
+            raise SystemExit(f"Failed or missing test storage::{case}")
     failures = []
     with contextlib.ExitStack() as cleanup:
         tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
