@@ -807,3 +807,48 @@ fn cancelled_enqueue(background: bool) {
     block_on(sync.flush()).unwrap();
     assert_eq!(sync.status().pending_batches, 0);
 }
+
+#[test]
+fn interrupted_discard_refreshes_counts_and_clears_the_signing_stop_offline() {
+    let srv = server();
+    let store = CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("offline-discard@example.org"));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    block_on(async {
+        let space = sync.create_space("files").await.unwrap();
+        sync.flush().await.unwrap();
+        srv.set_break_after(|_| true);
+        space.mkdir("/discard").await.unwrap();
+        assert!(space.node("/discard").await.unwrap().is_some());
+        let id = space.pending().await.unwrap()[0].intent;
+        let cell = space.cell().unwrap();
+        sync.inner
+            .signing_wait(&cell, id, Some(&Error::DocumentMemory));
+        assert!(sync.status().waiting_for_memory.contains(&space.id()));
+        assert_eq!(sync.status().pending_batches, 1);
+
+        // Drop the call after the database applied the deletion but before
+        // the caller could update status or wake the sender.
+        store.delay_outbox_reply.set(true);
+        {
+            let mut discard = Box::pin(sync.discard_pending_write(space.id(), id));
+            for _ in 0..100 {
+                assert!(futures::poll!(&mut discard).is_pending());
+                if store.outbox_waiting.get() {
+                    break;
+                }
+            }
+            assert!(store.outbox_waiting.get());
+        }
+        store.delay_outbox_reply.set(false);
+        assert!(space.pending().await.unwrap().is_empty());
+        let mut retries = FlushRetries::new();
+        retries.insert(space.id(), (u64::MAX, Backoff::new()));
+        flush_all(&sync.inner, &mut retries).await.unwrap();
+        assert_eq!(sync.status().pending_batches, 0);
+        assert!(sync.status().waiting_for_memory.is_empty());
+        assert!(space.node("/discard").await.unwrap().is_none());
+    });
+}

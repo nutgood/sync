@@ -736,7 +736,14 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
                 {
                     let status = inner.status.borrow();
                     for &id in status.waiting_for_memory.union(&status.document_errors) {
-                        retries.insert(id, (until, Backoff::new()));
+                        // A local signing stop is independent of this
+                        // failed replay and can retry immediately.
+                        if inner
+                            .space_cell(&id)
+                            .is_some_and(|cell| cell.replay_stopped())
+                        {
+                            retries.insert(id, (until, Backoff::new()));
+                        }
                     }
                 }
                 flush_all_settled(inner, &mut retries).await?;

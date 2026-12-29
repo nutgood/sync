@@ -163,6 +163,43 @@ fn immediate_checkpoint_snapshots_pending_edits_and_replays_historical_state() {
 }
 
 #[test]
+fn a_replay_error_does_not_postpone_a_recovered_signer_in_another_space() {
+    let (srv, sync, space) = setup(USER);
+    block_on(async {
+        let doc = source(&space).await;
+        let uploads = sync.create_space("uploads").await.unwrap();
+        sync.flush().await.unwrap();
+        let other = second_device(&srv, &sync, USER);
+        let ready = other.space_by_id(uploads.id()).await.unwrap();
+        other.flush().await.unwrap();
+        ready.mkdir("/retry").await.unwrap();
+        let id = ready.pending().await.unwrap()[0].intent;
+        other
+            .inner
+            .signing_wait(&ready.cell().unwrap(), id, Some(&Error::DocumentMemory));
+        doc.edit(&[Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "Remote ".into(),
+        }])
+        .await
+        .unwrap();
+        sync.flush().await.unwrap();
+        {
+            let _panic = fsync_document::test_engine_panic();
+            assert!(matches!(other.flush().await, Err(Error::DocumentEngine)));
+        }
+        assert!(other.status().document_errors.contains(&space.id()));
+        assert!(ready.pending().await.unwrap().is_empty());
+        assert!(other.status().waiting_for_memory.is_empty());
+        sync.flush().await.unwrap();
+        assert!(uploads.node("/retry").await.unwrap().is_some());
+        other.flush().await.unwrap();
+        assert!(other.status().document_errors.is_empty());
+    });
+}
+
+#[test]
 fn a_document_stop_during_signing_survives_an_unrelated_pull() {
     for discard in [false, true] {
         let (srv, sync, space) = setup(USER);

@@ -182,7 +182,7 @@ impl crate::host::LocalStore for CountingStore {
             matches!(op, crate::WriteOp::Put { table, .. } if *table == crate::store::table::LOG_HEAD)
         });
         let delay_outbox = self.delay_outbox_reply.get() && batch.ops.iter().any(|op| {
-            matches!(op, crate::WriteOp::Put { table, .. } if *table == crate::store::table::OUTBOX)
+            matches!(op, crate::WriteOp::Put { table, .. } | crate::WriteOp::Delete { table, .. } if *table == crate::store::table::OUTBOX)
         });
         self.inner.commit(batch).await?;
         if delay_outbox {

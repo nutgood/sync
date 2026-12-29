@@ -633,7 +633,7 @@ pub(crate) async fn active_intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Int
 /// Dropping a store future need not cancel the underlying transaction.
 /// Invalidate on ordinary return and cancellation alike. A later read is
 /// ordered after the write by the store, so it sees the actual outcome.
-async fn commit_enqueue(inner: &Inner, s: SpaceId, batch: WriteBatch) -> Result<(), Error> {
+async fn commit_outbox(inner: &Inner, s: SpaceId, batch: WriteBatch) -> Result<(), Error> {
     struct Invalidate<'a> {
         inner: &'a Inner,
         space: SpaceId,
@@ -726,7 +726,7 @@ pub(crate) async fn enqueue_guarded(
     put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
     b.extend(extra(id));
     inner.transfers.committing()?;
-    commit_enqueue(inner, *s, b).await?;
+    commit_outbox(inner, *s, b).await?;
     drop(allocation);
     inner.transfers.queued(*s, id, pending_bytes);
     // A new intent is never blocked: the counts grow by it, with no outbox scan per write.
@@ -779,7 +779,7 @@ pub(crate) async fn enqueue_many(
         ids.push(id);
     }
     b.extend(extra(ids.clone()));
-    commit_enqueue(inner, *s, b).await?;
+    commit_outbox(inner, *s, b).await?;
     drop(allocation);
     // Schedule the sender before the recount can yield to cancellation.
     inner.wake(Wake::Outbox(*s));
@@ -802,6 +802,7 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
     // this scan must not be lost when the count is published.
     inner.outbox_counts_stale.set(true);
     let _allocation = inner.intent_lock.lock().await;
+    let mut stale = inner.signing_stops();
     let mut n = 0u64;
     let mut bytes = 0u64;
     let mut blocked = Vec::new();
@@ -811,6 +812,9 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
             .and_then(SpaceId::from_bytes)
             .ok_or_else(|| crate::StoreError::Corrupt("outbox key".into()))?;
         let i = decode_intent(inner, &s, &v).await?;
+        if i.state != IntentState::Blocked && stale.get(&s) == Some(&i.id) {
+            stale.remove(&s);
+        }
         n += 1;
         bytes += i.pending_bytes;
         if i.state == IntentState::Blocked {
@@ -819,6 +823,13 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
                 i.id,
                 ErrorCode::parse(i.blocked.as_deref().unwrap_or("internal")),
             ));
+        }
+    }
+    // An interrupted discard can empty a queue. The sender no
+    // longer visits it, so clear the old stop here after a full scan.
+    for (s, id) in stale {
+        if let Some(cell) = inner.space_cell(&s) {
+            inner.signing_wait(&cell, id, None);
         }
     }
     inner.update_status(|s| {
@@ -1240,7 +1251,10 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
             blobs.extend(j.chunks.iter().map(|c| c.0));
         }
     }
-    inner.db.commit(b).await?;
+    let allocation = inner.intent_lock.lock().await;
+    commit_outbox(inner, s, b).await?;
+    inner.outbox_counts_stale.set(true);
+    drop(allocation);
     inner.signing_wait(cell, id, None);
     inner
         .transfers
@@ -1248,10 +1262,9 @@ pub(crate) async fn cancel(inner: &Inner, cell: &SpaceCell, id: u64) -> Result<(
     if let Some(rec) = rolled_back {
         *cell.rec.borrow_mut() = rec;
     }
-    crate::objects::release_pending(inner, blobs).await?;
-    crate::tree::invalidate(cell);
-    refresh_counts(inner).await?;
     inner.wake(Wake::Outbox(s));
+    crate::objects::release_pending(inner, blobs).await?;
+    refresh_counts(inner).await?;
     Ok(())
 }
 

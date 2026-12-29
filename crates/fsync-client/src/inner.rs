@@ -210,6 +210,10 @@ impl SpaceCell {
         })
     }
 
+    pub(crate) fn replay_stopped(&self) -> bool {
+        self.replay_stop.get().is_some()
+    }
+
     pub(crate) fn rec(&self) -> SpaceRecord {
         self.rec.borrow().clone()
     }
@@ -525,6 +529,20 @@ impl Inner {
             return;
         }
         self.refresh_document_status(cell);
+    }
+
+    /// Only the current intent can own a signing stop. Snapshot its ID
+    /// before a scan so a newer edit cannot lose its warning on return.
+    pub(crate) fn signing_stops(&self) -> BTreeMap<SpaceId, u64> {
+        let status = self.status.borrow();
+        status
+            .waiting_for_memory
+            .union(&status.document_errors)
+            .filter_map(|id| {
+                let (intent, _) = self.space_cell(id)?.signing_stop.get()?;
+                Some((*id, intent))
+            })
+            .collect()
     }
 
     pub(crate) fn reconcile_signing_stop(&self, cell: &SpaceCell, active: &[crate::store::Intent]) {
