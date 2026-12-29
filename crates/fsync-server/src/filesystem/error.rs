@@ -12,6 +12,11 @@ pub(super) const PRIVILEGED: &str = "A privileged file cannot be replaced throug
 pub(super) const IGNORED: &str = "This name is excluded by the library's ignore rules.";
 pub(super) const UNSUPPORTED: &str =
     "This folder contains unsupported entries. Move those entries outside it first.";
+pub(super) const TOO_MANY: &str =
+    "This directory has more than 250,000 entries. Split it into smaller folders.";
+pub(super) const TOO_DEEP: &str = "Directory nesting exceeds 256 levels.";
+pub(super) const INTO_ITSELF: &str = "Cannot move a folder into itself.";
+pub(super) const INCOMPLETE: &str = "A complete snapshot of this folder is unavailable.";
 const DENIED: &str =
     "The host could not change this file or folder. Check the server's filesystem permissions.";
 
@@ -21,6 +26,10 @@ fn refusal(detail: &str) -> Option<&'static str> {
         ATTRIBUTES | INHERITED | PRIVILEGED => "file_permissions",
         IGNORED => "ignored_name",
         UNSUPPORTED => "unsupported_entries",
+        TOO_MANY => "too_many_entries",
+        TOO_DEEP => "too_deep",
+        INTO_ITSELF => "folder_in_itself",
+        INCOMPLETE => "incomplete_snapshot",
         DENIED => "host_permissions",
         _ => return None,
     })

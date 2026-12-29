@@ -3020,6 +3020,10 @@ fn refusals_have_a_stable_type_and_replacements_fail_before_the_upload() {
         (error::PRIVILEGED, Some("file_permissions")),
         (error::IGNORED, Some("ignored_name")),
         (error::UNSUPPORTED, Some("unsupported_entries")),
+        (error::TOO_MANY, Some("too_many_entries")),
+        (error::TOO_DEEP, Some("too_deep")),
+        (error::INTO_ITSELF, Some("folder_in_itself")),
+        (error::INCOMPLETE, Some("incomplete_snapshot")),
         ("Invalid folder or cursor.", None),
     ] {
         assert_eq!(kind(Fault::Bad(detail)).as_deref(), expected);
@@ -3053,4 +3057,32 @@ fn refusals_have_a_stable_type_and_replacements_fail_before_the_upload() {
     assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 0);
     let name = db.destination(0, ".DS_Store").unwrap_err();
     assert_eq!(kind(name).as_deref(), Some("ignored_name"));
+
+    let many = paths::list_up_to(&db.dirs.root, 0).unwrap_err();
+    assert_eq!(kind(many).as_deref(), Some("too_many_entries"));
+    let folder = db.mkdir(0, "folder".into()).unwrap();
+    let inner = db.mkdir(folder.node, "inner".into()).unwrap();
+    let folder = db.item(folder.node).unwrap().entry;
+    let nested = db
+        .relocate(folder.target(), inner.node, "folder".into())
+        .unwrap_err();
+    assert_eq!(kind(nested).as_deref(), Some("folder_in_itself"));
+    // The host deletes a folder with a file that was never saved.
+    fs::write(d.join("photos/folder/inner/file"), "contents").unwrap();
+    db.reconcile(0).unwrap();
+    db.reconcile(folder.node).unwrap();
+    db.reconcile(inner.node).unwrap();
+    fs::remove_dir_all(d.join("photos/folder")).unwrap();
+    db.scan(0).unwrap();
+    let gone = db.item(folder.node).unwrap().entry;
+    let incomplete = db.restore(gone.target(), None, None, None).unwrap_err();
+    assert_eq!(kind(incomplete).as_deref(), Some("incomplete_snapshot"));
+    let mut parent = 0;
+    let deep = loop {
+        match db.mkdir(parent, "d".into()) {
+            Ok(next) => parent = next.node,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(kind(deep).as_deref(), Some("too_deep"));
 }

@@ -8,7 +8,7 @@ use fsync_proto::filesystem::{Kind, ROOT, SkipReason, Skipped, Target};
 use rusqlite::params;
 
 use super::catalog::{Catalog, FIELDS, Item};
-use super::error::{Fault, Result};
+use super::error::{self, Fault, Result};
 use super::paths::{self, Stamp};
 
 const MAX_DEPTH: usize = 256;
@@ -37,7 +37,7 @@ impl Catalog {
         let mut id = node;
         while id != ROOT {
             if chain.len() >= MAX_DEPTH {
-                return Err(Fault::Bad("Directory nesting exceeds 256 levels."));
+                return Err(Fault::Bad(error::TOO_DEEP));
             }
             let current = self.item(id)?;
             if current.entry.deleted.is_some() || current.entry.kind != Kind::Folder {
@@ -63,11 +63,11 @@ impl Catalog {
                 return Ok(());
             }
             if parent == node {
-                return Err(Fault::Bad("Cannot move a folder into itself."));
+                return Err(Fault::Bad(error::INTO_ITSELF));
             }
             parent = self.item(parent)?.entry.parent;
         }
-        Err(Fault::Bad("Directory nesting exceeds 256 levels."))
+        Err(Fault::Bad(error::TOO_DEEP))
     }
 
     pub fn live(&self, target: Target) -> Result<(Item, File)> {

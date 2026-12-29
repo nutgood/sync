@@ -135,7 +135,7 @@ impl Catalog {
     /// The physical Trash entry keeps every byte, so this never copies.
     fn protect_tree(&self, item: &Item, depth: usize) -> Result<()> {
         if depth > 256 {
-            return Err(Fault::Bad("Directory nesting exceeds 256 levels."));
+            return Err(Fault::Bad(error::TOO_DEEP));
         }
         let node = item.entry.node;
         if self.reconcile(node)?.0 != 0 {
@@ -400,9 +400,7 @@ impl Catalog {
         let created = (|| {
             if e.kind == Kind::Folder {
                 if version.is_some() || !e.recoverable || !self.tree_complete(e.node)? {
-                    return Err(Fault::Bad(
-                        "A complete snapshot of this folder is unavailable.",
-                    ));
+                    return Err(Fault::Bad(error::INCOMPLETE));
                 }
                 let folder = paths::create_dir(&self.dirs.work, &key)?;
                 super::attributes::inherit(&self.info, &folder, &self.directory(parent)?, None)?;

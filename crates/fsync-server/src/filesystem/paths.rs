@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use super::error::{Fault, Result, valid_token};
+use super::error::{Fault, Result, TOO_MANY, valid_token};
 use fsync_proto::filesystem::{Kind, MAX_SIZE, valid_name};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags};
 use rustix::io::Errno;
@@ -188,7 +188,11 @@ pub(super) fn absent(parent: &File, path: &str) -> Result<()> {
     }
 }
 
+const MAX_ENTRIES: usize = 250_000;
 pub(super) fn list(parent: &File) -> Result<(Vec<String>, u64)> {
+    list_up_to(parent, MAX_ENTRIES)
+}
+pub(super) fn list_up_to(parent: &File, limit: usize) -> Result<(Vec<String>, u64)> {
     let mut names = Vec::new();
     let mut skipped = 0;
     for ent in fs::Dir::read_from(parent)? {
@@ -204,10 +208,8 @@ pub(super) fn list(parent: &File) -> Result<(Vec<String>, u64)> {
             skipped += 1;
             continue;
         }
-        if names.len() >= 250_000 {
-            return Err(Fault::Bad(
-                "This directory has more than 250,000 entries. Split it into smaller folders.",
-            ));
+        if names.len() >= limit {
+            return Err(Fault::Bad(TOO_MANY));
         }
         names.push(n.to_owned());
     }

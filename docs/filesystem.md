@@ -189,7 +189,11 @@ Some `invalid_request` problems have a longer `type` that names the reason.
 | `:file_owner` | The API user may not preserve or restore the file's owner. See `preserve_owner` |
 | `:file_permissions` | Permissions, ACLs or special mode bits cannot be preserved |
 | `:host_permissions` | The host denied the API access to the file or folder |
+| `:folder_in_itself` | The destination is the folder itself or a folder inside it |
 | `:ignored_name` | The library's `ignore` list excludes the name |
+| `:incomplete_snapshot` | An externally deleted folder has files without a retained copy, so Sync cannot rebuild it |
+| `:too_deep` | The path has more than 256 nested folders |
+| `:too_many_entries` | A folder has more than 250,000 entries |
 | `:unsupported_entries` | The folder contains links, excluded names or other entries that Sync cannot manage |
 
 Do not put these bytes in the encrypted-space outbox or rely on the host to keep the contents private.
