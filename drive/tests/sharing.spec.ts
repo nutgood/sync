@@ -225,6 +225,27 @@ test("named writer verifies invitation, edits, then loses write permission",asyn
   await guest.close();
 });
 
+test("a refused permission change keeps showing the current permission",async ({drive,page,browser}) => {
+  await inspectWorker(page);
+  const guest = await inviteWriter(drive,page,browser);
+  try {
+    await action(page,"Group","Share");
+    const permission = field(page,"Member permission");
+    await expect(permission).toHaveValue("writer");
+    await page.context().route("**/v1/**",route =>
+      route.request().method() === "POST" ? route.abort() : route.continue());
+    await permission.selectOption("reader");
+    await expect(dialog(page).getByRole("alert")).toBeVisible();
+    await expect(permission).toBeEnabled();
+    await expect(permission).toHaveValue("writer");
+    await page.context().unrouteAll();
+    await permission.selectOption("reader");
+    await expect(permission).toBeEnabled();
+    await expect(permission).toHaveValue("reader");
+    await expect(dialog(page).getByRole("alert")).toHaveCount(0);
+  } finally { await guest.close(); }
+});
+
 test("revoking a shared folder preserves a stalled upload for export and leaves My drive writable",async ({drive,page,browser}) => {
   const guest = await inviteWriter(drive,page,browser);
   const file = randomBytes(700_000);

@@ -123,6 +123,14 @@
     };
   }
 
+  function changeRole(select: HTMLSelectElement, member: Member) {
+    const role = select.value as Role;
+    // The browser has already changed the control. Show the current
+    // permission until the server accepts a new one.
+    select.value = member.role;
+    void run(() => bridge.call("setRole", { space: space!, account: member.id, role }));
+  }
+
   function show(invite: Invite) {
     if (!space) return;
     const request = { space, invite: invite.id };
@@ -270,10 +278,8 @@
         {#each people as member (member.id)}
           <div class="access-row">
             <span title={member.id}>{member.machine ? "Service · " : ""}{short(member.id)}</span>
-            <select aria-label="Member permission" disabled={busy || member.role === "owner"} value={member.role} onchange={e => {
-              const value = e.currentTarget.value as Role;
-              void run(() => bridge.call("setRole", { space: space!, account: member.id, role: value }));
-            }}>
+            <select aria-label="Member permission" disabled={busy || member.role === "owner"} value={member.role}
+              onchange={e => changeRole(e.currentTarget, member)}>
               {#if member.role === "admin" || member.role === "owner"}<option value={member.role}>{member.role}</option>{/if}
               <option value="reader">Can view</option><option value="writer">Can edit</option>
             </select>
