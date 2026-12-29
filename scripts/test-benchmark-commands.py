@@ -55,6 +55,24 @@ class Commands(unittest.TestCase):
             self.assertEqual(status("test result: ok. 0 passed; 0 failed", 0), 1)
             self.assertEqual(status("test result: FAILED. 0 passed; 1 failed", 101), 101)
 
+    def test_pgbench_gets_the_connection_settings_used_by_the_driver(self):
+        driver = load("benchmark-postgres.py", psycopg=(), psycopg_conninfo=("conninfo_to_dict",))
+        options = [types.SimpleNamespace(keyword=key, envvar=name) for key, name in [
+            (b"dbname", b"PGDATABASE"), (b"application_name", b"PGAPPNAME"),
+            (b"fallback_application_name", None),
+        ]]
+        libpq = mock.Mock()
+        libpq.Conninfo.get_defaults.return_value = options
+        with mock.patch.object(driver["psycopg"], "pq", libpq, create=True), \
+                mock.patch.dict(driver["client_env"].__globals__, {"conninfo_to_dict": dict}), \
+                mock.patch.dict(os.environ, {"PGHOST": "unrelated"}):
+            env = driver["client_env"]({"dbname": "trial", "application_name": "test"})
+            self.assertEqual(env["PGDATABASE"], "trial")
+            self.assertEqual(env["PGAPPNAME"], "test")
+            self.assertNotIn("PGHOST", env)
+            with self.assertRaisesRegex(ValueError, "fallback_application_name"):
+                driver["client_env"]({"fallback_application_name": "other"})
+
     def test_existing_reports_are_kept(self):
         postgres = load("benchmark-postgres.py", psycopg=(), psycopg_conninfo=("conninfo_to_dict",))
         storage = load("test-storage.py")

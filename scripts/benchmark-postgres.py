@@ -23,8 +23,14 @@ from psycopg.conninfo import conninfo_to_dict
 
 def client_env(dsn):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    # libpq's environment names do not always match its connection keys.
+    # Never silently benchmark a different configuration from the driver.
+    names = {option.keyword.decode(): option.envvar.decode()
+             for option in psycopg.pq.Conninfo.get_defaults() if option.envvar}
     for key, value in conninfo_to_dict(dsn).items():
-        env["PG" + ("DATABASE" if key == "dbname" else key.upper())] = str(value)
+        if key not in names:
+            raise ValueError(f"pgbench cannot use connection setting {key} through the environment")
+        env[names[key]] = str(value)
     return {**env, "LC_ALL": "C"}
 
 
