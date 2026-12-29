@@ -772,12 +772,14 @@ test("Office starts on first use, contacts the vendor directly, and respects can
     }
     expect(local).toEqual([]);
     await button(page,"Edit").click();
-    await field(page,"Paragraph 1").fill("Before cancel");
+    // Open the second tab before there is a draft. It would offer to
+    // recover that draft instead of the installer.
     const waiting=await context.newPage();
     await waiting.goto(host.origin);
     await open(waiting,"Fieldwork.odt").click();
     await expect(waiting.getByText("Waiting for Office…")).toBeVisible();
     await page.bringToFront();
+    await field(page,"Paragraph 1").fill("Before cancel");
     await button(page,"Cancel Office download").click();
     hold.resolve();
     await expect(button(waiting,"Get Office")).toBeVisible();
