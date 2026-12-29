@@ -621,6 +621,35 @@ test("a native save whose reply was lost is confirmed before the next one",async
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("a briefly busy server does not stop a folder upload",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    const source=join(base,"Voyage");
+    await mkdir(join(source,"Charts"),{recursive:true});
+    for(const name of ["1.txt","2.txt","3.txt","Charts/4.txt","Charts/5.txt"])await writeFile(join(source,name),name);
+    const seen:Record<string,number[]>={begin:[],mkdir:[]};
+    await context.route("**/v1/filesystem/field",async route=>{
+      const calls=seen[route.request().postDataJSON()?.op];
+      if(!calls)return route.continue();
+      calls.push(performance.now());
+      if(calls.length!==(calls===seen.begin?3:2))return route.continue();
+      return route.fulfill({status:503,headers:{"retry-after":"2"}});
+    });
+    await field(page,"Upload library folder").setInputFiles(source);
+    await expect(page.getByText("5 files saved to Field archive",{exact:true})).toBeVisible({timeout:30_000});
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    for(const name of ["1.txt","2.txt","3.txt","Charts/4.txt","Charts/5.txt"])
+      expect(await readFile(join(root,"Voyage",name),"utf8")).toBe(name);
+    expect(seen.begin).toHaveLength(6);
+    expect(seen.mkdir).toHaveLength(3);
+    // The server asked for two seconds.
+    expect(seen.begin[3]-seen.begin[2]).toBeGreaterThan(1900);
+    expect(seen.mkdir[2]-seen.mkdir[1]).toBeGreaterThan(1900);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("native documents move from Quick edit into full Writer and back to the same file",async({page,drive,context,browserName})=>{
   const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
   test.skip(!mirror||browserName!=="chromium","Uses the verified Office mirror with worker WebGL");

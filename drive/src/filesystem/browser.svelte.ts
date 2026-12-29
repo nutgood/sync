@@ -1,7 +1,7 @@
 import { untrack } from "svelte";
 import { message, type Bridge } from "../bridge";
 import type { UploadFile } from "../model";
-import { conflict, copyName, gone, LibraryClient, reason, validate } from "./client";
+import { conflict, copyName, gone, LibraryClient, reason, retry, validate } from "./client";
 import type { Change, Library, Location, NativeEntry, Page, PendingUpload, Version } from "./types";
 
 export type Progress = {
@@ -191,10 +191,10 @@ export class Browser {
             const name=validate(part),key=parent+"/"+name;
             let id=folders.get(key);
             if(id===undefined){
-              try{id=(await api.request({op:"mkdir",name,parent},"entry")).entry.node;}
+              try{id=(await retry(()=>api.request({op:"mkdir",name,parent},"entry"),signal)).entry.node;}
               catch(e){
                 if(!conflict(e))throw e;
-                const existing=(await api.list(parent,false,signal)).entries.find(e=>e.name===name);
+                const existing=(await retry(()=>api.list(parent,false,signal),signal)).entries.find(e=>e.name===name);
                 if(!existing || existing.kind!=="folder")throw Error(name+" is already used by a file.");
                 id=existing.node;
               }

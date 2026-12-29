@@ -72,14 +72,29 @@ export class Unconfirmed extends Error {
 }
 
 type Progress=(done:number,total:number)=>void;
-export async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal){
+// The server had no room for the request and hasn't started it.
+const busy=(e:unknown)=>/unavailable|rate_limited/.test(message(e));
+const lost=(e:unknown)=>e instanceof OfflineError;
+
+// Other people's transfers can keep a server busy for a few seconds, so
+// wait longer for it than for a connection, and at least as long as it asks.
+export async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal,again=(e:unknown)=>lost(e) || busy(e)){
   for(let i=0;;i++){
     signal?.throwIfAborted();
     try{return await fn();}
     catch(e){
       signal?.throwIfAborted();
-      if(i>=2 || !(e instanceof OfflineError || /unavailable|rate_limited/.test(message(e))))throw e;
-      await new Promise(resolve=>setTimeout(resolve,350*(i+1)));
+      if(!again(e) || i>=(busy(e)?5:2))throw e;
+      const hint=Math.min(5000,1000*((e as {retryAfter?:number}).retryAfter??0));
+      await new Promise<void>(resolve=>{
+        const done=()=>{
+          clearTimeout(timer);
+          signal?.removeEventListener("abort",done);
+          resolve();
+        };
+        const timer=setTimeout(done,Math.max(350*2**i,hint));
+        signal?.addEventListener("abort",done);
+      });
     }
   }
 }
@@ -158,9 +173,11 @@ export class LibraryClient {
   async write(parent:number,name:string,data:Blob,replace:NativeEntry|undefined,signal:AbortSignal,progress:Progress,
     purpose:"upload"|"edit",resolve?:(name:string)=>Promise<string|undefined>){
     validate(name);
-    const begin=(name:string,old?:NativeEntry)=>this.request({
+    // Only repeat this if it was refused. After a lost reply, another
+    // reservation would leave the first one behind.
+    const begin=(name:string,old?:NativeEntry)=>retry(()=>this.request({
       op:"begin",parent,name,size:data.size,modified:data instanceof File?data.lastModified:undefined,replace:old?target(old):undefined,
-    },"upload");
+    },"upload"),signal,busy);
     const staged=await begin(name,replace).catch(async err=>{
       if(!resolve || !conflict(err))throw err;
       const copy=await resolve(name);
