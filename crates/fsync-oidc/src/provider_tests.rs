@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
 };
 use base64::engine::general_purpose::STANDARD;
+use fsync_issuer_keys::{RETRY, STALE_MAX};
 use openidconnect::{
     Audience, EmptyAdditionalClaims, JsonWebKeyId, PrivateSigningKey, StandardClaims,
     SubjectIdentifier, core::CoreEdDsaPrivateSigningKey,
@@ -32,6 +33,13 @@ struct Site {
     token_status: AtomicU16,
     fetches: AtomicUsize,
     nonce: Lock<Option<Nonce>>,
+}
+
+/// Moves the clock of the key cache without waiting.
+async fn advance(by: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
 }
 
 fn signer(n: u8) -> CoreEdDsaPrivateSigningKey {
@@ -214,18 +222,51 @@ async fn native_tokens_follow_a_rotation_without_repeated_requests() {
 }
 
 #[tokio::test]
-async fn an_unpublished_key_is_checked_once_and_an_outage_is_reported() {
+async fn an_outage_during_a_rotation_is_not_an_invalid_sign_in() {
     let site = Site::start().await;
     let client = site.client();
     site.sign_in(&client).await.unwrap();
-    site.key.store(3, Ordering::SeqCst);
+    site.rotate(3);
     site.down.store(true, Ordering::SeqCst);
-    assert_eq!(site.sign_in(&client).await.err(), Some(UNAVAILABLE));
-    assert_eq!(site.sign_in(&client).await.err(), Some(INVALID));
+    for _ in 0..2 {
+        assert_eq!(site.sign_in(&client).await.err(), Some(UNAVAILABLE));
+    }
     assert_eq!(site.fetched(), 2);
     // The previous keys still work.
     site.key.store(0, Ordering::SeqCst);
     site.sign_in(&client).await.unwrap();
+    site.key.store(3, Ordering::SeqCst);
+    site.down.store(false, Ordering::SeqCst);
+    advance(RETRY).await;
+    site.sign_in(&client).await.unwrap();
+    assert_eq!(site.fetched(), 3);
+    // The provider has answered. A key it did not publish is not an outage.
+    site.key.store(4, Ordering::SeqCst);
+    assert_eq!(site.sign_in(&client).await.err(), Some(INVALID));
+}
+
+#[tokio::test]
+async fn native_tokens_verify_with_the_last_known_keys_during_an_outage() {
+    let site = Site::start().await;
+    let client = site.client();
+    let known = site.token(APP, None);
+    client.native(&known, NOW * 1000).await.unwrap();
+    site.down.store(true, Ordering::SeqCst);
+    advance(CACHE).await;
+    client.native(&known, NOW * 1000).await.unwrap();
+    // Nothing else about the token is taken on trust.
+    let expired = client.native(&known, NOW * 2000).await;
+    assert_eq!(expired.err(), Some(INVALID));
+    let other = client.native(&site.token("web", None), NOW * 1000).await;
+    assert_eq!(other.err(), Some(INVALID));
+    site.key.store(1, Ordering::SeqCst);
+    let unknown = client.native(&site.token(APP, None), NOW * 1000).await;
+    assert_eq!(unknown.err(), Some(UNAVAILABLE));
+    // A browser sign-in needs the provider itself.
+    assert_eq!(client.begin(false).await.err(), Some(UNAVAILABLE));
+    advance(STALE_MAX - CACHE).await;
+    let old = client.native(&known, NOW * 1000).await;
+    assert_eq!(old.err(), Some(UNAVAILABLE));
 }
 
 #[tokio::test]

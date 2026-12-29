@@ -2,13 +2,10 @@
 //! holds the state for one login and delivers its callback to this client.
 //! Discovery, JWKS and the token exchange use bounded, redirect-free HTTP.
 #![forbid(unsafe_code)]
-use std::{
-    fmt,
-    sync::{Arc, PoisonError},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use fsync_issuer_keys::{KeyCache, Miss};
 use openidconnect::{
     AccessTokenHash, AuthType, AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret,
     CsrfToken, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl,
@@ -20,10 +17,7 @@ use openidconnect::{
     },
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
-use tokio::sync::Mutex;
 use url::Url;
-
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +37,15 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<Miss> for Error {
+    fn from(miss: Miss) -> Self {
+        match miss {
+            Miss::Unavailable => UNAVAILABLE,
+            Miss::Unknown => INVALID,
+        }
+    }
+}
 
 /// Claims checked against the selected client ID, issuer, clock and key set.
 pub struct Identity {
@@ -89,9 +92,9 @@ type Client = CoreClient<
     EndpointMaybeSet,
 >;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+/// How long the provider's metadata and signing keys are used before asking
+/// again. `KeyCache` has the rules for rotated keys and outages.
 const CACHE: Duration = Duration::from_secs(300);
-/// Tokens signed by an unknown key can refresh the key set this often.
-const ROTATION: Duration = Duration::from_secs(60);
 
 /// One relying party. Additional audiences are only for a Sync host
 /// accepting native applications that perform their own login.
@@ -106,6 +109,12 @@ pub struct Settings {
 }
 
 pub struct Provider {
+    party: Arc<Party>,
+    clients: KeyCache<Clients>,
+}
+
+/// The configuration of a [`Provider`].
+struct Party {
     issuer: IssuerUrl,
     id: ClientId,
     secret: Option<ClientSecret>,
@@ -113,15 +122,6 @@ pub struct Provider {
     allow_http: bool,
     http: reqwest::Client,
     native_ids: Vec<String>,
-    cache: std::sync::Mutex<Option<(Instant, Arc<Clients>)>>,
-    // Held during provider I/O. Sign-ins with cached keys never wait for it.
-    fetch: Mutex<Fetch>,
-}
-
-#[derive(Default)]
-struct Fetch {
-    failed: Option<Instant>,
-    rotated: Option<Instant>,
 }
 
 struct Clients {
@@ -220,7 +220,8 @@ impl Provider {
             http = http.tls_certs_merge(certs);
         }
         let allow_http = issuer.url().scheme() == "http";
-        Ok(Self {
+        let clients = KeyCache::new(issuer.as_str().to_owned(), CACHE);
+        let party = Party {
             native_ids: settings.native_ids,
             issuer,
             id: ClientId::new(id),
@@ -230,8 +231,10 @@ impl Provider {
             http: http
                 .build()
                 .map_err(|_| "Cannot create OIDC HTTPS client")?,
-            cache: std::sync::Mutex::new(None),
-            fetch: Mutex::default(),
+        };
+        Ok(Self {
+            party: Arc::new(party),
+            clients,
         })
     }
 
@@ -277,81 +280,24 @@ impl Provider {
         }
         result.body(body).map_err(|_| reject())
     }
+}
 
-    fn cached(&self) -> Option<Arc<Clients>> {
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .filter(|(when, _)| when.elapsed() < CACHE)
-            .map(|(_, clients)| clients.clone())
-    }
-
-    async fn clients(&self) -> Result<Arc<Clients>, Error> {
-        if let Some(clients) = self.cached() {
-            return Ok(clients);
-        }
-        let asked = Instant::now();
-        let mut fetch = self.fetch.lock().await;
-        if let Some(clients) = self.cached() {
-            return Ok(clients);
-        }
-        self.refresh(&mut fetch, asked).await
-    }
-
-    /// Replace a key set that lacks the signing key of a token. Callers with
-    /// the same old set share one request. Made-up key IDs cannot repeat it.
-    async fn rotated(&self, stale: &Arc<Clients>) -> Result<Arc<Clients>, Error> {
-        let asked = Instant::now();
-        let mut fetch = self.fetch.lock().await;
-        // An expired set is due for a regular refresh in any case.
-        if let Some(clients) = self.cached() {
-            if !Arc::ptr_eq(&clients, stale) {
-                return Ok(clients);
-            }
-            if fetch.failed.is_none_or(|at| at < asked) {
-                if fetch.rotated.is_some_and(|at| at.elapsed() < ROTATION) {
-                    return Err(INVALID);
-                }
-                fetch.rotated = Some(asked);
-            }
-        }
-        self.refresh(&mut fetch, asked).await
-    }
-
-    async fn refresh(&self, fetch: &mut Fetch, asked: Instant) -> Result<Arc<Clients>, Error> {
-        // Everyone who waited during a failed request shares its result.
-        // Otherwise a slow outage delays each queued sign-in in turn.
-        if fetch.failed.is_some_and(|at| at >= asked) {
-            return Err(UNAVAILABLE);
-        }
-        match self.discover().await {
-            Ok(clients) => {
-                let clients = Arc::new(clients);
-                *self.cache.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some((Instant::now(), clients.clone()));
-                Ok(clients)
-            }
-            Err(error) => {
-                fetch.failed = Some(Instant::now());
-                Err(error)
-            }
-        }
-    }
-
-    async fn discover(&self) -> Result<Clients, Error> {
+impl Party {
+    async fn discover(self: Arc<Self>) -> Result<Clients, String> {
         let metadata = CoreProviderMetadata::discover_async(self.issuer.clone(), &|r| {
-            Self::send(self.http.clone(), self.allow_http, r)
+            Provider::send(self.http.clone(), self.allow_http, r)
         })
         .await
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|error| format!("discovery: {error}"))?;
         if metadata.issuer().as_str() != self.issuer.as_str()
             || !allowed_endpoint(metadata.authorization_endpoint().url(), self.allow_http)
             || !metadata
                 .token_endpoint()
                 .is_some_and(|e| allowed_endpoint(e.url(), self.allow_http))
         {
-            return Err(UNAVAILABLE);
+            return Err(
+                "the metadata has another issuer or an endpoint that is not allowed".into(),
+            );
         }
         let algs: Vec<_> = metadata
             .id_token_signing_alg_values_supported()
@@ -373,7 +319,7 @@ impl Provider {
             .cloned()
             .collect();
         if algs.is_empty() {
-            return Err(UNAVAILABLE);
+            return Err("no supported signing algorithm".into());
         }
         let post = self.secret.is_none()
             || metadata
@@ -410,55 +356,66 @@ impl Provider {
             native,
         })
     }
+}
+
+impl Provider {
+    /// Current metadata, for steps that need the provider in any case.
+    async fn clients(&self) -> Result<Arc<Clients>, Error> {
+        self.clients
+            .current(|| self.party.clone().discover())
+            .await
+            .ok_or(UNAVAILABLE)
+    }
 
     /// Check a token with the browser client or the named native client.
     /// Providers can rotate keys at any time. Look for a new one before
     /// rejecting a token, since its authorization code is already spent.
+    /// Returns the clients that hold the key.
     async fn verify<'a>(
         &self,
         id: &'a CoreIdToken,
-        clients: &mut Arc<Clients>,
+        started: Option<&Arc<Clients>>,
         native: Option<&str>,
         nonce: impl NonceVerifier + Copy,
-    ) -> Result<&'a CoreIdTokenClaims, Error> {
-        loop {
+    ) -> Result<(&'a CoreIdTokenClaims, Arc<Clients>), Error> {
+        let check = |clients: &Arc<Clients>| {
             let client = match native {
-                Some(app) => clients.native.get(app).ok_or(INVALID)?,
+                Some(app) => clients.native.get(app)?,
                 None => &clients.browser,
             };
             match id.claims(&client.id_token_verifier(), nonce) {
-                Ok(claims) => return Ok(claims),
+                Ok(claims) => Some(Ok((claims, clients.clone()))),
                 Err(ClaimsVerificationError::SignatureVerification(
                     SignatureVerificationError::NoMatchingKey,
-                )) => {}
-                Err(_) => return Err(INVALID),
+                )) => None,
+                Err(_) => Some(Err(INVALID)),
             }
-            // This returns a newer set, or fails once the limit is reached.
-            *clients = self.rotated(clients).await?;
+        };
+        if let Some(result) = started.and_then(check) {
+            return result;
         }
+        self.clients
+            .find(check, || self.party.clone().discover())
+            .await?
     }
 
     /// Verify an ID token from one of the explicitly configured native clients.
     pub async fn native(&self, raw: &str, now: i64) -> Result<Identity, Error> {
-        if self.native_ids.is_empty() || raw.len() > 16 * 1024 {
+        let native_ids = &self.party.native_ids;
+        if native_ids.is_empty() || raw.len() > 16 * 1024 {
             return Err(INVALID);
         }
         let extra = Extra::parse(raw)?;
         let audience = extra.audience()?;
-        if !self.native_ids.iter().any(|id| id == audience) {
+        if !native_ids.iter().any(|id| id == audience) {
             return Err(INVALID);
         }
         let id = raw.parse::<CoreIdToken>().map_err(|_| INVALID)?;
-        let mut clients = self.clients().await?;
         // As the resource server we didn't originate this native OAuth flow.
         // The native client verifies its own authorization response and nonce.
-        let claims = self
-            .verify(
-                &id,
-                &mut clients,
-                Some(audience),
-                |_: Option<&Nonce>| Ok(()),
-            )
+        // During an outage the last known keys still verify for a while.
+        let (claims, _) = self
+            .verify(&id, None, Some(audience), |_: Option<&Nonce>| Ok(()))
             .await?;
         Self::identity(claims, &extra, &ClientId::new(audience.to_owned()), now)
     }
@@ -527,21 +484,21 @@ impl Provider {
         created: i64,
         now: i64,
     ) -> Result<Grant, Error> {
-        let mut clients = challenge.clients;
-        let tokens = clients
+        let tokens = challenge
+            .clients
             .browser
             .exchange_code(AuthorizationCode::new(code))
             .map_err(|_| UNAVAILABLE)?
             .set_pkce_verifier(challenge.verifier)
-            .request_async(&|r| Self::send(self.http.clone(), self.allow_http, r))
+            .request_async(&|r| Self::send(self.party.http.clone(), self.party.allow_http, r))
             .await
             .map_err(|error| match error {
                 RequestTokenError::Request(error) => error,
                 _ => INVALID,
             })?;
         let id = tokens.id_token().ok_or(INVALID)?;
-        let claims = self
-            .verify(id, &mut clients, None, &challenge.nonce)
+        let (claims, clients) = self
+            .verify(id, Some(&challenge.clients), None, &challenge.nonce)
             .await?;
         if claims.issue_time().timestamp_millis() < created - 60_000 {
             return Err(INVALID);
@@ -559,7 +516,7 @@ impl Provider {
             }
         }
         let id_token = Zeroizing::new(id.to_string());
-        let identity = Self::identity(claims, &Extra::parse(&id_token)?, &self.id, now)?;
+        let identity = Self::identity(claims, &Extra::parse(&id_token)?, &self.party.id, now)?;
         Ok(Grant { identity, id_token })
     }
 

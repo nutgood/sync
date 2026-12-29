@@ -22,6 +22,7 @@ fsync-client = { path = "crates/fsync-client" }
 fsync-client-native = { path = "crates/fsync-client-native" }
 fsync-sqlite = { path = "crates/fsync-sqlite" }
 fsync-server = { path = "crates/fsync-server" }
+fsync-issuer-keys = { path = "crates/fsync-issuer-keys" }
 fsync-oidc = { path = "crates/fsync-oidc" }
 
 # crypto (pure Rust, wasm-friendly)

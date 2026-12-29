@@ -2462,10 +2462,18 @@ pub struct JwksVerifier; // configured issuers + in-process dev issuer
    configured issuer or the dev issuer, else `unauthorized`.
 2. Key: dev issuer → in-process public key. Other issuers → JWKS from discovery
    (`{iss}/.well-known/openid-configuration` → `jwks_uri`), cached 1 h; an unknown `kid`
-   triggers one refetch, at most once per 60 s per issuer. While the issuer cannot be
-   reached, cached keys stay in use until 6 h after they were fetched, and a failed fetch
-   is not repeated for 10 s. Without a usable key the call is then `unavailable`, not
-   `unauthorized`.
+   triggers one refetch, at most once per 60 s per issuer. `fsync_issuer_keys::KeyCache`
+   implements this for the standalone server and for Drive's native applications, whose
+   sets are cached for 5 min:
+   - A fetch fails if the issuer cannot be reached, answers with an HTTP error, or sends
+     metadata that is invalid or names another issuer. It is not repeated for 10 s.
+   - Until a fetch succeeds, cached keys stay in use up to 6 h after they were fetched.
+     Steps 3 and 4 still apply in full. The next successful fetch replaces the whole set.
+   - A token without a usable key is `unavailable` until a fetch succeeds, then
+     `unauthorized` if the issuer's current set does not have its key.
+   - A fetch runs in its own task and is shared by all callers. It records its result even
+     if the request that started it is cancelled. A token whose key is cached waits for it
+     at most 1 s.
 3. `jsonwebtoken::decode` with `Validation`: algorithm from step 1, `iss` exact,
    `aud` ∈ `audiences` when configured (else `validate_aud = false`), `exp` checked against
    `Clock` (disable the library's own time check and compare `exp*1000 + 60,000 > now`,
@@ -3349,8 +3357,8 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
 - **Layer order.** Panics are turned into `internal` inside the CORS layer, so panic
   responses carry CORS headers (S-7.8). `http::with_middleware(routes, state)` applies the
   fallbacks and all cross-cutting layers.
-- **JWKS (S-13.3).** No lock shared between issuers is held across a fetch; concurrent
-  misses on one issuer wait for a single fetch (per-issuer lock).
+- **JWKS (S-13.3).** Each issuer has its own cache. No lock is held across a fetch;
+  concurrent misses on one issuer wait for a single fetch.
 
 ## Implementation note server-storage-1 (storage, quotas, workers: details S-9.4-S-9.7, S-10.6, S-12 left open)
 

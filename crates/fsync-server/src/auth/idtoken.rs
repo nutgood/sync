@@ -2,14 +2,13 @@
 //!
 //! ID tokens are inputs to the ID-token-level calls only; the instance never accepts them
 //! as session credentials (spec 14.2). [`JwksVerifier`] accepts the configured issuers
-//! (keys from their discovery `jwks_uri`, cached 1 h, one refetch per 60 s on an unknown
-//! `kid`) and the in-process dev issuer. While an issuer does not answer, its cached keys
-//! stay in use for up to [`JWKS_STALE_MAX`].
+//! (keys from their discovery `jwks_uri`, cached 1 h) and the in-process dev issuer.
+//! [`fsync_issuer_keys`] has the rules for rotated keys and issuers that do not answer.
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use fsync_issuer_keys::{KeyCache, Miss};
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
@@ -23,13 +22,6 @@ use crate::oidc_dev::DevIssuer;
 
 /// JWKS cache lifetime (S-13.3).
 pub const JWKS_TTL: Duration = Duration::from_secs(3600);
-/// At most one refetch per issuer per this interval on an unknown `kid` (S-13.3).
-pub const JWKS_REFETCH_MIN: Duration = Duration::from_secs(60);
-/// Cached keys no longer count after this, even if the issuer cannot be reached. Bounds how
-/// long a key that the issuer withdrew meanwhile is still accepted.
-pub const JWKS_STALE_MAX: Duration = Duration::from_secs(6 * 3600);
-/// After a failed fetch, requests fail or use older keys at once for this long.
-pub const JWKS_RETRY: Duration = Duration::from_secs(10);
 /// Allowed clock skew for `exp` / `iat` (S-13.3 step 3).
 pub const SKEW_MS: Ms = 60_000;
 
@@ -61,35 +53,33 @@ struct Claims {
     azp: Option<String>,
 }
 
-struct JwksEntry {
-    keys: JwkSet,
-    fetched: Instant,
-    last_refetch: Option<Instant>,
-}
-
-/// What is known about one issuer.
-#[derive(Default)]
-struct IssuerKeys {
-    jwks: Option<JwksEntry>,
-    failed: Option<Instant>,
-}
-
-enum Cached {
-    Key(DecodingKey),
-    /// Too old to use without asking the issuer.
-    Stale(DecodingKey),
-    /// A fresh set without this key.
-    Unknown,
-    Missing,
-}
-
 /// Configured issuers plus the in-process dev issuer.
 pub struct JwksVerifier {
-    issuers: Vec<OidcIssuer>,
+    issuers: Vec<(OidcIssuer, KeyCache<JwkSet>)>,
     dev: Option<Arc<DevIssuer>>,
     http: reqwest::Client,
-    cache: std::sync::Mutex<HashMap<String, IssuerKeys>>,
-    fetch_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+async fn fetch_json<T: serde::de::DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<T, String> {
+    let get = async { http.get(url).send().await?.error_for_status()?.json().await };
+    get.await.map_err(|e: reqwest::Error| e.to_string())
+}
+
+async fn fetch_jwks(http: reqwest::Client, issuer: String) -> Result<JwkSet, String> {
+    let base = issuer.trim_end_matches('/');
+    let disc: Value =
+        fetch_json(&http, &format!("{base}/.well-known/openid-configuration")).await?;
+    if disc.get("issuer").and_then(Value::as_str) != Some(issuer.as_str()) {
+        return Err("discovery issuer mismatch".into());
+    }
+    let jwks_uri = disc
+        .get("jwks_uri")
+        .and_then(Value::as_str)
+        .ok_or("discovery has no jwks_uri")?;
+    fetch_json(&http, jwks_uri).await
 }
 
 impl JwksVerifier {
@@ -100,69 +90,22 @@ impl JwksVerifier {
             .user_agent("fsync-server")
             .build()
             .map_err(|e| IdTokenError::Fetch(e.to_string()))?;
+        let cached = |i: &OidcIssuer| (i.clone(), KeyCache::new(i.issuer.clone(), JWKS_TTL));
         Ok(JwksVerifier {
-            issuers: cfg.issuers.clone(),
+            issuers: cfg.issuers.iter().map(cached).collect(),
             dev,
             http,
-            cache: std::sync::Mutex::new(HashMap::new()),
-            fetch_locks: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
-    async fn fetch_jwks(&self, issuer: &str) -> Result<JwkSet, IdTokenError> {
-        let disc_url = format!(
-            "{}/.well-known/openid-configuration",
-            issuer.trim_end_matches('/')
-        );
-        let disc: Value = self
-            .http
-            .get(&disc_url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| IdTokenError::Fetch(e.to_string()))?
-            .json()
-            .await
-            .map_err(|e| IdTokenError::Fetch(e.to_string()))?;
-        if disc.get("issuer").and_then(Value::as_str) != Some(issuer) {
-            return Err(IdTokenError::Fetch("discovery issuer mismatch".into()));
-        }
-        let jwks_uri = disc
-            .get("jwks_uri")
-            .and_then(Value::as_str)
-            .ok_or_else(|| IdTokenError::Fetch("discovery has no jwks_uri".into()))?;
-        self.http
-            .get(jwks_uri)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| IdTokenError::Fetch(e.to_string()))?
-            .json::<JwkSet>()
-            .await
-            .map_err(|e| IdTokenError::Fetch(e.to_string()))
-    }
-
-    /// The per-issuer fetch lock (single-flight: concurrent misses on one issuer wait for
-    /// one fetch; other issuers are unaffected).
-    fn fetch_lock(&self, issuer: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut g = match self.fetch_locks.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        g.entry(issuer.to_string()).or_default().clone()
-    }
-
-    fn lock_cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, IssuerKeys>> {
-        match self.cache.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
-    }
-
-    /// The key for `(issuer, kid)`, fetching or refetching JWKS per S-13.3 step 2. No
-    /// lock shared between issuers is held across a network fetch.
-    async fn key_for(&self, issuer: &str, kid: Option<&str>) -> Result<DecodingKey, IdTokenError> {
-        let pick = |set: &JwkSet| -> Option<DecodingKey> {
+    /// The key for `kid` of a configured issuer, fetching its JWKS per S-13.3 step 2.
+    async fn key_for(
+        &self,
+        issuer: &str,
+        keys: &KeyCache<JwkSet>,
+        kid: Option<&str>,
+    ) -> Result<DecodingKey, IdTokenError> {
+        let pick = |set: &Arc<JwkSet>| -> Option<DecodingKey> {
             let jwk = match kid {
                 Some(k) => set.find(k)?,
                 None if set.keys.len() == 1 => &set.keys[0],
@@ -170,86 +113,12 @@ impl JwksVerifier {
             };
             DecodingKey::from_jwk(jwk).ok()
         };
-        let lookup = || {
-            let cache = self.lock_cache();
-            let Some(set) = cache.get(issuer).and_then(|e| e.jwks.as_ref()) else {
-                return Cached::Missing;
-            };
-            let age = set.fetched.elapsed();
-            match pick(&set.keys) {
-                Some(k) if age < JWKS_TTL => Cached::Key(k),
-                Some(k) if age < JWKS_STALE_MAX => Cached::Stale(k),
-                None if age < JWKS_TTL => Cached::Unknown,
-                _ => Cached::Missing,
-            }
-        };
-        // Fast path: a fresh cached set holding the key.
-        let cached = lookup();
-        if let Cached::Key(k) = cached {
-            return Ok(k);
-        }
-        let flock = self.fetch_lock(issuer);
-        let _fetching = match (flock.try_lock(), cached) {
-            (Ok(guard), _) => guard,
-            // One request is asking the issuer. The others need not wait for the answer.
-            (Err(_), Cached::Stale(k)) => return Ok(k),
-            (Err(_), _) => flock.lock().await,
-        };
-        // Re-check: another caller may have fetched, or failed to, while we waited.
-        let cached = lookup();
-        if let Cached::Key(k) = cached {
-            return Ok(k);
-        }
-        {
-            let mut cache = self.lock_cache();
-            let entry = cache.entry(issuer.to_string()).or_default();
-            if entry.failed.is_some_and(|t| t.elapsed() < JWKS_RETRY) {
-                return match cached {
-                    Cached::Stale(k) => Ok(k),
-                    _ => Err(IdTokenError::Fetch("the last attempt failed".into())),
-                };
-            }
-            // Unknown kid in a fresh set: one refetch, at most once per 60 s per issuer.
-            if let (Cached::Unknown, Some(set)) = (&cached, &mut entry.jwks) {
-                if set
-                    .last_refetch
-                    .is_some_and(|t| t.elapsed() < JWKS_REFETCH_MIN)
-                {
-                    return Err(IdTokenError::UnknownKey);
-                }
-                set.last_refetch = Some(Instant::now());
-            }
-        }
-        let fetched = self.fetch_jwks(issuer).await;
-        let mut cache = self.lock_cache();
-        let entry = cache.entry(issuer.to_string()).or_default();
-        match fetched {
-            Ok(keys) => {
-                let key = pick(&keys);
-                let last_refetch = entry.jwks.as_ref().and_then(|e| e.last_refetch);
-                entry.failed = None;
-                entry.jwks = Some(JwksEntry {
-                    keys,
-                    fetched: Instant::now(),
-                    last_refetch,
-                });
-                key.ok_or(IdTokenError::UnknownKey)
-            }
-            Err(e) => {
-                entry.failed = Some(Instant::now());
-                if let Some(set) = &mut entry.jwks {
-                    // Not an answer about the key: ask again after the pause.
-                    set.last_refetch = None;
-                }
-                match cached {
-                    Cached::Stale(k) => {
-                        tracing::warn!(issuer, "using cached issuer keys: {e}");
-                        Ok(k)
-                    }
-                    _ => Err(e),
-                }
-            }
-        }
+        keys.find(pick, || fetch_jwks(self.http.clone(), issuer.to_string()))
+            .await
+            .map_err(|miss| match miss {
+                Miss::Unavailable => IdTokenError::Fetch(format!("no answer from {issuer}")),
+                Miss::Unknown => IdTokenError::UnknownKey,
+            })
     }
 
     async fn verify_inner(&self, token: &str, now: Ms) -> Result<VerifiedIdentity, IdTokenError> {
@@ -274,11 +143,11 @@ impl JwksVerifier {
             .to_string();
         // Step 2: key.
         let dev = self.dev.as_ref().filter(|d| d.issuer() == iss);
-        let configured = self.issuers.iter().find(|i| i.issuer == iss);
+        let configured = self.issuers.iter().find(|(i, _)| i.issuer == iss);
         let (key, audiences) = match (dev, configured) {
             (Some(d), _) => (d.decoding_key().clone(), None),
-            (None, Some(c)) => (
-                self.key_for(&iss, header.kid.as_deref()).await?,
+            (None, Some((c, keys))) => (
+                self.key_for(&iss, keys, header.kid.as_deref()).await?,
                 c.audiences.clone(),
             ),
             (None, None) => return Err(IdTokenError::UntrustedIssuer),
@@ -524,33 +393,53 @@ mod tests {
     }
 
     /// server.md S-13.3: while the issuer does not answer, a cached key still verifies,
-    /// requests do not queue for one attempt each, and an unknown key is a fetch error
-    /// rather than an invalid token.
+    /// and an unknown key is a fetch error until the issuer has answered.
     #[tokio::test]
-    async fn unresponsive_issuer_uses_cached_keys_and_shares_a_failure() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    async fn outages_keep_cached_keys_and_are_not_invalid_tokens() {
+        use axum::{Json, http::StatusCode, routing::get};
+        use fsync_issuer_keys::{RETRY, STALE_MAX};
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        async fn advance(by: Duration) {
+            tokio::time::pause();
+            tokio::time::advance(by).await;
+            tokio::time::resume();
+        }
+
         let d = tempfile::tempdir().unwrap();
         let clock = ManualClock::new(1_700_000_000_000);
         let now = clock.now_ms();
-        let attempts = Arc::new(AtomicUsize::new(0));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/oidc", listener.local_addr().unwrap());
-        let count = attempts.clone();
-        let _refusing = tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
-                count.fetch_add(1, SeqCst);
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                drop(socket);
-            }
-        });
-        let mint = |file: &str| {
-            let dev = DevIssuer::load_or_create(&d.path().join(file), url.clone(), clock.clone())
-                .unwrap();
-            let keys = serde_json::from_value::<JwkSet>(dev.jwks_json()).unwrap();
-            (dev.mint("a@b.c", "app", true, 3600, None).unwrap(), keys)
+        let issuer = |file: &str| {
+            DevIssuer::load_or_create(&d.path().join(file), url.clone(), clock.clone()).unwrap()
         };
-        let (known, keys) = mint("known.der");
-        let (unknown, _) = mint("unknown.der");
+        let (old, new) = (issuer("old.der"), issuer("new.der"));
+        let mint = |dev: &DevIssuer| dev.mint("a@b.c", "app", true, 3600, None).unwrap();
+        let (known, rotated) = (mint(&old), mint(&new));
+        let made_up = mint(&issuer("other.der"));
+        let state = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+        let (down, switched) = (&state.0, &state.1);
+        let (disc, sets) = (
+            serde_json::json!({"issuer": url, "jwks_uri": format!("{url}/jwks")}),
+            [old.jwks_json(), new.jwks_json()],
+        );
+        let (s1, s2) = (state.clone(), state.clone());
+        let app = axum::Router::new()
+            .route(
+                "/oidc/.well-known/openid-configuration",
+                get(move || async move {
+                    if s1.0.load(SeqCst) {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    Ok(Json(disc))
+                }),
+            )
+            .route(
+                "/oidc/jwks",
+                get(move || async move { Json(sets[usize::from(s2.1.load(SeqCst))].clone()) }),
+            );
+        let _serving = tokio::spawn(async move { axum::serve(listener, app).await });
         let cfg = OidcConfig {
             issuers: vec![OidcIssuer {
                 issuer: url.clone(),
@@ -558,54 +447,35 @@ mod tests {
             }],
             ..OidcConfig::default()
         };
-        let v = Arc::new(JwksVerifier::new(&cfg, None).unwrap());
-        let cache = |age: Duration| {
-            v.lock_cache().insert(
-                url.clone(),
-                IssuerKeys {
-                    jwks: Some(JwksEntry {
-                        keys: keys.clone(),
-                        fetched: Instant::now().checked_sub(age).unwrap(),
-                        last_refetch: None,
-                    }),
-                    failed: None,
-                },
-            );
-        };
-        let all = |token: &str| {
-            let calls = (0..8).map(|_| {
-                let (v, token) = (v.clone(), token.to_string());
-                async move { v.verify(&token, now).await }
-            });
-            futures_util::future::join_all(calls)
-        };
+        let v = JwksVerifier::new(&cfg, None).unwrap();
+        let unavailable =
+            |r: Result<VerifiedIdentity, IdTokenError>| matches!(r, Err(IdTokenError::Fetch(_)));
 
-        cache(JWKS_TTL);
-        for r in all(&known).await {
-            assert_eq!(r.unwrap().email.as_deref(), Some("a@b.c"));
-        }
-        assert_eq!(attempts.swap(0, SeqCst), 1);
-
-        cache(JWKS_TTL);
-        for r in all(&unknown).await {
-            assert!(matches!(r, Err(IdTokenError::Fetch(_))), "{r:?}");
-        }
-        assert_eq!(attempts.swap(0, SeqCst), 1);
-
-        // Neither a fresh set nor its keys are lost by a failed refetch.
-        cache(Duration::ZERO);
-        for r in all(&unknown).await {
-            assert!(matches!(r, Err(IdTokenError::Fetch(_))), "{r:?}");
-        }
         assert!(v.verify(&known, now).await.is_ok());
-        assert_eq!(attempts.swap(0, SeqCst), 1);
+        down.store(true, SeqCst);
+        advance(JWKS_TTL).await;
+        assert!(v.verify(&known, now).await.is_ok());
+        assert_eq!(
+            v.verify(&known, now + 3_600_000 + SKEW_MS)
+                .await
+                .unwrap_err(),
+            IdTokenError::Expired
+        );
+        for _ in 0..2 {
+            assert!(unavailable(v.verify(&rotated, now).await));
+        }
+        advance(STALE_MAX).await;
+        assert!(unavailable(v.verify(&known, now).await));
 
-        // Cached keys do not outlive the issuer indefinitely.
-        cache(JWKS_STALE_MAX);
-        assert!(matches!(
-            v.verify(&known, now).await,
-            Err(IdTokenError::Fetch(_))
-        ));
-        assert_eq!(attempts.load(SeqCst), 1);
+        down.store(false, SeqCst);
+        switched.store(true, SeqCst);
+        advance(RETRY).await;
+        assert!(v.verify(&rotated, now).await.is_ok());
+        for token in [&known, &made_up] {
+            assert_eq!(
+                v.verify(token, now).await.unwrap_err(),
+                IdTokenError::UnknownKey
+            );
+        }
     }
 }

@@ -51,6 +51,7 @@ does not establish compatibility with another implementation.
 | `fsync-document` | Core | Loro 1.x rich text, string fields and lists, peer ownership, bounded import, snapshots and canonical state |
 | `fsync-client` | Core | [SDK](decisions/client.md), sync, local replica and outbox, objects, identity, sharing, [machine grants](machines.md), pins, live updates, documents, views, [typed metadata](typed-metadata.md), [logs, reducers and blobs](streams.md) |
 | `fsync-sqlite` | Native and Wasm | Optional [application database](sqlite-example.md) built on encrypted streams, with local SQL, conflict resolution, schema versions and import/export |
+| `fsync-issuer-keys` | Native | Cached signing keys of an identity provider, shared by the server and Drive |
 | `fsync-client-native` | Native | File store, clock, HTTP via reqwest and rustls, WebSocket via tokio-tungstenite, runtime adapter and CLI |
 | `fsync-web` | Browser | Drive worker adapter via wasm-bindgen, browser storage and networking callbacks |
 | `drive` | Native | Self-hosted executable serving the Svelte app, local account service and Sync endpoints on one origin |

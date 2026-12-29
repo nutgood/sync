@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+fsync-issuer-keys.workspace = true
 http = "1"
 openidconnect.workspace = true
 reqwest.workspace = true
@@ -23,3 +24,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
