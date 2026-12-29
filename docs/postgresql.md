@@ -155,6 +155,13 @@ The Compose and Helm helpers omit the contents of unlogged tables in the dedicat
 
 ## Integration tests
 
+To run every live PostgreSQL test, use Docker and Python with `boto3`. [The script](../scripts/test-postgres.py) starts a temporary PostgreSQL 19 and object store, and gives each test its own database. CI runs the same command. A new ignored test needs an entry in the script, or it stops with the test's name.
+
+```sh
+python3 scripts/test-postgres.py
+```
+
+To use your own server instead, follow the steps below.
 Use separate disposable databases for each test. The migration test requires an empty destination. Neither test reads the deployment connection variables.
 
 ```sh
