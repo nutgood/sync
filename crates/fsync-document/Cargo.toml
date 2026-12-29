@@ -21,6 +21,8 @@ loro.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_columnar.workspace = true
+# The checksum of an encoded history, in the version that the engine uses.
+xxhash-rust = { version = "0.8.21", default-features = false, features = ["xxh32"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }

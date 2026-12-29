@@ -351,6 +351,11 @@ fn every_platform_accepts_the_same_history_up_to_the_encoded_limit() {
     ));
 }
 
+/// Compared with literals to show that every host stores the same bytes.
+fn digest(bytes: &[u8]) -> String {
+    hex(&hash::hash(ctx::DOC_STATE, &[bytes])[..8])
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -461,15 +466,77 @@ fn costly_updates_are_rejected_before_the_engine_loads_them() {
             .unwrap()
     };
     assert_eq!(next.replica.content().text(), "BLake 🛶");
-    // The history and the update count together, whatever their order.
-    let total = start.replica.cost + cost_of(&next.update);
-    let _exact = Budget::cost(total);
-    assert!(start.replica.apply(A, &next.update).is_ok());
-    let _less = Budget::cost(total - 1);
+}
+
+/// An earlier build judged a change almost on its own once the history before
+/// it was close to the budget. Such a change has to stay valid.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn the_cost_of_a_change_and_of_its_history_are_limited_separately() {
+    let small = make();
+    let large = small
+        .replica
+        .edit(B, peer(12), None, &[insert(0, &"long ".repeat(400))])
+        .unwrap()
+        .unwrap();
+    let tiny = large
+        .replica
+        .edit(A, Some(small.peer), None, &[insert(0, "B")])
+        .unwrap()
+        .unwrap();
+    for (history, author, change) in [
+        (&small.replica, B, &large), // The change costs more.
+        (&large.replica, A, &tiny),  // The history costs more.
+    ] {
+        let limit = history.cost.max(cost_of(&change.update));
+        assert!(change.replica.cost > limit);
+        let _exact = Budget::cost(limit);
+        let last = history.apply(author, &change.update).unwrap();
+        assert_eq!(last.state_hash(), change.replica.state_hash());
+        // A fresh device opens the result, and neither accepts more.
+        let opened = Replica::restore(&last.snapshot(), last.state_hash()).unwrap();
+        assert_eq!(opened.content(), last.content());
+        for full in [last, opened] {
+            let edit = full.edit(B, None, None, &[insert(0, "x")]);
+            assert_eq!(edit.err(), Some(Error::Limit));
+            let other = Replica::default()
+                .edit(B, peer(40), None, &[insert(0, "x")])
+                .unwrap()
+                .unwrap()
+                .replica;
+            for joined in [full.join_independent(&other), other.join_independent(&full)] {
+                assert_eq!(joined.err(), Some(Error::Limit));
+            }
+        }
+        let _less = Budget::cost(limit - 1);
+        assert_eq!(
+            history.apply(author, &change.update).err(),
+            Some(Error::Limit)
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn independent_histories_join_up_to_the_cost_of_each() {
+    let [a, b] = [(A, 7, "left"), (B, 19, "right and longer")].map(|(author, id, text)| {
+        Replica::default()
+            .edit(author, peer(id), None, &[insert(0, text)])
+            .unwrap()
+            .unwrap()
+            .replica
+    });
+    let _exact = Budget::cost(a.cost.max(b.cost));
+    let joined = a.join_independent(&b).unwrap();
     assert_eq!(
-        start.replica.apply(A, &next.update).err(),
-        Some(Error::Limit)
+        joined.snapshot(),
+        b.join_independent(&a).unwrap().snapshot()
     );
+    assert!(Replica::restore(&joined.snapshot(), joined.state_hash()).is_ok());
+    let _less = Budget::cost(a.cost.max(b.cost) - 1);
+    for result in [a.join_independent(&b), b.join_independent(&a)] {
+        assert_eq!(result.err(), Some(Error::Limit));
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -490,7 +557,7 @@ fn a_history_over_the_cost_of_a_change_still_opens_and_can_be_copied() {
 }
 
 type Workload = (&'static str, fn(&LoroDoc, usize));
-const WORKLOADS: [Workload; 9] = [
+const WORKLOADS: [Workload; 13] = [
     ("field deletions", |d, n| {
         let fields = d.get_map("fields");
         for _ in 0..n {
@@ -541,7 +608,41 @@ const WORKLOADS: [Workload; 9] = [
         let value = LoroValue::List(vec![LoroValue::Map(entry.into()); n].into());
         d.get_list("items").insert(0, value).unwrap();
     }),
+    ("changes", following::<0>),
+    ("changes after 1 author", following::<1>),
+    ("changes after 9 authors", following::<9>),
+    ("changes after 50 authors", following::<50>),
 ];
+
+/// `n` changes that each follow the latest change of `OTHERS` other authors.
+fn following<const OTHERS: u64>(d: &LoroDoc, n: usize) {
+    let others: Vec<_> = (0..OTHERS).map(|i| writer(100 + i * 7919)).collect();
+    for i in 0..n {
+        let updates: Vec<_> = others.iter().map(|other| set_field(other, i)).collect();
+        d.import_batch(&updates).unwrap();
+        set_field(d, i);
+    }
+}
+
+/// One change to a field of this author, and its update.
+fn set_field(d: &LoroDoc, value: usize) -> Vec<u8> {
+    let before = d.oplog_vv();
+    let key = d.peer_id().to_string();
+    let value = value.to_string();
+    d.get_map("fields").insert(&key, value).unwrap();
+    d.commit();
+    d.export(ExportMode::updates(&before)).unwrap()
+}
+
+/// An author outside of any replica. Without a budget, which the engine would
+/// compare with its whole history after every change.
+fn writer(id: u64) -> LoroDoc {
+    let doc = LoroDoc::new();
+    doc.set_record_timestamp(false);
+    doc.set_change_merge_interval(0);
+    doc.set_peer_id(id).unwrap();
+    doc
+}
 
 /// The limit relies on this relation: at most the engine's estimate on the
 /// smallest host, so that nothing it could load is rejected, and close enough
@@ -549,28 +650,142 @@ const WORKLOADS: [Workload; 9] = [
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn portable_cost_follows_the_engine_estimate() {
+    let (mut history, mut state) = (0_f64, 0_f64);
     for (name, build) in WORKLOADS {
         let measure = |n| {
-            let doc = LoroDoc::new();
-            doc.set_peer_id(9).unwrap();
+            let doc = writer(9);
             build(&doc, n);
             doc.commit();
             let update = doc.export(ExportMode::all_updates()).unwrap();
             let loaded = LoroDoc::new();
             loaded.set_memory_budget(MemoryBudget::new().with_max_doc_bytes(1 << 30));
             loaded.import(&update).unwrap();
-            let engine = loaded.memory_stats().change_cache_bytes;
-            (cost_of(&update) as f64, engine as f64)
+            let stats = loaded.memory_stats();
+            let history = stats.change_cache_bytes + stats.dag_bytes;
+            let state = stats.total_bytes - history;
+            let cost = cost_of(&update) as usize;
+            [update.len(), cost, history, state].map(|n| n as f64)
         };
-        let (small, large) = (measure(300), measure(900));
-        let ratio = (large.1 - small.1) / (large.0 - small.0);
-        let expected = if cfg!(target_pointer_width = "32") {
-            1.0..1.1
-        } else {
-            1.0..1.6
-        };
-        assert!(expected.contains(&ratio), "{name}: {ratio}");
+        let [small, large] = [200, 600].map(measure);
+        let [bytes, cost, in_history, in_state] = [0, 1, 2, 3].map(|i| large[i] - small[i]);
+        let ratio = in_history / cost;
+        println!("{name}: {ratio:.2}, and {:.2} besides", in_state / cost);
+        assert!(ratio >= 1.0, "{name}: {ratio}");
+        history = history.max(ratio * (2 * MAX_COST) as f64);
+        // Most operations need some bytes of their own in the update.
+        let largest = (cost / bytes * MAX_UPDATE as f64).min(MAX_COST as f64);
+        state = state.max(in_state / cost * largest);
     }
+    // The visible state is limited once a change is accepted, so only that of
+    // the change itself counts. This is where the engine would start to
+    // reorganize its history, still short of its budget.
+    let bytes = history + state;
+    println!("at most {bytes}");
+    assert!(bytes < 0.85 * MEMORY_BUDGET as f64, "{bytes}");
+}
+
+/// Hundreds of concurrent authors, and then changes that follow all of them.
+fn fan_in() -> Replica {
+    let base = make().replica;
+    let mut replica = base.clone();
+    let ids: Vec<_> = (0..300_u64)
+        .map(|i| (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (i % 40) & !0x1ff | i)
+        .collect();
+    for (i, &id) in ids.iter().enumerate() {
+        let author = DeviceId([i as u8; 16]);
+        let text = format!("{i} ");
+        let change = base.edit(author, peer(id), None, &[insert(i % 6, &text)]);
+        replica = replica
+            .apply(author, &change.unwrap().unwrap().update)
+            .unwrap();
+    }
+    assert_eq!(replica.owners.len(), 301);
+    let len = replica.content().text().chars().count();
+    // These have to refer to some of the authors before the dependencies do.
+    let deletions: Vec<_> = (0..40)
+        .map(|i| Edit::Splice {
+            at: (i * 97) % (len - 40),
+            delete: 1,
+            insert: String::new(),
+        })
+        .collect();
+    let change = replica.edit(B, peer(1000), None, &deletions).unwrap();
+    change.unwrap().replica
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_change_that_follows_hundreds_of_authors_is_stored_alike_everywhere() {
+    let replica = fan_in();
+    assert_eq!((replica.updates.len(), replica.cost), (26_143, 86_424));
+    assert_eq!(digest(&replica.updates), "f3bb944d2121e61e");
+    assert_eq!(
+        hex(&replica.state_hash()),
+        "a8bb616907017ee141b9f744dfb5a95f76aebf3cd77f8229e5b139a041eb6b78"
+    );
+    let opened = Replica::restore(&replica.snapshot(), replica.state_hash()).unwrap();
+    assert_eq!(opened.content(), replica.content());
+}
+
+/// The limit applies to the stored bytes, and to the last one of them.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_shared_history_ends_exactly_at_the_size_limit() {
+    let heavy = Heavy::new();
+    let mut replica = Replica::default();
+    for _ in 0..7 {
+        replica = replica.apply(A, &heavy.next(500_000)).unwrap();
+    }
+    let base = replica.clone();
+    for (author, id) in [(B, 12), (A, 13), (B, 14)] {
+        let change = base.edit(author, peer(id), None, &[insert(0, "né")]);
+        replica = replica
+            .apply(author, &change.unwrap().unwrap().update)
+            .unwrap();
+    }
+    let fill = |len: usize| {
+        let value = Some("v".repeat(len));
+        let key = "k".into();
+        replica.edit(A, peer(15), None, &[Edit::Field { key, value }])
+    };
+    let size = |r: &Replica| r.updates.len() + 20 + r.owners.len() * 27;
+    let trial = size(&fill(400_000).unwrap().unwrap().replica);
+    let len = 400_000 + MAX_SNAPSHOT - trial;
+    let full = fill(len).unwrap().unwrap().replica;
+    assert_eq!(size(&full), MAX_SNAPSHOT);
+    assert!(full.snapshot().len() <= MAX_SNAPSHOT);
+    assert!(Replica::restore(&full.snapshot(), full.state_hash()).is_ok());
+    assert_eq!(fill(len + 1).err(), Some(Error::Limit));
+}
+
+/// A snapshot of an earlier build holds what its engine wrote, which could be
+/// longer than what is stored now.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn snapshots_of_earlier_builds_open_and_become_portable() {
+    let replica = fan_in();
+    let doc = load_history(&replica.updates).unwrap();
+    let raw = doc.export(ExportMode::all_updates()).unwrap();
+    assert_ne!(raw, replica.updates);
+    // Both describe the same causal graph.
+    let engine = load_history(&raw).unwrap();
+    for &peer in replica.owners.keys() {
+        let change = |d: &LoroDoc| d.get_change(ID::new(peer, 0)).unwrap().deps;
+        assert_eq!(change(&engine), change(&doc));
+    }
+    assert_eq!(doc.get_change(ID::new(1000, 0)).unwrap().deps.len(), 300);
+    let mut earlier = replica.clone();
+    earlier.updates = raw;
+    let opened = Replica::restore(&earlier.snapshot(), replica.state_hash()).unwrap();
+    let edit = |r: &Replica| {
+        let change = r.edit(A, peer(3), None, &[insert(0, "x")]);
+        change.unwrap().unwrap().replica.snapshot()
+    };
+    assert_eq!(edit(&opened), edit(&replica));
+    assert_eq!(
+        Replica::restore(&vec![0; MAX_STORED + 1], [0; 32]).err(),
+        Some(Error::Limit)
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -629,10 +844,8 @@ fn ordinary_shared_history_costs_the_same_everywhere() {
         assert_eq!(saved.cost, replica.cost);
     }
     assert_eq!(replica.content().frontier.len(), 3);
-    // The engine's own encoding has a different length on some hosts.
-    let size = cost::size(&replica.updates).unwrap();
-    assert!(size.abs_diff(replica.updates.len()) < 40);
-    assert_eq!((size, replica.cost), (2568, 22_936));
+    assert_eq!((replica.updates.len(), replica.cost), (2568, 25_384));
+    assert_eq!(digest(&replica.updates), "1c2dee35c0b290a5");
     assert_eq!(
         hex(&replica.state_hash()),
         "1125a442acbff61968a12d43f455789723b62f48704c2adb8cc14f2ef1f1ab96"

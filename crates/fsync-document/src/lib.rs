@@ -24,24 +24,25 @@ mod cost;
 pub const MAX_UPDATE: usize = 512 * 1024;
 /// Fits in a single padded snapshot chunk even with a version and peer table.
 pub const MAX_SNAPSHOT: usize = 4_000_000;
-/// Longest encoding of a snapshot of that size on any device, see `cost::size`.
-/// It still fits in one chunk.
-const MAX_ENCODED: usize = MAX_SNAPSHOT + cost::ORDER_MARGIN;
+/// Longest snapshot that opens. Every snapshot is now stored in a portable form
+/// within `MAX_SNAPSHOT`. An earlier build stored what its engine produced and
+/// allowed this much more for it. It still fits in one chunk.
+const MAX_STORED: usize = MAX_SNAPSHOT + 128 * 1024;
 /// Budget for encoded visible state, including rich text attributes.
 pub const MAX_VISIBLE: usize = 512 * 1024;
 const MAX_PEERS: usize = 4096;
 const MAX_OPS: i64 = 8_000_000;
 const MAX_CELLS: usize = 16384;
 const MAX_CHANGES: u32 = 100_000;
-/// What a change may cost together with the history it extends, in the portable
-/// units of the `cost` module. This is the budget of earlier builds, which
-/// compared it with an estimate that depends on the device. The units follow
-/// the lowest of those estimates, so every history that any build could load
-/// stays below it.
+/// What a change may cost, and what the history it extends may cost, in the
+/// portable units of the `cost` module. This is the budget of earlier builds,
+/// which compared it with an estimate that depends on the device. The units
+/// follow the lowest of those estimates, so every history that any build could
+/// load stays below it. Both are compared on their own because an engine near
+/// its budget moved the history out of the way before it loaded a change.
 const MAX_COST: u64 = 96 * 1024 * 1024;
-/// A snapshot may cost more than a history that still accepts changes. An
-/// earlier build could pass its budget with the last update it accepted, and
-/// that document must still open and export.
+/// What a change and the history before it may cost once merged. A document
+/// over `max_cost` opens, but it accepts no further changes.
 fn max_stored_cost() -> u64 {
     2 * max_cost()
 }
@@ -51,7 +52,8 @@ const COPY_MARGIN: usize = 64;
 /// A local safety stop, never a validity rule. The engine estimates memory
 /// from the size of its own types, so the same history costs more on a 64-bit
 /// host than in WebAssembly. The portable cost is identical on every device and
-/// keeps that estimate below about 300 MiB.
+/// keeps that estimate below about 370 MiB. From 85% of the budget on, the
+/// engine would also start to reorganize its history.
 const MEMORY_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Failure of one atomic engine operation. Data from the document never appears here.
@@ -409,7 +411,7 @@ fn fresh() -> Result<LoroDoc> {
     d.try_set_memory_budget(
         MemoryBudget::new()
             .with_max_doc_bytes(memory_budget())
-            .with_max_import_blob_bytes(MAX_ENCODED)
+            .with_max_import_blob_bytes(MAX_STORED)
             .with_max_pending_bytes(0)
             .with_max_kv_block_cache_bytes(2 * 1024 * 1024)
             .with_max_decoded_value_cache_bytes(2 * 1024 * 1024),
@@ -523,9 +525,6 @@ fn read_content(d: &LoroDoc) -> Result<Content> {
 fn load_history(updates: &[u8]) -> Result<LoroDoc> {
     let d = fresh()?;
     if !updates.is_empty() {
-        if updates.len() > MAX_ENCODED {
-            return Err(Error::Limit);
-        }
         let meta = LoroDoc::decode_import_blob_meta(updates, true).map_err(|_| Error::Invalid)?;
         if !matches!(meta.mode, EncodedBlobMode::Updates) || meta.change_num > MAX_CHANGES {
             return Err(Error::Invalid);
@@ -648,7 +647,7 @@ impl Replica {
     /// comes from the verified tree, never from the untrusted snapshot itself.
     pub fn restore(bytes: &[u8], expected: [u8; 32]) -> Result<Self> {
         isolated(|| {
-            if bytes.len() > MAX_ENCODED {
+            if bytes.len() > MAX_STORED {
                 return Err(Error::Limit);
             }
             let mut r = Decoder::new(bytes);
@@ -717,7 +716,7 @@ impl Replica {
             let mut expected = self.content.frontier.clone();
             expected.extend(&other.content.frontier);
             check_vector(&expected)?;
-            if self.cost.saturating_add(other.cost) > max_cost() {
+            if self.cost.max(other.cost) > max_cost() {
                 return Err(Error::Limit);
             }
             let d = load_history(&self.updates)?;
@@ -743,13 +742,18 @@ impl Replica {
         let hash = content.digest(&owners, max_visible)?;
         let updates = d
             .export(ExportMode::all_updates())
-            .map_err(|_| Error::Invalid)?;
-        if cost::size(&updates)? + 20 + owners.len() * 27 > MAX_SNAPSHOT
+            .map_err(|_| Error::Engine)?;
+        // The engine wrote these bytes itself. If they cannot be read, that says
+        // nothing about the update.
+        let (updates, cost) = cost::canonical(updates, max_stored_cost()).map_err(|e| match e {
+            Error::Limit => Error::Limit,
+            _ => Error::Engine,
+        })?;
+        if updates.len() + 20 + owners.len() * 27 > MAX_SNAPSHOT
             || d.len_changes() > MAX_CHANGES as usize
         {
             return Err(Error::Limit);
         }
-        let cost = cost::measure(&updates, max_stored_cost())?;
         Ok(Self {
             content,
             owners,
@@ -770,8 +774,11 @@ impl Replica {
             if update.is_empty() || update.len() > MAX_UPDATE + margin {
                 return Err(Error::Limit);
             }
+            if self.cost > max_cost() {
+                return Err(Error::Limit);
+            }
             // Reading even the metadata makes the engine decode every operation.
-            cost::measure(update, max_cost().saturating_sub(self.cost))?;
+            cost::measure(update, max_cost())?;
             let m = LoroDoc::decode_import_blob_meta(update, true).map_err(|_| Error::Invalid)?;
             if !matches!(m.mode, EncodedBlobMode::Updates)
                 || m.change_num == 0
