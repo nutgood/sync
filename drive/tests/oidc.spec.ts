@@ -457,6 +457,35 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
   } finally {await close();}
 });
 
+test("a grant from a cancelled sign-in window is revoked",async({page,context,request})=>{
+  const {drive,provider,close}=await start({open:true});
+  try {
+    let release!:()=>void;
+    const held=new Promise<void>(done=>{release=done;});
+    let issued="";
+    await context.route("**/v1/identity/oidc/finish",async route=>{
+      const response=await route.fetch();
+      issued=(await response.json()).token;
+      await held;
+      await route.fulfill({response});
+    });
+    const lookup=async()=>(await request.post(drive.origin+"/v1/recovery/master-blob",{data:{id_token:issued}})).status();
+    await page.goto(drive.origin+"/join/test#key");
+    const [popup]=await Promise.all([page.waitForEvent("popup"),authButton(page).click()]);
+    await expect.poll(()=>issued.length).toBe(64);
+    expect(await lookup()).not.toBe(401);
+    await button(page,"Cancel").click();
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    const revoked=page.waitForResponse(r=>r.url().endsWith("/v1/identity/logout"));
+    release();
+    expect((await revoked).status()).toBe(204);
+    expect(await lookup()).toBe(401);
+    if (!popup.isClosed()) await popup.close();
+    await expect(authButton(page)).toBeEnabled();
+    expect(provider.exchanges).toBe(1);
+  } finally {await close();}
+});
+
 test("a reload waits briefly for the previous writer without starting a second one",async({page,context})=>{
   const {drive,provider,close}=await start({only:true,open:true});
   try {

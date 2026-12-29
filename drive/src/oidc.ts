@@ -129,7 +129,14 @@ export function connectInWindow(signal:AbortSignal):Promise<OidcGrant> {
       receiver.close();
     }
     function cancel() {
-      close();
+      signal.removeEventListener("abort",cancel);
+      clearTimeout(timer);
+      // The other window can still finish. Revoke a grant nobody will use.
+      receiver.onmessage=(event:MessageEvent<Result>)=>{
+        receiver.close();
+        if ("grant" in event.data) discardGrant(event.data.grant);
+      };
+      setTimeout(()=>receiver.close(),6*60_000);
       reject(new Error("Sign-in was cancelled or expired. Try again."));
     }
     signal.addEventListener("abort",cancel,{once:true});
