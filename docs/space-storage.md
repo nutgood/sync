@@ -83,7 +83,8 @@ Use lowercase hex Sync account IDs. The server applies the installation,
 tenant and user defaults in that order, one field at a time. A user can
 belong to one tenant. An optional `home` field suggests a profile for a
 new home. Global creation and enrollment limits still apply. Granting a
-folder creates a child space with its parent's pool. Objects already shared
+folder normally creates a child space with its parent's pool. Imported
+folders must stay on the original mount. Objects already shared
 with the parent keep the original reference.
 
 Use a **new, empty, private** directory or S3 prefix for each pool. Back up
@@ -178,6 +179,13 @@ You can give everyone on a Sync server access to the same folder, including
 people who join later. For example, mount an NFS export at `/mnt/team`
 and open its files in Drive. Other apps can keep using the same paths.
 Edits go both ways. Each user signs in with their own account.
+
+Share the whole imported space. Splitting out a single file or folder would
+remove its path from the mount, so Sync refuses that operation. To share
+one item, copy it into another space and share the copy. The copy has its
+own history. If an older release already created a separate share under an
+import, publication pauses to protect the original files. Check the separate
+space in Drive and back up both copies before reconnecting the folder.
 
 Sync reads and writes the mount as its service user. Drive permissions
 apply to the whole space. They do not reflect individual file permissions

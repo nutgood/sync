@@ -44,8 +44,9 @@ pub(super) fn status(
     tx: &mut dyn ReadTx,
     space: &Space,
     published: bool,
+    binding: Option<&adoption::Binding>,
 ) -> Result<Option<ServerSharing>, StoreError> {
-    let Some(binding) = adoption::binding(tx, space)?.filter(|b| b.pending.is_none()) else {
+    let Some(binding) = binding.filter(|b| b.pending.is_none()) else {
         return Ok(None);
     };
     let grant = signed(tx, space)?;
@@ -74,7 +75,8 @@ pub(in crate::pools) fn set_limit(
             "Choose a published plaintext import.",
         ))?;
     let state = get::<State>(tx, STATE, space)?.unwrap_or_default();
-    let current = status(tx, space, state.published.is_some())?.ok_or(ControlError::Stale)?;
+    let current =
+        status(tx, space, state.published.is_some(), Some(&binding))?.ok_or(ControlError::Stale)?;
     if binding.limit != previous || current.access != access {
         return Err(ControlError::Stale);
     }

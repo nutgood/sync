@@ -17,7 +17,7 @@ struct View {
 }
 
 impl View {
-    async fn load(space: &Replica) -> Checked<Self> {
+    async fn load(space: &Replica, imported: bool) -> Checked<Self> {
         let root = space.node("/").await?.ok_or(Failure::Identity)?.id();
         let listing = space.directory().await?;
         let mut folders = vec![(root, String::new())];
@@ -41,6 +41,9 @@ impl View {
                         NodeKind::File if row.version.is_some() => {}
                         // Never traverse mounts with a parent's credentials.
                         // Collaborative data stays in its own Sync records.
+                        // A previous release could split a folder out of an
+                        // imported space. Its absence is not a NAS deletion.
+                        NodeKind::Mount if imported => return Err(Failure::ImportedMount),
                         NodeKind::Mount | NodeKind::Document => continue,
                         _ => return Err(Failure::Unsupported),
                     }
@@ -130,7 +133,7 @@ impl Pass<'_> {
         if !self.space.pending().await?.is_empty() {
             return Err(Failure::Replica);
         }
-        self.view = View::load(&self.space).await?;
+        self.view = View::load(&self.space, self.lease.import.is_some()).await?;
         Ok(())
     }
 
@@ -658,7 +661,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     }
     let previous = lease.history().await?;
     let space = replica::resume(lease).await?;
-    let view = View::load(&space).await?;
+    let view = View::load(&space, lease.import.is_some()).await?;
     let mut pass = Pass {
         lease,
         tree,

@@ -405,6 +405,11 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(dialog(page)).toHaveCount(0);
       await expect(publication).toContainText("Published",{timeout:30_000});
       await expect(open(page,"Reports")).toBeVisible();
+      await action(page,"Reports","Share");
+      await expect(dialog(page)).toContainText("Share the whole space");
+      await expect(dialog(page)).not.toContainText("Share by link");
+      await button(page,"Done").click();
+      expect(readFileSync(join(source,"Reports","May.txt"),"utf8")).toBe("From the NAS");
       provider.subject="existing";
       provider.email="existing@example.org";
       const waiting=await existing.newPage();

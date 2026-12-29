@@ -3,7 +3,7 @@ use crate::{BlobKey, SqliteStore};
 use std::fs;
 use tempfile::{TempDir, tempdir};
 
-fn fixture() -> (TempDir, Config, Arc<dyn MetaStore>) {
+pub(super) fn fixture() -> (TempDir, Config, Arc<dyn MetaStore>) {
     let dir = tempdir().unwrap();
     let cfg = Config {
         data_dir: dir.path().join("data"),
@@ -20,7 +20,7 @@ fn fixture() -> (TempDir, Config, Arc<dyn MetaStore>) {
     (dir, cfg, db)
 }
 
-fn configure(cfg: &Config, rules: &str) {
+pub(super) fn configure(cfg: &Config, rules: &str) {
     let file = cfg.storage_file.as_ref().unwrap();
     let dir = file.parent().unwrap();
     fs::write(

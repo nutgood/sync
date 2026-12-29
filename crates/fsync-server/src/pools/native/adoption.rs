@@ -294,3 +294,49 @@ impl work::Lease {
         }
     }
 }
+
+/// The server must reject a split even for clients predating the status flag.
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn imported_folder_cannot_be_rebound_as_an_independent_child() {
+    use crate::pools::tests::{configure, fixture};
+    let (_dir, cfg, db) = fixture();
+    configure(
+        &cfg,
+        r#"[defaults]
+plaintext = {pool="a",layout="native"}"#,
+    );
+    let pools = Pools::open(&cfg, db.clone()).await.unwrap();
+    run_write(db, move |tx| {
+        let parent = [1; 16];
+        let child = [2; 16];
+        let owner = [3; 32];
+        let plain = Confidentiality::Plaintext;
+        pools.bind_new(tx, parent, owner, None, plain)?;
+        put(
+            tx,
+            IMPORT,
+            &parent,
+            &Binding {
+                location: [4; 32],
+                pending: None,
+                limit: Default::default(),
+            },
+        )?;
+        let denied = pools
+            .bind_new(tx, child, owner, Some(parent), plain)
+            .unwrap_err();
+        assert!(
+            denied.to_string().contains("whole imported space"),
+            "{denied}"
+        );
+        assert!(pools.target(tx, child)?.is_none());
+        // Ordinary native spaces still support folder grants.
+        detach(tx, &parent)?;
+        pools.bind_new(tx, child, owner, Some(parent), plain)?;
+        assert!(pools.target(tx, child)?.is_some());
+        Ok::<(), ApiError>(())
+    })
+    .await
+    .unwrap();
+}

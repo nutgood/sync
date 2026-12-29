@@ -132,6 +132,12 @@ fn revoked(
     }))
 }
 
+/// A child space publishes outside its parent. Splitting an imported path
+/// would remove the original from the operator's tree on the next export.
+pub(super) fn imported(tx: &mut (impl ReadTx + ?Sized), space: &Space) -> Result<bool, StoreError> {
+    Ok(adoption::binding(tx, space)?.is_some())
+}
+
 pub(super) fn report(
     chains: &ChainCache,
     tx: &mut dyn ReadTx,
@@ -171,6 +177,11 @@ pub(super) fn report(
     } else {
         Publication::Pending
     };
+    let binding = if native && plain && row.parent.is_none() {
+        adoption::binding(tx, &space)?
+    } else {
+        None
+    };
     Ok(StorageStatus {
         space_id: SpaceId(space),
         confidentiality: row.confidentiality,
@@ -183,11 +194,8 @@ pub(super) fn report(
         writer: state.writer,
         can_activate: false,
         import: None,
-        server_sharing: if native && plain && row.parent.is_none() {
-            sharing::status(tx, &space, state.published.is_some())?
-        } else {
-            None
-        },
+        imported: binding.is_some(),
+        server_sharing: sharing::status(tx, &space, state.published.is_some(), binding.as_ref())?,
     })
 }
 

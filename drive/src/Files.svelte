@@ -698,7 +698,7 @@
     {:else if dialog?.kind === "trash"}<TrashDialog {...act} files={dialog.files}/>
     {:else if dialog?.kind === "discard"}<EmptyTrashDialog {...act} files={dialog.files} all={dialog.all} other={dialog.other}/>
     {:else if dialog?.kind === "info"}<Details file={dialog.file} {spaces} {close}/>
-    {:else if dialog?.kind === "share"}<ShareDialog {...act} file={dialog.file}/>
+    {:else if dialog?.kind === "share"}<ShareDialog {...act} file={dialog.file} plaintext={spaces.get(dialog.file.space)?.confidentiality === "plaintext"}/>
     {:else if dialog?.kind === "machines"}<MachineDialog {...act} file={dialog.file}/>
     {:else if dialog?.kind === "versions"}<VersionList {...act} file={dialog.file} canEdit={canEdit(dialog.file)}/>
     {:else if dialog?.kind === "preview"}

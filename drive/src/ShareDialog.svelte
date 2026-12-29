@@ -12,7 +12,7 @@
   import Modal from "./ui/Modal.svelte";
   import Spinner from "./ui/Spinner.svelte";
 
-  let { bridge, close, changed, file, success }: SheetProps & { file: Item } = $props();
+  let { bridge, close, changed, file, success, plaintext }: SheetProps & { file: Item; plaintext: boolean } = $props();
   let space = $state(untrack(() => file.mount ?? (file.parent ? null : file.space)));
   let access = $state.raw<Access>();
   let created = $state.raw<Shared>();
@@ -28,6 +28,21 @@
   const server = $derived(access?.members.find(m => m.server));
   let people = $derived(access?.members.filter(m => !m.server && !m.link && !m.me && !m.inherited) ?? []);
   let loading = 0;
+  let storage = $state<"checking" | "ready" | "imported" | "failed">(
+    untrack(() => plaintext && !space ? "checking" : "ready")
+  );
+
+  async function checkStorage() {
+    storage = "checking";
+    error = "";
+    try {
+      const status = await bridge.call("storageStatus", { space: file.space });
+      storage = status.imported || status.server_sharing || status.import ? "imported" : "ready";
+    } catch (e) {
+      storage = "failed";
+      error = message(e);
+    }
+  }
 
   async function load() {
     if (!space) return;
@@ -41,6 +56,7 @@
   }
 
   onMount(() => {
+    if (storage === "checking") void checkStorage();
     void load();
     return bridge.on(event => {
       if (event.type === "invitations" || event.type === "changed") void load();
@@ -140,7 +156,15 @@
 <Modal title="Share" class="share-dialog" onClose={close} {busy}>
   <p class="share-name"><UsersRound size={18}/><bdi>{file.name}</bdi></p>
   {#if error}<div role="alert" class="notice error">{error}</div>{/if}
-  {#if created}
+  {#if storage === "checking"}
+    <p><Spinner/> Checking how this file is stored…</p>
+  {:else if storage === "failed"}
+    <div class="modal-actions"><Button onclick={checkStorage}>Try again</Button></div>
+  {:else if storage === "imported"}
+    <p>This item belongs to an imported folder. Sharing it separately would remove it from the original folder.</p>
+    <p>Share the whole space or make a copy in another space and share that copy.</p>
+    <div class="modal-actions"><Button class="primary" onclick={close}>Done</Button></div>
+  {:else if created}
     {#if "withHistory" in created}{@render terms(created)}{/if}
     <div class="vertical">
       <label>{label}<input aria-label={label} type="text" readonly spellcheck={false} value={created.url}

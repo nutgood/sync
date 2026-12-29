@@ -431,6 +431,14 @@ impl Pools {
             return Ok(());
         }
         let assignment = if let Some(parent) = parent {
+            // Enforce this in the genesis transaction, including for older
+            // clients and while the first publication is still in progress.
+            #[cfg(not(target_arch = "wasm32"))]
+            if native::imported(tx, &parent)? {
+                return Err(ApiError::invalid(
+                    "Share the whole imported space or make a copy outside it before sharing.",
+                ));
+            }
             // Folder grants stay with the parent, including legacy storage.
             get::<Assignment>(tx, BINDING, &parent)?
         } else {

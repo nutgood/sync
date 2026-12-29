@@ -235,7 +235,28 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     assert!(!listed(&guest.sync, id).await);
     archive.adopt_native(plan).await.unwrap();
     assert!(archive.set_server_access(Reader).await.is_err());
-    let private = published(&env, &archive).await.server_sharing.unwrap();
+    let storage = published(&env, &archive).await;
+    assert!(storage.imported);
+    let private = storage.server_sharing.unwrap();
+    // An item grant must never move an imported file or directory out
+    // of the externally managed tree, even before the server grant.
+    for path in ["/Reports/May.txt", "/Reports"] {
+        let node = archive.node(path).await.unwrap().unwrap();
+        let err = node
+            .share_link(fsync_client::LinkRights::Read)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("whole imported space"), "{err}");
+    }
+    published(&env, &archive).await;
+    assert_eq!(
+        external.read(fixture, "Reports/May.txt").await.unwrap(),
+        b"read me"
+    );
+    assert_eq!(
+        read(&archive, "/Reports/May.txt").await.unwrap(),
+        b"read me"
+    );
     if named {
         assert!(
             change(

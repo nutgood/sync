@@ -37,6 +37,8 @@ export interface StorageStatus {
   writer: string | null;
   can_activate: boolean;
   import?: string;
+  /** Items in an imported tree cannot move into separately shared spaces. */
+  imported?: boolean;
   server_sharing?: ServerSharing;
 }
 /** Exact listing returned by reviewNative. Keep the ticket unchanged. */

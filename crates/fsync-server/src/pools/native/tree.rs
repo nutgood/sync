@@ -21,6 +21,7 @@ pub(crate) enum Failure {
     Incomplete,
     Collision,
     Protection,
+    ImportedMount,
 }
 
 impl Failure {
@@ -41,6 +42,9 @@ impl Failure {
             Self::Incomplete => "The listing was incomplete. No missing files were moved to Trash.",
             Self::Protection => {
                 "An encrypted file changed outside Sync. Keep a copy and restore the protected file."
+            }
+            Self::ImportedMount => {
+                "A separately shared item would leave the imported folder. Check its contents in Drive before reconnecting the folder."
             }
             Self::Collision => "Multiple items have the same external path. Rename one in Drive.",
         }

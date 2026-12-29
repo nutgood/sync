@@ -2523,6 +2523,16 @@ impl Node {
         if let Some(child) = r.mount {
             return Ok(child);
         }
+        if self.space.confidentiality()? == Confidentiality::Plaintext {
+            let status = self.space.storage_status().await?;
+            // Older servers only advertise sharing after initial publication.
+            if status.imported || status.server_sharing.is_some() || status.import.is_some() {
+                return Err(Error::InvalidArgument(
+                    "Share the whole imported space or make a copy outside it before sharing."
+                        .into(),
+                ));
+            }
+        }
         membership::promote::promote(&self.space.inner, self.space.id, self.id).await
     }
 }

@@ -128,6 +128,10 @@ pub struct StorageStatus {
     /// receives this field, and only before approving the initial import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import: Option<String>,
+    /// True once this space is bound to an operator's existing folder.
+    /// Members may not promote its items to separate child spaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
     /// Present for an imported root after its first successful publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_sharing: Option<ServerSharing>,
