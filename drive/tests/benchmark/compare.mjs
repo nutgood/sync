@@ -1,5 +1,6 @@
 // Compare complete, byte-verified trials from the two browser benchmark suites.
 // Match by configuration and trial number. Never silently drop a missing row.
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 
 function group(raw) {
@@ -54,6 +55,8 @@ if (!control || !sample || (options.length &&
     (flag !== "--html" || !output?.endsWith(".html") ||
       !(options.length === 2 || (options.length === 4 && mode === "--releases" && manifest)))))
   throw Error("Usage: node compare.mjs baseline.jsonl candidate.jsonl [--html comparison.html [--releases images.json]]");
+// A report shows one set of logs. Rendering fewer trials must not replace it.
+if (output && existsSync(output)) throw Error(output + " exists, choose a new file");
 let releases;
 if (manifest) {
   const data = JSON.parse(await readFile(manifest, "utf8"));
@@ -72,6 +75,10 @@ const cases = [];
 let passed = 0, checked = 0;
 // The SDK records its destination as output. Drive picks one by file size
 // and records it as save. Logs from before that field do not say which.
+const skipped = {
+  different: "the apps save differently",
+  unknown: "a log does not say where its app saved",
+};
 const saved = runs => {
   const [r] = runs.values();
   return r.save ?? r.output;
@@ -94,15 +101,17 @@ for (const key of new Set([...baseline.keys(), ...candidate.keys()])) {
     // The SDK has a parity target. Image comparisons just report the measurements.
     // Saving to another kind of destination, or a ZIP against separate files,
     // is different work. Report it, but it says nothing about parity.
-    const compared = !releases && (field === "uploadMs" || (saved(a) !== undefined && saved(a) === saved(b)));
+    const reason = releases || field === "uploadMs" ? undefined :
+      !saved(a) || !saved(b) ? "unknown" : saved(a) !== saved(b) ? "different" : undefined;
+    const compared = !releases && !reason;
     const ok = !compared || actual * 10 <= base * 11;
     if (compared) {
       checked++;
       if (ok) passed++;
     }
-    timings.push({ok, compared, change: (actual / base - 1) * 100});
+    timings.push({ok, compared, reason, change: (actual / base - 1) * 100});
     const change = ((actual / base - 1) * 100).toFixed(2);
-    const note = compared || releases ? "" : " not checked, the apps save differently";
+    const note = reason ? " not checked, " + skipped[reason] : "";
     console.log(`  ${field} ${base} → ${actual} (${change}%)${ok ? note : " OVER TARGET"}`);
   }
   if (output) {

@@ -4,7 +4,10 @@
   import { clock, difference, fmt, median, profiles, sig, size } from "./format";
   import Pair from "./Pair.svelte";
 
-  type Timing = {values: number[][]; change: number; ok: boolean; compared: boolean};
+  type Timing = {
+    values: number[][]; change: number; ok: boolean; compared: boolean;
+    reason?: "different" | "unknown"; // Why the 10% check skips this download.
+  };
   type Case = {
     ids: number[]; network: string; link: string; storage: string; deployment: string; profile: string;
     files: number; bytes: number; output?: "opfs" | "indexeddb" | "download"; local: number[][]; timings: Timing[];
@@ -12,6 +15,9 @@
   let {cases, passed, checked, releases}: {
     cases: Case[]; passed: number; checked: number; releases?: string[][];
   } = $props();
+  const skipped = $derived((["different", "unknown"] as const).map(reason => ({
+    reason, count: cases.filter(c => c.timings.some(t => t.reason === reason)).length,
+  })).filter(group => group.count));
   const labels = $derived(releases ? ["Before", "After"] : ["Drive", "SDK"]);
   const digest = (image: string) => image.split("@sha256:")[1].slice(0, 12);
   const captions = ["Upload to the other device", "Cold download and save"];
@@ -58,10 +64,10 @@
           <h1>SDK transfers</h1>
           <p>
             {passed} of {checked} comparable medians met the 10% slowdown limit.
-            {#if checked < 2 * cases.length}
-              {2 * cases.length - checked} download {2 * cases.length - checked === 1 ? "median was" : "medians were"}
-              not checked because the apps save differently.
-            {/if}
+            {#each skipped as {reason, count}}
+              {count} download {count === 1 ? "median was" : "medians were"} not checked because
+              {reason === "different" ? "the apps save differently" : "a log does not say where its app saved"}.
+            {/each}
           </p>
         {/if}
       </div>
@@ -136,8 +142,13 @@
           {:else}
             For selections, Drive saves a ZIP and the SDK saves separate files.
           {/if}
-          {#if !releases && !selected.timings[1].compared}
+          {#if selected.timings[1].reason === "different"}
             The apps save this download to different kinds of destinations, so the 10% check skips it.
+          {:else if selected.timings[1].reason === "unknown"}
+            A log does not say where its app saved this download, so the 10% check skips it.
+          {/if}
+          {#if !releases}
+            Drive’s times also include its interface. The SDK’s end in application code.
           {/if}
           {#if !releases}The 10% check uses unrounded times for each direction.{/if}
           All trial times below are in milliseconds.

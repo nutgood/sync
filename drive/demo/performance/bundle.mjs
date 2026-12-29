@@ -59,6 +59,8 @@ ${css}
   if (html.includes(root) || /<(script|link) [^>]*(src|href)="(?!data:)/i.test(html))
     throw new Error("The report must be self-contained");
   await mkdir(dirname(output), { recursive: true });
-  await writeFile(output, html);
+  // Published editions are rebuilt from the recorded CSVs. A comparison
+  // comes from local logs, so it never replaces an earlier one.
+  await writeFile(output, html, { flag: comparison ? "wx" : "w" });
   console.log(output);
 }

@@ -490,6 +490,7 @@ The launcher also keeps both JSON Lines files and `comparison.txt`. It removes
 the generated inputs. A failed transfer, a mismatched trial or a comparable
 median over the 10% slowdown limit returns a nonzero status. A complete
 comparison still produces the graph when a median exceeds the limit.
+The comparison never replaces an existing HTML file.
 
 By default the limit covers every upload and the downloads that both apps
 stream to browser storage, which Drive does above 64 MiB. Below that size

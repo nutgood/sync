@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { expect, test } from "@playwright/test";
 import { suiteTimeout, transferTimeout, validFileSize } from "./link";
@@ -77,11 +77,14 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
   expect(miss.stdout).toContain("1/2 comparable medians");
   // A download through another kind of destination is reported without a
   // limit, in either direction. Logs without a destination count as unknown.
-  for (const saved of [{save: "download"}, {}]) {
+  for (const [saved, reason] of [
+    [{save: "download"}, "the apps save differently"],
+    [{}, "a log does not say where its app saved"],
+  ] as const) {
     const drive = [row, {...row, trial: 2}].map(r => ({...r, ...saved}));
     const other = compare(drive, candidate.map(r => ({...r, downloadMs: 300})));
     expect(other.status, other.stderr).toBe(0);
-    expect(other.stdout).toContain("downloadMs 100 → 300 (200.00%) not checked");
+    expect(other.stdout).toContain("downloadMs 100 → 300 (200.00%) not checked, " + reason);
     expect(other.stdout).toContain("1/1 comparable medians");
     expect(compare(drive, candidate.map(r => ({...r, uploadMs: 111}))).status).toBe(1);
   }
@@ -138,6 +141,14 @@ test("a local report includes the paired trials and highlights a missed target o
     {...file, uploadMs: 150, downloadMs: 80, output: "opfs"},
   ].map(r => ({...r, save: undefined})));
   expect(compare().status).toBe(0);
+  // A report from other logs needs its own file.
+  const kept = readFileSync(html, "utf8");
+  write(drive, [file]);
+  write(sdk, [{...file, output: "opfs", save: undefined}]);
+  expect(compare().stderr).toContain("exists, choose a new file");
+  expect(readFileSync(html, "utf8")).toBe(kept);
+  rmSync(html);
+  write(drive, [file, selection, {...selection, trial: 5}]);
   write(sdk, [
     {...selection, trial: 5, uploadMs: 241, downloadMs: 121, output: "opfs"},
     {...selection, uploadMs: 219, output: "opfs"},
