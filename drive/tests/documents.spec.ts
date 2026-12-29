@@ -141,7 +141,8 @@ test("an edit over the size limit can be undone without blocking the document",a
   await field(page,"Field name").fill("More notes");
   await field(page,"Field value").fill(large.slice(0,300_000));
   await button(page,"Add field").click();
-  await expect(alert).toHaveText("This edit exceeds the document limits. The change wasn’t saved.");
+  await expect(alert).toContainText("size or history limit");
+  await expect(alert).toContainText("The change wasn’t saved.");
   // The form keeps the value, so it can be shortened instead of retyped.
   await expect(field(page,"Field value")).toHaveValue(large.slice(0,300_000));
   await field(page,"Field value").fill("Slack at noon");
