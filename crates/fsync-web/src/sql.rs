@@ -339,6 +339,7 @@ async fn adjust(
     index: usize,
     guard: &str,
     values: Vec<(String, Value)>,
+    transfer: &JsValue,
 ) -> Result<(), Error> {
     let item = db
         .conflicts()
@@ -348,7 +349,7 @@ async fn adjust(
         .ok_or_else(|| invalid("The conflict changed. Review the row again."))?;
     let mut inputs = BTreeMap::new();
     for (name, value) in values {
-        if inputs.insert(name, parameter(value)?).is_some() {
+        if inputs.insert(name, binding(value, transfer)?).is_some() {
             return Err(invalid("Supply each column only once."));
         }
     }
@@ -705,7 +706,7 @@ impl Databases {
                 guard,
                 values,
                 ..
-            } => adjust(db, index, &guard, values).await?,
+            } => adjust(db, index, &guard, values, &transfer).await?,
             Action::Resolve {
                 index,
                 revision,

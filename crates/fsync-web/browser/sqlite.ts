@@ -1,5 +1,5 @@
 import type { Invoke } from "./connection.js";
-import type { Changes, Opened, Query, Requests, Schema, Snapshot } from "./sqlite-types.js";
+import type { Opened, Param, Query, Requests, Schema, Snapshot } from "./sqlite-types.js";
 
 /** Large integers come back as bigint. BLOBs are complete, unshared
  * byte arrays, ready for file streams and Web Crypto without a copy. */
@@ -8,8 +8,11 @@ export type SqlParameter = SqlValue | boolean | Uint8Array | SqlReal;
 /** Bind a REAL explicitly. Whole numbers otherwise bind as an INTEGER, and
  * those outside the safe integer range need a bigint or this form. */
 export type SqlReal = {real: number};
+/** Values for a conflict can also repeat the tagged forms in state.conflicts. */
+export type SqlChanges = readonly (readonly [column: string, value: SqlParameter | Param])[];
 export type SqlQuery = Omit<Query, "rows"> & {rows: SqlValue[][]};
-type Commands = Omit<Requests, "run" | "historical"> & {
+type Commands = Omit<Requests, "run" | "adjust" | "historical"> & {
+  adjust: [Omit<Requests["adjust"][0], "values"> & {values: SqlChanges}, Snapshot];
   run: [{handle: number; sql: string; params?: readonly SqlParameter[]; read: boolean},
     {query: SqlQuery; state: Snapshot}];
   historical: [Requests["historical"][0], Omit<Requests["historical"][1], "query"> & {query: SqlQuery}];
@@ -17,6 +20,13 @@ type Commands = Omit<Requests, "run" | "historical"> & {
 type Source = {seed?: string; from?: never} | {seed?: never; from?: Blob};
 type Revision = {through?: number; written?: boolean; draft?: string};
 export type Database = Awaited<ReturnType<ReturnType<typeof sqlite>["open"]>>;
+
+// Shared memory can never reach a shared worker. The browser drops the
+// whole message there, without an error on this side. Send a copy.
+function unshared<T>(value: T) {
+  return value instanceof Uint8Array && Object.prototype.toString.call(value.buffer) === "[object SharedArrayBuffer]" ?
+    new Uint8Array(value) : value;
+}
 
 export function sqlite(invoke: Invoke, space: string) {
   const send = async <K extends keyof Commands>(kind: K, data: Commands[K][0], file?: Blob) =>
@@ -32,7 +42,7 @@ export function sqlite(invoke: Invoke, space: string) {
     }
     const snapshot = async (pending: Promise<Snapshot>) => state = await pending;
     async function run(read: boolean, sql: string, params?: readonly SqlParameter[]) {
-      const result = await send("run", {handle: current(), sql, params, read});
+      const result = await send("run", {handle: current(), sql, params: params?.map(unshared), read});
       state = result.state;
       return result.query;
     }
@@ -50,8 +60,11 @@ export function sqlite(invoke: Invoke, space: string) {
       pin: (offline = true) => snapshot(send("pin", {handle: current(), offline})),
       resolve: (index: number, guard: string, revision?: string) =>
         snapshot(send("resolve", {handle: current(), index, guard, revision})),
-      adjust: (index: number, guard: string, values: Changes) =>
-        snapshot(send("adjust", {handle: current(), index, guard, values})),
+      /** Repair a constraint or key conflict. Values follow the same rules as query parameters. */
+      adjust: (index: number, guard: string, values: SqlChanges) =>
+        snapshot(send("adjust", {
+          handle: current(), index, guard, values: values.map(([column, value]) => [column, unshared(value)] as const),
+        })),
       publish: () => snapshot(send("publish", {
         handle: current(), rows: state.needsPublication, generation: state.generation,
       })),

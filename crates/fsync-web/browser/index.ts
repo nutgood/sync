@@ -7,7 +7,7 @@ import { smallFileLimit, smallReadBudget, smallReadWindow } from "./selection.js
 import type { Action, Result, Receipt, Status, WriteId } from "./wire.js";
 
 export { fromLogin } from "./login.js";
-export type { Database, SqlParameter, SqlQuery, SqlReal, SqlValue } from "./sqlite.js";
+export type { Database, SqlChanges, SqlParameter, SqlQuery, SqlReal, SqlValue } from "./sqlite.js";
 export type { Schema, Descriptor, Snapshot, Rule, Merge } from "./sqlite-types.js";
 export type { WatchOptions } from "./watch.js";
 export type { Options, TransferOptions } from "./connection.js";

@@ -1,8 +1,8 @@
 import type { Download } from "./host";
-import type { SqlParameter, SqlValue } from "./sqlite";
+import type { SqlChanges, SqlParameter, SqlValue } from "./sqlite";
 import type { Result } from "./wire";
 
-type SqlAction = {kind: string; params?: unknown[]};
+type SqlAction = {kind: string; params?: unknown[]; values?: unknown[]};
 type Encoded = number | string | null | {buffer: number} | {integer: string} | {real: string};
 
 // The shortest decimal form identifies every finite double exactly.
@@ -28,6 +28,14 @@ function encode(value: SqlParameter, buffers: Uint8Array[]) {
   if (value !== null && !["string", "boolean"].includes(typeof value))
     throw new TypeError("Invalid SQLite parameter.");
   return value;
+}
+
+// A conflict lists its values in the engine's own tagged text forms. Those
+// are lossless already. The engine rejects an incomplete BLOB preview.
+function change([column, value]: SqlChanges[number], buffers: Uint8Array[]) {
+  const tagged = value !== null && typeof value === "object" && !(value instanceof Uint8Array) &&
+    ["integer", "real", "blob"].some(form => typeof (value as Record<string, unknown>)[form] === "string");
+  return [column, tagged ? value : encode(value as SqlParameter, buffers)];
 }
 
 function decode(value: Encoded, buffers: Uint8Array[]): SqlValue {
@@ -58,6 +66,11 @@ export async function executeSql(
       for (let i = 0; i < row.length; i++) row[i] = decode(row[i] as Encoded, buffers);
     }
     return result;
+  }
+  if (action.kind === "adjust") {
+    const buffers: Uint8Array[] = [];
+    action.values = (action.values as SqlChanges[number][]).map(item => change(item, buffers));
+    return run(buffers);
   }
   if (file && (Array.isArray(file) || file.size > 32 * 1024 * 1024))
     throw new RangeError("Choose a SQLite file no larger than 32 MiB.");
