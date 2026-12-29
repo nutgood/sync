@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fsync_client::store::{SecretRecord, akey_name, table};
-use fsync_client::{AccountStatus, Delivery, Event, KeyChoice, KeyId, LinkRights, LocalStore, Role};
+use fsync_client::{
+    AccountStatus, Delivery, Error, Event, KeyChoice, KeyId, LinkRights, LocalStore, Role,
+};
 use fsync_client_native::FileStore;
 use fsync_crypto::kem::KemKeyPair;
 use fsync_crypto::secret::KeySeed;
@@ -865,8 +867,14 @@ fn overlapping_grants_keep_the_narrower_access() {
         };
         let narrow = (Some((Role::Writer, false)), Some((Role::Writer, true)));
         assert_eq!((role(&c).await, role(&d).await), narrow);
-        r.set_role(who, Role::Admin).await.unwrap();
-        assert_eq!(role(&r).await, Some((Role::Admin, false)));
+        // An admin of R would have to sign in C and D too.
+        let refused = r.set_role(who, Role::Admin).await;
+        assert!(
+            matches!(&refused, Err(Error::InvalidArgument(m)) if m.contains(&c.id().to_hex())),
+            "{refused:?}"
+        );
+        r.set_role(who, Role::Writer).await.unwrap();
+        assert_eq!(role(&r).await, Some((Role::Writer, false)));
         assert_eq!((role(&c).await, role(&d).await), narrow);
         r.remove_member(who).await.unwrap();
         assert_eq!(role(&r).await, None);

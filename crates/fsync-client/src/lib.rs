@@ -1892,6 +1892,8 @@ impl Space {
     }
 
     /// Changes a direct member's role (spec 7.3 `member` change; admins only).
+    /// An admin needs to be one in every nested space too. While a direct grant there gives
+    /// them less, `InvalidArgument` names the nested space to change first.
     pub async fn set_role(&self, account: AccountId, role: Role) -> Result<(), Error> {
         membership::set_role(&self.inner, self.id, MemberId::from(account), role).await
     }

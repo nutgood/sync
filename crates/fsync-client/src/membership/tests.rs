@@ -710,7 +710,7 @@ fn inherited_access_follows_the_nearest_direct_grant() {
     let copy = Some((Role::Writer, true));
     assert_eq!(rights(&a, &r, who), Some((Role::Reader, false)));
     assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (direct, copy));
-    for role in [Role::Admin, Role::Reader] {
+    for role in [Role::Writer, Role::Reader] {
         block_on(r.set_role(who, role)).unwrap();
         assert_eq!(rights(&a, &r, who), Some((role, false)));
         assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (direct, copy));
@@ -725,7 +725,7 @@ fn inherited_access_follows_the_nearest_direct_grant() {
     let copy = block_on(b.space_by_id(d.id())).unwrap();
     let x = block_on(copy.node("/x")).unwrap().unwrap();
     assert_eq!(block_on(x.read_all()).unwrap(), b"X");
-    // The narrower grant still propagates, and removing it ends the inherited access.
+    // The nearer grant still propagates, and removing it ends the inherited access.
     block_on(c.set_role(who, Role::Reader)).unwrap();
     assert_eq!(rights(&a, &d, who), Some((Role::Reader, true)));
     block_on(c.remove_member(who)).unwrap();
@@ -845,6 +845,97 @@ fn a_former_parent_member_can_still_administer_the_child() {
     let node = block_on(c.node("/late")).unwrap().unwrap();
     assert_eq!(block_on(node.read_all()).unwrap(), b"L");
     assert!(rights(&a, &c, dropped).is_none() && rights(&a, &d, dropped).is_none());
+}
+
+/// Implementation note client-28: an admin of R has to be one in every space beneath it.
+/// Making someone an admin of R never raises their nearer grant and is refused instead.
+#[test]
+fn an_admin_needs_admin_rights_in_every_nested_space() {
+    let refused = |r: Result<(), Error>, d: &crate::Space| match r {
+        Err(Error::InvalidArgument(m)) => assert!(m.contains(&d.id().to_hex()), "{m}"),
+        r => panic!("{r:?}"),
+    };
+    let (_srv, a, _b, who, [r, c, d]) = overlapping("reach");
+    refused(block_on(r.set_role(who, Role::Admin)), &c);
+    let mut rec = held(&a, &r, who).unwrap();
+    block_on(r.remove_member(who)).unwrap();
+    (rec.role, rec.checkpointer) = (Role::Admin, true);
+    let add = |rec: MemberRecord| {
+        block_on(crate::membership::add_member(
+            &a.inner,
+            r.id(),
+            rec,
+            true,
+            None,
+        ))
+    };
+    refused(add(rec.clone()), &c);
+    assert_eq!(rights(&a, &r, who), None);
+    assert_eq!(rights(&a, &c, who), Some((Role::Writer, false)));
+    assert_eq!(rights(&a, &d, who), Some((Role::Writer, true)));
+    // With the nearer grant raised first, both ways work.
+    block_on(c.set_role(who, Role::Admin)).unwrap();
+    add(rec).unwrap();
+    block_on(r.set_role(who, Role::Reader)).unwrap();
+    block_on(r.set_role(who, Role::Admin)).unwrap();
+    for s in [&r, &c, &d] {
+        assert_eq!(rights(&a, s, who).unwrap().0, Role::Admin);
+    }
+    // Someone who lost C is not an admin there either.
+    block_on(r.set_role(who, Role::Reader)).unwrap();
+    block_on(c.remove_member(who)).unwrap();
+    refused(block_on(r.set_role(who, Role::Admin)), &c);
+}
+
+/// Older clients could leave an admin of R as a mere writer of C. Changes of R then name the
+/// space in the way, and removing a device leaves the rotation to the other admins.
+#[test]
+fn an_admin_below_admin_rights_in_a_nested_space_leaves_rotations_to_others() {
+    for lost in [false, true] {
+        let name = if lost { "gone" } else { "low" };
+        let (srv, a, b, who, [r, c, _d]) = overlapping(name);
+        let mail = |who: &str| format!("{name}-{who}@example.org");
+        let (carol, _) = join(&srv, &a, &r, &mail("carol"));
+        let b2 = crate::testing::flows::second_device(&srv, &b, &mail("b"));
+        block_on(c.set_role(who, Role::Admin)).unwrap();
+        block_on(r.set_role(who, Role::Admin)).unwrap();
+        block_on(b.flush()).unwrap();
+        if lost {
+            block_on(c.remove_member(who)).unwrap();
+        } else {
+            block_on(c.set_role(who, Role::Writer)).unwrap();
+        }
+        block_on(b.flush()).unwrap();
+        block_on(a.flush()).unwrap();
+
+        let own = block_on(b.space_by_id(r.id())).unwrap();
+        let e0 = epoch_of(&a.inner.space_cell(&r.id()).unwrap());
+        for denied in [
+            block_on(own.remove_member(account_of(&carol))),
+            block_on(own.set_role(account_of(&carol), Role::Reader)),
+        ] {
+            match denied {
+                Err(Error::InvalidArgument(m)) => assert!(m.contains(&c.id().to_hex()), "{m}"),
+                r => panic!("{r:?}"),
+            }
+        }
+        let out = block_on(b.devices().revoke(device_of(&b2))).unwrap();
+        assert!(out.incomplete_spaces.is_empty(), "{out:?}");
+        assert!(revoke_duty(&b).is_none());
+        block_on(a.flush()).unwrap();
+        let cell = a.inner.space_cell(&r.id()).unwrap();
+        let v = cell.view().unwrap();
+        let key = v.state.key_at(v.state.len(), &MemberId::from(who));
+        assert_eq!(key.map(|(_, generation)| generation), Some(1));
+        assert_eq!(epoch_of(&cell), e0, "R never rotates without C");
+        // C-14.4 step 5: another admin rotates R and everything beneath it.
+        srv.clock.advance(61_000);
+        block_on(a.flush()).unwrap();
+        assert_eq!(epoch_of(&cell), e0.map(|e| e + 1));
+        assert!(rotation_rows(&a).is_empty());
+        block_on(b.flush()).unwrap();
+        assert!(!b.inner.space_cell(&r.id()).unwrap().is_faulted());
+    }
 }
 
 /// R with C mounted in it, and a member of both who has not seen R's and C's last `n`
@@ -1003,18 +1094,19 @@ fn removal_takes_back_rights_an_older_client_copied_too_far() {
 #[test]
 fn overlapping_removal_works_on_an_older_server() {
     let (srv, a, _b, who, [r, c, d]) = overlapping("old");
+    block_on(c.set_role(who, Role::Reader)).unwrap();
     srv.state.borrow_mut().old_propagation = true;
-    assert!(block_on(r.set_role(who, Role::Admin)).is_err());
+    assert!(block_on(r.set_role(who, Role::Writer)).is_err());
     assert_eq!(rights(&a, &r, who), Some((Role::Reader, false)));
-    assert_eq!(rights(&a, &d, who), Some((Role::Writer, true)));
+    assert_eq!(rights(&a, &d, who), Some((Role::Reader, true)));
     block_on(r.remove_member(who)).unwrap();
     assert_eq!(rights(&a, &r, who), None);
-    assert_eq!(rights(&a, &c, who), Some((Role::Writer, false)));
+    assert_eq!(rights(&a, &c, who), Some((Role::Reader, false)));
     assert_eq!(rights(&a, &d, who), None);
     // An upgraded server can restore the access by adding the higher grant again.
     srv.state.borrow_mut().old_propagation = false;
     let mut rec = held(&a, &c, who).unwrap();
-    rec.role = Role::Reader;
+    rec.role = Role::Writer;
     block_on(crate::membership::add_member(
         &a.inner,
         r.id(),
@@ -1023,7 +1115,7 @@ fn overlapping_removal_works_on_an_older_server() {
         None,
     ))
     .unwrap();
-    assert_eq!(rights(&a, &d, who), Some((Role::Writer, true)));
+    assert_eq!(rights(&a, &d, who), Some((Role::Reader, true)));
 }
 
 /// Pending C-14.4 step 5 rotations (durable `meta` rows, Implementation note client-21).

@@ -2469,7 +2469,8 @@ member of its parent can still rotate `S'` alone: its `parent_wrap` targets the 
    (stable), new `key_gen` and `public`, `chain_len` = own chain length after steps 1–2}.
    If this account is admin there, the same request also carries an epoch rotation (new SEK,
    new DK, new mount pair; same entries as C-14.3 without the removal) for the space and
-   its descendants.
+   its descendants. An admin who is not one in every descendant sends the `account-key`
+   entry alone and leaves the rotation to the other admins (step 5, client-28).
 5. Admin devices that verify another member's `account-key` entry schedule the same epoch
    rotation within 60 s (spec 7.3 "SHOULD rotate the epoch promptly"), once per entry.
 
@@ -4709,3 +4710,28 @@ refused before the removal began leaves no replacement.
   every removal, rotation and grant without history as naming an older parent key. A key
   named by C's newest `ParentWrap` but missing from the local copy of R is newer than the
   copy, and is used instead (C-8.5 rule 2).
+- **Admins of nested spaces.** Changing R needs entries signed by an admin in every space
+  beneath it that the change reaches, always for a removal or rotation. Under the nearest
+  grant rule (client-27) a writer of C who becomes an admin of R could sign none of these.
+  `set_role` and the approval of an invitation now refuse to make someone an admin of R
+  while they are not, or would not become, an admin of every descendant this device knows.
+  The error names the nested space to change first. C's grant is never raised on its own,
+  since that is a decision about another space.
+- Lowering or ending C's grant of an admin of R stays allowed, and older clients can still
+  create the state. Such an admin gets an error that names the space in the way instead of
+  `NotAdmin`. Making them an admin of C repairs it.
+- Their `account-key` entry is posted without an epoch, as a writer's is. The other admins
+  then owe the rotation (C-14.4 step 5). At least the owner can always do it, being an
+  admin everywhere. Rotating R alone is never an option, because C would stay readable
+  with R's previous mount key.
+- The server keeps its rules and does not refuse such a grant, so the refusal depends on
+  the client. See spec-issues 7.5-5.
+- Tests, all in `membership::tests` unless noted: `a_failed_parent_read_is_not_tampering`,
+  `the_whole_parent_keyring_is_read_before_judging_a_child`,
+  `a_parent_this_device_cannot_read_does_not_fault_the_child`,
+  `a_parent_key_missing_after_a_full_read_faults_the_child`,
+  `a_former_parent_member_can_still_administer_the_child`,
+  `an_admin_needs_admin_rights_in_every_nested_space`,
+  `an_admin_below_admin_rights_in_a_nested_space_leaves_rotations_to_others`, and the e2e
+  tests `membership::a_former_parent_member_administers_the_child` and
+  `overlapping_grants_keep_the_narrower_access`.

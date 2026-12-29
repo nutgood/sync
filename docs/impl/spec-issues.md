@@ -821,6 +821,19 @@ choice or negotiate an alternative. D-21 records a resolved milestone gap.
 - Proposed (7.4 step 5): "…to every space mounted beneath this one, except beneath a space
   where the member has another direct grant."
 
+**7.5-5 Admins of a parent with less access in a mounted space.** [client-28]
+- Spec 7.5: "The parent's admins are inherited admins of S′ and cannot be removed there". A
+  direct grant in S′ below admin (7.5-4) breaks this, and that person can then sign no
+  change of the parent that also has to reach S′.
+- Implementation: clients refuse to make someone an admin of the parent until they are one
+  in every mounted space they know. Where it already happened, changes fail with the
+  name of the space, and key rotations are left to the other admins.
+- Open: enforcing it for everyone. Either the server refuses such a grant, or an admin role
+  in the parent outranks a lower direct grant beneath it. The second raises existing
+  access. Both change what older clients may send, so they need a negotiated version.
+- Proposed (7.5): "An account MUST be an admin of every space mounted beneath S before it
+  becomes an admin of S."
+
 ### 7.6 Share links
 
 **7.6-1 Write links and inherited links.** (D-12) [srv SI-8, SI-58, cli SI-16, SI-35, enc #42]

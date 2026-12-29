@@ -40,15 +40,29 @@ pub(crate) use link::{LinkIdentity, open_link};
 
 /// Catches `s` and its known descendants up so drafts start from verified state (C-14.5).
 async fn prepare(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
+    match prepare_reachable(inner, s).await? {
+        None => Ok(()),
+        Some(d) => Err(not_nested_admin(&d)),
+    }
+}
+
+/// As [`prepare`]; returns the first descendant this account is not a member of (any more).
+async fn prepare_reachable(inner: &Inner, s: &SpaceId) -> Result<Option<SpaceId>, Error> {
     let cell = inner.space_cell(s).ok_or(Error::NotFound)?;
     crate::sync_loop::catch_up(inner, &cell).await?;
-    let descs = descendants(inner, s);
-    for d in &descs {
-        if let Some(c) = inner.space_cell(d) {
-            crate::sync_loop::catch_up(inner, &c).await?;
+    for d in descendants(inner, s) {
+        if let Some(c) = inner.space_cell(&d) {
+            match crate::sync_loop::catch_up(inner, &c).await {
+                Err(e)
+                    if matches!(e.code(), Some(ErrorCode::NotMember | ErrorCode::KeyNotHeld)) =>
+                {
+                    return Ok(Some(d));
+                }
+                r => r?,
+            }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The draft of `d`'s parent in this request, for the C-8.5 target rule 1.
@@ -60,8 +74,9 @@ fn parent_mount(drafts: &[Draft], inner: &Inner, d: &SpaceId) -> Option<Vec<u8>>
         .and_then(|x| x.new_mount.clone())
 }
 
-fn admin_check(inner: &Inner, d: &Draft, id: &Identity) -> Result<(), Error> {
-    if d.state
+/// Whether this device can sign admin entries of the draft's space.
+fn signs_as_admin(inner: &Inner, d: &Draft, id: &Identity) -> bool {
+    d.state
         .member_at(d.state.len(), &MemberId::from(id.account_id()))
         .is_some_and(|m| {
             m.role.is_admin()
@@ -69,13 +84,67 @@ fn admin_check(inner: &Inner, d: &Draft, id: &Identity) -> Result<(), Error> {
                     .chain(&id.account_id())
                     .is_some_and(|chain| chain.holds_key(&id.device_id(), &m.key_id))
         })
-    {
+}
+
+fn admin_check(inner: &Inner, d: &Draft, id: &Identity) -> Result<(), Error> {
+    if signs_as_admin(inner, d, id) {
         Ok(())
     } else {
         Err(Error::InvalidArgument(
             "only admins change membership".into(),
         ))
     }
+}
+
+/// A change of a space needs entries signed in the spaces mounted beneath it, where a
+/// nearer direct grant can leave an admin of the space with less (note client-28).
+fn not_nested_admin(d: &SpaceId) -> Error {
+    Error::InvalidArgument(format!(
+        "This change also has to update the nested space {}, where you are not an admin on \
+         this device. Ask one of its admins to make you an admin there, or to make this change.",
+        d.to_hex()
+    ))
+}
+
+/// The draft of the descendant `d`, for entries this device has to sign there.
+fn nested_draft(inner: &Inner, cell: &SpaceCell, id: &Identity) -> Result<Draft, Error> {
+    let draft = Draft::of(cell)?;
+    if signs_as_admin(inner, &draft, id) {
+        Ok(draft)
+    } else {
+        Err(not_nested_admin(&cell.id))
+    }
+}
+
+/// An admin of `s` has to be one in every space mounted beneath it (spec 7.5), or could not
+/// sign any change of `s`. Refuses to make `grant.member` an admin of `s` while a nearer
+/// direct grant gives them less somewhere: raising that grant is a decision about another
+/// space. `adding` also counts the descendants that receive an inherited record.
+fn check_admin_reach(
+    inner: &Inner,
+    s: &SpaceId,
+    descs: &[SpaceId],
+    grant: &MemberRecord,
+    adding: bool,
+) -> Result<(), Error> {
+    for d in descs {
+        let Some(view) = inner.space_cell(d).and_then(|c| c.view()) else {
+            continue;
+        };
+        let role = match view.state.member_at(view.state.len(), &grant.member) {
+            Some(r) if !r.inherited => Some(r.role),
+            None if !adding => None,
+            _ => nearest_grant(inner, s, d, &grant.member, Some(grant)).map(|g| g.role),
+        };
+        if !role.is_some_and(Role::is_admin) {
+            return Err(Error::InvalidArgument(format!(
+                "Make them an admin of the nested space {} first. They have less access there, \
+                 and an admin of this space also manages the spaces nested inside it.",
+                d.to_hex()
+            )));
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------- C-14.5 inherited access
@@ -138,7 +207,11 @@ async fn change_member(
         let mut d0 = Draft::of(&cell)?;
         admin_check(inner, &d0, &id)?;
         let mut r = direct_member(&d0, &member).ok_or(Error::NotFound)?;
+        let was_admin = r.role.is_admin();
         edit(&cell, &mut r)?;
+        if r.role.is_admin() && !was_admin {
+            check_admin_reach(inner, &s, descs, &r, false)?;
+        }
         let change = |record| KeyringBody::Member(MemberBody::Change { record });
         d0.push(inner, change(r.clone()), &id)?;
         let mut drafts = vec![d0];
@@ -146,8 +219,8 @@ async fn change_member(
             let Some(c) = inner.space_cell(d) else {
                 continue;
             };
-            let mut dd = Draft::of(&c)?;
-            let Some(held) = dd.state.member_at(dd.state.len(), &member).cloned() else {
+            let view = c.view().ok_or(Error::KeyUnavailable)?;
+            let Some(held) = view.state.member_at(view.state.len(), &member).cloned() else {
                 continue;
             };
             let Some(grant) = nearest_grant(inner, &s, d, &member, Some(&r)) else {
@@ -158,6 +231,7 @@ async fn change_member(
             // nearer grant needs it only to undo rights an older client copied there.
             let undo = next != held && !lapsed(inner, &next);
             if held.inherited && (grant == r || undo) {
+                let mut dd = nested_draft(inner, &c, &id)?;
                 dd.push(inner, change(next), &id)?;
                 drafts.push(dd);
             }
@@ -237,6 +311,9 @@ pub(crate) async fn add_member_checked(
         if d0.state.member_at(d0.state.len(), &record.member).is_some() {
             return Err(Error::InvalidArgument("already a member".into()));
         }
+        if record.role.is_admin() {
+            check_admin_reach(inner, &s, descs, &record, true)?;
+        }
         let e = d0.epoch()?;
         let mut rec = record.clone();
         rec.inherited = false;
@@ -295,10 +372,15 @@ pub(crate) async fn add_member_checked(
                 let Some(c) = inner.space_cell(d) else {
                     continue;
                 };
-                let mut dd = Draft::of(&c)?;
-                if dd.state.member_at(dd.state.len(), &rec.member).is_some() {
+                let view = c.view().ok_or(Error::KeyUnavailable)?;
+                if view
+                    .state
+                    .member_at(view.state.len(), &rec.member)
+                    .is_some()
+                {
                     continue;
                 }
+                let mut dd = nested_draft(inner, &c, &id)?;
                 // Usually `rec`. A nearer direct grant applies where an older client
                 // removed the copy beneath it.
                 let grant = nearest_grant(inner, &s, d, &rec.member, Some(&rec))
@@ -409,7 +491,7 @@ async fn remove_copies(
             let Some(c) = inner.space_cell(d) else {
                 continue;
             };
-            let mut dd = Draft::of(&c)?;
+            let mut dd = nested_draft(inner, &c, &id)?;
             let held = dd.state.member_at(dd.state.len(), &member).cloned();
             if let Some(held) = held.filter(|x| r.kind.is_account() && x.inherited) {
                 let grant = nearest_grant(inner, &s, d, &member, None).filter(|_| !every);
@@ -446,6 +528,11 @@ const ROTATE: EpochKind = EpochKind {
 /// An epoch rotation of `s` and its descendants without membership change (C-14.4 step 5:
 /// admins rotate after another member's `account-key` entry), optionally preceded by
 /// `first` entries in `s` (this account's own `account-key`, C-14.4 step 4).
+///
+/// Rotating `s` without a space beneath it would leave that space readable with the old
+/// mount key, so an account that is not an admin everywhere below cannot rotate. Its
+/// `first` entries are then sent alone. Like a writer's, its `account-key` entry makes the
+/// other admins rotate (step 5), and the owner is an admin everywhere.
 pub(crate) async fn rotate(
     inner: &Inner,
     s: SpaceId,
@@ -453,8 +540,13 @@ pub(crate) async fn rotate(
     with_epoch: bool,
 ) -> Result<(), Error> {
     let id = inner.ready_identity()?;
+    let mut with_epoch = with_epoch;
     if with_epoch {
-        prepare(inner, &s).await?;
+        match prepare_reachable(inner, &s).await? {
+            None => {}
+            Some(d) if first.is_empty() => return Err(not_nested_admin(&d)),
+            Some(_) => with_epoch = false,
+        }
     } else {
         let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
         crate::sync_loop::catch_up(inner, &cell).await?;
@@ -465,17 +557,25 @@ pub(crate) async fn rotate(
         for b in &first {
             d0.push(inner, b.clone(), &id)?;
         }
+        let mut nested = Vec::new();
+        let mut epoch = with_epoch;
+        for c in descs.iter().filter_map(|d| inner.space_cell(d)) {
+            let dd = Draft::of(&c)?;
+            if signs_as_admin(inner, &dd, &id) {
+                nested.push(dd);
+            } else if first.is_empty() {
+                return Err(not_nested_admin(&c.id));
+            } else {
+                epoch = false;
+            }
+        }
         let mut drafts = Vec::new();
-        if with_epoch {
+        if epoch {
             admin_check(inner, &d0, &id)?;
             push_epoch(inner, &id, &mut d0, ROTATE, None).await?;
             drafts.push(d0);
-            for d in descs {
-                let Some(c) = inner.space_cell(d) else {
-                    continue;
-                };
-                let mut dd = Draft::of(&c)?;
-                let pm = parent_mount(&drafts, inner, d);
+            for mut dd in nested {
+                let pm = parent_mount(&drafts, inner, &dd.space);
                 push_epoch(inner, &id, &mut dd, ROTATE, pm).await?;
                 drafts.push(dd);
             }
