@@ -26,6 +26,8 @@ enum Error {
     Detached,
     #[error("A file changed during sync. Drive will check again.")]
     Changed,
+    #[error(transparent)]
+    Text(#[from] documents::TextFault),
     #[error("Check your internet connection and try again.")]
     Network,
     #[error("The server returned an unexpected response.")]

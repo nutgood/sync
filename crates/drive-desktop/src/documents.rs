@@ -77,14 +77,31 @@ pub fn project_mounts(items: &mut [Item]) {
     }
 }
 
-pub fn load(path: &Path, data: &Path) -> Result<String> {
-    let (_, file, stamp) = disk::open_import(path, data)?;
-    Ok(read_text(file, stamp)?.0)
+/// The file itself cannot become a document. Trying again never helps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TextFault {
+    #[error("Save the document as plain text in UTF-8 or UTF-16.")]
+    Encoding,
+    #[error("This Drive document exceeds the file size limit.")]
+    Size,
 }
 
+pub fn load(path: &Path, data: &Path) -> Result<String> {
+    let (_, file, stamp) = disk::open_import(path, data)?;
+    Ok(decode(file, stamp)?.0)
+}
+
+/// The mirror lists the reason next to the file and keeps syncing others.
 pub fn read_text(file: std::fs::File, stamp: disk::Stamp) -> Result<(String, [u8; 32])> {
+    decode(file, stamp).map_err(|error| match error {
+        Error::Text(fault) => message(fault.to_string()),
+        other => other,
+    })
+}
+
+fn decode(file: std::fs::File, stamp: disk::Stamp) -> Result<(String, [u8; 32])> {
     if stamp.len > (2 * MAX_TEXT_BYTES + 2) as u64 {
-        return Err(message("This Drive document exceeds the file size limit."));
+        return Err(TextFault::Size.into());
     }
     let mut bytes = Vec::with_capacity(stamp.len as usize);
     (&file).take(stamp.len + 1).read_to_end(&mut bytes)?;
@@ -94,8 +111,8 @@ pub fn read_text(file: std::fs::File, stamp: disk::Stamp) -> Result<(String, [u8
     Ok((plain_text(&bytes)?, blake3::hash(&bytes).into()))
 }
 
-fn plain_text(bytes: &[u8]) -> Result<String> {
-    let invalid = || message("Save the document as plain text in UTF-8 or UTF-16.");
+fn plain_text(bytes: &[u8]) -> std::result::Result<String, TextFault> {
+    let invalid = || TextFault::Encoding;
     let text = if bytes.starts_with(b"\xff\xfe") || bytes.starts_with(b"\xfe\xff") {
         if !bytes.len().is_multiple_of(2) {
             return Err(invalid());
@@ -115,15 +132,24 @@ fn plain_text(bytes: &[u8]) -> Result<String> {
             .map_err(|_| invalid())?
             .to_owned()
     };
-    if text.contains('\0') || text.len() > MAX_TEXT_BYTES {
+    if text.contains('\0') {
         return Err(invalid());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(TextFault::Size);
     }
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
-pub async fn read(node: &Node, version: VersionId) -> Result<Content> {
+/// The current text with the version Finder lists for exactly that text.
+pub async fn latest(node: &Node) -> Result<(VersionId, Content)> {
     let (revision, content) = node.document().await?.read_revision().await?;
-    if VersionId(revision) != version {
+    Ok((VersionId(revision), content))
+}
+
+pub async fn read(node: &Node, version: VersionId) -> Result<Content> {
+    let (revision, content) = latest(node).await?;
+    if revision != version {
         return Err(Error::Changed);
     }
     Ok(content)
@@ -165,7 +191,9 @@ mod tests {
         assert_eq!(plain_text(b"\xef\xbb\xbfBody").unwrap(), "Body");
         assert_eq!(plain_text(b"").unwrap(), "");
         for invalid in [&b"\xf0"[..], b"\xff\xfe\xff", b"\0ABC"] {
-            assert!(plain_text(invalid).is_err());
+            assert_eq!(plain_text(invalid), Err(TextFault::Encoding));
         }
+        let long = vec![b'a'; MAX_TEXT_BYTES + 1];
+        assert_eq!(plain_text(&long), Err(TextFault::Size));
     }
 }

@@ -1,7 +1,7 @@
 //! Finder uses the already signed-in worker. It can request metadata,
 //! version-bound byte streams and edits, never a session or replica key.
-use crate::{Error, Result, cloud, disk, documents, mirror};
-use fsync_client::{NodeId, Space, Sync, Transfer, VersionId};
+use crate::{Error, Result, cloud, disk, documents, documents::TextFault, mirror};
+use fsync_client::{NodeId, ProtoErrorCode, Space, Sync, Transfer, VersionId, document::Frontier};
 use fsync_client_native::{FileMode, save_document, save_file};
 use fsync_tree::ROOT;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,12 @@ use std::{
 use tokio::sync::Mutex;
 
 mod catalog;
-use catalog::Catalog;
+#[cfg(test)]
+mod tests;
+use catalog::{Catalog, Record};
+
+/// Other devices can keep changing the tree while an edit is reported back.
+const SETTLE: usize = 4;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
@@ -87,6 +92,9 @@ pub(crate) fn failure(e: &Error) -> Value {
         Error::Sync(E::NotFound) => "missing",
         Error::Sync(E::Host(fsync_client::HostError::Cancelled)) => "cancelled",
         Error::Sync(E::QuotaExceeded) => "quota",
+        Error::Sync(e) if e.code() == Some(&ProtoErrorCode::QuotaExceeded) => "quota",
+        Error::Text(TextFault::Encoding) => "encoding",
+        Error::Text(TextFault::Size) => "size",
         Error::Sync(E::NoAccount | E::KeyUnavailable) => "account",
         _ => "unavailable",
     })
@@ -98,6 +106,8 @@ pub(crate) struct Finder {
     data: PathBuf,
     sync: Sync,
     space: Space,
+    #[cfg(test)]
+    interrupt: tests::Interrupt,
 }
 impl Finder {
     pub fn open(data: &Path, sync: Sync, space: Space) -> Result<Self> {
@@ -106,30 +116,78 @@ impl Finder {
             data: data.to_owned(),
             sync,
             space,
+            #[cfg(test)]
+            interrupt: Default::default(),
         })
     }
 
+    /// Look up an item after changing it. The change is already stored, so a
+    /// tree that keeps moving is worth another look before giving up.
+    async fn listed(&self, id: NodeId) -> Result<Option<Record>> {
+        #[cfg(test)]
+        self.interrupted("stored").await;
+        let mut catalog = self.catalog.lock().await;
+        let mut last = Ok(());
+        for _ in 0..SETTLE {
+            last = catalog.refresh(&self.sync, &self.space).await;
+            if last.is_ok() {
+                return catalog.entry(id);
+            }
+        }
+        last.and(Ok(None))
+    }
+
+    /// Report a merged edit. It cannot fail any more: Finder would keep a
+    /// conflict copy of text that Drive already has. If the result cannot be
+    /// read back, have Finder download it instead.
     async fn saved_document(
         &self,
-        id: NodeId,
+        before: Record,
         target: &fsync_client::Node,
         file: &str,
-    ) -> Result<Value> {
-        let mut catalog = self.catalog.lock().await;
-        catalog.refresh(&self.sync, &self.space).await?;
-        let Some(mut item) = catalog.entry(id)? else {
-            return Ok(fault("missing"));
-        };
-        let version = item.version.ok_or(Error::Changed)?;
-        drop(catalog);
-        let content = documents::read(target, version).await?;
-        self.catalog
-            .lock()
-            .await
-            .remember(id, version, &content.frontier)?;
-        let merged = content.text();
-        item.size = merged.len() as u64;
-        Ok(json!({"item":item,"refetch": merged != file}))
+        saved: &Frontier,
+    ) -> Value {
+        let id = before.id;
+        let mut item = before;
+        let mut size = file.len();
+        for _ in 0..SETTLE {
+            match self.listed(id).await {
+                Ok(Some(current)) => item = current,
+                Ok(None) => return fault("missing"),
+                Err(_) => break,
+            }
+            #[cfg(test)]
+            self.interrupted("listed").await;
+            let Ok((version, content)) = documents::latest(target).await else {
+                break;
+            };
+            if item.version != Some(version) {
+                continue;
+            }
+            let merged = content.text();
+            size = merged.len();
+            if merged != file {
+                break;
+            }
+            if self
+                .catalog
+                .lock()
+                .await
+                .remember(id, version, &content.frontier)
+                .is_err()
+            {
+                break;
+            }
+            item.size = size as u64;
+            return json!({"item":item,"refetch":false});
+        }
+        // This Mac still holds the text it sent. A further save before the
+        // download must be compared with that text, not with the merged one.
+        if let Some(version) = item.version {
+            let _ = self.catalog.lock().await.remember(id, version, saved);
+        }
+        item.size = size as u64;
+        json!({"item":item,"refetch":true})
     }
 
     pub async fn run(
@@ -272,8 +330,22 @@ impl Finder {
                         }
                         None => return Ok(fault("stale")),
                     };
-                    documents::save(&target, &original, &file).await?;
-                    return self.saved_document(node, &target, &file).await;
+                    let saved = match documents::save(&target, &original, &file).await {
+                        // Never blame the filename. The merged document can be
+                        // too large, lack the opened revision, or still wait
+                        // for its current sharing settings.
+                        Err(Error::Sync(fsync_client::Error::InvalidArgument(reason))) => {
+                            return Ok(fault(if reason.contains("limit") {
+                                "size"
+                            } else if reason.contains("revision") {
+                                "stale"
+                            } else {
+                                "unavailable"
+                            }));
+                        }
+                        result => result?,
+                    };
+                    return Ok(self.saved_document(item, &target, &file, &saved).await);
                 }
                 // Content is bound to the observed version. Moving, renaming
                 // or pinning the same node leaves that version untouched.
@@ -299,13 +371,21 @@ impl Finder {
                 let version = transfer
                     .run(target.write_if_current(version, source, opts))
                     .await?;
-                let mut catalog = self.catalog.lock().await;
-                catalog.refresh(&self.sync, space).await?;
-                return Ok(match catalog.entry(node)? {
-                    Some(current) => {
+                return Ok(match self.listed(node).await {
+                    Ok(Some(current)) => {
                         json!({"item":current, "refetch":current.version != Some(version)})
                     }
-                    None => fault("missing"),
+                    Ok(None) => fault("missing"),
+                    // The edit is stored. Describe it, or Finder would send
+                    // the same edit again and keep it as a conflict copy.
+                    Err(_) => {
+                        let current = Record {
+                            version: Some(version),
+                            size: stamp.len,
+                            ..item
+                        };
+                        json!({"item":current, "refetch":false})
+                    }
                 });
             }
             Move {
@@ -373,10 +453,9 @@ impl Finder {
                 return Ok(json!({}));
             }
         };
-        let mut catalog = self.catalog.lock().await;
-        catalog.refresh(&self.sync, space).await?;
-        Ok(catalog
-            .entry(result)?
+        Ok(self
+            .listed(result)
+            .await?
             .map_or_else(|| fault("missing"), |r| json!({"item":r})))
     }
 }

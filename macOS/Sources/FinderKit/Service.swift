@@ -97,6 +97,15 @@ package struct FinderReply: Codable, Sendable {
         case "cancelled": throw CocoaError(.userCancelled)
         case "invalid": throw CocoaError(.fileWriteInvalidFileName)
         case "readonly": throw CocoaError(.fileWriteNoPermission)
+        // Trying again can't help until the file itself changes.
+        case "encoding":
+            throw CocoaError(.fileWriteInapplicableStringEncoding, userInfo: [
+                NSLocalizedDescriptionKey: "Drive can’t save this document. Save it as plain text in UTF-8 or UTF-16.",
+            ])
+        case "size":
+            throw CocoaError(.fileReadTooLarge, userInfo: [
+                NSLocalizedDescriptionKey: "This text is too large for a collaborative document. Save it as a new file instead.",
+            ])
         default: throw NSFileProviderError(.serverUnreachable)
         }
     }

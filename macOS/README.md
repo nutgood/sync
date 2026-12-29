@@ -78,7 +78,7 @@ Open **Devices** to check connected clients. To approve another Drive installati
 
 A collaborative document appears in Finder as a **.txt** file. Open it in a text editor and save normally. Only the text body is exchanged. The document in Drive retains its formatting, fields, list and edit history. Use **New Collaborative Document** (Command–N) to create one on the Mac. Copying a text file out of Drive exports just its body. Adding an ordinary text file keeps it an ordinary file.
 
-Drive merges the edited text with changes made since the file was opened. The same merge works for the offline folder after a restart. Use UTF-8 or UTF-16 with a byte order mark. Keep the .txt suffix when renaming. If a name is taken, Drive shows a distinct filename for the collaborative document without changing the original name on the web.
+Drive merges the edited text with changes made since the file was opened. The same merge works for the offline folder after a restart. Use UTF-8 or UTF-16 with a byte order mark, up to 512 KiB of text. Finder names the reason if a document can’t be saved, and your copy stays on this Mac. Keep the .txt suffix when renaming. If a name is taken, Drive shows a distinct filename for the collaborative document without changing the original name on the web.
 
 ### Activity
 
