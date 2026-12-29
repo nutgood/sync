@@ -462,6 +462,34 @@ fn renamed_folders_keep_changes_made_inside_them() {
 }
 
 #[test]
+fn an_import_waits_for_a_checkpoint_from_another_device() {
+    use fsync_server::{domain::spaces::LEASE_MS, store::run_write, store::tables};
+    run_local(async {
+        let n = Native::start().await;
+        for i in 0..3 {
+            n.write(&format!("{i}/a.txt"), b"imported");
+        }
+        let st = n.env.server.server().state().clone();
+        let space = n.space.id().0;
+        let row = tables::LeaseRow {
+            lease_id: "test".into(),
+            account_id: [7; 32],
+            device_id: [7; 16],
+            // The scan below first moves the clock by this much.
+            expires_ms: st.now_ms() + 11_000 + LEASE_MS,
+        };
+        run_write(st.meta.clone(), move |tx| {
+            tables::lease::T.put(tx, &tables::lease::key(&space), &row)
+        })
+        .await
+        .unwrap();
+        published(&n.env, &n.space).await;
+        n.device.flush().await;
+        assert_eq!(n.drive("/2/a.txt").await.unwrap(), b"imported");
+    });
+}
+
+#[test]
 fn imports_renames_and_deletions_read_a_linear_number_of_rows() {
     run_local(async {
         let mut costs = Vec::new();

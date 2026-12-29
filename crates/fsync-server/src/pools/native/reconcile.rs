@@ -7,6 +7,7 @@ use super::*;
 use fsync_client::{
     Directory, Node, NodeId, NodeInfo, NodeKind, PutOptions, Space as Replica, VersionId,
 };
+use fsync_proto::ErrorCode;
 use receipts::{History, Receipt};
 use std::collections::BTreeSet;
 use tree::{Blocked, Checked, Digest, Failure, Listing, Revision, Snapshot, Staged, Tree};
@@ -299,7 +300,26 @@ impl Pass<'_> {
     }
 
     async fn flush(&mut self) -> Checked<()> {
-        self.space.flush().await?;
+        // Another device can hold the short write lease of the space, for
+        // example while it saves a checkpoint. The queued write stays
+        // valid, so a long import only has to wait for its turn.
+        let mut turns = 6;
+        while let Err(e) = self.space.flush().await {
+            let fsync_client::Error::Server {
+                code: ErrorCode::LeaseHeld | ErrorCode::RateLimited,
+                problem,
+            } = &e
+            else {
+                return Err(e.into());
+            };
+            if turns == 0 {
+                return Err(e.into());
+            }
+            turns -= 1;
+            let seconds = problem.retry_after.unwrap_or(1).clamp(1, 5);
+            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+            self.lease.fence().await?;
+        }
         if !self.space.pending().await?.is_empty() {
             return Err(Failure::Replica);
         }
