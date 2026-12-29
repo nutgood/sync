@@ -214,7 +214,10 @@ worker scheduling ticks) use `tokio::time`. `DAY = 86_400_000 ms`.
   order, which the realtime "Order" rule needs.
 - **Effects after commit.** A write closure never performs I/O other than the store. It
   returns `(T, Vec<Effect>)`; effects (event publication, notifications, mail, blob file
-  deletes, connection kills, worker kicks) run after commit, in order. Because closures may
+  deletes, connection kills, worker kicks) run after commit, in order. The transaction and
+  its effects run in one task that also owns the sequencer guard
+  (`AppState::write_effects_locked`), so a client that disconnects cannot separate them.
+  Because closures may
   be retried (S-3.3), they MUST be free of side effects outside `tx`.
 - **Chunk stripe locks.** File stores allocate 16,384 `tokio::sync::Mutex<()>` locks on
   first use, indexed by the low 14 bits of the first two bytes in little-endian order.
@@ -696,6 +699,13 @@ reading and while streaming):
 | `PUT /v1/spaces/{id}/chunks` | streaming, S-10.6.3 | — |
 | all JSON bodies | 1,048,576 | `invalid_request` |
 
+A buffered body must arrive within `uploads.idle_timeout_secs` plus one second per started
+16 KiB of its declared (else maximum) size, or the call fails with `unavailable`.
+Capacity shared with other callers is never held for an unauthenticated body, with one
+bounded exception: a `POST /v1/spaces/{id}/commit` whose session is only checked in its
+transaction can use half of the commit slots. Beyond that the session is looked up first,
+and one account gets at most 64 of the remaining slots.
+
 ### S-7.3 Request MAC (Session level)
 
 Headers: `Authorization: FSync <session_token>`, `FSync-Timestamp: <unix seconds,
@@ -835,7 +845,11 @@ panics → `internal` (detail omitted; logged). Exhausted `Conflict` → `unavai
   replay stored status, content type and body verbatim; different → `invalid_request`
   ("Idempotency-Key reused"). A transaction claims an unused key by writing
   status zero and a random 16-byte claim ID in the body. Duplicate requests wait
-  up to five seconds for a reply. A claim can be replaced after 30 seconds.
+  up to five seconds for a reply. A claim can be replaced after 30 seconds. A claimed
+  request runs to its end even if its client disconnects, so that the client's retry finds
+  a reply or a released claim.
+- A session or link credential is authenticated and charged (S-7.12) before the body is
+  buffered. A replay therefore counts against the rate limits like any other call.
 - The transaction changing the resource verifies claim ownership and replaces
   the claim with its reply. The middleware finishes an outstanding claim for
   other responses. Never return the pending body. Release claims for 429 or
@@ -2182,7 +2196,8 @@ body]` in canonical CBOR; text messages close the connection (1003). Max inbound
 1. Within 10 s the client sends `HELLO {session_token, client_nonce}` (any id).
    Anything else, or timeout → close 4400.
 2. The server looks the token up (exists, unexpired, account active, device current)
-   else sends `REJECT unauthorized` (echoing the id) and closes 4401. It replies
+   else sends `REJECT unauthorized` (echoing the id) and closes 4401. If the lookup
+   itself fails, it sends that error and closes 1001: the session may be fine. It replies
    `CHALLENGE {server_nonce: 32 random}` echoing HELLO's id.
 3. Client sends `PROVE {mac}` (encoding.md E-13.2 `Prove = { mac: h32 }`; unknown keys
    are ignored, E-2.5). `mac == MAC(K_sess, "fsync connect v1", client_nonce ||
@@ -2195,7 +2210,7 @@ Refresh: after WELCOME the client MAY send a new `HELLO` with another session to
 steps 2-4 repeat while the connection keeps working under the old session. The new
 session MUST belong to the same account and device, else `REJECT unauthorized` + close
 4401. When the current session expires without a refresh, close 4401 ("session
-expired"). Session deletion (S-10.2.3), device removal, machine revocation and account
+expired"). Messages still queued at that time are not processed. Session deletion (S-10.2.3), device removal, machine revocation and account
 reset close affected connections with 4401.
 
 ### S-11.3 Message bodies
@@ -2257,7 +2272,8 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
 - After pushing a `KEYRING` that removes this connection's account from the space (or
   after the space is deleted), the server stops pushing for that space. When a gap could
   have hidden a membership loss, it closes with 1001 so the client reconnects and
-  rechecks membership before resuming.
+  rechecks membership before resuming. The same applies when access has ended but the
+  keyring, read in the same snapshot, is longer than what the connection was sent.
 - `NOTIFY {kind, ref}`: kinds and refs exactly the API table; `ref` is lowercase hex for
   IDs, the raw string for `enrollment_id`. Targets:
 
@@ -2421,7 +2437,10 @@ pub struct JwksVerifier; // configured issuers + in-process dev issuer
    configured issuer or the dev issuer, else `unauthorized`.
 2. Key: dev issuer → in-process public key. Other issuers → JWKS from discovery
    (`{iss}/.well-known/openid-configuration` → `jwks_uri`), cached 1 h; an unknown `kid`
-   triggers one refetch, at most once per 60 s per issuer.
+   triggers one refetch, at most once per 60 s per issuer. While the issuer cannot be
+   reached, cached keys stay in use until 6 h after they were fetched, and a failed fetch
+   is not repeated for 10 s. Without a usable key the call is then `unavailable`, not
+   `unauthorized`.
 3. `jsonwebtoken::decode` with `Validation`: algorithm from step 1, `iss` exact,
    `aud` ∈ `audiences` when configured (else `validate_aud = false`), `exp` checked against
    `Clock` (disable the library's own time check and compare `exp*1000 + 60,000 > now`,
@@ -3250,8 +3269,9 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
   calls charge `l:<token hash>` with the per-IP rates. Buckets read the server `Clock`.
 - **Idempotency (S-7.10).** The middleware authenticates the request itself (full MAC check
   for sessions, link lookup, ID token from the header or the JSON `id_token` member) before
-  looking up `idem`; a request that does not authenticate passes through unstored, so a
-  stored response is never replayed to a caller that could not have made the request.
+  looking up `idem`, so a stored response is never replayed to a caller that could not have
+  made the request. It refuses a bad session or link credential itself; a request without a
+  valid ID token passes through unstored.
 - **ID-token appends and genesis errors.** `POST /v1/accounts`: every genesis failure
   except an unsupported suite (`suite_rejected`) is `invalid_request`, including a bad
   entry-0 signature (S-10.3.1). `POST /v1/accounts/{id}/chain` for an unknown account is
