@@ -13,7 +13,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use fsync_client::{
     AccountStatus, Delivery, EnrollmentOutcome, EnrollmentRequest, KeyChoice, MasterKeyCeremony,
-    NodeKind, PutOptions, Role, ShareOptions, SignUpOutcome, Sync, SyncConfig,
+    NodeKind, PutOptions, Role, ShareOptions, SignUpOutcome, Sync, SyncConfig, TransferPhase,
 };
 use fsync_client_native::{DevIssuerTokens, FileMode, file_source, native_host, save_file};
 
@@ -357,6 +357,21 @@ async fn confirm_ceremony(sync: &Sync, auto_confirm: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Flush can succeed with blocked writes. Only confirmation of this command's
+/// own intent is a successful upload, regardless of activity in other spaces.
+fn require_stored(phase: TransferPhase) -> Result<(), String> {
+    match phase {
+        TransferPhase::Synced(_) => Ok(()),
+        TransferPhase::Blocked(code) => Err(format!(
+            "upload blocked ({}). Keep the source file and check fsync status",
+            code.as_str()
+        )),
+        _ => {
+            Err("upload has not been confirmed. Keep the source file and check fsync status".into())
+        }
+    }
+}
+
 async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> {
     let e = |e: fsync_client::Error| e.to_string();
     match cmd {
@@ -399,11 +414,13 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
                 .await
                 .map_err(|x| format!("{}: {x}", local.display()))?;
             let space = sync.space(space_name).await.map_err(e)?;
-            space
-                .put(&path, source, PutOptions::default())
+            let upload = sync.transfer();
+            upload
+                .run(space.put(&path, source, PutOptions::default()))
                 .await
                 .map_err(e)?;
             sync.flush().await.map_err(e)?;
+            require_stored(upload.progress().phase)?;
             println!("stored {path}");
         }
         Cmd::Get { path, local } => {
@@ -456,14 +473,17 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
                 )
                 .await
                 .map_err(e)?;
-            sync.flush().await.map_err(e)?;
+            // The server already created the invitation. Preserve the link
+            // even if a subsequent, unrelated sync fails.
             println!("invitation {}", hex::encode(inv.invite_id.0));
             println!("{}", inv.link);
+            sync.flush().await.map_err(e)?;
         }
         Cmd::Accept { link } => {
             let space = sync.accept_invite(&link, None).await.map_err(e)?;
+            // Acceptance precedes the owner's membership grant.
+            println!("accepted invitation for space {}", hex::encode(space.0));
             sync.flush().await.map_err(e)?;
-            println!("joined space {}", hex::encode(space.0));
         }
         Cmd::Status => {
             match sync.account_status() {
@@ -499,6 +519,13 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
                     "online: {}  realtime: {}  pending batches: {}  pending bytes: {}",
                     st.online, st.realtime, st.pending_batches, st.pending_bytes
                 );
+                for (space, intent, code) in &st.blocked {
+                    println!(
+                        "space {}  write {intent} blocked ({})",
+                        hex::encode(space.0),
+                        code.as_str()
+                    );
+                }
                 for s in spaces.map_err(e)? {
                     println!(
                         "space {}  {:?}  {}  seq {}{}",
@@ -602,6 +629,19 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn stored_requires_confirmation_of_the_upload() {
+        assert!(require_stored(TransferPhase::Synced(23)).is_ok());
+        assert!(require_stored(TransferPhase::Pending).is_err());
+        assert!(require_stored(TransferPhase::Complete).is_err());
+        let blocked = TransferPhase::Blocked(fsync_client::ProtoErrorCode::QuotaExceeded);
+        assert!(
+            require_stored(blocked)
+                .unwrap_err()
+                .contains("quota_exceeded")
+        );
+    }
 
     /// client.md C-19.6: the CLI definition is consistent (clap self-check).
     #[test]
