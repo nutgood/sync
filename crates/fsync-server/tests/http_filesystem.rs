@@ -531,3 +531,99 @@ owner="{owner}"
         .ok();
     assert_eq!(bin["entries"], json!([]));
 }
+
+#[tokio::test]
+async fn a_repeated_restore_waits_for_the_first_copy_and_returns_its_receipt() {
+    const SIZE: usize = 24 << 20;
+    let owner = Acct::person("owner@example.org");
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("media")).unwrap();
+    // The scanner takes the first snapshot.
+    fs::write(dir.join("media/film"), vec![b'x'; SIZE]).unwrap();
+    let config = dir.join("spaces.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"
+index_directory="{p}/index"
+[[space]]
+id="photos"
+name="Photos"
+history="full"
+scan_seconds=5
+# Room for the first snapshot, one restored copy and little else.
+max_history_bytes={budget}
+root="{p}/media"
+state="{p}/state"
+owner="{owner}"
+"#,
+            p = dir.display(),
+            budget = 2 * SIZE + 4096,
+            owner = owner.hex(),
+        ),
+    )
+    .unwrap();
+    let h = H::start_with(TestOptions {
+        config: Some(Config {
+            filesystem_spaces_file: Some(config),
+            ..Config::default()
+        }),
+        ..Default::default()
+    })
+    .await;
+    h.register(&owner).await;
+    let owner = h.session(&owner).await;
+    let entry = async || {
+        let list = action(&h, &owner, json!({"op":"list"})).await.ok();
+        list["entries"][0].clone()
+    };
+    let used = async || {
+        let usage = action(&h, &owner, json!({"op":"usage"})).await.ok()["usage"].clone();
+        usage["historyBytes"].as_u64().unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while used().await != SIZE as u64 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let first = entry().await;
+    fs::write(dir.join("media/film"), "replaced").unwrap();
+    let second = entry().await;
+    assert_ne!(first["version"], second["version"]);
+
+    let request = json!({
+        "op":"restore",
+        "target":{"node":second["node"],"revision":second["revision"]},
+        "version":first["version"],
+    });
+    let send = |key: &str| {
+        let request = h
+            .signed_at(
+                &owner,
+                Method::POST,
+                SPACE,
+                serde_json::to_vec(&request).unwrap(),
+                Some("application/json"),
+                h.ts(),
+            )
+            .header("idempotency-key", key);
+        h.send(request)
+    };
+    // A client which times out sends the same request while the first runs.
+    let (one, two, three) = tokio::join!(send("restore"), send("restore"), send("restore"));
+    let one = one.ok();
+    assert_eq!(one, two.ok());
+    assert_eq!(one, three.ok());
+    assert_eq!(one["entry"]["size"], SIZE);
+    assert_eq!(one, send("restore").await.ok());
+    assert_eq!(used().await, (2 * SIZE + "replaced".len()) as u64);
+    // Another request keeps its own outcome.
+    send("another").await.expect(409, "head_conflict");
+    assert_eq!(
+        fs::metadata(dir.join("media/film")).unwrap().len(),
+        SIZE as u64
+    );
+}

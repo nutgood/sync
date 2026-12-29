@@ -231,9 +231,10 @@ impl Copies {
     }
 }
 
-/// Keep exactly one finalizer or prefix reader per upload handle.
-/// A disconnected HTTP request may still be publishing. Its retry must
-/// see the committed receipt instead of opening the stage a second time.
+/// Keep exactly one finalizer or prefix reader per upload handle, and one
+/// copy per idempotency key. A disconnected HTTP request may still be
+/// publishing. Its retry must see the committed receipt instead of opening
+/// the stage or copying a retained version a second time.
 #[derive(Default)]
 pub(super) struct Gates<T> {
     gates: Mutex<std::collections::HashMap<String, std::sync::Weak<T>>>,
@@ -301,9 +302,15 @@ impl Mount {
         }
         // The task owns the entire reservation lifetime. Even if an HTTP
         // client disconnects mid-copy it releases all temporary pins.
-        let gate = if let Action::Finish { upload, .. } = &request {
+        // Upload handles are hex, so a request key cannot name one of them.
+        let queue = match (&request, &ticket) {
+            (Action::Finish { upload, .. }, _) => Some(upload.clone()),
+            (_, Some(ticket)) => Some(ticket.scope()),
+            _ => None,
+        };
+        let gate = if let Some(name) = queue {
             let started = std::time::Instant::now();
-            let permit = self.finishes.acquire(upload).await;
+            let permit = self.finishes.acquire(&name).await;
             if started.elapsed() >= std::time::Duration::from_millis(100) {
                 crate::auth::session::lookup_session(state, session.token_hash).await?;
             }

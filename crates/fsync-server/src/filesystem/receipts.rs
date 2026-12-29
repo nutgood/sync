@@ -24,6 +24,10 @@ impl Ticket {
             digest,
         }
     }
+    /// Names this request in the queue of slow operations.
+    pub(super) fn scope(&self) -> String {
+        format!("request:{}:{}", hex::encode(&self.device), self.key)
+    }
     pub(super) fn replay(&self, db: &Catalog) -> Result<Option<Reply>> {
         let row: Option<(Vec<u8>, String)> = db
             .db
