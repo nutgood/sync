@@ -158,7 +158,7 @@ impl Machines {
             }
             inner.db.commit(batch).await?;
         }
-        let result = maintain(inner).await?;
+        let result = maintain(inner, crate::checkpoint::Mode::Foreground).await?;
         interrupted.map_or(Ok(result), Err)
     }
 
@@ -193,7 +193,7 @@ impl Machines {
         inner.ready_identity()?;
         crate::sync_loop::refresh_spaces(inner).await?;
         let interrupted = catch_up_all(inner).await?;
-        let result = maintain(inner).await?;
+        let result = maintain(inner, crate::checkpoint::Mode::Foreground).await?;
         interrupted.map_or(Ok(result), Err)
     }
 }
@@ -279,7 +279,10 @@ fn within(r: &MemberRecord, grant: &MachineGrant) -> bool {
 /// Reconcile verified spaces only. Never grant based on a server-supplied
 /// space summary, which has no signature. Holding the same lock as revoke and
 /// stop_namespace makes either one a barrier against a concurrent auto-grant.
-pub(crate) async fn maintain(inner: &Inner) -> Result<Maintenance, Error> {
+pub(crate) async fn maintain(
+    inner: &Inner,
+    mode: crate::checkpoint::Mode,
+) -> Result<Maintenance, Error> {
     let mut result = Maintenance::default();
     let _lock = inner.account_lock.lock().await;
     let owner = inner.ready_identity()?.account_id();
@@ -452,6 +455,7 @@ pub(crate) async fn maintain(inner: &Inner) -> Result<Maintenance, Error> {
                 r,
                 grant.with_history,
                 None,
+                mode,
                 unchanged,
             )
             .await
@@ -463,7 +467,8 @@ pub(crate) async fn maintain(inner: &Inner) -> Result<Maintenance, Error> {
                 {
                     continue;
                 }
-                Ok(()) => result.granted.push((cell.id, account)),
+                Ok(true) => result.granted.push((cell.id, account)),
+                Ok(false) => continue,
                 Err(e @ Error::Store(_)) => return Err(e),
                 Err(e) => {
                     interrupted.get_or_insert(e);

@@ -328,84 +328,121 @@ fn history_break_finishes_in_the_background() {
 /// Both transports, with a document edit stuck behind a real upload.
 #[test]
 fn session_stays_responsive_while_a_checkpoint_waits_for_an_upload() {
-    for (realtime, breaks) in [(false, false), (false, true), (true, false), (true, true)] {
-        let email = "ckpt-session@example.org";
-        let (srv, sync, space) = setup(email);
-        let doc = block_on(space.doc("/plan")).unwrap();
-        type_text(&doc, "one ");
-        worker_pass(&sync);
-        let remote = second_device(&srv, &sync, email);
-        let other = block_on(remote.space_by_id(space.id())).unwrap();
-        put(&space, "/slow", vec![7; 300_000]);
-        type_text(&doc, "two ");
-        let cell = if breaks {
-            let mut b = WriteBatch::default();
-            put_rec(
-                &mut b,
-                table::BREAK_DUTY,
-                crate::store::epoch_key(&space.id(), 0),
-                &crate::store::BreakDuty {
-                    state: "checkpoint".into(),
-                    intents: vec![],
-                    anchor_seq: 0,
-                },
-            );
-            block_on(sync.inner.db.commit(b)).unwrap();
-            sync.inner.space_cell(&space.id()).unwrap()
-        } else {
-            overdue(&srv, &sync, &space)
-        };
-        if realtime {
-            srv.enable_realtime();
-        }
-        srv.state.borrow_mut().stall_uploads = true;
-        let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
-        let mut backoff = Backoff::new();
-        block_on(async {
-            let mut task: LocalBoxFuture<'_, ()> = if realtime {
-                let connected = connect(&sync.inner).await.unwrap().unwrap();
-                let (inner, rx, backoff) = (&sync.inner, &mut rx, &mut backoff);
-                Box::pin(async move {
-                    let Connected { rt, mut expires_ms } = connected;
-                    realtime_body(inner, &rt, rx, backoff, &mut expires_ms)
-                        .await
-                        .unwrap();
-                })
-            } else {
-                Box::pin(async {
-                    long_poll(&sync.inner, &mut rx, &mut backoff, false)
-                        .await
-                        .unwrap();
-                })
-            };
-            for name in ["/a", "/b", "/c"] {
-                other.mkdir(name).await.unwrap();
-                // A full flush may upload a checkpoint, which stalls too.
-                flush_all(&remote.inner, &mut FlushRetries::new())
+    for realtime in [false, true] {
+        stalled_session(realtime, Waiting::Checkpoint);
+        stalled_session(realtime, Waiting::HistoryBreak);
+    }
+}
+
+#[test]
+fn automatic_invitation_waits_for_edits_without_stopping_the_session() {
+    for realtime in [false, true] {
+        stalled_session(realtime, Waiting::Invitation);
+    }
+}
+
+#[derive(PartialEq)]
+enum Waiting {
+    Checkpoint,
+    HistoryBreak,
+    Invitation,
+}
+
+fn stalled_session(realtime: bool, waiting: Waiting) {
+    let email = "ckpt-session@example.org";
+    let (srv, sync, space) = setup(email);
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "one ");
+    worker_pass(&sync);
+    let remote = second_device(&srv, &sync, email);
+    let other = block_on(remote.space_by_id(space.id())).unwrap();
+    if waiting == Waiting::Invitation {
+        use crate::invites::tests::{invitee, opts};
+        let name = "reader@example.org";
+        let options = opts(name, false, crate::Delivery::SelfDelivered);
+        let invite = block_on(space.share("/", options)).unwrap();
+        let guest = invitee(&srv, name, false);
+        block_on(guest.accept_invite(&invite.link, None)).unwrap();
+    }
+    put(&space, "/slow", vec![7; 300_000]);
+    type_text(&doc, "two ");
+    let cell = if waiting == Waiting::Invitation {
+        let cell = sync.inner.space_cell(&space.id()).unwrap();
+        finishes_during_upload(&cell, periodic(&sync.inner));
+        assert_eq!(block_on(space.invites()).unwrap()[0].status, "accepted");
+        cell
+    } else if waiting == Waiting::HistoryBreak {
+        let mut b = WriteBatch::default();
+        put_rec(
+            &mut b,
+            table::BREAK_DUTY,
+            crate::store::epoch_key(&space.id(), 0),
+            &crate::store::BreakDuty {
+                state: "checkpoint".into(),
+                intents: vec![],
+                anchor_seq: 0,
+            },
+        );
+        block_on(sync.inner.db.commit(b)).unwrap();
+        sync.inner.space_cell(&space.id()).unwrap()
+    } else {
+        overdue(&srv, &sync, &space)
+    };
+    if realtime {
+        srv.enable_realtime();
+    }
+    srv.state.borrow_mut().stall_uploads = true;
+    let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
+    let mut backoff = Backoff::new();
+    block_on(async {
+        let mut task: LocalBoxFuture<'_, ()> = if realtime {
+            let connected = connect(&sync.inner).await.unwrap().unwrap();
+            let (inner, rx, backoff) = (&sync.inner, &mut rx, &mut backoff);
+            Box::pin(async move {
+                let Connected { rt, mut expires_ms } = connected;
+                realtime_body(inner, &rt, rx, backoff, &mut expires_ms)
                     .await
                     .unwrap();
-                let tip = srv.log_len(&space.id()) as u64;
-                for _ in 0..1000 {
-                    assert!(futures::poll!(&mut task).is_pending());
-                    if cell.rec().seq == tip {
-                        break;
-                    }
+            })
+        } else {
+            Box::pin(async {
+                long_poll(&sync.inner, &mut rx, &mut backoff, false)
+                    .await
+                    .unwrap();
+            })
+        };
+        for name in ["/a", "/b", "/c"] {
+            other.mkdir(name).await.unwrap();
+            // A full flush may upload a checkpoint, which stalls too.
+            flush_all(&remote.inner, &mut FlushRetries::new())
+                .await
+                .unwrap();
+            let tip = srv.log_len(&space.id()) as u64;
+            for _ in 0..1000 {
+                assert!(futures::poll!(&mut task).is_pending());
+                if cell.rec().seq == tip {
+                    break;
                 }
-                assert_eq!(cell.rec().seq, tip, "the loop waited for the upload");
             }
-            sync.shutdown();
-            for _ in 0..200 {
-                if futures::poll!(&mut task).is_ready() {
-                    return;
-                }
+            assert_eq!(cell.rec().seq, tip, "the loop waited for the upload");
+        }
+        sync.shutdown();
+        for _ in 0..200 {
+            if futures::poll!(&mut task).is_ready() {
+                return;
             }
-            panic!("shutdown waited for the upload");
-        });
-        srv.state.borrow_mut().stall_uploads = false;
+        }
+        panic!("shutdown waited for the upload");
+    });
+    srv.state.borrow_mut().stall_uploads = false;
+    block_on(sync.flush()).unwrap();
+    if waiting == Waiting::Invitation {
+        block_on(periodic(&sync.inner)).unwrap();
+        assert_eq!(block_on(space.invites()).unwrap()[0].status, "completed");
         block_on(sync.flush()).unwrap();
-        assert_eq!(sync.status().pending_batches, 0);
-        assert_eq!(duties(&sync, &space), 0);
     }
+    assert_eq!(sync.status().pending_batches, 0);
+    assert_eq!(duties(&sync, &space), 0);
 }
 
 /// Someone edits every 30 seconds and nothing else ever runs.

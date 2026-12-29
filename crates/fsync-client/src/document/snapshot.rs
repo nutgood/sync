@@ -230,18 +230,22 @@ pub(crate) async fn retain(
     })
 }
 
-/// A checkpoint or history break may follow a local edit before run() gets
-/// a turn. Resume interrupted snapshot uploads and settle local drafts.
-pub(crate) async fn settle_pending(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
-    if crate::outbox::active_intents(inner, &cell.id)
+/// A history break must not overtake a queued edit or snapshot.
+pub(crate) async fn has_pending(inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
+    Ok(crate::outbox::active_intents(inner, &cell.id)
         .await?
         .iter()
         .any(|i| {
             i.ops
                 .iter()
                 .any(|op| op.kind == "doc" || super::is_snapshot(op))
-        })
-    {
+        }))
+}
+
+/// A checkpoint or history break may follow a local edit before run() gets
+/// a turn. Resume interrupted snapshot uploads and settle local drafts.
+pub(crate) async fn settle_pending(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
+    if has_pending(inner, cell).await? {
         crate::outbox::settle(inner, cell).await?;
     }
     Ok(())

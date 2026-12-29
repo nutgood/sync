@@ -270,19 +270,31 @@ pub(crate) async fn add_member(
     with_history: bool,
     invite_id: Option<fsync_proto::ids::InviteId>,
 ) -> Result<(), Error> {
-    add_member_checked(inner, s, record, with_history, invite_id, |_| Ok(())).await
+    add_member_checked(
+        inner,
+        s,
+        record,
+        with_history,
+        invite_id,
+        crate::checkpoint::Mode::Foreground,
+        |_| Ok(()),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Recheck local consent against the verified keyring after catch-up and on
-/// every rebuild, while the same space locks protect the append.
+/// every rebuild, while the same space locks protect the append. Returns
+/// false only when a background grant must wait for local document work.
 pub(crate) async fn add_member_checked(
     inner: &Inner,
     s: SpaceId,
     record: MemberRecord,
     with_history: bool,
     invite_id: Option<fsync_proto::ids::InviteId>,
+    mode: crate::checkpoint::Mode,
     check: impl Fn(&SpaceCell) -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let id = inner.ready_identity()?;
     let with_descs = record.kind.is_account();
     if with_descs {
@@ -300,7 +312,15 @@ pub(crate) async fn add_member_checked(
         }
         for space in spaces {
             let cell = inner.space_cell(&space).ok_or(Error::NotFound)?;
-            crate::document::snapshot::settle_pending(inner, &cell).await?;
+            if mode == crate::checkpoint::Mode::Background {
+                // A draft may sit behind a large file. Keep processing
+                // remote changes and shutdown while the worker sends it.
+                if crate::document::snapshot::has_pending(inner, &cell).await? {
+                    return Ok(false);
+                }
+            } else {
+                crate::document::snapshot::settle_pending(inner, &cell).await?;
+            }
         }
     }
     crate::keyring::change::run(inner, s, with_descs, async |inner, descs| {
@@ -435,7 +455,8 @@ pub(crate) async fn add_member_checked(
             batches: Vec::new(),
         })
     })
-    .await
+    .await?;
+    Ok(true)
 }
 
 // ------------------------------------------------------------------ C-14.3 removal, rotation

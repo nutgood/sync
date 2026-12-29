@@ -654,7 +654,7 @@ pub(crate) async fn complete(
         });
         return Ok(());
     }
-    finish(inner, s, invite, c).await
+    crate::membership::add_member(inner, s, c.record, c.with_history, Some(invite)).await
 }
 
 /// C-13.4 step 5: whether the policy completes without confirmation.
@@ -664,11 +664,6 @@ fn auto(inner: &Inner, c: &Checked) -> bool {
         AutoComplete::Always => c.warning.is_none() && (!c.has_secret || c.mac_verified),
         AutoComplete::Never => false,
     }
-}
-
-/// Step 6: the membership change (C-14.1) for the space and every mounted descendant.
-async fn finish(inner: &Inner, s: SpaceId, invite: InviteId, c: Checked) -> Result<(), Error> {
-    crate::membership::add_member(inner, s, c.record, c.with_history, Some(invite)).await
 }
 
 /// Every accepted invitation of the spaces this account administers (C-13.4 triggers:
@@ -718,10 +713,20 @@ pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
             match check(inner, &cell.id, &it).await {
                 Ok(Ok(c)) => {
                     if auto(inner, &c) {
-                        match finish(inner, cell.id, it.invite_id, c).await {
-                            Ok(()) => {}
-                            Err(Error::Store(e)) => return Err(Error::Store(e)),
-                            Err(_) => {}
+                        // A deferred invitation stays accepted. Recheck
+                        // its status and the policy on the next tick.
+                        if let Err(Error::Store(e)) = crate::membership::add_member_checked(
+                            inner,
+                            cell.id,
+                            c.record,
+                            c.with_history,
+                            Some(it.invite_id),
+                            crate::checkpoint::Mode::Background,
+                            |_| Ok(()),
+                        )
+                        .await
+                        {
+                            return Err(Error::Store(e));
                         }
                     } else if inner.awaiting.borrow_mut().insert(key) {
                         inner.emit(Event::InviteAwaitingConfirmation {

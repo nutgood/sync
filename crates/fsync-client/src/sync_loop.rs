@@ -444,7 +444,11 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
     keep(crate::membership::run_duties(inner, Mode::Background).await)?;
     keep(crate::membership::resume_revocation(inner).await)?;
     keep(crate::membership::run_rotations(inner).await)?;
-    keep(crate::machine::maintain(inner).await.map(|_| ()))?;
+    keep(
+        crate::machine::maintain(inner, Mode::Background)
+            .await
+            .map(|_| ()),
+    )?;
     keep(crate::invites::complete_pending(inner).await)?;
     // Last: once a new master key is issued, spaces wait for its ceremony.
     keep(crate::account::onboard::resume_master_key(inner).await)?;
@@ -767,7 +771,7 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
         // Reconcile delegates once per explicit flush. A new history break
         // may enqueue rewraps, which this same pass must also settle.
         if pass_index == 0
-            && let Err(Error::Store(e)) = crate::machine::maintain(inner).await
+            && let Err(Error::Store(e)) = crate::machine::maintain(inner, Mode::Foreground).await
         {
             return Err(Error::Store(e));
         }
