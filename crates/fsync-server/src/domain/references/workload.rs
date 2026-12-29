@@ -555,3 +555,53 @@ async fn hot_collection_and_object() {
     .await;
     resolve(&db, 0, 1, true).await;
 }
+
+#[tokio::test]
+async fn expiring_audiences_bound_an_object_without_reading_all_its_paths() {
+    // One album beyond the lookup budget needs the complete scan instead.
+    for (albums, exhausted) in [(3, false), (DEADLINE_LOOKUPS + 1, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db: Db = Arc::new(SqliteStore::open(dir.path().join("refs.sqlite3")).unwrap());
+        let signer = Arc::new(SigKeyPair::generate().unwrap());
+        let size = Size {
+            albums,
+            objects: 2,
+            hot: 1,
+        };
+        let mut input = Input {
+            number: 0,
+            head: Head::ZERO,
+            relation: Hash32::default(),
+            revisions: vec![],
+        };
+        let mut rows = input.seed(size);
+        rows.push(input.link(0, 1, 0));
+        rows.push(input.link(1, 1, 1));
+        let trash = Action::Trash(Lifecycle {
+            object: endpoint_at(11, 1),
+            revision: input.revisions[1],
+        });
+        rows.push(input.next(trash));
+        insert(&db, &signer, rows.into_iter(), 4, "deadline").await;
+        run_write(db.clone(), move |tx| -> ApiResult<()> {
+            let shared = endpoint_at(11, 0);
+            assert_eq!(next_deadline(tx, ID, &shared, 1000)?, Some(None));
+            set_deadline(tx, ID, audience().space, Some(500))?;
+            // Belongs to nothing this object is shared with.
+            set_deadline(tx, ID, SpaceId([77; 16]), Some(400))?;
+            assert_eq!(object_deadline(tx, ID, &shared)?, 500);
+            let found = next_deadline(tx, ID, &shared, 1000)?;
+            assert_eq!(found, (!exhausted).then_some(Some(500)));
+            assert_eq!(next_deadline(tx, ID, &shared, 500)?, Some(None));
+            // Neither a retired incarnation nor an unshared object is bound.
+            for other in [endpoint_at(11, 1), endpoint_at(11, 2)] {
+                assert_eq!(object_deadline(tx, ID, &other)?, u64::MAX);
+                let found = next_deadline(tx, ID, &other, 1000)?;
+                assert_eq!(found, (!exhausted).then_some(None));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

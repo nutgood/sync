@@ -174,7 +174,107 @@ fn expires(tx: &mut dyn WriteTx, id: LibraryId, space: SpaceId) -> DbResult<u64>
     Ok(cbor::<u64>(tx, key(DEADLINE_BY_SPACE, id).id(&space.0))?.unwrap_or(u64::MAX))
 }
 
-fn object_deadline(tx: &mut dyn WriteTx, id: LibraryId, object: &Endpoint) -> ApiResult<u64> {
+// Point lookups spent looking for one expiring path before reading them all.
+pub(super) const DEADLINE_LOOKUPS: usize = 1024;
+
+/// The earliest expiry among an object's audiences, if it is before the given
+/// time. Few audiences expire soon, while a popular object can have any number
+/// of paths, so start from those audiences. None means the budget ran out.
+pub(super) fn next_deadline(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    object: &Endpoint,
+    before: u64,
+) -> ApiResult<Option<Option<u64>>> {
+    let mut left = DEADLINE_LOOKUPS;
+    let mut buf = Vec::new();
+    let prefix = key(RELATION, id);
+    let page = tx.scan(
+        T,
+        KeyRange::prefix(prefix.as_slice(), &mut buf),
+        left,
+        Dir::Asc,
+    )?;
+    if page.len() == left {
+        return Ok(None);
+    }
+    let mut policies = Vec::new();
+    for (k, v) in page {
+        let rel: Relation = tables::decode_row(T, &v)?;
+        if rel.grants && !rel.closed {
+            policies.push(RefId(k[17..].try_into().map_err(|_| bad())?));
+        }
+    }
+    let mut buf = Vec::new();
+    let prefix = key(DEADLINE, id);
+    let end = key(DEADLINE, id).u64(before);
+    let range = KeyRange::prefix(prefix.as_slice(), &mut buf)
+        .with_end(std::ops::Bound::Excluded(end.as_slice()));
+    let expiring = tx.scan(T, range, left, Dir::Asc)?;
+    if expiring.len() == left {
+        return Ok(None);
+    }
+    for (k, v) in expiring {
+        let until = decode::<u64>(&v)?;
+        let space = SpaceId(k[25..].try_into().map_err(|_| bad())?);
+        let direct = endpoint(DIRECT_OBJECT, id, object).id(&space.0);
+        if let Some(token) = cbor::<RefId>(tx, direct)?
+            && reaches(tx, id, object, Recipient::Direct, token)?
+        {
+            return Ok(Some(Some(until)));
+        }
+        let mut buf = Vec::new();
+        let prefix = key(BY_AUDIENCE, id).id(&space.0);
+        let albums = tx.scan(
+            T,
+            KeyRange::prefix(prefix.as_slice(), &mut buf),
+            left,
+            Dir::Asc,
+        )?;
+        let cost = 1 + albums.len() * policies.len().max(1);
+        if cost >= left {
+            return Ok(None);
+        }
+        left -= cost;
+        for (_, album) in albums {
+            let collection = decode::<Endpoint>(&album)?;
+            for &policy in &policies {
+                let pair = LinkKey {
+                    id: RefId::default(),
+                    policy,
+                    collection: collection.clone(),
+                    object: object.clone(),
+                };
+                if let Some(token) = cbor::<RefId>(tx, by_object(id, &pair))?
+                    && reaches(tx, id, object, Recipient::Link, token)?
+                {
+                    return Ok(Some(Some(until)));
+                }
+            }
+        }
+    }
+    Ok(Some(None))
+}
+
+fn reaches(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    object: &Endpoint,
+    kind: Recipient,
+    token: RefId,
+) -> ApiResult<bool> {
+    match mutate::active_path(tx, id, &Path { kind, id: token }) {
+        Ok((_, _, ep, _)) => Ok(ep == *object),
+        Err(e) if matches!(e.code(), ErrorCode::Gone | ErrorCode::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn object_deadline(
+    tx: &mut dyn WriteTx,
+    id: LibraryId,
+    object: &Endpoint,
+) -> ApiResult<u64> {
     use std::ops::Bound;
     let mut until = u64::MAX;
     let prefix = alias(PATHS, id, object.id);
@@ -243,7 +343,12 @@ pub(super) fn check_deadline(tx: &mut dyn WriteTx, lib: &Library, s: &Statement)
             {
                 bound
             } else {
-                let bound = object_deadline(tx, id, &r.object)?;
+                let bound = match next_deadline(tx, id, &r.object, s.expires_ms)? {
+                    Some(Some(first)) => first,
+                    // Later expiries were not examined. Leave this uncached.
+                    Some(None) => return Ok(()),
+                    None => object_deadline(tx, id, &r.object)?,
+                };
                 obj.deadline = Some((lib.sequence, bound));
                 put(tx, alias(OBJECT, id, r.object.id), &obj)?;
                 bound
