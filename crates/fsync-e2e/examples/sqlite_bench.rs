@@ -9,7 +9,22 @@ use fsync_e2e::{DeviceOpts, Matcher, TestEnv, calls, run_local};
 use fsync_sqlite::{Database, Merge, Result, Schema, Value};
 
 fn main() {
-    run_local(async { measure().await.expect("SQLite benchmark failed") });
+    run_local(async {
+        measure(&[100, 1_000, 10_000])
+            .await
+            .expect("SQLite benchmark failed");
+    });
+}
+
+#[test]
+fn counts_the_upload_of_one_edit() {
+    run_local(async {
+        // The seed carries 100 rows. The edit carries one, whichever call sends it.
+        let uploads = measure(&[100]).await.unwrap();
+        assert_eq!(uploads.len(), 1);
+        let (seed, edit) = uploads[0];
+        assert!((1_000..seed).contains(&edit), "{seed} {edit}");
+    });
 }
 
 fn schema() -> Schema {
@@ -37,7 +52,8 @@ fn seed(rows: usize) -> String {
     )
 }
 
-async fn measure() -> Result<()> {
+/// Prints one line per size and returns the uploaded seed and edit bytes.
+async fn measure(sizes: &[usize]) -> Result<Vec<(usize, usize)>> {
     let env = TestEnv::default_env().await;
     let host = env
         .account(
@@ -51,9 +67,15 @@ async fn measure() -> Result<()> {
         .await;
 
     // Count only request bodies carrying the signed change and its optional
-    // encrypted objects. Hooks never store a body or alter the request.
+    // encrypted objects. A small change uses one commit call, a large one the
+    // staged calls. Hooks never store a body or alter the request.
     let sent = Rc::new(Cell::new(0_usize));
-    for call in [calls::LOG_APPEND, calls::CHUNKS_PUT, calls::EDGES] {
+    for call in [
+        calls::COMMIT,
+        calls::LOG_APPEND,
+        calls::CHUNKS_PUT,
+        calls::EDGES,
+    ] {
         let counter = Rc::clone(&sent);
         host.net.on_request(Matcher::call(call), move |req| {
             counter.set(counter.get() + req.body.len());
@@ -67,7 +89,8 @@ async fn measure() -> Result<()> {
         "{:>8} {:>11} {:>11} {:>11} {:>13} {:>11} {:>13}",
         "Tracks", "Seed ms", "Edit ms", "Replay ms", "Seed B", "Edit B", "SQLite B"
     );
-    for n in [100, 1_000, 10_000] {
+    let mut uploads = Vec::new();
+    for &n in sizes {
         let space = host.sync.space(&format!("library-{n}")).await?;
         host.flush().await;
         let mut db = Database::open(&space, "music", schema()).await?;
@@ -93,6 +116,7 @@ async fn measure() -> Result<()> {
         host.flush().await;
         let edit_bytes = sent.replace(0);
         assert!(seed_bytes > 0 && edit_bytes > 0);
+        uploads.push((seed_bytes, edit_bytes));
         assert_eq!(db.refresh().await?.pending, 0);
         drop(db);
 
@@ -124,7 +148,7 @@ async fn measure() -> Result<()> {
         );
     }
     println!(
-        "\nSeed B and Edit B count log, chunk and edge request bodies. SQLite B is a plaintext export."
+        "\nSeed B and Edit B count commit, log, chunk and edge request bodies. SQLite B is a plaintext export."
     );
-    Ok(())
+    Ok(uploads)
 }

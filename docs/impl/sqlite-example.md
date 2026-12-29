@@ -178,6 +178,11 @@ for each column. The benchmark used Rust 1.100.1 and an AMD Ryzen 9
 9950X on a shared Linux development machine. The video shows a separate
 single run of the same benchmark.
 
+These runs predate the [single-request route](small-writes.md) for small
+changes. The client sent every seed and edit through the staged calls. It
+now sends the edit in one commit call, so the timings and upload sizes below
+do not describe the current client. The five runs have not been repeated.
+
 | Tracks | Seed ms | Edit ms | Replay ms | Seed upload B | Edit upload B | SQLite export B |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 100 | 7.33 | 7.24 | 1.18 | 15,286 | 4,278 | 20,480 |
@@ -187,12 +192,15 @@ single run of the same benchmark.
 Seed and edit measure local work through the durable enqueue. Replay times
 `Database::open` with previously synchronized ciphertext available locally.
 The timers exclude server flushes, enrollment and export. Upload columns sum
-request bodies for log append, chunk upload and manifest edges. Headers,
+request bodies for log append, chunk upload and manifest edges. The benchmark
+now also counts the commit call. Headers,
 transport framing, responses and control traffic are excluded. SQLite export
 is the size of the final plaintext file.
 
-The edit uploaded 4,278 or 4,279 bytes in every trial. At 10,000 tracks
-the median local edit took 6.52 ms. The [incremental write path](../../crates/fsync-sqlite/src/incremental.rs)
+The edit uploaded 4,278 or 4,279 bytes in every recorded trial. A single
+check of the current client in a development build on December 29, 2026
+counted 4,283 or 4,284 bytes in the commit call at the three sizes. At 10,000
+tracks the recorded median local edit took 6.52 ms. The [incremental write path](../../crates/fsync-sqlite/src/incremental.rs)
 copies the local SQLite image, records affected keys with temporary triggers
 and re-reads those rows. It still needs memory for the copy. The 100-track
 case falls below the 128-row threshold and uses full validation. User
