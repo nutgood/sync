@@ -39,12 +39,8 @@ use crate::outbox::{Flushed, flush_space};
 use crate::retry::Backoff;
 use crate::store::{SpaceRecord, put_rec, table};
 
-/// Stores a `wrong_region` override (C-17.4) for the space.
-pub(crate) async fn set_region(
-    inner: &Inner,
-    cell: &SpaceCell,
-    api: Option<String>,
-) -> Result<(), Error> {
+/// The base URL named by a `wrong_region` answer.
+pub(crate) fn region_base(inner: &Inner, api: Option<String>) -> Result<String, Error> {
     let Some(api) = api else {
         return Err(Error::Protocol("wrong_region without api".into()));
     };
@@ -56,6 +52,16 @@ pub(crate) async fn set_region(
             "wrong_region names a base URL that is not https".into(),
         ));
     }
+    Ok(api)
+}
+
+/// Stores a `wrong_region` override (C-17.4) for the space.
+pub(crate) async fn set_region(
+    inner: &Inner,
+    cell: &SpaceCell,
+    api: Option<String>,
+) -> Result<(), Error> {
+    let api = region_base(inner, api)?;
     let mut rec = cell.rec();
     if rec.api.as_deref() == Some(api.as_str()) {
         return Err(Error::Protocol("wrong_region loop".into()));

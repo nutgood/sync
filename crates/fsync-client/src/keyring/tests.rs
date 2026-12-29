@@ -797,7 +797,27 @@ fn pushed_partial_run_reads_tail() {
 /// An env whose `inner` holds `parent` verified (identity `acct`) and an empty cell for
 /// `child`.
 fn mounted_env(acct: &AccountFixture, parent: &SpaceFixture, child: &SpaceFixture) -> Rc<Inner> {
-    let (inner, _) = parent.inner_with_view(acct);
+    mounted_env_t(acct, parent, child, ScriptedTransport::new())
+}
+
+/// A server that answers one reread of `parent` with nothing new.
+fn unchanged(parent: &SpaceFixture) -> ScriptedTransport {
+    let t = ScriptedTransport::new();
+    let raw = parent.raw();
+    let last = raw.len() - 1;
+    let from = |n: usize| format!("/keyring?after={n}");
+    t.expect(Method::Get, &from(last - 1), 200, raw[last].clone());
+    t.expect(Method::Get, &from(last), 200, Vec::new());
+    t
+}
+
+fn mounted_env_t(
+    acct: &AccountFixture,
+    parent: &SpaceFixture,
+    child: &SpaceFixture,
+    t: ScriptedTransport,
+) -> Rc<Inner> {
+    let (inner, _) = parent.inner_with_view_t(acct, t);
     inner.api.sessions.install_for_test("tok", [5; 32]);
     let rec = SpaceRecord::new(
         "org.example.app".into(),
@@ -905,7 +925,7 @@ fn mounted_genesis_membership_mismatch() {
     });
     members.sort_by_key(|m| m.member);
     let c = SpaceFixture::child_with_members(&acct, &p, members);
-    let inner = mounted_env(&acct, &p, &c);
+    let inner = mounted_env_t(&acct, &p, &c, unchanged(&p));
     inner
         .chains
         .borrow_mut()
@@ -931,7 +951,7 @@ fn parent_wrap_unknown_key() {
             ..EpochSpec::default()
         },
     );
-    let inner = mounted_env(&acct, &p, &c);
+    let inner = mounted_env_t(&acct, &p, &c, unchanged(&p));
     let raw = c.raw();
     assert!(commit_child(&inner, &c, &raw[..2]).unwrap());
     assert_eq!(

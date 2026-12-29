@@ -780,6 +780,122 @@ fn a_former_parent_member_trusts_later_child_entries() {
     assert!(!b.inner.space_cell(&c.id()).unwrap().is_faulted());
 }
 
+/// R with C mounted in it, and a member of both who has not seen R's and C's last `n`
+/// rotations. Returns that member and the cells of R and C.
+fn unseen_rotations(
+    name: &str,
+    n: u32,
+) -> (
+    crate::testing::fake::FakeServer,
+    Sync,
+    [std::rc::Rc<crate::inner::SpaceCell>; 2],
+) {
+    let mail = |who: &str| format!("{name}-{who}@example.org");
+    let (srv, a, r) = setup(&mail("a"));
+    block_on(r.put(
+        "/c/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let c = promote_path(&a, r.id(), "/c");
+    let (b, _) = join(&srv, &a, &r, &mail("b"));
+    for _ in 0..n {
+        block_on(crate::membership::rotate(
+            &a.inner,
+            r.id(),
+            Vec::new(),
+            true,
+        ))
+        .unwrap();
+    }
+    let cells = [r.id(), c].map(|s| b.inner.space_cell(&s).unwrap());
+    (srv, b, cells)
+}
+
+fn epoch_of(c: &crate::inner::SpaceCell) -> Option<u32> {
+    c.view().unwrap().state.current_epoch()
+}
+
+/// The child's new epoch can arrive before the parent's. Failing to read the parent at that
+/// moment says nothing about the entry: it is verified again later.
+#[test]
+fn a_failed_parent_read_is_not_tampering() {
+    use fsync_proto::ErrorCode::{Internal, RateLimited, Unavailable};
+    let (srv, b, [r, c]) = unseen_rotations("flaky", 1);
+    let e0 = epoch_of(&c).unwrap();
+    let path = format!("/v1/spaces/{}/keyring", r.id.to_hex());
+    for code in [Unavailable, RateLimited, Internal] {
+        let (path, failed) = (path.clone(), code.clone());
+        srv.set_intercept(move |req| {
+            req.url
+                .contains(&path)
+                .then(|| crate::testing::flows::problem_resp(failed.clone()))
+        });
+        let e = block_on(crate::sync_loop::catch_up(&b.inner, &c)).unwrap_err();
+        assert_eq!(e.code(), Some(&code));
+        assert!(!c.is_faulted());
+        assert_eq!(epoch_of(&c), Some(e0), "not accepted unchecked");
+    }
+    srv.set_intercept(|_| None);
+    block_on(b.flush()).unwrap();
+    assert!(!c.is_faulted() && !r.is_faulted());
+    assert_eq!(epoch_of(&c), Some(e0 + 1));
+}
+
+/// A long parent keyring spans several responses (also inside a removal run).
+#[test]
+fn the_whole_parent_keyring_is_read_before_judging_a_child() {
+    let (srv, b, [_, c]) = unseen_rotations("paged", 3);
+    let e0 = epoch_of(&c).unwrap();
+    srv.state.borrow_mut().page_max = 1;
+    block_on(crate::sync_loop::catch_up(&b.inner, &c)).unwrap();
+    assert!(!c.is_faulted());
+    assert_eq!(epoch_of(&c), Some(e0 + 3));
+}
+
+/// A device that lost the parent's key cannot check the parent's mount keys, like someone
+/// who was never a member there.
+#[test]
+fn a_parent_this_device_cannot_read_does_not_fault_the_child() {
+    let (srv, b, [r, c]) = unseen_rotations("unheld", 1);
+    let e0 = epoch_of(&c).unwrap();
+    let path = format!("/v1/spaces/{}/keyring", r.id.to_hex());
+    srv.set_intercept(move |req| {
+        req.url
+            .contains(&path)
+            .then(|| crate::testing::flows::problem_resp(fsync_proto::ErrorCode::KeyNotHeld))
+    });
+    block_on(crate::sync_loop::catch_up(&b.inner, &c)).unwrap();
+    assert!(!c.is_faulted());
+    assert_eq!(epoch_of(&c), Some(e0 + 1));
+}
+
+/// The server claims that the keyring of `s` ends at entry `last`.
+fn hide_keyring_after(srv: &crate::testing::fake::FakeServer, s: crate::SpaceId, last: u32) {
+    use fsync_proto::codec::{from_seq, to_seq};
+    use fsync_proto::keyring::KeyringEntry;
+    let path = format!("/v1/spaces/{}/keyring", s.to_hex());
+    srv.set_tamper(move |req, resp| {
+        if req.url.contains(&path) {
+            let all = from_seq::<KeyringEntry>(&resp.body);
+            let kept: Vec<_> = all.map(|e| e.unwrap()).filter(|e| e.n <= last).collect();
+            resp.body = to_seq(&kept);
+        }
+    });
+}
+
+/// Once the parent was read, a key it does not contain is still tampering.
+#[test]
+fn a_parent_key_missing_after_a_full_read_faults_the_child() {
+    let (srv, b, [r, c]) = unseen_rotations("withheld", 1);
+    hide_keyring_after(&srv, r.id, r.rec().keyring_n as u32);
+    let e = block_on(crate::sync_loop::catch_up(&b.inner, &c)).unwrap_err();
+    assert!(matches!(e, Error::Tamper(_)), "{e:?}");
+    assert!(c.is_faulted());
+}
+
 /// Older clients copied the higher grant's role past the nearer grant. The next change to
 /// either grant, here a removal, takes back what the nearer one does not allow.
 #[test]

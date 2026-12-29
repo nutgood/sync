@@ -485,10 +485,19 @@ async fn check_one_ref(
     ))
 }
 
+/// Whether the server says that this device cannot read the space.
+pub(crate) fn unreadable(e: &Error) -> bool {
+    matches!(e, Error::NotFound)
+        || matches!(
+            e.code(),
+            Some(ErrorCode::NotMember | ErrorCode::NotFound | ErrorCode::KeyNotHeld)
+        )
+}
+
 /// The parent's keyring view, refreshed once from the server into a scratch state when
-/// `refresh` (C-8.2: "refetch P's keyring once"). `None` when this account cannot read the
-/// parent, including one it was removed from: the known view then stops at the removal and
-/// says nothing about later entries.
+/// `refresh` (C-8.2: "refetch P's keyring once"). `None` when this device cannot read the
+/// parent, including one its account was removed from: the known view then stops at the
+/// removal and says nothing about later entries.
 async fn parent_view(
     inner: &Inner,
     p: &SpaceId,
@@ -503,33 +512,70 @@ async fn parent_view(
     if !refresh {
         return Ok(Some((*v).clone()));
     }
+    match refreshed_parent(inner, &cell, &v).await {
+        Err(e) if unreadable(&e) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// Reads the parent's keyring after `known` up to its end. A failed request is an error: it
+/// proves nothing about the child, whose entry is verified again on the next sync. A
+/// response that contradicts `known` or does not verify ends the read at the last verified
+/// entry (the parent's own verification reports its problems).
+async fn refreshed_parent(
+    inner: &Inner,
+    cell: &SpaceCell,
+    known: &KeyringView,
+) -> Result<KeyringView, Error> {
+    let p = cell.id;
+    let mut view = known.clone();
+    let mut base = cell.base();
+    let mut redirected = false;
     // C-8.1: `after = keyring_n - 1`, so the first served entry is the pinned one.
-    let after = v.state.len().checked_sub(2);
-    let body = match inner.api.keyring_get(p, after, cell.base()).await {
-        Ok(b) => b,
-        Err(Error::NotFound) => return Ok(None),
-        Err(e) if matches!(e.code(), Some(ErrorCode::NotMember | ErrorCode::NotFound)) => {
-            return Ok(None);
+    let mut after = known.state.len().checked_sub(2);
+    let mut pinned = true;
+    let mut carry: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let body = match inner.api.keyring_get(&p, after, base.clone()).await {
+            // The parent's own sync stores the new address (C-17.4).
+            Err(Error::Server {
+                code: ErrorCode::WrongRegion,
+                problem,
+            }) if !redirected => {
+                redirected = true;
+                base = Some(crate::sync_loop::region_base(inner, problem.api.clone())?);
+                continue;
+            }
+            r => r?,
+        };
+        let Ok(raw) = split_seq(&body) else {
+            return Ok(view);
+        };
+        let mut new: &[&[u8]] = &raw;
+        if pinned {
+            pinned = false;
+            if raw
+                .first()
+                .is_none_or(|f| ids::keyring_entry_hash(f) != known.state.head_hash())
+            {
+                return Ok(view);
+            }
+            new = &raw[1..];
+        } else if raw.is_empty() {
+            // Responses are capped, so only an empty one is the end (C-8.1).
+            return Ok(view);
         }
-        Err(_) => return Ok(Some((*v).clone())),
-    };
-    let Ok(raw) = split_seq(&body) else {
-        return Ok(Some((*v).clone()));
-    };
-    if raw
-        .first()
-        .is_none_or(|f| ids::keyring_entry_hash(f) != v.state.head_hash())
-    {
-        return Ok(Some((*v).clone()));
-    }
-    let rest: Vec<Vec<u8>> = raw.iter().skip(1).map(|b| b.to_vec()).collect();
-    if rest.is_empty() {
-        return Ok(Some((*v).clone()));
-    }
-    match verify_entries(inner, *p, Some((*v).clone()), &rest, false).await {
-        Ok(ver) => Ok(Some(ver.view)),
-        // The parent's own verification reports its problems; here, keep the known view.
-        Err(_) => Ok(Some((*v).clone())),
+        let mut page = std::mem::take(&mut carry);
+        page.extend(new.iter().map(|b| b.to_vec()));
+        let ver = match verify_entries(inner, p, Some(view.clone()), &page, false).await {
+            Ok(ver) => ver,
+            Err(Error::Tamper(_)) => return Ok(view),
+            Err(e) => return Err(e),
+        };
+        // A removal run may continue in the next response.
+        carry = page.split_off(ver.settled.len());
+        view = ver.view;
+        after = Some(view.state.len() - 1 + carry.len() as u32);
     }
 }
 

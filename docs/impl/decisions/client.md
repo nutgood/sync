@@ -1410,7 +1410,8 @@ validity as a callback (C-6.7, with `k = n`, i.e. the state before the entry):
   `ParentWrap` of `S`. For `HistoryBridge.parent_wrap` the key MUST be the one named by
   `EpochBody.parent_wrap` of epoch `e-1` of `S` (the parent's mount key before its break
   epoch). If `P`'s verified keyring does not yet contain the key, the client fetches `P`'s
-  keyring (C-8.1) and re-checks; still absent → `KeyringRule`. Mismatch → `KeyringRule`. A
+  keyring to its end (C-8.1) and re-checks; still absent → `KeyringRule`. If that fetch
+  fails, nothing is decided and the entry is retried (client-28). Mismatch → `KeyringRule`. A
   member of `S` that cannot read `P` skips this check (the server checks only L1). This is
   the form encoding.md E-6.4 and E-18.5 adopt (the "current at the entry's anchor" wording is
   deleted there); C-22 SI-32 records why.
@@ -4690,3 +4691,15 @@ refused before the removal began leaves no replacement.
   `machines::active_namespace_policy_can_be_renewed_early`,
   `early_renewal_grants_only_the_requested_rights` and
   `an_interrupted_early_renewal_resumes`.
+
+## Implementation note client-28 (nested spaces: failed parent reads, rotation and admins, C-8.2, C-8.5, C-14.3, C-14.4)
+
+- **Failed parent reads.** A child's entry can arrive before the parent epoch it names. A
+  failed request for the parent's keyring (offline, `rate_limited`, `unavailable`,
+  `internal` or any other error) used to leave the old view in place, so the new key
+  looked false and the space was faulted for good. The error is now returned, the entry
+  is not accepted, and the next sync verifies it again. The parent is read to its end, as
+  in C-8.1, since one response can stop early. A key still missing after a complete read
+  is `KeyringRule` as before.
+- `not_member`, `not_found` and `key_not_held` mean that this device cannot read the
+  parent. The checks against the parent's keyring do not apply then (spec 7.5, client-27).
