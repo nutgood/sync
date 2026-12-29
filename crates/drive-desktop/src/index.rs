@@ -230,30 +230,68 @@ impl Index {
         action: &str,
     ) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
+        let mut paths = BTreeSet::new();
         for base in bases.values().filter(|b| under(&b.path, old)) {
             let moved = Base {
                 path: format!("{new}{}", &base.path[old.len()..]),
                 ..base.clone()
             };
             self.set(&tx, &moved)?;
+            paths.insert(moved.path);
         }
-        self.log(&tx, action, new, 0, old)?;
+        // Two records with one path would stop every later pass. An item
+        // without a record is safely compared by content again.
+        for base in bases.values() {
+            if !under(&base.path, old) && paths.contains(&base.path) {
+                self.delete(&tx, &base.id)?;
+            }
+        }
+        if !action.is_empty() {
+            self.log(&tx, action, new, 0, old)?;
+        }
         tx.commit()?;
+        Ok(())
+    }
+    /// Record moves that are already done on both sides. Apply all of them at
+    /// once, since items can have traded paths.
+    pub fn settle(
+        &self,
+        bases: &BTreeMap<NodeId, Base>,
+        rows: &[(NodeId, String)],
+        moved: &BTreeSet<NodeId>,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        for (id, path) in rows {
+            let base = &bases[id];
+            self.set(
+                &tx,
+                &Base {
+                    path: path.clone(),
+                    ..base.clone()
+                },
+            )?;
+            // Items inside a moved folder follow it without an entry each.
+            if moved.contains(id) {
+                self.log(&tx, "moved", path, 0, &base.path)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn delete(&self, c: &Connection, id: &NodeId) -> Result<()> {
+        if let Some(loc) = &self.1 {
+            c.prepare_cached("DELETE FROM location_files WHERE scope=? AND id=?")?
+                .execute(params![loc.id.as_bytes(), id.as_bytes()])?;
+        } else {
+            c.prepare_cached("DELETE FROM files WHERE id=?")?
+                .execute([id.as_bytes()])?;
+        }
         Ok(())
     }
     pub fn remove(&self, ids: &[NodeId], action: &str, path: &str, detail: &str) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
-        if let Some(loc) = &self.1 {
-            let mut stmt =
-                tx.prepare_cached("DELETE FROM location_files WHERE scope=? AND id=?")?;
-            for id in ids {
-                stmt.execute(params![loc.id.as_bytes(), id.as_bytes()])?;
-            }
-        } else {
-            let mut stmt = tx.prepare_cached("DELETE FROM files WHERE id=?")?;
-            for id in ids {
-                stmt.execute([id.as_bytes()])?;
-            }
+        for id in ids {
+            self.delete(&tx, id)?;
         }
         if !action.is_empty() {
             self.log(&tx, action, path, 0, detail)?

@@ -120,7 +120,12 @@ impl Cloud {
         let mut start = ROOT;
         if let Some(loc) = location {
             let mut root = listing.entry(loc.id).await?;
-            if root.deleted || root.moved_out || root.parent != Some(ROOT) {
+            if root.moved_out {
+                return Err(message(
+                    "The linked item was shared, so it no longer syncs with this location. Use the shared item from Drive in Finder’s Locations, or stop syncing here. The original is still on this Mac.",
+                ));
+            }
+            if root.deleted || root.parent != Some(ROOT) {
                 return Err(message(
                     "The linked item moved or was trashed in Drive. Return it to My drive to resume. The original is still on this Mac.",
                 ));

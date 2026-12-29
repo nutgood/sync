@@ -9,6 +9,9 @@ use fsync_e2e::{DeviceOpts, TestDevice, TestEnv, run_local};
 use std::{fs, path::PathBuf};
 use tempfile::TempDir;
 
+mod decisions;
+mod names;
+
 pub(crate) struct Setup {
     _tmp: TempDir,
     pub path: PathBuf,

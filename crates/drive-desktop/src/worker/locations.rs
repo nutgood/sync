@@ -137,9 +137,7 @@ impl Worker {
                 let _ = root.release();
             }
         }
-        if self.control.choice_location.get() == Some(id) {
-            self.control.choice.take();
-        }
+        self.control.withdraw(Some(id));
         if self.review.as_ref().is_some_and(|r| r.location == Some(id)) {
             self.review = None;
         }

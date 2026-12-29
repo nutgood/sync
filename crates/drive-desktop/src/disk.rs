@@ -39,6 +39,12 @@ pub struct Binding {
     pub only: Option<String>,
 }
 impl Binding {
+    /// A stable mark for one item that no other mirror produces.
+    pub fn tag(&self, id: &[u8]) -> String {
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.marker.as_bytes()).update(id);
+        hash.finalize().to_hex()[..8].to_owned()
+    }
     fn private_name(&self) -> String {
         if self.external {
             format!(
@@ -522,6 +528,10 @@ impl Root {
             Err(e) => Err(e),
         }
     }
+    /// The recorded item is no longer at this path, even if another one is.
+    pub fn vacated(&self, path: &str, expected: Stamp) -> Result<bool> {
+        Ok(self.absent(path)? || self.stat(path)?.file_id() != expected.file_id())
+    }
     pub async fn scan(self: &Arc<Self>) -> Result<Scan> {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -741,18 +751,31 @@ fn clip(name: &str, n: usize) -> &str {
         &name[..i]
     }
 }
-pub fn conflict_name(name: &str, id: &str) -> String {
+fn annotated(name: &str, note: &str) -> String {
     let (stem, suffix) = name
         .rsplit_once('.')
         .filter(|(_, s)| s.len() < 20)
         .map(|(a, b)| (a, format!(".{b}")))
         .unwrap_or((name, String::new()));
+    format!("{} ({note}){suffix}", clip(stem, 200))
+}
+pub fn conflict_name(name: &str, id: &str) -> String {
     let platform = if cfg!(target_os = "ios") {
         "iOS"
     } else {
         "Mac"
     };
-    format!("{} ({platform} conflict {}){}", clip(stem, 200), id, suffix)
+    annotated(name, &format!("{platform} conflict {id}"))
+}
+/// A temporary name for an item that trades places with another one. Applying
+/// it again returns the same name.
+pub fn transit_name(name: &str, tag: &str) -> String {
+    let note = format!("moving {tag}");
+    if name.contains(&format!("({note})")) {
+        name.to_owned()
+    } else {
+        annotated(name, &note)
+    }
 }
 
 pub struct Download {

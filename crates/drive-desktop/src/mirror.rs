@@ -4,12 +4,12 @@
 use crate::{
     Error, Result,
     cloud::{self, Cloud, Item, node},
-    disk::{Root, Scan, Stamp, fold, leaf, parent},
+    disk::{Root, Scan, Stamp, fold, leaf, parent, under},
     documents,
     index::{Base, Index, Profile},
     message,
 };
-use fsync_client::{NodeId, PutOptions, Role, Space, Sync, Transfer};
+use fsync_client::{NodeId, PutOptions, Role, Space, Sync, Transfer, VersionId};
 use fsync_tree::ROOT;
 use serde::Serialize;
 use std::{
@@ -63,6 +63,8 @@ pub struct Progress {
     pub bytes: u64,
     pub total: u64,
 }
+/// The exact revisions a person agreed to delete in one location.
+type Approved = BTreeMap<NodeId, (String, Option<VersionId>)>;
 #[derive(Default)]
 pub struct Control {
     pub stop: Cell<bool>,
@@ -71,6 +73,7 @@ pub struct Control {
     missing: RefCell<Option<(String, Instant)>>,
     pub choice: RefCell<Option<(String, bool)>>,
     pub choice_location: Cell<Option<NodeId>>,
+    approved: RefCell<BTreeMap<Option<NodeId>, Approved>>,
 }
 impl Control {
     fn start(&self, path: &str, total: u64, transfer: Option<Transfer>) {
@@ -88,6 +91,13 @@ impl Control {
             },
             transfer,
         )));
+    }
+    /// Forget every pending deletion decision for a location.
+    pub fn withdraw(&self, location: Option<NodeId>) {
+        if self.choice_location.get() == location {
+            self.choice.take();
+        }
+        self.approved.borrow_mut().remove(&location);
     }
     pub fn progress(&self) -> Option<Progress> {
         let state = self.active.borrow();
@@ -116,8 +126,13 @@ struct Pass {
     base_paths: BTreeMap<String, NodeId>,
     cloud: Cloud,
     scan: Scan,
+    places: Places,
     out: Outcome,
     skip: BTreeSet<String>,
+    /// Names whose previous owner has to be deleted before they are reused.
+    late: Vec<String>,
+    /// Moves that wait for a folder this pass still has to add.
+    parked: Vec<String>,
 }
 // Start at "name/" so siblings like "name.txt" cannot terminate the walk
 // early. Reading a subtree must not scan every other file in the account.
@@ -133,7 +148,11 @@ fn descendants<'a, T>(
 
 impl Pass {
     fn blocked(&self, path: &str) -> bool {
-        if self.scan.blocked(path) || self.cloud.blocked(path) {
+        self.cloud.blocked(path) || self.held(path)
+    }
+    /// The local side can't be read, or an earlier step left it alone.
+    fn held(&self, path: &str) -> bool {
+        if self.scan.blocked(path) {
             return true;
         }
         let mut p = path;
@@ -157,11 +176,13 @@ impl Pass {
             .chain(descendants(&self.base_paths, path).map(|(_, &id)| id))
             .collect()
     }
-    fn untouched(&self, base: &Base) -> bool {
+    /// The copy at `at` is exactly what was last recorded. It may be in a
+    /// folder that has moved.
+    fn untouched(&self, base: &Base, at: &str) -> bool {
         if !self
             .scan
             .files
-            .get(&base.path)
+            .get(at)
             .is_some_and(|s| s.matches(base.stamp))
         {
             return false;
@@ -169,16 +190,16 @@ impl Pass {
         if !base.stamp.folder {
             return true;
         }
-        let prefix = format!("{}/", base.path);
+        let prefix = format!("{at}/");
         !self
             .scan
             .blocked
             .range(prefix.clone()..)
             .next()
             .is_some_and(|path| path.starts_with(&prefix))
-            && descendants(&self.scan.files, &base.path).all(|(path, stamp)| {
+            && descendants(&self.scan.files, at).all(|(path, stamp)| {
                 self.base_paths
-                    .get(path)
+                    .get(&format!("{}{}", base.path, &path[at.len()..]))
                     .is_some_and(|id| stamp.matches(self.bases[id].stamp))
             })
     }
@@ -209,6 +230,14 @@ impl Pass {
 }
 const COLLISION: &str = "Another item has this name. Rename one of them to resume sync.";
 const UNSUPPORTED: &str = "Can’t mirror this name or link safely. Rename it or use a regular file.";
+const MOVED: &str = "The same item moved in two places. Rename the local copy or move it back.";
+const SHARED: &str = if cfg!(target_os = "ios") {
+    "This item was shared, so this offline copy no longer syncs. Open the shared item in Drive."
+} else {
+    "This item was shared, so this copy no longer syncs. Use the shared item from Drive in Finder’s Locations. To sync this copy separately, rename it."
+};
+const PARKED: &str =
+    "This item can’t move in Drive until its new folder syncs. Check the folder’s name.";
 const CONFLICT: &str = "Both copies changed. Drive kept the local changes in a conflict copy.";
 
 impl Mirror {
@@ -239,13 +268,7 @@ impl Mirror {
         {
             return Err(message("Choose your personal My drive space."));
         }
-        let bases = self.db.bases()?;
-        let base_paths: BTreeMap<_, _> = bases.values().map(|b| (b.path.clone(), b.id)).collect();
-        if base_paths.len() != bases.len() {
-            return Err(message(
-                "Two files in the local index have the same path. Sync has stopped.",
-            ));
-        }
+        let mut bases = self.db.bases()?;
         let (cloud, scan) = tokio::try_join!(
             Cloud::read_at(
                 &self.sync,
@@ -256,7 +279,9 @@ impl Mirror {
             ),
             self.root.scan()
         )?;
+        let base_paths = self.unique(&mut bases, &cloud, &scan)?;
         let mut p = Pass {
+            places: Places::find(&bases, &base_paths, &cloud, &scan),
             profile,
             bases,
             base_paths,
@@ -264,7 +289,11 @@ impl Mirror {
             scan,
             out: Outcome::default(),
             skip: BTreeSet::new(),
+            late: Vec::new(),
+            parked: Vec::new(),
         };
+        // First, so that a long list of other issues can't hide it.
+        self.shared(&mut p).await?;
         for path in &p.scan.blocked {
             p.out.warn(path, UNSUPPORTED)
         }
@@ -283,8 +312,14 @@ impl Mirror {
         if self.moves(&mut p).await? || self.removed(&mut p)? || self.deletions(&mut p).await? {
             p.out.more = true;
         } else {
+            p.skip.extend(std::mem::take(&mut p.late));
             self.downloads_and_edits(&mut p).await?;
             self.additions(&mut p).await?;
+            if !p.out.more && !p.out.waiting && p.out.review.is_none() {
+                for path in &p.parked {
+                    p.out.warn(path, PARKED);
+                }
+            }
         }
         p.out.listing = Some(p.cloud.listing);
         p.out.items = p.cloud.items.into_values().collect();
@@ -292,107 +327,67 @@ impl Mirror {
         Ok(p.out)
     }
 
-    // A structural change invalidates all descendant paths. Rebuild the
-    // listing before continuing. Never mistake an atomic save for a move.
-    async fn moves(&self, p: &mut Pass) -> Result<bool> {
-        let by_id: BTreeMap<_, _> = p
-            .scan
-            .files
-            .iter()
-            .map(|(path, s)| (s.file_id(), path.clone()))
-            .collect();
-        let mut order: Vec<_> = p.bases.keys().copied().collect();
-        order.sort_by_key(|id| p.bases[id].path.matches('/').count());
-        for id in order {
-            let base = &p.bases[&id];
-            let Some(r) = p.cloud.items.get(&id) else {
-                continue;
+    /// Every record needs its own path. Older versions could leave two behind
+    /// when a name was reused. Keep the one that matches both sides. An item
+    /// without a record is compared by content again, so nothing is lost.
+    fn unique(
+        &self,
+        bases: &mut BTreeMap<NodeId, Base>,
+        cloud: &Cloud,
+        scan: &Scan,
+    ) -> Result<BTreeMap<String, NodeId>> {
+        let mut paths: BTreeMap<String, NodeId> = BTreeMap::new();
+        let mut extra = Vec::new();
+        for b in bases.values() {
+            let rank = |b: &Base| {
+                let item = cloud.items.get(&b.id);
+                (
+                    item.is_some_and(|r| r.selected),
+                    item.is_some_and(|r| r.path == b.path),
+                    scan.files
+                        .get(&b.path)
+                        .is_some_and(|s| s.file_id() == b.stamp.file_id()),
+                )
             };
-            if !r.available || !r.selected || p.blocked(&base.path) || p.blocked(&r.path) {
-                continue;
+            match paths.get(&b.path) {
+                Some(kept) if rank(&bases[kept]) >= rank(b) => extra.push(b.id),
+                _ => extra.extend(paths.insert(b.path.clone(), b.id)),
             }
-            let path = base.path.clone();
-            let target = r.path.clone();
-            let local = by_id
-                .get(&base.stamp.file_id())
-                .filter(|s| **s != path)
-                .cloned();
-            if let Some(to) = local {
-                if p.blocked(&to) {
-                    p.skip(&path, UNSUPPORTED);
-                    continue;
-                }
-                if r.document() && !documents::is_document_name(leaf(&to)) {
-                    let reason = "Keep the .txt extension when renaming a collaborative document.";
-                    p.skip(&path, reason);
-                    p.skip(&to, reason);
-                    continue;
-                }
-                if to == target {
-                    self.db.rebase(&p.bases, &path, &to, "moved")?;
-                    return Ok(true);
-                }
-                if target != path || p.cloud.paths.contains_key(&to) {
-                    p.skip(
-                        &to,
-                        "The same item moved in two places. Rename the local copy or move it back.",
-                    );
-                    p.skip(&path, COLLISION);
-                    p.skip(&target, COLLISION);
-                    continue;
-                }
-                let Some(&dest) = p.cloud.folders.get(parent(&to)) else {
-                    // A new parent will be created in the additions pass.
-                    p.skip.insert(path);
-                    p.skip.insert(to);
-                    continue;
-                };
-                self.check()?;
-                self.root.unchanged(&to, p.scan.files[&to])?;
-                if !node(&self.space, id)
-                    .await?
-                    .relocate_if_current(dest, leaf(&to), &p.cloud.listing)
-                    .await?
-                {
-                    return Err(Error::Changed);
-                }
-                if dest == ROOT && !p.profile.selection.includes(id) {
-                    let mut latest = self.db.profile()?.ok_or(Error::Detached)?;
-                    latest.selection.include(id);
-                    self.db.configure(&latest)?;
-                }
-                self.db.rebase(&p.bases, &path, &to, "moved")?;
-                return Ok(true);
-            }
-            if target == path {
-                continue;
-            }
-            let Some(&stamp) = p.scan.files.get(&path) else {
-                // Moved remotely while missing here. A deletion cannot follow
-                // the file to its new parent.
-                self.db.remove(&p.subtree(&path), "", &path, "")?;
-                return Ok(true);
-            };
-            if p.scan.files.contains_key(&target) {
-                p.skip(&target, COLLISION);
-                p.skip(&path, COLLISION);
-                continue;
-            }
-            if !parent(&target).is_empty() && !p.scan.files.contains_key(parent(&target)) {
-                p.skip.insert(target);
-                p.skip.insert(path);
-                continue;
-            }
-            if stamp.folder != base.stamp.folder {
-                p.skip(&target, COLLISION);
-                p.skip(&path, COLLISION);
-                continue;
-            }
-            self.root.rename(&path, &target, stamp)?;
-            self.db.rebase(&p.bases, &path, &target, "receivedMove")?;
-            return Ok(true);
         }
-        Ok(false)
+        if !extra.is_empty() {
+            self.db.remove(&extra, "", "", "")?;
+            bases.retain(|id, _| !extra.contains(id));
+        }
+        Ok(paths)
+    }
+
+    /// Sharing moves an item to its own space, which this mirror doesn't
+    /// include. That is not a deletion. Leave the local copy where it is and
+    /// keep reporting it until the person renames, moves or removes it.
+    async fn shared(&self, p: &mut Pass) -> Result<()> {
+        let mut found = Vec::new();
+        for (path, id) in &p.base_paths {
+            let missing = |id| !p.cloud.items.contains_key(id);
+            if !missing(id) || p.base_paths.get(parent(path)).is_some_and(missing) {
+                continue;
+            }
+            let moved = match p.cloud.listing.entry(*id).await {
+                Ok(record) => record.moved_out,
+                Err(fsync_client::Error::NotFound) => false,
+                Err(e) => return Err(e.into()),
+            };
+            if (moved || p.cloud.at(path).is_some_and(|r| r.mount.is_some()))
+                && p.stayed(&p.bases[id])
+            {
+                found.push((path.clone(), *id));
+            }
+        }
+        for (path, id) in found {
+            let at = p.place(id).unwrap_or(&path).to_owned();
+            p.skip(&at, SHARED);
+            p.skip.insert(path);
+        }
+        Ok(())
     }
 
     // Files removed remotely and folders released from the offline selection
@@ -406,7 +401,14 @@ impl Mirror {
         order.sort_by_key(|b| b.path.matches('/').count());
         let mut changed = false;
         for b in order {
-            if p.blocked(&b.path) {
+            // Whatever now has this name belongs to another item if this one
+            // moved away. Only its record is left to remove.
+            let at = p
+                .place(b.id)
+                .filter(|_| p.stayed(b))
+                .unwrap_or(&b.path)
+                .to_owned();
+            if p.held(&b.path) || p.held(&at) {
                 continue;
             }
             let releasing = p.cloud.items.contains_key(&b.id);
@@ -415,40 +417,42 @@ impl Mirror {
             } else {
                 vec![b.id]
             };
-            if let Some(&stamp) = p.scan.files.get(&b.path) {
-                if !p.untouched(b) {
+            if p.stayed(b) {
+                let stamp = p.scan.files[&at];
+                if !p.untouched(b, &at) {
                     if releasing {
-                        p.out.warn(&b.path,"This device has changes. Keep this folder offline and finish syncing before releasing it.");
-                        p.skip.insert(b.path.clone());
+                        p.out.warn(&at,"This device has changes. Keep this folder offline and finish syncing before releasing it.");
+                        p.skip.extend([b.path.clone(), at]);
                         continue;
                     }
-                    let name = self.root.preserve_conflict(&b.path, stamp)?;
-                    self.db.remove(&ids, "conflict", &name, &b.path)?;
+                    let name = self.root.preserve_conflict(&at, stamp)?;
+                    self.db.remove(&ids, "conflict", &name, &at)?;
                     p.out.warn(&name, CONFLICT);
                 } else {
-                    let file = self.root.recover(&b.path, stamp)?;
+                    let file = self.root.recover(&at, stamp)?;
                     self.db.remove(
                         &ids,
                         if releasing { "released" } else { "removed" },
-                        &b.path,
+                        &at,
                         &file,
                     )?;
                 }
             } else {
                 self.db.remove(&ids, "", &b.path, "")?;
             }
-            p.skip.insert(b.path.clone());
+            p.skip.extend([b.path.clone(), at]);
             changed = true;
         }
         Ok(changed)
     }
 
     async fn deletions(&self, p: &mut Pass) -> Result<bool> {
+        let location = self.db.location().map(|l| l.id);
         let mut missing: Vec<_> = p
             .bases
             .values()
             .filter(|b| {
-                !p.scan.files.contains_key(&b.path)
+                p.place(b.id).is_none()
                     && !p.blocked(&b.path)
                     && p.cloud
                         .items
@@ -459,11 +463,6 @@ impl Mirror {
             .collect();
         missing.sort_by(|a, b| a.path.cmp(&b.path));
         let mut roots = vec![];
-        let mut ids = vec![];
-        let mut key = blake3::Hasher::new();
-        if let Some(location) = self.db.location() {
-            key.update(location.id.as_bytes());
-        }
         for b in missing {
             if p.blocked(&b.path) {
                 continue;
@@ -484,75 +483,102 @@ impl Mirror {
                 )?;
                 return Ok(true);
             }
-            if !self.root.absent(&b.path)? {
+            if !self.root.vacated(&b.path, b.stamp)? {
                 return Err(Error::Changed);
             }
-            for id in &tree {
-                let base = &p.bases[id];
-                key.update(id.as_bytes())
-                    .update(base.path.as_bytes())
-                    .update(&[0]);
-                if let Some(v) = base.version {
-                    key.update(v.as_bytes());
-                }
-            }
-            ids.extend(tree);
             p.skip.insert(b.path.clone());
-            roots.push(b);
+            roots.push((b, tree));
         }
-        if roots.is_empty() {
-            if self.db.location().is_none() {
-                self.control.missing.take();
+
+        // An approval covers the reviewed revisions and nothing else. Keep it
+        // while they are deleted in several batches. A file that came back or
+        // changed in the meantime needs a new decision.
+        let revision = |id: &NodeId| {
+            let b = &p.bases[id];
+            (b.path.clone(), b.version)
+        };
+        let mut approved = self
+            .control
+            .approved
+            .borrow_mut()
+            .remove(&location)
+            .unwrap_or_default();
+        let present: BTreeSet<_> = roots.iter().flat_map(|(_, tree)| tree).copied().collect();
+        approved.retain(|id, seen| present.contains(id) && *seen == revision(id));
+        let (mut ready, rest): (Vec<_>, Vec<_>) = roots
+            .into_iter()
+            .partition(|(_, tree)| tree.iter().all(|id| approved.contains_key(id)));
+
+        let ids: Vec<_> = rest.iter().flat_map(|(_, tree)| tree).copied().collect();
+        let mut key = blake3::Hasher::new();
+        if let Some(id) = location {
+            key.update(id.as_bytes());
+        }
+        for id in &ids {
+            let (path, version) = revision(id);
+            key.update(id.as_bytes())
+                .update(path.as_bytes())
+                .update(&[0]);
+            if let Some(v) = version {
+                key.update(v.as_bytes());
             }
-            if self.control.choice_location.get() == self.db.location().map(|l| l.id) {
-                self.control.choice.take();
-            }
-            return Ok(false);
         }
         let token = key.finalize().to_hex().to_string();
-        let needs_review = p.profile.ask_before_delete
-            || ids.len() >= 5
-            || roots.iter().any(|b| b.stamp.folder)
-            || (p.bases.len() >= 4 && ids.len() * 2 >= p.bases.len());
-        let location = self.db.location().map(|l| l.id);
         let decision = if location == self.control.choice_location.get() {
             self.control
                 .choice
                 .take()
-                .filter(|v| v.0 == token)
+                .filter(|v| !rest.is_empty() && v.0 == token)
                 .map(|v| v.1)
         } else {
             None
         };
-        if needs_review && decision.is_none() {
+        let needs_review = p.profile.ask_before_delete
+            || ids.len() >= 5
+            || rest.iter().any(|(b, _)| b.stamp.folder)
+            || (p.bases.len() >= 4 && ids.len() * 2 >= p.bases.len());
+        if decision == Some(true) {
+            approved.extend(ids.iter().map(|id| (*id, revision(id))));
+        }
+        if !approved.is_empty() {
+            self.control
+                .approved
+                .borrow_mut()
+                .insert(location, approved);
+        }
+        if rest.is_empty() {
+            if location.is_none() {
+                self.control.missing.take();
+            }
+        } else if decision == Some(false) {
+            self.db
+                .remove(&ids, "restored", &rest[0].0.path, "Kept in Drive.")?;
+            self.control.missing.take();
+            return Ok(true);
+        } else if decision == Some(true) {
+            ready.extend(rest);
+        } else if needs_review {
             p.out.review = Some(Review {
                 token,
-                paths: roots.iter().take(10).map(|b| b.path.clone()).collect(),
+                paths: rest.iter().take(10).map(|(b, _)| b.path.clone()).collect(),
                 count: ids.len(),
                 location,
             });
-            return Ok(false);
-        }
-        if decision == Some(false) {
-            self.db
-                .remove(&ids, "restored", &roots[0].path, "Kept in Drive.")?;
-            self.control.missing.take();
-            return Ok(true);
-        }
-        if !needs_review {
+        } else {
             let mut missing = self.control.missing.borrow_mut();
             if missing.as_ref().is_none_or(|v| v.0 != token) {
-                *missing = Some((token.clone(), Instant::now()));
+                *missing = Some((token, Instant::now()));
             }
             if missing.as_ref().unwrap().1.elapsed() < Duration::from_secs(3) {
                 p.out.waiting = true;
-                return Ok(false);
+            } else {
+                ready.extend(rest);
             }
         }
+        if ready.is_empty() {
+            return Ok(false);
+        }
         if !self.sync.status().online || self.sync.status().pending_batches > 0 {
-            if needs_review {
-                self.control.choice.replace(Some((token, true)));
-            }
             p.out.waiting = true;
             return Ok(false);
         }
@@ -560,13 +586,13 @@ impl Mirror {
         // again under the SDK's write lock. Never permanently empty Trash.
         self.space.flush().await?;
         self.check()?;
-        for b in &roots {
-            if !self.root.absent(&b.path)? {
+        ready.truncate(64);
+        for (b, _) in &ready {
+            if !self.root.vacated(&b.path, b.stamp)? {
                 return Err(Error::Changed);
             }
         }
-        let chunk = &roots[..roots.len().min(64)];
-        let nodes: Vec<_> = chunk.iter().map(|b| b.id).collect();
+        let nodes: Vec<_> = ready.iter().map(|(b, _)| b.id).collect();
         if !self
             .space
             .trash_if_current(&p.cloud.listing, &nodes)
@@ -574,20 +600,11 @@ impl Mirror {
         {
             return Err(Error::Changed);
         }
-        let moved: Vec<_> = chunk
-            .iter()
-            .flat_map(|b| {
-                if b.stamp.folder {
-                    p.subtree(&b.path)
-                } else {
-                    vec![b.id]
-                }
-            })
-            .collect();
+        let moved: Vec<_> = ready.iter().flat_map(|(_, tree)| tree).copied().collect();
         self.db.remove(
             &moved,
             "trashed",
-            &roots[0].path,
+            &ready[0].0.path,
             &format!("{} items", moved.len()),
         )?;
         self.control.missing.take();
@@ -957,6 +974,9 @@ impl Mirror {
         })
     }
 }
+
+mod moves;
+use moves::Places;
 
 pub(crate) fn options(path: &str, stamp: Stamp, media: Option<String>) -> PutOptions {
     let media_type = media.or_else(|| {
