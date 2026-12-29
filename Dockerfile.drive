@@ -1,5 +1,10 @@
-FROM node:24-bookworm AS node
-FROM rust:1.100-bookworm AS source
+# Both architectures resolve the same multi-platform indexes. Keep the Rust
+# version in step with rust-toolchain.toml. Refresh the digests for base image fixes.
+FROM node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f AS node
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS rust
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS debian
+
+FROM rust AS source
 # Compile SQLite only in the browser build. The runtime stays self-contained.
 RUN apt-get update && apt-get install -y --no-install-recommends clang llvm python3 \
     && rm -rf /var/lib/apt/lists/*
@@ -84,7 +89,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM arm64-binary AS arm64-sync-binaries
 COPY --from=arm64-clients --chmod=0755 /src/fsync /src/fsync-service /
 
-FROM rust:1.100-bookworm AS fdb-client
+FROM rust AS fdb-client
 ARG TARGETARCH
 COPY deploy/images/fdb-client.sh deploy/images/foundationdb-7.4.8.LICENSE /build/
 RUN sh /build/fdb-client.sh "$TARGETARCH" /client
@@ -138,7 +143,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     npm ci --prefix drive --omit=dev --ignore-scripts --no-audit --no-fund \
     && python3 scripts/image-notices.py /notices
 
-FROM debian:bookworm-slim AS drive-web
+FROM debian AS drive-web
 WORKDIR /app
 COPY --from=web-build --chmod=0755 /src/drive-web /usr/local/bin/drive-web
 COPY --from=web-build --chmod=u=rwX,go=rX /src/drive/dist-drive /app/public
@@ -151,7 +156,7 @@ HEALTHCHECK --interval=15s --timeout=6s --start-period=5s --retries=3 CMD ["driv
 ENTRYPOINT ["drive-web"]
 CMD ["--listen", "0.0.0.0:8081", "--web", "/app/public"]
 
-FROM debian:bookworm-slim AS runtime
+FROM debian AS runtime
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates zlib1g \
     && rm -rf /var/lib/apt/lists/* \

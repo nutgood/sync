@@ -17,7 +17,7 @@ check_rust() {
         die 'Install stable Rust with rustup and a native C/C++ build toolchain.'
     fi
     rustc -V | awk -F '[ .]' '$2 > 1 || ($2 == 1 && $3 >= 90) { ok=1 } END { exit !ok }' ||
-        die 'Rust 1.90 or later required. Update stable with rustup update stable.'
+        die 'Rust 1.90 or later required. With rustup, the release in rust-toolchain.toml installs automatically.'
 }
 
 check_node() {

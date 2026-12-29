@@ -205,8 +205,10 @@ the download. Use a trusted copy.
 
 ## Host prerequisites and commands
 
-Use Bash, a native C/C++ build toolchain, stable Rust via rustup (workspace
-minimum 1.90) and Node.js 24 with npm. For the browser build, install
+Use Bash, a native C/C++ build toolchain, Rust via rustup (workspace
+minimum 1.90) and Node.js 24 with npm. Rustup installs the release in
+[rust-toolchain.toml](../rust-toolchain.toml), which the images and tests
+also use. For the browser build, install
 **Clang with its WebAssembly backend and `llvm-ar`**. The worker uses
 SQLite compiled from bundled C source. Debian packages the tools as
 `clang` and `llvm`. Check the compiler and archiver before building.
