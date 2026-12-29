@@ -878,9 +878,10 @@ async fn run_loop(
         if inner.shutdown.get() {
             return Ok(());
         }
+        crate::outbox::repair_counts(inner).await?;
         if inner.ready_identity().is_err() {
             // Nothing to sync yet; wait for a wake-up (sign-up, confirmation) or a tick.
-            if wait(inner, wake_rx, TICK_MS).await {
+            if wait(inner, wake_rx, TICK_MS).await? {
                 return Ok(());
             }
             continue;
@@ -891,7 +892,7 @@ async fn run_loop(
             Ok(false) => {
                 // C-15.2 step 5: disconnected; back off before reconnecting.
                 let d = backoff.next_delay();
-                if wait(inner, wake_rx, d).await {
+                if wait(inner, wake_rx, d).await? {
                     return Ok(());
                 }
             }
@@ -904,7 +905,7 @@ async fn run_loop(
                 crate::account::onboard::check_removed(inner).await?;
                 if inner.ready_identity().is_ok() {
                     let d = backoff.next_delay();
-                    if wait(inner, wake_rx, d).await {
+                    if wait(inner, wake_rx, d).await? {
                         return Ok(());
                     }
                 }
@@ -914,7 +915,7 @@ async fn run_loop(
                     inner.set_online(false);
                 }
                 let d = backoff.next_delay();
-                if wait(inner, wake_rx, d).await {
+                if wait(inner, wake_rx, d).await? {
                     return Ok(());
                 }
             }
@@ -927,21 +928,24 @@ async fn wait(
     inner: &Inner,
     wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
     ms: u64,
-) -> bool {
+) -> Result<bool, Error> {
     let mut sleep = inner.host.clock.sleep_ms(ms);
     while !inner.shutdown.get() {
         match select(wake_rx.next(), &mut sleep).await {
             // Both transports drain the outbox on connect. Starting a new
             // attempt per keystroke would burn through the backoff in seconds.
             // Keep polling the original timer while edits arrive.
-            Either::Left((Some(Wake::Outbox(_) | Wake::Live), _)) => continue,
-            Either::Left((Some(Wake::Shutdown) | None, _)) => return true,
+            Either::Left((Some(Wake::Outbox(_)), _)) => {
+                crate::outbox::repair_counts(inner).await?;
+            }
+            Either::Left((Some(Wake::Live), _)) => continue,
+            Either::Left((Some(Wake::Shutdown) | None, _)) => return Ok(true),
             Either::Left((Some(Wake::Refresh | Wake::Followed), _)) | Either::Right(_) => {
-                return inner.shutdown.get();
+                return Ok(inner.shutdown.get());
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// A live channel and the local expiry of its authenticated session.
@@ -1996,13 +2000,13 @@ mod flush_tests {
             tx.unbounded_send(Wake::Live).unwrap();
         }
         let before = srv.clock.now.get();
-        assert!(!block_on(wait(&sync.inner, &mut rx, 2_000)));
+        assert!(!block_on(wait(&sync.inner, &mut rx, 2_000)).unwrap());
         assert_eq!(srv.clock.now.get(), before + 2_000);
         for event in [Wake::Followed, Wake::Refresh, Wake::Shutdown] {
             tx.unbounded_send(Wake::Outbox(space.id())).unwrap();
             tx.unbounded_send(event.clone()).unwrap();
             assert_eq!(
-                block_on(wait(&sync.inner, &mut rx, 60_000)),
+                block_on(wait(&sync.inner, &mut rx, 60_000)).unwrap(),
                 event == Wake::Shutdown
             );
         }

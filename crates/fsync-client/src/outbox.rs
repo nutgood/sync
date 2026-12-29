@@ -719,8 +719,9 @@ pub(crate) async fn enqueue_many(
     b.extend(extra(ids.clone()));
     commit_enqueue(inner, *s, b).await?;
     drop(allocation);
-    refresh_counts(inner).await?;
+    // Schedule the sender before the recount can yield to cancellation.
     inner.wake(Wake::Outbox(*s));
+    refresh_counts(inner).await?;
     Ok(ids)
 }
 
@@ -737,6 +738,7 @@ pub(crate) async fn repair_counts(inner: &Inner) -> Result<(), Error> {
 pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
     // Serialize with the fast increment in enqueue. A cancellation during
     // this scan must not be lost when the count is published.
+    inner.outbox_counts_stale.set(true);
     let _allocation = inner.intent_lock.lock().await;
     let mut n = 0u64;
     let mut bytes = 0u64;

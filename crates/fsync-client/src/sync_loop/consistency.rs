@@ -745,6 +745,15 @@ fn sharing_the_original_handle_after_a_push_uses_its_exact_mount() {
 
 #[test]
 fn offline_counts_include_an_enqueue_cancelled_after_commit() {
+    cancelled_enqueue(false);
+}
+
+#[test]
+fn offline_status_recovers_while_waiting_to_reconnect() {
+    cancelled_enqueue(true);
+}
+
+fn cancelled_enqueue(background: bool) {
     let srv = server();
     let store = CountingStore::default();
     let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
@@ -755,6 +764,14 @@ fn offline_counts_include_an_enqueue_cancelled_after_commit() {
     block_on(sync.flush()).unwrap();
     assert_eq!(sync.status().pending_batches, 0);
     srv.set_break_after(|_| true);
+    let mut worker = sync.run();
+    if background {
+        block_on(async {
+            for _ in 0..5 {
+                assert!(futures::poll!(&mut worker).is_pending());
+            }
+        });
+    }
     store.delay_outbox_reply.set(true);
     block_on(async {
         let mut pending = Box::pin(space.mkdir("/cancelled"));
@@ -768,10 +785,23 @@ fn offline_counts_include_an_enqueue_cancelled_after_commit() {
     });
     store.delay_outbox_reply.set(false);
     assert!(block_on(space.node("/cancelled")).unwrap().is_some());
-    // A scheduled retry holds the upload back, even if the network is offline.
-    let mut retries = FlushRetries::new();
-    retries.insert(space.id(), (u64::MAX, Backoff::new()));
-    block_on(flush_all(&sync.inner, &mut retries)).unwrap();
+    if background {
+        block_on(async {
+            for _ in 0..10 {
+                assert!(futures::poll!(&mut worker).is_pending());
+                if sync.status().pending_batches == 1 {
+                    break;
+                }
+            }
+        });
+        sync.shutdown();
+        block_on(worker).unwrap();
+    } else {
+        // A scheduled retry holds the upload back, even if offline.
+        let mut retries = FlushRetries::new();
+        retries.insert(space.id(), (u64::MAX, Backoff::new()));
+        block_on(flush_all(&sync.inner, &mut retries)).unwrap();
+    }
     assert_eq!(sync.status().pending_batches, 1);
     srv.set_break_after(|_| false);
     block_on(sync.flush()).unwrap();
