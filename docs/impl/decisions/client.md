@@ -1562,8 +1562,9 @@ the key a writer wraps `SEK_e` of child `S` to is
    device can read the parent's keyring (it is a member of the parent): the newest non-null
    `mount_public` up to and including any parent epoch entry earlier in this request, else
    the parent's verified current one;
-2. otherwise, the `mount_public` of the newest `ParentWrap` in `S`'s own verified keyring
-   (genesis promotion epoch 0 included).
+2. otherwise, and whenever the verified parent keyring does not contain it, the
+   `mount_public` of the newest `ParentWrap` in `S`'s own verified keyring (genesis
+   promotion epoch 0 included). A former member of the parent holds such an old keyring.
 
 Rule 2 is correct because every parent mount rotation (removal of a member or link, grant
 without history, C-14.1, C-14.3) re-keys all descendants in the same request, so `S`'s newest `ParentWrap`
@@ -4703,3 +4704,8 @@ refused before the removal began leaves no replacement.
   is `KeyringRule` as before.
 - `not_member`, `not_found` and `key_not_held` mean that this device cannot read the
   parent. The checks against the parent's keyring do not apply then (spec 7.5, client-27).
+- **Rotating without the parent.** An admin of C who was removed from R keeps an old copy of
+  R's keyring. Entries they signed in C named that copy's mount key, and the server refused
+  every removal, rotation and grant without history as naming an older parent key. A key
+  named by C's newest `ParentWrap` but missing from the local copy of R is newer than the
+  copy, and is used instead (C-8.5 rule 2).

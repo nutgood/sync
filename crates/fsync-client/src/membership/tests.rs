@@ -780,6 +780,73 @@ fn a_former_parent_member_trusts_later_child_entries() {
     assert!(!b.inner.space_cell(&c.id()).unwrap().is_faulted());
 }
 
+/// Spec 7.5: a member of S' alone can rotate S'. An admin of C who was removed from R names
+/// the newest parent key that C knows, not the one from their old copy of R's keyring.
+#[test]
+fn a_former_parent_member_can_still_administer_the_child() {
+    let (srv, a, b, who, [r, c, d]) = overlapping("alone");
+    block_on(c.set_role(who, Role::Admin)).unwrap();
+    let mut invited = Vec::new();
+    for name in ["kept", "dropped"] {
+        let mail = format!("alone-{name}@example.org");
+        invited.push(join(&srv, &a, &c, &mail).0);
+    }
+    let dropped = account_of(&invited[1]);
+    let b2 = crate::testing::flows::second_device(&srv, &b, "alone-b@example.org");
+    block_on(b.flush()).unwrap();
+    // Twice, so the old copy cannot even contain the key C names now.
+    block_on(r.remove_member(who)).unwrap();
+    block_on(crate::membership::rotate(
+        &a.inner,
+        r.id(),
+        Vec::new(),
+        true,
+    ))
+    .unwrap();
+    block_on(b.flush()).unwrap();
+
+    let own = block_on(b.space_by_id(c.id())).unwrap();
+    let cell = b.inner.space_cell(&c.id()).unwrap();
+    let e0 = epoch_of(&cell).unwrap();
+    block_on(crate::membership::rotate(
+        &b.inner,
+        c.id(),
+        Vec::new(),
+        true,
+    ))
+    .unwrap();
+    block_on(own.remove_member(dropped)).unwrap();
+    let link = block_on(crate::membership::share_link(&b.inner, c.id(), false)).unwrap();
+    block_on(own.remove_link(link.member)).unwrap();
+    assert_eq!(epoch_of(&cell), Some(e0 + 3));
+    // Without history, so with a bridge to the previous parent key.
+    let late = invitee(&srv, "alone-late@example.org", false);
+    let invite = opts("alone-late@example.org", false, Delivery::SelfDelivered);
+    let invite = block_on(own.share("/", invite)).unwrap();
+    block_on(late.accept_invite(&invite.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&b.inner)).unwrap();
+    assert_eq!(epoch_of(&cell), Some(e0 + 4));
+    let out = block_on(b.devices().revoke(device_of(&b2))).unwrap();
+    assert!(out.incomplete_spaces.is_empty(), "{out:?}");
+    assert_eq!(epoch_of(&cell), Some(e0 + 5));
+
+    // Members of R read the new epochs of C and D through R's mount key.
+    block_on(own.put(
+        "/late",
+        PutSource::Bytes(b"L".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(b.flush()).unwrap();
+    block_on(a.flush()).unwrap();
+    for s in [&r, &c, &d] {
+        assert!(!a.inner.space_cell(&s.id()).unwrap().is_faulted());
+    }
+    let node = block_on(c.node("/late")).unwrap().unwrap();
+    assert_eq!(block_on(node.read_all()).unwrap(), b"L");
+    assert!(rights(&a, &c, dropped).is_none() && rights(&a, &d, dropped).is_none());
+}
+
 /// R with C mounted in it, and a member of both who has not seen R's and C's last `n`
 /// rotations. Returns that member and the cells of R and C.
 fn unseen_rotations(

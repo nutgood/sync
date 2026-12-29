@@ -261,9 +261,10 @@ pub(crate) async fn push_epoch(
     Ok(())
 }
 
-/// C-8.5 `ParentWrap` target: the parent's new mount key from this request; else, when this
-/// device reads the parent, its verified current mount key; else the newest `ParentWrap` of
-/// the space itself.
+/// C-8.5 `ParentWrap` target: the parent's new mount key from this request; else the newer
+/// of the parent's current mount key in this device's verified view and the key named by
+/// the newest `ParentWrap` of the space itself. The view of someone who lost access to the
+/// parent stops there, while the space moved on to later keys with every parent rotation.
 fn parent_target(
     inner: &Inner,
     draft: &Draft,
@@ -273,18 +274,26 @@ fn parent_target(
     if let Some(m) = parent_new_mount {
         return Ok(m);
     }
-    if let Some(pv) = inner.space_cell(p).and_then(|c| c.view()) {
-        return Ok(pv
-            .state
-            .mount_public_at(pv.state.len())
-            .0
-            .as_bytes()
-            .to_vec());
-    }
-    draft
+    let named = draft
         .state
         .parent_mount_at(draft.state.len())
-        .map(|w| w.mount_public.0.clone())
+        .map(|w| w.mount_public.0.clone());
+    let current = inner
+        .space_cell(p)
+        .and_then(|c| c.view())
+        .filter(|pv| {
+            // A key the view lacks is newer than the view: it was checked against the
+            // parent when its entry was accepted.
+            named
+                .as_ref()
+                .is_none_or(|k| pv.state.mount_keys().any(|(_, pk, _)| pk.as_bytes() == k))
+        })
+        .map(|pv| {
+            let (key, _) = pv.state.mount_public_at(pv.state.len());
+            key.as_bytes().to_vec()
+        });
+    current
+        .or(named)
         .ok_or_else(|| Error::Protocol("mounted space without a parent wrap".into()))
 }
 

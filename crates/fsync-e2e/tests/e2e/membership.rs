@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use fsync_client::store::{SecretRecord, akey_name, table};
-use fsync_client::{AccountStatus, Delivery, Event, KeyChoice, KeyId, LocalStore, Role};
+use fsync_client::{AccountStatus, Delivery, Event, KeyChoice, KeyId, LinkRights, LocalStore, Role};
 use fsync_client_native::FileStore;
 use fsync_crypto::kem::KemKeyPair;
 use fsync_crypto::secret::KeySeed;
@@ -880,5 +880,69 @@ fn overlapping_grants_keep_the_narrower_access() {
         put(&own, "/bob.txt", b"3").await;
         bob.flush().await;
         assert_eq!(wait_read(&alice, d.id(), "/bob.txt").await, b"3");
+    });
+}
+
+/// Spec 7.5 "A member of S' alone can rotate S'", with S-9.3's parent key check: Bob was
+/// removed from R and still administers C, mounted in R, with D beneath it.
+#[test]
+fn a_former_parent_member_administers_the_child() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let person = async |name: &str| {
+            let who = env.person(&format!("{name}@example.org"));
+            env.account(&who, name, DeviceOpts::default()).await
+        };
+        let alice = person("alice").await;
+        let bob = person("bob").await;
+        let carol = person("carol").await;
+        env.advance(31 * DAY);
+        let b2 = env
+            .second_device(&bob, "bob2", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        let r = alice.sync.space("team").await.unwrap();
+        put(&r, "/c/d/x.txt", b"1").await;
+        put(&r, "/c/y.txt", b"1").await;
+        put(&r, "/z.txt", b"1").await;
+        alice.flush().await;
+        invite_and_join(&alice, &r, "/", &bob, Role::Reader, "/z.txt").await;
+        let c = invite_and_join(&alice, &r, "/c", &carol, Role::Reader, "/y.txt").await;
+        let c = alice.sync.space_by_id(c).await.unwrap();
+        let share = opts(
+            "dave@example.org",
+            Role::Reader,
+            true,
+            Delivery::SelfDelivered,
+        );
+        let d = c.share("/d", share).await.unwrap().space_id;
+        // Bob reads R, then keeps only a direct grant in C.
+        wait_read(&bob, d, "/x.txt").await;
+        r.remove_member(bob.account()).await.unwrap();
+        invite_and_join(&alice, &r, "/c", &bob, Role::Admin, "/y.txt").await;
+        // R's mount key moves on once more, past everything Bob knows of R.
+        let root = r.node("/").await.unwrap().unwrap();
+        let link = root.share_link(LinkRights::Read).await.unwrap();
+        assert_eq!(link.space_id, r.id());
+        r.remove_link(link.member).await.unwrap();
+        bob.flush().await;
+
+        let own = bob.sync.space_by_id(c.id()).await.unwrap();
+        let n = async || bob.sync.debug_state(c.id()).await.unwrap().keyring_n;
+        let before = n().await;
+        own.remove_member(carol.account()).await.unwrap();
+        assert_eq!(n().await, before + 2, "removal and epoch");
+        let AccountStatus::Ready { device_id, .. } = b2.sync.account_status() else {
+            panic!("not ready");
+        };
+        let out = bob.sync.devices().revoke(device_id).await.unwrap();
+        assert!(out.incomplete_spaces.is_empty(), "{out:?}");
+        assert_eq!(n().await, before + 4, "account key and epoch");
+        put(&own, "/new.txt", b"2").await;
+        bob.flush().await;
+        assert_eq!(wait_read(&alice, c.id(), "/new.txt").await, b"2");
+        assert_eq!(wait_read(&alice, d, "/x.txt").await, b"1");
+        carol.flush().await;
+        let gone = carol.sync.space_by_id(c.id()).await.unwrap();
+        assert_eq!(read(&gone, "/new.txt").await, None);
     });
 }

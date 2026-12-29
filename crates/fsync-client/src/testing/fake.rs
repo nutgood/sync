@@ -1086,6 +1086,7 @@ impl FakeServer {
             }
         }
         let mut touched = Vec::new();
+        let mut parent_keys: Vec<(SpaceId, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         // (space, subject, add/remove/change, inherited, link) of every member entry.
         let mut changes: Vec<(SpaceId, MemberId, u8, bool, bool)> = Vec::new();
         for e in &raw.entries {
@@ -1176,6 +1177,16 @@ impl FakeServer {
                     changes.push((entry.space_id, m, act, inh, link));
                 }
             }
+            if let fsync_proto::keyring::KeyringBody::Epoch(b) = &entry.body
+                && let Some(w) = &b.parent_wrap
+            {
+                let previous = sp.keyring.parent_mount_at(sp.keyring.len());
+                parent_keys.push((
+                    entry.space_id,
+                    w.mount_public.0.clone(),
+                    previous.map(|w| w.mount_public.0.clone()),
+                ));
+            }
             let mut kr = sp.keyring.clone();
             kr.apply(e, &look).map_err(|err| match err {
                 fsync_proto::keyring::state::KeyringError::Stale { .. } => {
@@ -1190,6 +1201,21 @@ impl FakeServer {
             sp.entries.push(e.to_vec());
             sp.signed_at.push(now_s);
             touched.push(entry.space_id);
+        }
+        // SEC-2 (server.md note server-review-1): every parent wrap names a mount key of the
+        // parent, not older than the space's previous one.
+        for (s, key, previous) in &parent_keys {
+            let Some(p) = spaces[s].keyring.parent().and_then(|p| spaces.get(&p)) else {
+                continue;
+            };
+            let at = |k: &[u8]| {
+                p.keyring
+                    .mount_keys()
+                    .position(|(_, pk, _)| pk.as_bytes() == k)
+            };
+            if at(key).is_none() || previous.as_ref().is_some_and(|k| at(key) < at(k)) {
+                return Err(problem(ErrorCode::InvalidRequest, "parent mount key"));
+            }
         }
         for s in &touched {
             if spaces[s].keyring.pending_epoch() {
