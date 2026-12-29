@@ -17,14 +17,16 @@ def stop(process):
     process.wait(timeout=15)
 
 
-def local_addresses(count):
+@contextlib.contextmanager
+def reserved_addresses(count):
+    """Keep every port bound until the caller hands it to its process."""
     with contextlib.ExitStack() as stack:
-        items = []
+        held = {}
         for _ in range(count):
             sock = stack.enter_context(socket.socket())
             sock.bind(("127.0.0.1", 0))
-            items.append(f"127.0.0.1:{sock.getsockname()[1]}")
-        return items
+            held[f"127.0.0.1:{sock.getsockname()[1]}"] = sock
+        yield held
 
 
 class Cluster:
@@ -32,14 +34,15 @@ class Cluster:
         self.root = directory
         self.root.mkdir()
         self.cleanup = cleanup
-        self.hosts = local_addresses(count)
         self.cache_mib = cache_mib
         self.memory_mib = memory_mib
         self.file = self.root / "test.cluster"
-        quorum = ",".join(self.hosts[:3])
-        self.file.write_text(f"syncdrill:{secrets.token_hex(10)}@{quorum}\n")
         self.processes = {}
-        self.start()
+        with reserved_addresses(count) as held:
+            self.hosts = list(held)
+            quorum = ",".join(self.hosts[:3])
+            self.file.write_text(f"syncdrill:{secrets.token_hex(10)}@{quorum}\n")
+            self.start(held)
         redundancy = "triple" if count >= 7 else "single"
         self.cli(f"configure new {redundancy} ssd", timeout=45)
         self.wait_healthy()
@@ -79,7 +82,7 @@ class Cluster:
 
         wait_for("healthy local cluster", ready, seconds=180)
 
-    def start(self):
+    def start(self, held=None):
         for index, address in enumerate(self.hosts):
             if address in self.processes and self.processes[address].poll() is None:
                 continue
@@ -93,6 +96,11 @@ class Cluster:
                 "--logsize", "10MiB", "-m", f"{self.memory_mib}MiB",
                 "--cache-memory", f"{self.cache_mib}MiB",
             ]
+            # fdbserver accepts a port number, not an inherited listener.
+            # Release only this port, immediately before spawning. A restart
+            # must reuse the original address from the cluster file.
+            if held is not None:
+                held[address].close()
             process = subprocess.Popen(command, cwd=root, stdout=sys.stderr)
             self.processes[address] = process
             self.cleanup.callback(stop, process)

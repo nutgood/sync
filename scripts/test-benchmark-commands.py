@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import socket
 import sys
 import tempfile
 import types
@@ -88,6 +89,35 @@ class Commands(unittest.TestCase):
                 setting = "-c synchronous_commit=on"
                 self.assertEqual(driver["client_env"]({"options": setting})["PGOPTIONS"], setting)
             self.assertEqual(os.environ["PGOPTIONS"], "-c synchronous_commit=off")
+
+    def test_database_ports_are_reserved_until_each_process_starts(self):
+        cluster = load("fdb_support.py")["Cluster"]
+        started = []
+        with contextlib.ExitStack() as stack:
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+            def spawn(cmd, **kwargs):
+                address = cmd[cmd.index("-p") + 1]
+                def bind(endpoint):
+                    host, port = endpoint.split(":")
+                    sock = stack.enter_context(socket.socket())
+                    sock.bind((host, int(port)))
+
+                # The current address is free. All other coordinators
+                # are either running or still reserved.
+                bind(address)
+                others = (directory / "db/test.cluster").read_text().strip().split("@")[1].split(",")
+                for other in others:
+                    if other != address:
+                        with self.assertRaises(OSError):
+                            bind(other)
+                started.append(address)
+                return mock.Mock()
+
+            with (mock.patch.object(cluster, "cli"), mock.patch.object(cluster, "wait_healthy"),
+                  mock.patch("subprocess.Popen", side_effect=spawn)):
+                db = cluster(directory / "db", stack, 3)
+                self.assertEqual(started, db.hosts)
 
     def test_existing_reports_are_kept(self):
         postgres = load("benchmark-postgres.py", psycopg=(), psycopg_conninfo=("conninfo_to_dict",))

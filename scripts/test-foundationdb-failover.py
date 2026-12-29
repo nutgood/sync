@@ -19,7 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fdb_support import Cluster, local_addresses, stop
+from fdb_support import Cluster, reserved_addresses, stop
 from drill_support import (
     ROOT,
     await_client,
@@ -129,10 +129,11 @@ def restore(root, source, binary, env, cleanup):
         FSYNC_TEST_FDB_PREFIX=secrets.token_hex(8),
         FSYNC_TEST_FDB_RESTORE=str(destination.file),
         FSYNC_TEST_FDB_IMPORT=str(raw.file),
-        FSYNC_TEST_RESTART_ADDR=local_addresses(1)[0],
         TMPDIR=str(root),
     )
     print("Starting independent API processes for paired backup", flush=True)
+    with reserved_addresses(1) as held:
+        env["FSYNC_TEST_RESTART_ADDR"] = next(iter(held))
     peer = clients(binary, env, "foundation::source_replica", cleanup)
     await_client(root, peer, "peer-ready", 45)
     test = clients(binary, env, "foundation::restore_foundationdb_and_objects", cleanup)
