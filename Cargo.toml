@@ -80,6 +80,8 @@ tokio-tungstenite = "0.30.0"
 
 # portable client core (fsync-client, client.md C-1.4)
 loro = { version = "=1.21.2", default-features = false }
+# reads the engine's operation columns without loading them
+serde_columnar = { version = "=0.3.14", default-features = false }
 futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 wasm-bindgen-test = "0.3.80"
 wasm-bindgen = "=0.2.130"

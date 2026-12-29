@@ -18,21 +18,40 @@ use loro::{
 };
 use serde::{Deserialize, Serialize};
 
+mod cost;
+
 /// Application and peer-independent limits for the v1 note profile.
 pub const MAX_UPDATE: usize = 512 * 1024;
 /// Fits in a single padded snapshot chunk even with a version and peer table.
 pub const MAX_SNAPSHOT: usize = 4_000_000;
+/// Longest encoding of a snapshot of that size on any device, see `cost::size`.
+/// It still fits in one chunk.
+const MAX_ENCODED: usize = MAX_SNAPSHOT + cost::ORDER_MARGIN;
 /// Budget for encoded visible state, including rich text attributes.
 pub const MAX_VISIBLE: usize = 512 * 1024;
 const MAX_PEERS: usize = 4096;
 const MAX_OPS: i64 = 8_000_000;
 const MAX_CELLS: usize = 16384;
 const MAX_CHANGES: u32 = 100_000;
+/// What a change may cost together with the history it extends, in the portable
+/// units of the `cost` module. This is the budget of earlier builds, which
+/// compared it with an estimate that depends on the device. The units follow
+/// the lowest of those estimates, so every history that any build could load
+/// stays below it.
+const MAX_COST: u64 = 96 * 1024 * 1024;
+/// A snapshot may cost more than a history that still accepts changes. An
+/// earlier build could pass its budget with the last update it accepted, and
+/// that document must still open and export.
+fn max_stored_cost() -> u64 {
+    2 * max_cost()
+}
+/// A copy of valid content can need a few bytes more than the content did, for
+/// a longer counter or peer ID. A signed history break cannot fail for that.
+const COPY_MARGIN: usize = 64;
 /// A local safety stop, never a validity rule. The engine estimates memory
 /// from the size of its own types, so the same history costs more on a 64-bit
-/// host than in WebAssembly. The limits above are identical on every device
-/// and bound the encoded history. The costliest history found within them
-/// needs about 64 bytes per encoded byte, well below this budget.
+/// host than in WebAssembly. The portable cost is identical on every device and
+/// keeps that estimate below about 300 MiB.
 const MEMORY_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Failure of one atomic engine operation. Data from the document never appears here.
@@ -61,13 +80,17 @@ pub enum Error {
     /// must stop and keep their state, never record the operation as invalid.
     #[error("not enough memory for this document on this device")]
     Memory,
+    /// The engine stopped unexpectedly. The input may be valid, and WebAssembly
+    /// cannot recover from this at all, so it is not a verdict either.
+    #[error("the document engine stopped unexpectedly")]
+    Engine,
 }
 
 impl Error {
     /// Whether the failure depends on this device rather than on the input.
     /// Such a result must never decide the outcome of a signed operation.
     pub fn is_local(self) -> bool {
-        matches!(self, Self::Rng | Self::Memory)
+        matches!(self, Self::Rng | Self::Memory | Self::Engine)
     }
 }
 
@@ -228,7 +251,8 @@ impl Content {
         ops
     }
 
-    fn canonical(&self, owners: &BTreeMap<u64, DeviceId>) -> Result<Vec<u8>> {
+    /// Digest of the visible state and the owner of every peer.
+    fn digest(&self, owners: &BTreeMap<u64, DeviceId>, max: usize) -> Result<[u8; 32]> {
         let mut out = Encoder::new();
         out.array(4);
         out.array(self.runs.len());
@@ -258,10 +282,10 @@ impl Content {
             owners.get(&peer).ok_or(Error::Peer)?.encode(&mut out);
         }
         let bytes = out.into_vec();
-        if bytes.len() > MAX_VISIBLE {
+        if bytes.len() > max {
             return Err(Error::Limit);
         }
-        Ok(bytes)
+        Ok(hash::hash(ctx::DOC_STATE, &[&bytes]))
     }
 }
 
@@ -291,6 +315,7 @@ pub struct Replica {
     owners: BTreeMap<u64, DeviceId>,
     updates: Vec<u8>,
     hash: [u8; 32],
+    cost: u64,
 }
 
 impl Default for Replica {
@@ -301,12 +326,13 @@ impl Default for Replica {
             owners: BTreeMap::new(),
             updates: Vec::new(),
             hash: hash::hash(ctx::DOC_STATE, &[&[0x84, 0x80, 0x80, 0x80, 0x80]]),
+            cost: 0,
         }
     }
 }
 
 fn isolated<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::Invalid))
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(Err(Error::Engine))
 }
 
 /// Separate this device's memory from the verdict on the input. The other two
@@ -323,10 +349,15 @@ fn failure(error: &LoroError, otherwise: Error) -> Error {
 fn memory_budget() -> usize {
     MEMORY_BUDGET
 }
+#[cfg(not(test))]
+fn max_cost() -> u64 {
+    MAX_COST
+}
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MEMORY_BUDGET) };
+    static TEST_COST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_COST) };
 }
 /// Limit this test thread's document budget until the guard is dropped.
 #[cfg(feature = "test-hooks")]
@@ -345,13 +376,17 @@ pub fn test_memory_budget(bytes: usize) -> impl Drop {
 fn memory_budget() -> usize {
     TEST_BUDGET.get()
 }
+#[cfg(test)]
+fn max_cost() -> u64 {
+    TEST_COST.get()
+}
 
 fn fresh() -> Result<LoroDoc> {
     let d = LoroDoc::new();
     d.try_set_memory_budget(
         MemoryBudget::new()
             .with_max_doc_bytes(memory_budget())
-            .with_max_import_blob_bytes(MAX_SNAPSHOT)
+            .with_max_import_blob_bytes(MAX_ENCODED)
             .with_max_pending_bytes(0)
             .with_max_kv_block_cache_bytes(2 * 1024 * 1024)
             .with_max_decoded_value_cache_bytes(2 * 1024 * 1024),
@@ -465,7 +500,7 @@ fn read_content(d: &LoroDoc) -> Result<Content> {
 fn load_history(updates: &[u8]) -> Result<LoroDoc> {
     let d = fresh()?;
     if !updates.is_empty() {
-        if updates.len() > MAX_SNAPSHOT {
+        if updates.len() > MAX_ENCODED {
             return Err(Error::Limit);
         }
         let meta = LoroDoc::decode_import_blob_meta(updates, true).map_err(|_| Error::Invalid)?;
@@ -498,6 +533,11 @@ impl Replica {
     /// A signed history boundary supplies a deterministic peer seed so that
     /// independent verifiers get the same digest. Use `None` for promotion.
     /// The updates, in order, also construct the image from an empty replica.
+    ///
+    /// Without a seed every update obeys the limits of `apply`, which can fail
+    /// for one field or item that nearly fills an update. A boundary has to
+    /// succeed for all valid content and only its image is stored, so that copy
+    /// may pass `MAX_UPDATE` and `MAX_VISIBLE` by a few bytes.
     pub fn fresh_copy(&self, author: DeviceId, seed: Option<u64>) -> Result<(Self, Vec<Vec<u8>>)> {
         let mut id = if let Some(seed) = seed {
             seed
@@ -509,12 +549,13 @@ impl Replica {
         while id == u64::MAX || self.owners.contains_key(&id) {
             id = id.wrapping_add(1);
         }
+        let margin = if seed.is_some() { COPY_MARGIN } else { 0 };
         let mut peer = Peer { id, next: 0 };
         let mut replica = Self::default();
         let mut updates = Vec::new();
         let mut work = vec![self.content.copy_edits()];
         while let Some(mut edits) = work.pop() {
-            match replica.edit(author, Some(peer), None, &edits) {
+            match replica.edit_within(author, Some(peer), None, &edits, margin) {
                 Ok(Some(change)) => {
                     peer = change.peer;
                     replica = change.replica;
@@ -584,7 +625,7 @@ impl Replica {
     /// comes from the verified tree, never from the untrusted snapshot itself.
     pub fn restore(bytes: &[u8], expected: [u8; 32]) -> Result<Self> {
         isolated(|| {
-            if bytes.len() > MAX_SNAPSHOT {
+            if bytes.len() > MAX_ENCODED {
                 return Err(Error::Limit);
             }
             let mut r = Decoder::new(bytes);
@@ -608,6 +649,7 @@ impl Replica {
             }
             let updates = r.bytes().map_err(bad)?;
             r.finish().map_err(bad)?;
+            let cost = cost::measure(updates, max_stored_cost())?;
             let d = load_history(updates)?;
             let vv = vector(&d);
             if !vv.keys().eq(owners.keys()) {
@@ -617,7 +659,7 @@ impl Replica {
                 check_roots(&d, peer, 0, end)?;
             }
             let content = read_content(&d)?;
-            let hash = hash::hash(ctx::DOC_STATE, &[&content.canonical(&owners)?]);
+            let hash = content.digest(&owners, MAX_VISIBLE + COPY_MARGIN)?;
             if hash != expected {
                 return Err(Error::Invalid);
             }
@@ -626,6 +668,7 @@ impl Replica {
                 owners,
                 updates: updates.to_vec(),
                 hash,
+                cost,
             })
         })
     }
@@ -651,6 +694,9 @@ impl Replica {
             let mut expected = self.content.frontier.clone();
             expected.extend(&other.content.frontier);
             check_vector(&expected)?;
+            if self.cost.saturating_add(other.cost) > max_cost() {
+                return Err(Error::Limit);
+            }
             let d = load_history(&self.updates)?;
             let imported = d
                 .import(&other.updates)
@@ -661,36 +707,48 @@ impl Replica {
             {
                 return Err(Error::History);
             }
-            Self::from_merged(&d, owners)
+            Self::from_merged(&d, owners, MAX_VISIBLE)
         })
     }
 
-    fn from_merged(d: &LoroDoc, owners: BTreeMap<u64, DeviceId>) -> Result<Self> {
+    fn from_merged(
+        d: &LoroDoc,
+        owners: BTreeMap<u64, DeviceId>,
+        max_visible: usize,
+    ) -> Result<Self> {
         let content = read_content(d)?;
-        let hash = hash::hash(ctx::DOC_STATE, &[&content.canonical(&owners)?]);
+        let hash = content.digest(&owners, max_visible)?;
         let updates = d
             .export(ExportMode::all_updates())
             .map_err(|_| Error::Invalid)?;
-        if updates.len() + 20 + owners.len() * 27 > MAX_SNAPSHOT
+        if cost::size(&updates)? + 20 + owners.len() * 27 > MAX_SNAPSHOT
             || d.len_changes() > MAX_CHANGES as usize
         {
             return Err(Error::Limit);
         }
+        let cost = cost::measure(&updates, max_stored_cost())?;
         Ok(Self {
             content,
             owners,
             updates,
             hash,
+            cost,
         })
     }
 
     /// Import one complete signed update. v1 writers use one peer per update.
     /// Both the declared range and the engine's actual resulting vector must match.
     pub fn apply(&self, author: DeviceId, update: &[u8]) -> Result<Self> {
+        self.apply_within(author, update, 0)
+    }
+
+    fn apply_within(&self, author: DeviceId, update: &[u8], margin: usize) -> Result<Self> {
         isolated(|| {
-            if update.is_empty() || update.len() > MAX_UPDATE {
+            if update.is_empty() || update.len() > MAX_UPDATE + margin {
                 return Err(Error::Limit);
             }
+            // Reading even the metadata makes the engine decode every operation.
+            cost::measure(update, max_cost().saturating_sub(self.cost))?;
             let m = LoroDoc::decode_import_blob_meta(update, true).map_err(|_| Error::Invalid)?;
             if !matches!(m.mode, EncodedBlobMode::Updates)
                 || m.change_num == 0
@@ -721,7 +779,7 @@ impl Replica {
             check_roots(&d, p, start, end)?;
             let mut owners = self.owners.clone();
             owners.insert(p, author);
-            Self::from_merged(&d, owners)
+            Self::from_merged(&d, owners, MAX_VISIBLE + margin)
         })
     }
 
@@ -734,6 +792,17 @@ impl Replica {
         peer: Option<Peer>,
         base: Option<&Frontier>,
         edits: &[Edit],
+    ) -> Result<Option<Change>> {
+        self.edit_within(author, peer, base, edits, 0)
+    }
+
+    fn edit_within(
+        &self,
+        author: DeviceId,
+        peer: Option<Peer>,
+        base: Option<&Frontier>,
+        edits: &[Edit],
+        margin: usize,
     ) -> Result<Option<Change>> {
         isolated(|| {
             if edits.len() > 3 * MAX_CELLS {
@@ -773,7 +842,7 @@ impl Replica {
             let update = d
                 .export(ExportMode::updates(&before))
                 .map_err(|_| Error::Invalid)?;
-            let replica = self.apply(author, &update)?;
+            let replica = self.apply_within(author, &update, margin)?;
             Ok(Some(Change {
                 update,
                 peer: Peer { id: peer, next },
@@ -793,11 +862,8 @@ impl Replica {
         if base == &self.content.frontier {
             return Ok(self.hash);
         }
-        let content = self.version(base)?;
-        Ok(hash::hash(
-            ctx::DOC_STATE,
-            &[&content.canonical(&self.owners)?],
-        ))
+        self.version(base)?
+            .digest(&self.owners, MAX_VISIBLE + COPY_MARGIN)
     }
 
     fn at(&self, base: &Frontier) -> Result<LoroDoc> {

@@ -1601,6 +1601,7 @@ dependencies = [
  "getrandom 0.4.4",
  "loro",
  "serde",
+ "serde_columnar",
  "thiserror 2.0.21",
  "wasm-bindgen-test",
 ]

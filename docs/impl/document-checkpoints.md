@@ -71,7 +71,10 @@ space containing documents need the same transition rule.
   from visible text, formatting, fields and list items. Its new peer ID
   comes from the space, node and break epoch. Verifiers skip any old peer
   ID collision. The break signer's device owns that initial peer. Empty
-  content needs no insertions. Ordinary rotations preserve history.
+  content needs no insertions. Ordinary rotations preserve history. The copy
+  may pass the update and visible-state limits by up to 64 bytes, because a
+  single value that filled an update can need a longer encoding next to other
+  content. All valid content can therefore cross a break.
 - Previous tag names and snapshot references leave the shared tree.
   A device applying the transition retains old named versions privately
   in table 28, with one local image per tagged document and break. After
