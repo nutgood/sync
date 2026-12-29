@@ -131,6 +131,21 @@ pub enum Error {
     Stale,
 }
 
+impl Error {
+    /// Whether this device failed, not the data it was given. Such a result
+    /// must never decide the outcome of an event. [Projection] already turns
+    /// anything SQLite reports about a single row into a conflict.
+    pub(crate) fn is_local(&self) -> bool {
+        match self {
+            // The only client error that a payload determines by itself.
+            Self::Sync(e) => !matches!(e, fsync_client::Error::TxTooLarge),
+            Self::Sql(_) => true,
+            Self::Document(e) => e.is_local(),
+            _ => false,
+        }
+    }
+}
+
 /// Adapter result.
 pub type Result<T> = std::result::Result<T, Error>;
 

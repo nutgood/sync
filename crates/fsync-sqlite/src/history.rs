@@ -384,4 +384,77 @@ mod tests {
         assert_eq!(replay.model.rows.len(), 4);
         assert!(replay.newer.is_empty());
     }
+
+    fn entry(seq: u64, data: Vec<u8>) -> Entry {
+        Entry {
+            seq,
+            pending: false,
+            account: fsync_proto::ids::AccountId([1; 32]),
+            device: DeviceId([1; 16]),
+            id: [seq as u8; 16],
+            data,
+            through: 0,
+        }
+    }
+
+    /// Replace the placeholder BLOB so that the event has the largest valid
+    /// size. An open-ended list of 256 items saves one byte, which makes the
+    /// canonical form too long.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn inflate(mut data: Vec<u8>, list: &[u8], open: &[u8]) -> Vec<u8> {
+        let find = |data: &[u8], part: &[u8]| {
+            data.windows(part.len())
+                .position(|w| w == part)
+                .expect("known bytes")
+        };
+        let at = find(&data, list);
+        data.splice(at..at + list.len(), open.iter().copied());
+        data.push(0xff);
+        let at = find(&data, b"\x44MARK");
+        let size = fsync_client::streams::MAX_ENTRY_BYTES - data.len();
+        let mut blob = vec![0x5a];
+        blob.extend((size as u32).to_be_bytes());
+        blob.resize(5 + size, 0);
+        data.splice(at..at + 5, blob);
+        assert_eq!(data.len(), fsync_client::streams::MAX_ENTRY_BYTES);
+        data
+    }
+
+    // Holds several copies of 64 MiB, so leave it out of the browser suite.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_event_whose_canonical_form_is_too_long_is_rejected() {
+        let layout = Layout::compile(&Schema::new(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB)",
+        ))
+        .unwrap();
+        let db = Projection::build(&layout, &Model::default()).unwrap();
+        let author = DeviceId([1; 16]);
+        let (_, delta) = crate::stage(&layout, &Model::default(), &db, author, |tx| {
+            tx.batch(
+                "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<256)
+                 INSERT INTO t SELECT n, CASE n WHEN 9 THEN CAST('MARK' AS BLOB) END FROM r",
+            )
+        })
+        .unwrap();
+        let change = delta.unwrap().encode().unwrap();
+        let mut whole = Replay::default();
+        whole.apply(&layout, 0, &entry(1, change.clone())).unwrap();
+        let view = Projection::build(&layout, &whole.model).unwrap();
+        let start = baseline::encode(&layout, 0, &view.visible, &Default::default()).unwrap();
+        for data in [
+            inflate(change.clone(), b"\x63ops\x99\x01\x00", b"\x63ops\x9f"),
+            inflate(start, b"\xb9\x01\x00", b"\xbf"),
+        ] {
+            let mut replay = Replay::default();
+            let faulty = entry(1, data);
+            let err = replay.apply(&layout, 0, &faulty).unwrap_err();
+            let rejected = RejectedChange::from_error(&faulty, err).unwrap();
+            assert_eq!(rejected.reason, crate::Rejection::Invalid);
+            assert!(replay.model.seen.is_empty());
+            // Later events still apply.
+            replay.apply(&layout, 0, &entry(2, change.clone())).unwrap();
+            assert_eq!(replay.model.rows.len(), 256);
+        }
+    }
 }

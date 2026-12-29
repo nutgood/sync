@@ -17,6 +17,23 @@ struct Baseline(
     #[serde(default)] Option<u32>,
 );
 
+/// The same fields without a copy. Leave out what an older reader rejects.
+struct Content<'a>(u8, &'a [u8; 32], u32, &'a Rows, &'a Sequences, Option<u32>);
+
+impl Serialize for Content<'_> {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+        let Self(version, hash, generation, rows, sequences, source) = self;
+        let hash = serde_bytes::Bytes::new(*hash);
+        if let Some(source) = source {
+            (version, hash, generation, rows, sequences, source).serialize(out)
+        } else if sequences.is_empty() {
+            (version, hash, generation, rows).serialize(out)
+        } else {
+            (version, hash, generation, rows, sequences).serialize(out)
+        }
+    }
+}
+
 pub(crate) fn encode(
     layout: &Layout,
     generation: u32,
@@ -44,17 +61,10 @@ fn serialize(
     source: Option<u32>,
 ) -> Result<Vec<u8>> {
     let mut out = vec![];
-    let hash = serde_bytes::Bytes::new(&layout.hash);
-    if let Some(source) = source {
-        ciborium::into_writer(
-            &(version, hash, generation, rows, sequences, source),
-            &mut out,
-        )
-    } else if sequences.is_empty() {
-        ciborium::into_writer(&(version, hash, generation, rows), &mut out)
-    } else {
-        ciborium::into_writer(&(version, hash, generation, rows, sequences), &mut out)
-    }
+    ciborium::into_writer(
+        &Content(version, &layout.hash, generation, rows, sequences, source),
+        &mut out,
+    )
     .map_err(|_| Error::InvalidChange)?;
     if out.len() > MAX_ENTRY_BYTES {
         return Err(Error::Sync(fsync_client::Error::TxTooLarge));
@@ -143,7 +153,10 @@ impl Model {
             || epoch != generation
             || !input.is_empty()
             || source.is_some_and(|from| version != 2 || from >= epoch || !sequences.is_empty())
-            || serialize(version, layout, generation, &rows, &sequences, source)? != data
+            || !canonical(
+                &Content(version, &hash, generation, &rows, &sequences, source),
+                data,
+            )
         {
             return Err(Error::InvalidChange);
         }

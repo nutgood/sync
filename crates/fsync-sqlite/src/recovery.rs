@@ -63,9 +63,7 @@ impl RejectedChange {
     /// failed to read or merge the event, abort the scratch replay and keep
     /// the previous projection and cursor so the same event can be retried.
     pub(crate) fn from_error(entry: &Entry, err: Error) -> Result<Self> {
-        if matches!(&err, Error::Sync(_) | Error::Sql(_))
-            || matches!(&err, Error::Document(e) if e.is_local())
-        {
+        if err.is_local() {
             return Err(err);
         }
         Ok(Self {

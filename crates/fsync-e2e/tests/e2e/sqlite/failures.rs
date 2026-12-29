@@ -421,6 +421,73 @@ fn a_statement_has_the_same_effect_at_every_database_size() {
     });
 }
 
+/// A member's event can use up the size limit with an encoding that no
+/// client produces. Its canonical form is longer than the limit.
+#[test]
+fn an_oversized_canonical_form_only_rejects_that_event() {
+    run_local(async {
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let env = TestEnv::default_env().await;
+        let d = env
+            .account(
+                &env.person("canonical@example.org"),
+                "Desk",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = d.sync.space("canonical").await.unwrap();
+        d.flush().await;
+        d.net.set_offline(true);
+        let schema = Schema::new("CREATE TABLE t(id INTEGER PRIMARY KEY, body BLOB)");
+        let mut db = Database::open(&space, "large", schema.clone())
+            .await
+            .unwrap();
+        db.batch(
+            "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<256)
+             INSERT INTO t SELECT n, CASE n WHEN 9 THEN CAST('MARK' AS BLOB) END FROM r",
+        )
+        .await
+        .unwrap();
+        let stream = space.stream("org.fsync.sqlite/large", 1).unwrap();
+        let mut events = stream.reader().await.unwrap().read(0, 8).await.unwrap();
+        let mut data = events.pop().unwrap().data;
+        let find = |data: &[u8], part: &[u8]| {
+            data.windows(part.len())
+                .position(|w| w == part)
+                .expect("known bytes")
+        };
+        // Leave the last field, a list of 256 changes, without a length.
+        let at = find(&data, b"\x63ops\x99\x01\x00") + 4;
+        data.splice(at..at + 3, [0x9f]);
+        data.push(0xff);
+        let at = find(&data, b"\x44MARK");
+        let size = LIMIT - data.len();
+        let mut blob = vec![0x5a];
+        blob.extend((size as u32).to_be_bytes());
+        blob.resize(5 + size, 0);
+        data.splice(at..at + 5, blob);
+        assert_eq!(data.len(), LIMIT);
+        stream.append(&data).await.unwrap();
+        db.refresh().await.unwrap();
+        db.execute("UPDATE t SET body=x'01' WHERE id=1", [])
+            .await
+            .unwrap();
+        let cold = Database::open(&space, "large", schema).await.unwrap();
+        for db in [&db, &cold] {
+            let [rejected] = db.rejected() else {
+                panic!("{:?}", db.rejected());
+            };
+            assert_eq!(rejected.reason, fsync_sqlite::Rejection::Invalid);
+            assert_eq!(rejected.bytes, LIMIT);
+            assert_eq!(db.status().rows, 256);
+            assert_eq!(
+                db.query("SELECT body FROM t WHERE id=1", []).unwrap().rows,
+                [[Value::Blob(vec![1])]]
+            );
+        }
+    });
+}
+
 /// Running out of memory here cannot decide which transactions are valid.
 #[test]
 fn replay_retries_a_text_column_after_local_memory_pressure() {

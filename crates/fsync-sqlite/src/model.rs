@@ -203,6 +203,26 @@ enum ColumnEdit {
     Text(#[serde(with = "serde_bytes")] Vec<u8>),
 }
 
+/// Whether a decoded event is the only encoding of its content. Compare in
+/// place, because the canonical form can be longer than any valid event.
+fn canonical(event: &impl Serialize, bytes: &[u8]) -> bool {
+    struct Expected<'a>(&'a [u8]);
+    impl std::io::Write for Expected<'_> {
+        fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .strip_prefix(part)
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            Ok(part.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rest = Expected(bytes);
+    ciborium::into_writer(event, &mut rest).is_ok() && rest.0.is_empty()
+}
+
 type Values = BTreeMap<Revision, Atom>;
 type Members = BTreeMap<String, BTreeSet<Revision>>;
 #[derive(Clone)]
@@ -531,7 +551,7 @@ impl Delta {
         if !input.is_empty()
             || !matches!(delta.v, 1 | 2)
             || (delta.ops.is_empty() && delta.sequences.is_empty())
-            || delta.encode()? != bytes
+            || !canonical(&delta, bytes)
         {
             return Err(Error::InvalidChange);
         }
