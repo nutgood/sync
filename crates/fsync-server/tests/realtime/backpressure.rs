@@ -189,7 +189,9 @@ async fn catch_up_applies_a_machine_expiry() {
     for _ in 0..COUNT {
         commit_big(&h, &s, &mut sp, &a).await;
     }
-    rec.expires = Some(now_s + 10);
+    // Sending the backlog may itself take seconds on a busy runner.
+    // Start the shorter lease here so the test controls when it expires.
+    rec.expires = Some((h.now_ms() / 1000) as u64 + 60);
     let change = sp.change_member(rec, &a);
     h.scbor(&s, "/v1/keyring", append(change)).await.ok();
     let (mut last, mut entries) = (0, 0);
@@ -200,7 +202,7 @@ async fn catch_up_applies_a_machine_expiry() {
             f => panic!("unexpected {}", f.type_str()),
         }
     }
-    h.advance_secs(20);
+    h.advance_secs(70);
     commit(&h, &s, &mut sp, &a, 1).await;
     w.quiet(Duration::from_millis(400)).await;
 }
