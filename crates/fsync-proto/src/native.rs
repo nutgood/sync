@@ -101,6 +101,17 @@ pub struct ServerGrant {
     pub wrapped: B64,
 }
 
+/// One item which could not sync. It stays unchanged on both sides, and
+/// everything else in the space continues.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageIssue {
+    /// Relative path. Characters that a path can't hold are escaped, and
+    /// only the end of a very long path is kept.
+    pub path: String,
+    /// What the owner or operator can do about it.
+    pub reason: String,
+}
+
 /// Information available to authenticated members of a space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageStatus {
@@ -112,7 +123,8 @@ pub struct StorageStatus {
     pub layout: Layout,
     /// Last durable log sequence.
     pub head: u64,
-    /// Last sequence known to be fully visible externally.
+    /// Last sequence known to be fully visible externally. Kept while a
+    /// later check waits for some items.
     pub published: Option<u64>,
     /// Wall clock of last completed external check, in Unix milliseconds.
     pub checked_ms: Option<u64>,
@@ -135,6 +147,17 @@ pub struct StorageStatus {
     /// Present for an imported root after its first successful publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_sharing: Option<ServerSharing>,
+    /// Items that need attention, up to a server limit. These are file
+    /// names, so only the owner and the operator receive them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<StorageIssue>,
+    /// All affected items, including those left out of `issues`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub issue_count: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A read-only listing, bound to the exact source, space and entry revisions.

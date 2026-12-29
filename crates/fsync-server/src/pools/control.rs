@@ -159,7 +159,9 @@ impl Pools {
                     let head = t::space_head::T
                         .get(tx, &t::space_head::key(&space))?
                         .map_or(0, |h| h.seq);
-                    Some(native::report(&chains, tx, space, &row, head, now)?)
+                    let mut status = native::report(&chains, tx, space, &row, head, now)?;
+                    native::add_issues(tx, &space, &mut status)?;
+                    Some(status)
                 } else {
                     None
                 };

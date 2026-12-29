@@ -186,6 +186,9 @@ pub struct Pools {
     imports: native::sources::Catalog,
     #[cfg(not(target_arch = "wasm32"))]
     passes: native::Passes,
+    /// Directory rows loaded by native passes, to test how work scales.
+    #[cfg(feature = "testing")]
+    pub view_rows: std::sync::atomic::AtomicU64,
 }
 
 impl Pools {

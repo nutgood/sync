@@ -167,11 +167,22 @@ An upload to `Reports/April.pdf` publishes the original PDF bytes to the
 same relative path. Sync tracks stable IDs and observed revisions, compares
 the last published state with both sides, and retains competing edits.
 A second complete scan and an independent absence check are required to
-move a missing file to Trash. A lost mount, replaced root or incomplete
-listing stops publication. Restore the original storage and check the
+move a missing file to Trash. Other changes don't wait for that second
+scan. A lost mount, a replaced root or a failed bucket listing stops
+publication. Restore the original storage and check the
 last published revision before resuming outside writers. Stop outside
 writers for backup or relocation. A legitimate bulk deletion by another
 application is still a deletion.
+
+Some items can't sync. Examples are links, special files, files the
+service user can't read, a log that is always being written, and names that
+only one side allows. Sync leaves such an item alone on both sides and never
+treats it, its parent folders or its contents as deleted. If an item is
+renamed in Drive to a name the volume can't hold, the earlier external copy
+stays. Everything else keeps syncing. The owner sees up to 20 affected paths
+under **External files**, and the operator sees them in Sync Admin. Other
+members only see that something needs attention. A first import still needs a
+complete listing, so fix these items before you review it.
 
 ### Share a mounted folder with everyone
 
@@ -433,7 +444,7 @@ keeps asking for the list until it has every page for the current head.
 Each regular file is represented by one `<tag>.fsync` object, without its
 name or parent path. Copying or backing up those objects is supported.
 Edit through an authorized client. Unknown modifications to an existing
-protected object stop replacement. Keep the damaged copy and restore the
+protected object stop its replacement. Other files continue. Keep the damaged copy and restore the
 correct object. Retain the original Sync metadata and account keys for
 recovery.
 
@@ -457,7 +468,8 @@ stores use a conditional PUT. Files in a batch can appear at different
 times.
 
 **External files** or **Protected files** shows the durable head, the last completely published
-revision and the last check. Publication is independent of an offline
+revision and the last check. The published revision stays on record while a
+later scan waits for some items. Publication is independent of an offline
 device's pending writes. A renewable two-minute lease limits a publication
 pass to one API worker per space. A pass that finishes behind a newer head
 schedules a follow-up immediately.
@@ -469,8 +481,10 @@ server in that case. The writer streams verified bytes from the immutable
 store without retaining a second download cache. Up to eight independent files of at most 1 MiB
 are staged concurrently. Larger files stream individually. External
 imports can group up to 64 new siblings and 8 MiB in one operation.
+A pass loads the Sync directory once and then follows its own commits. It
+loads it again after another client commits to the space during the pass.
 Replacements use their own base revisions. An unchanged full listing
-can skip reopening the replica only when its last successful scan,
+can skip reopening the replica only when its last conclusive scan,
 mount identity, permission checks and Sync head still agree.
 
 The filesystem must support descriptor-relative operations, consistent

@@ -45,7 +45,7 @@ fn baseline(
         .get(tx, &t::space_head::key(space))?
         .ok_or_else(|| invalid("space has no committed head"))?;
     let state = get::<State>(tx, STATE, space)?
-        .filter(|s| s.enabled && s.root.is_some() && s.published == Some(head.seq))
+        .filter(|s| s.enabled && s.root.is_some() && s.complete_at(head.seq))
         .ok_or_else(|| invalid("a completed native publication is required"))?;
     if state.lease.is_some() {
         return Err(invalid(

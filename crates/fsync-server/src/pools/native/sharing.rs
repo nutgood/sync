@@ -43,14 +43,14 @@ fn role(m: &t::MemberRow) -> Option<ServerAccess> {
 pub(super) fn status(
     tx: &mut dyn ReadTx,
     space: &Space,
-    published: bool,
+    ready: bool,
     binding: Option<&adoption::Binding>,
 ) -> Result<Option<ServerSharing>, StoreError> {
     let Some(binding) = binding.filter(|b| b.pending.is_none()) else {
         return Ok(None);
     };
     let grant = signed(tx, space)?;
-    if !published && grant.is_none() {
+    if !ready && grant.is_none() {
         return Ok(None);
     }
     Ok(Some(ServerSharing {
@@ -75,8 +75,7 @@ pub(in crate::pools) fn set_limit(
             "Choose a published plaintext import.",
         ))?;
     let state = get::<State>(tx, STATE, space)?.unwrap_or_default();
-    let current =
-        status(tx, space, state.published.is_some(), Some(&binding))?.ok_or(ControlError::Stale)?;
+    let current = status(tx, space, state.ready(), Some(&binding))?.ok_or(ControlError::Stale)?;
     if binding.limit != previous || current.access != access {
         return Err(ControlError::Stale);
     }
@@ -141,7 +140,7 @@ fn allowed(
         .ok_or_else(|| ApiError::invalid("Choose an approved native import."))?;
     let placement = get::<Assignment>(tx, BINDING, space)?;
     let state = get::<State>(tx, STATE, space)?.unwrap_or_default();
-    if state.published.is_none()
+    if !state.ready()
         || !placement.is_some_and(|a| a.layout == Layout::Native)
         || binding.limit == ServerAccess::Off
     {

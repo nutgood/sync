@@ -126,10 +126,20 @@ impl Names {
 
     /// Hide kept folders until they hold something else again. Children
     /// sort after their parent, so visit them first.
-    pub fn settle(&self, listing: &mut Snapshot) -> Checked<()> {
+    pub fn settle(&self, observed: &mut Listing) -> Checked<()> {
+        let listing = &mut observed.files;
         self.update(|r| {
             let kept = std::mem::take(&mut r.kept);
             for (path, identity) in kept.into_iter().rev() {
+                // A partial listing cannot prove the folder disappeared or
+                // was replaced. Keep its record for the next complete scan.
+                if observed.problems.covers(&path)
+                    || observed.unsettled.contains("")
+                    || tree::ancestors(&path).any(|p| observed.unsettled.contains(p))
+                {
+                    r.kept.insert(path, identity);
+                    continue;
+                }
                 let below = format!("{path}/");
                 let empty = listing
                     .range(below.clone()..)

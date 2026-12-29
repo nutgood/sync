@@ -17,6 +17,7 @@ const RETRY_MS: Ms = 10_000;
 const RETRY_LIMIT_MS: Ms = 60_000;
 const SCAN_MS: Ms = 5_000;
 const LEASE_MS: Ms = 120_000;
+const ATTENTION: &str = "Some items couldn't sync. The rest of the space keeps syncing.";
 /// A large tree that takes long to list waits at most this long.
 const LISTING_LIMIT_MS: Ms = 3_600_000;
 /// Ordinary concurrency, and the share of it that one volume can use.
@@ -167,6 +168,76 @@ fn position(tx: &mut dyn ReadTx, space: &Space) -> Result<(u64, Option<u64>), St
     Ok((head, protected::head(tx, space).ok().flatten()))
 }
 
+/// Enough to act on, in a row that stays small on every metadata store.
+const ISSUES_SHOWN: usize = 20;
+const ISSUE_PATH: usize = 1024;
+
+impl State {
+    /// Keep the last complete publication when only some items are done.
+    fn settle(
+        &mut self,
+        tx: &mut (impl WriteTx + ?Sized),
+        space: &Space,
+        scan: &reconcile::Scan,
+    ) -> Result<(), StoreError> {
+        self.set_issues(tx, space, &scan.issues)?;
+        self.waiting = scan.waiting;
+        self.passed |= scan.seq.is_some();
+        self.reason = if scan.issues.iter().any(|(_, w)| *w == Failure::Protection) {
+            // Every member can keep a copy before the file is replaced.
+            Some(Failure::Protection.reason().into())
+        } else {
+            let any = scan.issues.iter().any(|(_, why)| !why.transient());
+            any.then(|| ATTENTION.into())
+        };
+        if !scan.waiting && scan.issues.is_empty() && scan.seq.is_some() {
+            self.published = scan.seq;
+        }
+        Ok(())
+    }
+
+    fn set_issues(
+        &mut self,
+        tx: &mut (impl WriteTx + ?Sized),
+        space: &Space,
+        issues: &[(String, Failure)],
+    ) -> Result<(), StoreError> {
+        if issues.is_empty() {
+            if self.attention > 0 {
+                tx.delete(Table::Host, &[ISSUES, space].concat())?;
+            }
+        } else {
+            // Items which need a person come before ones that may clear.
+            let (now, later): (Vec<_>, Vec<_>) =
+                issues.iter().partition(|(_, why)| !why.transient());
+            let shown: Vec<_> = now
+                .into_iter()
+                .chain(later)
+                .take(ISSUES_SHOWN)
+                .map(|(path, why)| StorageIssue {
+                    path: shorten(path),
+                    reason: why.detail().into(),
+                })
+                .collect();
+            put(tx, ISSUES, space, &shown)?;
+        }
+        self.attention = issues.len() as u64;
+        Ok(())
+    }
+}
+
+/// Keep the end of a very long path. That is where the item's name is.
+fn shorten(path: &str) -> String {
+    if path.len() <= ISSUE_PATH {
+        return path.to_owned();
+    }
+    let mut start = path.len() - ISSUE_PATH;
+    while !path.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("…{}", &path[start..])
+}
+
 /// Commit the publication request atomically with its new durable head.
 pub(crate) fn wake(
     tx: &mut (impl WriteTx + ?Sized),
@@ -313,9 +384,15 @@ fn acquire(
     // process dies after only one receipt, takeover must reconcile.
     let position = position(tx, &space)?;
     let last = state
-        .published
+        .scanned
+        .take()
+        .or(state.published)
         .zip(state.listing.take())
-        .filter(|(seq, _)| *seq == position.0 && state.reason.is_none() && state.root.is_some());
+        .filter(|(seq, _)| {
+            *seq == position.0
+                && (state.reason.is_none() || state.attention > 0)
+                && state.root.is_some()
+        });
     state.lease = Some(token);
     state.schedule(tx, &space, Some(now + LEASE_MS))?;
     Ok(Some(Lease {
@@ -445,7 +522,7 @@ impl Lease {
     fn settle(
         &self,
         tx: &mut dyn WriteTx,
-        outcome: Checked<reconcile::Scan>,
+        outcome: &Checked<reconcile::Scan>,
     ) -> Result<bool, StoreError> {
         let now = self.st.now_ms();
         let Some(mut state) = self.current(tx, now)? else {
@@ -455,13 +532,12 @@ impl Lease {
         let position = position(tx, &self.space)?;
         let listing = Ms::try_from(self.listing_ms.load(Ordering::Relaxed)).unwrap_or(Ms::MAX);
         let delay = match outcome {
-            Ok(reconcile::Scan {
-                seq,
-                listing: found,
-            }) => {
+            Ok(scan) => {
+                let (seq, found) = (scan.seq, scan.listing);
                 let encrypted = self.writer.is_none();
                 let unchanged = if encrypted {
-                    seq.is_none() || seq == state.published
+                    seq.is_none()
+                        || (seq == state.published && !scan.waiting && scan.issues.is_empty())
                 } else {
                     self.last.is_some() && self.last == seq.zip(found)
                 };
@@ -473,8 +549,10 @@ impl Lease {
                 state.failures = 0;
                 state.listing = found;
                 state.checked_ms = Some(now.max(0) as u64);
-                state.reason = None;
-                state.published = seq;
+                state.scanned = seq;
+                if !scan.unchanged {
+                    state.settle(tx, &self.space, scan)?;
+                }
                 if seq.is_some_and(|published| published != position.0)
                     || (encrypted && position.1.is_some() && position.1 != seq)
                 {
@@ -482,13 +560,20 @@ impl Lease {
                     // this very millisecond, before a future due key exists.
                     0
                 } else {
-                    backoff(SCAN_MS, state.quiet, self.st.pools.passes.idle_ms, listing)
+                    let base = if state.attention > 0 {
+                        RETRY_MS
+                    } else {
+                        SCAN_MS
+                    };
+                    backoff(base, state.quiet, self.st.pools.passes.idle_ms, listing)
                 }
             }
             // Not a storage problem. The next process starts right away.
             Err(_) if self.stopping() => 0,
             Err(failure) => {
-                let delay = state.fail(failure, listing);
+                state.set_issues(tx, &self.space, &[])?;
+                state.waiting = false;
+                let delay = state.fail(*failure, listing);
                 if position == self.position {
                     delay
                 } else {
@@ -503,10 +588,12 @@ impl Lease {
     }
 
     async fn finish(&self, outcome: Checked<reconcile::Scan>) -> ApiResult<()> {
+        let outcome = Arc::new(outcome);
         let mut attempt = 0;
         let immediate = loop {
             let lease = self.clone();
-            match run_write(self.st.meta.clone(), move |tx| lease.settle(tx, outcome)).await {
+            let outcome = outcome.clone();
+            match run_write(self.st.meta.clone(), move |tx| lease.settle(tx, &outcome)).await {
                 Ok(immediate) => break immediate,
                 // Otherwise the space waits until this lease expires.
                 Err(_) if attempt < 3 && !self.stopping() => {

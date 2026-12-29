@@ -25,11 +25,13 @@ use crate::{
 use fsync_proto::{
     ids::{AccountId, SpaceId},
     json::B64,
-    native::{Publication, PublisherOffer, StorageStatus},
+    native::{Publication, PublisherOffer, StorageIssue, StorageStatus},
 };
 
 const IDENTITY: &[u8] = b"native/identity/1/";
 const STATE: &[u8] = b"native/status/1/";
+/// Paths for the owner and operator. Never part of the polled state row.
+const ISSUES: &[u8] = b"native/issues/1/";
 
 #[derive(Default, Serialize, Deserialize)]
 struct State {
@@ -53,6 +55,47 @@ struct State {
     quiet: u8,
     #[serde(default)]
     failures: u8,
+    /// Revision covered by `listing`, which can be newer than `published`
+    /// while some items need attention.
+    #[serde(default)]
+    scanned: Option<u64>,
+    /// A pass has gone through the whole tree since this root was attached.
+    #[serde(default)]
+    passed: bool,
+    /// An unconfirmed deletion or an item that isn't visible yet.
+    #[serde(default)]
+    waiting: bool,
+    /// Items set aside by the last pass.
+    #[serde(default)]
+    attention: u64,
+}
+
+impl State {
+    /// Later churn or one bad file must not take this back.
+    fn ready(&self) -> bool {
+        self.published.is_some() || self.passed
+    }
+
+    /// Every item of this revision was visible after the last pass.
+    fn complete_at(&self, seq: u64) -> bool {
+        self.published == Some(seq) && !self.waiting && self.attention == 0
+    }
+}
+
+/// Only for the space owner and the operator. These are file names.
+pub(super) fn add_issues(
+    tx: &mut dyn ReadTx,
+    space: &Space,
+    status: &mut StorageStatus,
+) -> Result<(), StoreError> {
+    if status.layout == Layout::Native {
+        let count = get::<State>(tx, STATE, space)?.map_or(0, |s| s.attention);
+        if count > 0 {
+            status.issues = get(tx, ISSUES, space)?.unwrap_or_default();
+            status.issue_count = count;
+        }
+    }
+    Ok(())
 }
 
 fn layout(tx: &mut (impl ReadTx + ?Sized), space: &Space) -> Result<Layout, StoreError> {
@@ -178,7 +221,7 @@ pub(super) fn report(
         Publication::Paused
     } else if state.reason.is_some() {
         Publication::Failed
-    } else if state.published == Some(head) {
+    } else if state.complete_at(head) {
         Publication::Published
     } else {
         Publication::Pending
@@ -188,6 +231,7 @@ pub(super) fn report(
     } else {
         None
     };
+    let ready = state.ready();
     Ok(StorageStatus {
         space_id: SpaceId(space),
         confidentiality: row.confidentiality,
@@ -201,7 +245,9 @@ pub(super) fn report(
         can_activate: false,
         import: None,
         imported: binding.is_some(),
-        server_sharing: sharing::status(tx, &space, state.published.is_some(), binding.as_ref())?,
+        server_sharing: sharing::status(tx, &space, ready, binding.as_ref())?,
+        issues: Vec::new(),
+        issue_count: 0,
     })
 }
 
@@ -222,6 +268,9 @@ pub(crate) async fn status(
             auth.head.map_or(0, |h| h.seq),
             now,
         )?;
+        if auth.role == "owner" {
+            add_issues(tx, &space, &mut result)?;
+        }
         let inactive = matches!(
             result.state,
             Publication::AwaitingApproval | Publication::Paused
@@ -431,6 +480,7 @@ pub(crate) fn deleted(tx: &mut (impl WriteTx + ?Sized), space: &Space) -> Result
         state.enabled = false;
         state.schedule(tx, space, None)?;
     }
+    tx.delete(Table::Host, &[ISSUES, space].concat())?;
     sources::detach(tx, space, until)?;
     if adoption::binding(tx, space)?.is_some() {
         sharing::forget(tx, space)?;
@@ -443,6 +493,7 @@ pub(crate) fn deleted(tx: &mut (impl WriteTx + ?Sized), space: &Space) -> Result
 
 fn clear_index(tx: &mut dyn WriteTx, space: &Space) -> Result<(), StoreError> {
     tx.delete(Table::Host, &[protected::INDEX, space].concat())?;
+    tx.delete(Table::Host, &[ISSUES, space].concat())?;
     for kind in [protected::ITEM, receipts::RECEIPT] {
         let prefix = [kind, space].concat();
         tx.delete_range(Table::Host, KeyRange::prefix(&prefix, &mut Vec::new()))?;

@@ -422,6 +422,24 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         read(&folder, "/Reports/June.txt").await.unwrap(),
         b"on disk"
     );
+    if matches!(external, native_peer::Volume::Disk(_)) {
+        // File names are for the owner and operator. Others only learn
+        // that something needs attention.
+        let link = std::path::Path::new(&root).join("Reports/Payroll");
+        std::os::unix::fs::symlink("elsewhere", &link).unwrap();
+        let status = native_scan(&env, &archive).await;
+        assert_eq!(status.issues[0].path, "Reports/Payroll");
+        assert_eq!(status.issue_count, 1);
+        assert_eq!(status.server_sharing.unwrap().access, Writer);
+        let admin = operator(&env, &archive).await;
+        assert!(admin.to_string().contains("Reports/Payroll"));
+        let other = shared.storage_status().await.unwrap();
+        assert_eq!(other.state, fsync_client::Publication::Failed);
+        assert!(other.issues.is_empty() && other.issue_count == 0);
+        assert!(!other.reason.unwrap().contains("Payroll"));
+        fs::remove_file(link).unwrap();
+        published(&env, &archive).await;
+    }
     put(&folder, "/Phone.txt", b"second device").await;
     phone.flush().await;
     owner.flush().await;

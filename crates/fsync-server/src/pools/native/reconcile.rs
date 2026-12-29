@@ -1,54 +1,72 @@
 //! Three-way reconciliation against the most recent durable publication
-//! receipt. Input snapshots are complete before any inferred deletion.
-//! Deletions from the projection come last, after new paths are readable.
+//! receipt. Input snapshots cover the whole tree before any inferred
+//! deletion. Deletions from the projection come last, after new paths are
+//! readable. A path which cannot be handled is set aside with everything
+//! inside it, and no conclusion is drawn from it. The rest continues.
 use super::*;
 use fsync_client::{
     Directory, Node, NodeId, NodeInfo, NodeKind, PutOptions, Space as Replica, VersionId,
 };
 use receipts::{History, Receipt};
 use std::collections::BTreeSet;
-use tree::{Checked, Digest, Failure, Revision, Snapshot, Staged, Tree};
+use tree::{Blocked, Checked, Digest, Failure, Listing, Revision, Snapshot, Staged, Tree};
 use work::Lease;
 
 struct View {
     root: NodeId,
     listing: Directory,
+    /// The verified revision `live` was built from.
+    seq: u64,
     live: BTreeMap<String, NodeInfo>,
+    /// Items whose name cannot exist on the volume, or isn't unique.
+    problems: Blocked,
+    /// Live items without an external path, including all contents of a
+    /// problem folder. An earlier copy on the volume must stay there.
+    unplaced: BTreeSet<NodeId>,
+    /// Names held by a document or a mounted space, which are not files.
+    reserved: BTreeSet<String>,
 }
 
 impl View {
-    async fn load(space: &Replica, imported: bool) -> Checked<Self> {
+    async fn load(space: &Replica, lease: &Lease) -> Checked<Self> {
         let root = space.node("/").await?.ok_or(Failure::Identity)?.id();
-        let listing = space.directory().await?;
-        let mut folders = vec![(root, String::new())];
-        let mut live = BTreeMap::new();
+        let mut view = Self {
+            root,
+            listing: space.directory().await?,
+            seq: space.verified_info()?.seq,
+            live: BTreeMap::new(),
+            problems: Blocked::default(),
+            unplaced: BTreeSet::new(),
+            reserved: BTreeSet::new(),
+        };
+        let mut folders = vec![(root, Some(String::new()))];
         let mut seen = BTreeSet::from([root]);
         while let Some((parent, prefix)) = folders.pop() {
             let mut after = None::<(String, NodeId)>;
             loop {
-                let rows = listing
+                let rows = view
+                    .listing
                     .children(parent, after.as_ref().map(|(n, id)| (n.as_str(), *id)), 256)
                     .await?;
+                #[cfg(feature = "testing")]
+                lease
+                    .st
+                    .pools
+                    .view_rows
+                    .fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 let done = rows.len() < 256;
                 for row in rows {
                     after = Some((row.name.clone(), row.id));
                     if !seen.insert(row.id) {
                         return Err(Failure::Incomplete);
                     }
-                    let path = tree::child(&prefix, &row.name)?;
-                    match row.kind {
-                        NodeKind::Folder => folders.push((row.id, path.clone())),
-                        NodeKind::File if row.version.is_some() => {}
-                        // Never traverse mounts with a parent's credentials.
-                        // Collaborative data stays in its own Sync records.
+                    if row.kind == NodeKind::Mount && lease.import.is_some() {
                         // A previous release could split a folder out of an
                         // imported space. Its absence is not a NAS deletion.
-                        NodeKind::Mount if imported => return Err(Failure::ImportedMount),
-                        NodeKind::Mount | NodeKind::Document => continue,
-                        _ => return Err(Failure::Unsupported),
+                        return Err(Failure::ImportedMount);
                     }
-                    if live.insert(path, row).is_some() {
-                        return Err(Failure::Collision);
+                    if let Some(folder) = view.place(prefix.as_deref(), row) {
+                        folders.push(folder);
                     }
                 }
                 if done {
@@ -56,22 +74,89 @@ impl View {
                 }
             }
         }
-        Ok(Self {
-            root,
-            listing,
-            live,
-        })
+        let (problems, unplaced) = (&view.problems, &mut view.unplaced);
+        view.live.retain(|path, row| {
+            let usable = !problems.covers(path);
+            if !usable {
+                unplaced.insert(row.id);
+            }
+            usable
+        });
+        Ok(view)
     }
 
-    fn parent(&self, path: &str) -> Option<NodeId> {
-        if path.is_empty() {
-            Some(self.root)
-        } else {
-            self.live
-                .get(path)
-                .filter(|i| i.kind == NodeKind::Folder)
-                .map(|i| i.id)
+    /// Returns a folder to descend into, even if it has no usable path.
+    fn place(&mut self, prefix: Option<&str>, row: NodeInfo) -> Option<(NodeId, Option<String>)> {
+        let path = prefix.map(|p| tree::child(p, &row.name).map_err(|_| tree::label(p, &row.name)));
+        // Never traverse mounts with a parent's credentials.
+        // Collaborative data stays in its own Sync records.
+        if matches!(row.kind, NodeKind::Mount | NodeKind::Document) {
+            if let Some(Ok(path)) = path {
+                self.reserved.insert(path);
+            }
+            return None;
         }
+        let folder = row.kind == NodeKind::Folder;
+        let id = row.id;
+        let path = match path {
+            Some(Ok(path)) if self.live.contains_key(&path) => {
+                self.problems.insert(path, Some(Failure::Collision));
+                None
+            }
+            Some(Ok(path)) if folder || row.kind == NodeKind::File && row.version.is_some() => {
+                self.live.insert(path.clone(), row);
+                Some(path)
+            }
+            Some(Ok(path)) => {
+                self.problems.insert(path, Some(Failure::Unsupported));
+                None
+            }
+            Some(Err(label)) => {
+                self.problems.insert(label, Some(Failure::Name));
+                None
+            }
+            None => None,
+        };
+        if path.is_none() {
+            self.unplaced.insert(id);
+        }
+        folder.then_some((id, path))
+    }
+
+    /// The name is in use by something other than a file or folder.
+    fn taken(&self, path: &str) -> bool {
+        tree::ancestors(path).any(|p| self.reserved.contains(p))
+    }
+
+    /// Rename a whole subtree in memory. Declines if that could change
+    /// which of its names are usable, so the caller has to load it again.
+    fn relocate(&mut self, old: &str, new: &str) -> bool {
+        let inside = format!("{old}/");
+        if self.problems.below(old)
+            || self
+                .reserved
+                .range(inside.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&inside))
+        {
+            return false;
+        }
+        let moved: Vec<_> = self
+            .live
+            .range(inside.clone()..)
+            .take_while(|(p, _)| p.starts_with(&inside))
+            .map(|(p, _)| (p.clone(), format!("{new}/{}", &p[inside.len()..])))
+            .collect();
+        if moved.iter().any(|(_, to)| tree::parts(to).is_err()) {
+            return false;
+        }
+        self.live.remove(old);
+        for (from, to) in moved {
+            if let Some(row) = self.live.remove(&from) {
+                self.live.insert(to, row);
+            }
+        }
+        true
     }
 }
 
@@ -95,16 +180,87 @@ async fn read(tree: &Tree, space: &Replica, item: &NodeInfo) -> Checked<Staged> 
     Staged::download(tree.scratch(), stream).await
 }
 
+/// The SDK declined before queueing anything. A document or a concurrent
+/// edit can own the destination without appearing in the external view.
+fn refused(e: fsync_client::Error) -> Failure {
+    match e {
+        fsync_client::Error::InvalidArgument(_) => Failure::Collision,
+        fsync_client::Error::NotFound => Failure::Changed,
+        e => e.into(),
+    }
+}
+
+fn unreadable(e: Failure) -> Failure {
+    match e {
+        Failure::Replica => Failure::Content,
+        e => e,
+    }
+}
+
+/// A single bad object must not look like a broken replica.
+async fn content(tree: &Tree, space: &Replica, item: &NodeInfo) -> Checked<Staged> {
+    read(tree, space, item).await.map_err(unreadable)
+}
+
+/// Where a path is after the nearest folder above it moved.
+fn carried(moved: &BTreeMap<String, String>, path: &str) -> String {
+    tree::ancestors(path)
+        .skip(1)
+        .find_map(|p| Some(format!("{}{}", moved.get(p)?, &path[p.len()..])))
+        .unwrap_or_else(|| path.to_owned())
+}
+
 struct Pass<'a> {
     lease: &'a Lease,
     tree: Tree,
     space: Replica,
     disk: Snapshot,
+    unsettled: BTreeSet<String>,
+    unnamed: BTreeSet<String>,
     previous: History,
     view: View,
+    blocked: Blocked,
+    /// Another pass can make progress without any new outside change.
+    recheck: bool,
 }
 
 impl Pass<'_> {
+    fn covers(&self, path: &str) -> bool {
+        self.blocked.covers(path) || self.view.problems.covers(path)
+    }
+
+    fn below(&self, path: &str) -> bool {
+        self.blocked.below(path) || self.view.problems.below(path)
+    }
+
+    /// Set one item aside if the tree itself is still sound. Otherwise
+    /// the failure says nothing about the item, so stop the pass.
+    async fn isolate(&mut self, path: &str, why: Failure) -> Checked<()> {
+        if !why.local() {
+            return Err(why);
+        }
+        self.tree.check().await?;
+        self.recheck |= !why.settled();
+        self.blocked.insert(path, Some(why));
+        Ok(())
+    }
+
+    /// Whether a name missing from the listing could still exist, or have
+    /// been renamed to something which the listing cannot express.
+    fn uncertain(&self, path: &str) -> bool {
+        self.covers(path)
+            || tree::ancestors(path)
+                .take_while(|p| !self.disk.contains_key(*p))
+                .any(|p| {
+                    let parent = p.rsplit_once('/').map_or("", |(parent, _)| parent);
+                    self.unsettled.contains(parent)
+                        || self
+                            .previous
+                            .get(p)
+                            .is_some_and(|r| self.unnamed.contains(&r.external.identity))
+                })
+    }
+
     async fn remember(
         &mut self,
         path: &str,
@@ -128,13 +284,61 @@ impl Pass<'_> {
         Ok(())
     }
 
-    async fn refresh(&mut self) -> Checked<()> {
+    async fn set_missing(&mut self, path: &str, missing: bool) -> Checked<()> {
+        if let Some(old) = self.previous.get(path)
+            && old.missing != missing
+        {
+            let marked = Receipt {
+                missing,
+                ..old.clone()
+            };
+            self.lease.record(marked.clone()).await?;
+            self.previous.insert(path.to_owned(), marked);
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Checked<()> {
         self.space.flush().await?;
         if !self.space.pending().await?.is_empty() {
             return Err(Failure::Replica);
         }
-        self.view = View::load(&self.space, self.lease.import.is_some()).await?;
         Ok(())
+    }
+
+    /// Wait for the queued operation, then bring the view up to date with
+    /// it. The full tree is loaded only if someone else committed as well.
+    /// Returns whether the view was extended in place.
+    async fn committed(&mut self, changed: &[(&str, NodeId)]) -> Checked<bool> {
+        self.flush().await?;
+        let seq = self.space.verified_info()?.seq;
+        if seq == self.view.seq + 1
+            && let Some(rows) = self.reread(changed).await?
+        {
+            self.view.live.extend(rows);
+            self.view.listing = self.space.directory().await?;
+            self.view.seq = seq;
+            return Ok(true);
+        }
+        self.view = View::load(&self.space, self.lease).await?;
+        Ok(false)
+    }
+
+    async fn reread(&self, changed: &[(&str, NodeId)]) -> Checked<Option<Vec<(String, NodeInfo)>>> {
+        let listing = self.space.directory().await?;
+        let mut rows = Vec::with_capacity(changed.len());
+        for (path, id) in changed {
+            let row = match listing.entry(*id).await {
+                Ok(row) => row,
+                Err(fsync_client::Error::NotFound) => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            if row.deleted || row.moved_out || row.name != tree::parts(path)?.1 {
+                return Ok(None);
+            }
+            rows.push(((*path).to_owned(), row));
+        }
+        Ok(Some(rows))
     }
 
     /// Match only unambiguous moves. Several keys with identical contents
@@ -166,44 +370,102 @@ impl Pass<'_> {
                 moves.push((new.clone(), old.clone()));
             }
         }
+        // Folders come before their contents, which move along with them.
         moves.sort();
+        let mut moved = BTreeMap::new();
         for (new, old) in moves {
-            let prior = self.previous[&old].clone();
-            let ext = self.disk[&new].clone();
-            self.tree.confirm_missing(&old).await?;
-            if self.view.live.get(&old).is_some_and(|r| r.id == prior.node)
-                && !self.view.live.contains_key(&new)
-            {
-                let (parent, name) = tree::parts(&new)?;
-                let Some(parent) = self.view.parent(parent) else {
-                    continue;
-                };
-                self.lease.fence().await?;
-                if !node(&self.space, prior.node)
-                    .await?
-                    .relocate_if_current(parent, name, &self.view.listing)
-                    .await?
-                {
-                    return Err(Failure::Changed);
-                }
-                self.refresh().await?;
+            let now = carried(&moved, &old);
+            if self.covers(&old) || self.covers(&now) || self.covers(&new) {
+                continue;
             }
-            if self.view.live.get(&new).is_some_and(|r| r.id == prior.node) {
-                // Keep the old content token. A move and edit made between
-                // two scans must generate both operations.
-                self.remember(
-                    &new,
-                    prior.node,
-                    prior.version,
-                    if ext.folder { ext } else { prior.external },
-                    prior.digest,
-                )
-                .await?;
-                self.lease.forget(&old).await?;
-                self.previous.remove(&old);
+            match self.follow(&new, &old, &now).await {
+                Ok(true) => {
+                    moved.insert(old, new);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    // Importing one half would lose the item's history.
+                    self.isolate(&new, e).await?;
+                    self.blocked.insert(old, None);
+                    self.blocked.insert(now, None);
+                }
             }
         }
+        self.carry(&moved).await
+    }
+
+    /// Items deleted or replaced inside a moved folder are not matched as
+    /// moves. Keep their baselines, or a deleted file would come back.
+    async fn carry(&mut self, moved: &BTreeMap<String, String>) -> Checked<()> {
+        let mut carry = vec![];
+        for (path, prior) in &self.previous {
+            let now = carried(moved, path);
+            if now != *path
+                && !self.disk.contains_key(path)
+                && !self.previous.contains_key(&now)
+                && self.view.live.get(&now).is_some_and(|r| r.id == prior.node)
+            {
+                carry.push((path.clone(), now, prior.clone()));
+            }
+        }
+        for (old, now, prior) in carry {
+            self.remember(
+                &now,
+                prior.node,
+                prior.version,
+                prior.external,
+                prior.digest,
+            )
+            .await?;
+            self.lease.forget(&old).await?;
+            self.previous.remove(&old);
+        }
         Ok(())
+    }
+
+    /// `now` is where the item is in Sync, once folders above it moved.
+    async fn follow(&mut self, new: &str, old: &str, now: &str) -> Checked<bool> {
+        let prior = self.previous[old].clone();
+        let ext = self.disk[new].clone();
+        self.tree.confirm_missing(old).await?;
+        if self.view.live.get(now).is_some_and(|r| r.id == prior.node)
+            && !self.view.live.contains_key(new)
+        {
+            if self.view.taken(new) {
+                return Err(Failure::Collision);
+            }
+            let (parent, name) = tree::parts(new)?;
+            // The destination can be a new folder as well.
+            let parent = self.ensure_parent(parent).await?.id();
+            self.lease.fence().await?;
+            if !node(&self.space, prior.node)
+                .await?
+                .relocate_if_current(parent, name, &self.view.listing)
+                .await
+                .map_err(refused)?
+            {
+                return Err(Failure::Changed);
+            }
+            if self.committed(&[(new, prior.node)]).await? && !self.view.relocate(now, new) {
+                self.view = View::load(&self.space, self.lease).await?;
+            }
+        }
+        if self.view.live.get(new).is_some_and(|r| r.id == prior.node) {
+            // Keep the old content token. A move and edit made between
+            // two scans must generate both operations.
+            self.remember(
+                new,
+                prior.node,
+                prior.version,
+                if ext.folder { ext } else { prior.external },
+                prior.digest,
+            )
+            .await?;
+            self.lease.forget(old).await?;
+            self.previous.remove(old);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn ensure_parent(&mut self, path: &str) -> Checked<Node> {
@@ -217,6 +479,9 @@ impl Pass<'_> {
                 }
                 id = row.id;
             } else {
+                if self.view.taken(&prefix) {
+                    return Err(Failure::Collision);
+                }
                 let ext = self
                     .disk
                     .get(&prefix)
@@ -224,8 +489,13 @@ impl Pass<'_> {
                     .ok_or(Failure::Changed)?
                     .clone();
                 self.lease.fence().await?;
-                id = node(&self.space, id).await?.create_folder(part).await?.id();
-                self.refresh().await?;
+                id = node(&self.space, id)
+                    .await?
+                    .create_folder(part)
+                    .await
+                    .map_err(refused)?
+                    .id();
+                self.committed(&[(&prefix, id)]).await?;
                 self.remember(&prefix, id, None, ext, [0; 32]).await?;
             }
         }
@@ -241,17 +511,19 @@ impl Pass<'_> {
         let dest = tree::child(parent, &name)?;
         if let Some(other) = self.view.live.get(&dest) {
             if other.kind != NodeKind::File
-                || read(&self.tree, &self.space, other).await?.digest != bytes.digest
+                || content(&self.tree, &self.space, other).await?.digest != bytes.digest
             {
                 return Err(Failure::Collision);
             }
         } else {
             self.lease.fence().await?;
-            self.ensure_parent(parent)
+            let copy = self
+                .ensure_parent(parent)
                 .await?
                 .create_file_streaming(&name, bytes.source().await?, Default::default())
-                .await?;
-            self.refresh().await?;
+                .await
+                .map_err(refused)?;
+            self.committed(&[(&dest, copy.id())]).await?;
         }
         Ok(())
     }
@@ -267,6 +539,8 @@ impl Pass<'_> {
             let ext = &self.disk[path];
             if ext.folder
                 || ext.size > remaining
+                || self.covers(path)
+                || self.view.taken(path)
                 || self.previous.contains_key(path)
                 || self.view.live.contains_key(path)
                 || tree::parts(path)?.0 != parent
@@ -281,12 +555,23 @@ impl Pass<'_> {
 
     async fn import_siblings(&mut self, paths: &[String]) -> Checked<()> {
         self.lease.fence().await?;
-        let parent = self.ensure_parent(tree::parts(&paths[0])?.0).await?;
+        let folder = tree::parts(&paths[0])?.0;
+        let parent = match self.ensure_parent(folder).await {
+            Ok(parent) => parent,
+            Err(e) if folder.is_empty() => return Err(e),
+            Err(e) => return self.isolate(folder, e).await,
+        };
         let mut files = Vec::with_capacity(paths.len());
         let mut snapshots = Vec::with_capacity(paths.len());
         for path in paths {
             let ext = self.disk[path].clone();
-            let bytes = self.tree.read(path, &ext).await?;
+            let bytes = match self.tree.read(path, &ext).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.isolate(path, e).await?;
+                    continue;
+                }
+            };
             files.push((
                 tree::parts(path)?.1.to_owned(),
                 bytes.source().await?,
@@ -294,9 +579,24 @@ impl Pass<'_> {
             ));
             snapshots.push((path, ext, bytes.digest));
         }
+        if files.is_empty() {
+            return Ok(());
+        }
         self.lease.fence().await?;
-        let nodes = parent.create_files_with_versions(files).await?;
-        self.refresh().await?;
+        let nodes = match parent.create_files_with_versions(files).await {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                let why = refused(e);
+                if !why.local() {
+                    return Err(why);
+                }
+                // One name was refused, so nothing was queued. Find it.
+                for (path, ..) in snapshots {
+                    self.import_or_isolate(path).await?;
+                }
+                return Ok(());
+            }
+        };
         let receipts: Vec<_> = nodes
             .into_iter()
             .zip(snapshots)
@@ -309,6 +609,8 @@ impl Pass<'_> {
                 missing: false,
             })
             .collect();
+        let changed: Vec<_> = receipts.iter().map(|r| (r.path.as_str(), r.node)).collect();
+        self.committed(&changed).await?;
         self.lease.record_group(&receipts).await?;
         for receipt in receipts {
             self.previous.insert(receipt.path.clone(), receipt);
@@ -320,6 +622,10 @@ impl Pass<'_> {
         let paths = self.disk.keys().cloned().collect::<Vec<_>>();
         let mut rest = paths.as_slice();
         while let Some((path, tail)) = rest.split_first() {
+            if self.covers(path) {
+                rest = tail;
+                continue;
+            }
             let count = self.siblings(rest)?;
             if count > 1 {
                 self.import_siblings(&rest[..count]).await?;
@@ -327,161 +633,183 @@ impl Pass<'_> {
                 continue;
             }
             rest = tail;
-            let path = path.clone();
-            let ext = self.disk[&path].clone();
-            let prior = self.previous.get(&path).cloned();
-            if let Some(old) = &prior
-                && old.external == ext
-            {
-                if old.missing {
-                    self.remember(&path, old.node, old.version, ext, old.digest)
-                        .await?;
-                }
-                continue;
-            }
-            let remote = self.view.live.get(&path).cloned();
-            if remote
-                .as_ref()
-                .is_some_and(|r| (r.kind == NodeKind::Folder) != ext.folder)
-            {
-                return Err(Failure::Collision);
-            }
-            if ext.folder {
-                if let Some(folder) = remote {
-                    self.remember(&path, folder.id, None, ext, [0; 32]).await?;
-                } else {
-                    self.ensure_parent(&path).await?;
-                }
-                continue;
-            }
-            let bytes = self.tree.read(&path, &ext).await?;
-            if let Some(old) = &prior
-                && old.digest == bytes.digest
-            {
-                self.remember(&path, old.node, old.version, ext, old.digest)
-                    .await?;
-                continue;
-            }
-            self.lease.fence().await?;
-            let (node_id, version) = if let Some(item) = remote {
-                let source = node(&self.space, item.id).await?;
-                // Covers a crash after the HTTP commit but before its receipt
-                // and a new baseline after recovery from a paired backup.
-                if read(&self.tree, &self.space, &item).await?.digest == bytes.digest {
-                    self.remember(&path, item.id, item.version, ext, bytes.digest)
-                        .await?;
-                    continue;
-                }
-                if item.conflict {
-                    let mut imported = None;
-                    for head in source.conflicts().await? {
-                        if Some(head.author) == self.lease.writer
-                            && head.is_head
-                            && Staged::download(
-                                self.tree.scratch(),
-                                source.at(head.id).await?.read(None),
-                            )
-                            .await?
-                            .digest
-                                == bytes.digest
-                        {
-                            imported = Some(head.id);
-                            break;
-                        }
-                    }
-                    if let Some(version) = imported {
-                        self.remember(&path, item.id, Some(version), ext, bytes.digest)
-                            .await?;
-                        continue;
-                    }
-                }
-                if let Some(old) = &prior
-                    && old.node == item.id
-                    && let Some(base) = old.version
-                    && source.at(base).await.is_ok()
-                {
-                    let opts = PutOptions {
-                        media_type: item.media_type,
-                        ..Default::default()
-                    };
-                    (
-                        item.id,
-                        Some(
-                            source
-                                .write_from_version(base, bytes.source().await?, opts)
-                                .await?,
-                        ),
-                    )
-                } else {
-                    self.conflict_copy(&path, &bytes).await?;
-                    // This copy is durable. A deliberately different baseline
-                    // ensures the current winner will be projected below.
-                    (item.id, None)
-                }
-            } else {
-                let (parent, name) = tree::parts(&path)?;
-                let folder = self.ensure_parent(parent).await?;
-                let (created, v) = folder
-                    .create_file_streaming_with_version(
-                        name,
-                        bytes.source().await?,
-                        Default::default(),
-                    )
-                    .await?;
-                (created.id(), Some(v))
-            };
-            self.refresh().await?;
-            self.remember(&path, node_id, version, ext, bytes.digest)
-                .await?;
+            self.import_or_isolate(path).await?;
         }
         Ok(())
     }
 
+    async fn import_or_isolate(&mut self, path: &str) -> Checked<()> {
+        match self.import_item(path).await {
+            Ok(()) => Ok(()),
+            Err(e) => self.isolate(path, e).await,
+        }
+    }
+
+    async fn import_item(&mut self, path: &str) -> Checked<()> {
+        let ext = self.disk[path].clone();
+        let prior = self.previous.get(path).cloned();
+        if prior.as_ref().is_some_and(|old| old.external == ext) {
+            return self.set_missing(path, false).await;
+        }
+        let remote = self.view.live.get(path).cloned();
+        if remote
+            .as_ref()
+            .is_some_and(|r| (r.kind == NodeKind::Folder) != ext.folder)
+            || remote.is_none() && self.view.taken(path)
+        {
+            return Err(Failure::Collision);
+        }
+        if ext.folder {
+            if let Some(folder) = remote {
+                self.remember(path, folder.id, None, ext, [0; 32]).await?;
+            } else {
+                self.ensure_parent(path).await?;
+            }
+            return Ok(());
+        }
+        let bytes = self.tree.read(path, &ext).await?;
+        if let Some(old) = &prior
+            && old.digest == bytes.digest
+        {
+            return self
+                .remember(path, old.node, old.version, ext, old.digest)
+                .await;
+        }
+        self.lease.fence().await?;
+        let (node_id, version) = if let Some(item) = remote {
+            let source = node(&self.space, item.id).await?;
+            // Covers a crash after the HTTP commit but before its receipt
+            // and a new baseline after recovery from a paired backup.
+            if content(&self.tree, &self.space, &item).await?.digest == bytes.digest {
+                return self
+                    .remember(path, item.id, item.version, ext, bytes.digest)
+                    .await;
+            }
+            if item.conflict {
+                for head in source.conflicts().await? {
+                    if Some(head.author) == self.lease.writer
+                        && head.is_head
+                        && Staged::download(
+                            self.tree.scratch(),
+                            source.at(head.id).await?.read(None),
+                        )
+                        .await
+                        .map_err(unreadable)?
+                        .digest
+                            == bytes.digest
+                    {
+                        return self
+                            .remember(path, item.id, Some(head.id), ext, bytes.digest)
+                            .await;
+                    }
+                }
+            }
+            if let Some(old) = &prior
+                && old.node == item.id
+                && let Some(base) = old.version
+                && source.at(base).await.is_ok()
+            {
+                let opts = PutOptions {
+                    media_type: item.media_type,
+                    ..Default::default()
+                };
+                (
+                    item.id,
+                    Some(
+                        source
+                            .write_from_version(base, bytes.source().await?, opts)
+                            .await?,
+                    ),
+                )
+            } else {
+                self.conflict_copy(path, &bytes).await?;
+                // This copy is durable. A deliberately different baseline
+                // ensures the current winner will be projected below.
+                return self.remember(path, item.id, None, ext, bytes.digest).await;
+            }
+        } else {
+            let (parent, name) = tree::parts(path)?;
+            let folder = self.ensure_parent(parent).await?;
+            let (created, v) = folder
+                .create_file_streaming_with_version(name, bytes.source().await?, Default::default())
+                .await
+                .map_err(refused)?;
+            (created.id(), Some(v))
+        };
+        self.committed(&[(path, node_id)]).await?;
+        self.remember(path, node_id, version, ext, bytes.digest)
+            .await
+    }
+
     /// Drop only entries whose agreed versions are still current. A child
     /// created or edited in Sync keeps its containing directory alive.
-    async fn deletions(&mut self) -> Checked<bool> {
+    /// Newly missing items wait for the next scan without holding up others.
+    async fn deletions(&mut self) -> Checked<()> {
+        let absent: Vec<_> = self
+            .previous
+            .iter()
+            .filter(|(path, old)| {
+                !self.disk.contains_key(*path)
+                    && self
+                        .view
+                        .live
+                        .get(*path)
+                        .is_some_and(|r| old.matches(r) && !r.conflict)
+            })
+            .map(|(path, old)| (path.clone(), old.missing))
+            .collect();
         let mut candidates = BTreeSet::new();
-        let mut waiting = false;
-        for (path, old) in &self.previous {
-            if !self.disk.contains_key(path)
-                && self
-                    .view
-                    .live
-                    .get(path)
-                    .is_some_and(|r| old.matches(r) && !r.conflict)
-            {
-                self.tree.confirm_missing(path).await?;
-                if !old.missing {
-                    let mut marked = old.clone();
-                    marked.missing = true;
-                    self.lease.record(marked).await?;
-                    waiting = true;
-                }
-                candidates.insert(path.clone());
+        let mut waiting = vec![];
+        for (path, seen) in absent {
+            if self.uncertain(&path) {
+                self.blocked.insert(path.as_str(), None);
+                self.recheck |= !self.unsettled.is_empty();
+                // Only two conclusive scans in a row confirm a deletion.
+                self.set_missing(&path, false).await?;
+            } else if let Err(e) = self.tree.confirm_missing(&path).await {
+                self.isolate(&path, e).await?;
+                self.set_missing(&path, false).await?;
+            } else if seen {
+                candidates.insert(path);
+            } else {
+                self.set_missing(&path, true).await?;
+                waiting.push(path);
             }
         }
-        if waiting {
-            return Ok(true);
+        self.recheck |= !waiting.is_empty();
+        for path in waiting {
+            self.blocked.insert(path, None);
         }
-        if candidates.is_empty() {
-            return Ok(false);
-        }
+        // Keep each folder which still has something in it. If those
+        // contents are uncertain, don't create the folder again either.
         for path in self.view.live.keys() {
             if candidates.contains(path) {
                 continue;
             }
-            let mut ancestor = path.as_str();
-            while let Some((parent, _)) = ancestor.rsplit_once('/') {
-                candidates.remove(parent);
-                ancestor = parent;
+            let pinned = self.blocked.covers(path);
+            for folder in tree::ancestors(path).skip(1) {
+                if candidates.remove(folder) && pinned {
+                    self.blocked.insert(folder, None);
+                }
             }
+        }
+        let held: Vec<_> = candidates
+            .iter()
+            .filter(|path| self.below(path))
+            .cloned()
+            .collect();
+        for path in held {
+            candidates.remove(&path);
+            self.blocked.insert(path, None);
         }
         let mut selected = vec![];
         for path in &candidates {
             let (parent, _) = tree::parts(path)?;
             if !candidates.contains(parent) {
-                self.tree.confirm_missing(path).await?;
-                selected.push(self.previous[path].node);
+                match self.tree.confirm_missing(path).await {
+                    Ok(()) => selected.push(self.previous[path].node),
+                    Err(e) => self.isolate(path, e).await?,
+                }
             }
         }
         if !selected.is_empty() {
@@ -493,9 +821,10 @@ impl Pass<'_> {
             {
                 return Err(Failure::Changed);
             }
-            self.refresh().await?;
+            self.flush().await?;
+            self.view = View::load(&self.space, self.lease).await?;
         }
-        Ok(false)
+        Ok(())
     }
 
     async fn export_file(&self, path: &str) -> Checked<Receipt> {
@@ -512,7 +841,7 @@ impl Pass<'_> {
                 Ok::<_, Failure>((v, r.digest))
             })
             .transpose()?;
-        let bytes = read(&self.tree, &self.space, item).await?;
+        let bytes = content(&self.tree, &self.space, item).await?;
         self.lease.fence().await?;
         let external = self
             .tree
@@ -547,18 +876,27 @@ impl Pass<'_> {
             .collect();
         let mut rest = paths.as_slice();
         while let Some((path, tail)) = rest.split_first() {
+            if self.covers(path) {
+                rest = tail;
+                continue;
+            }
             self.lease.fence().await?;
             let item = &self.view.live[path];
             if item.kind == NodeKind::Folder {
-                let revision = match self.disk.get(path) {
-                    Some(ext) if ext.folder => ext.clone(),
-                    Some(_) => return Err(Failure::Collision),
-                    None => self.tree.mkdir(path).await?,
-                };
-                self.disk.insert(path.clone(), revision.clone());
-                self.remember(path, item.id, item.version, revision, [0; 32])
-                    .await?;
                 rest = tail;
+                let (id, version) = (item.id, item.version);
+                let revision = match self.disk.get(path) {
+                    Some(ext) if ext.folder => Ok(ext.clone()),
+                    Some(_) => Err(Failure::Collision),
+                    None => self.tree.mkdir(path).await,
+                };
+                match revision {
+                    Ok(revision) => {
+                        self.disk.insert(path.clone(), revision.clone());
+                        self.remember(path, id, version, revision, [0; 32]).await?;
+                    }
+                    Err(e) => self.isolate(path, e).await?,
+                }
                 continue;
             }
             // Resolve directories in order. Overlap independent reads of
@@ -569,7 +907,9 @@ impl Pass<'_> {
                 .take(8)
                 .take_while(|p| {
                     let file = &self.view.live[*p];
-                    file.kind != NodeKind::Folder && file.size.is_some_and(|n| n <= 1 << 20)
+                    file.kind != NodeKind::Folder
+                        && file.size.is_some_and(|n| n <= 1 << 20)
+                        && !self.covers(p)
                 })
                 .count()
                 .max(1);
@@ -580,14 +920,12 @@ impl Pass<'_> {
             // Keep receipts for successful conditional writes even when a
             // sibling changed concurrently. The following scan reconciles
             // any writes that raced a crash before the durable receipt.
-            let mut error = None;
+            let mut failed = vec![];
             let mut receipts = Vec::with_capacity(count);
-            for result in results {
+            for (path, result) in group.iter().zip(results) {
                 match result {
                     Ok(receipt) => receipts.push(receipt),
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
+                    Err(e) => failed.push((path, e)),
                 }
             }
             if !receipts.is_empty() {
@@ -598,91 +936,173 @@ impl Pass<'_> {
                     self.previous.insert(receipt.path.clone(), receipt);
                 }
             }
-            if let Some(e) = error {
-                return Err(e);
+            for (path, e) in failed {
+                self.isolate(path, e).await?;
             }
         }
-        for (path, old) in self.previous.iter().rev() {
-            if self.view.live.contains_key(path) {
+        self.retire().await
+    }
+
+    /// Remove paths that left the Sync tree. An item that moved keeps its
+    /// old external copy until the new one is readable.
+    async fn retire(&mut self) -> Checked<()> {
+        let mut kept = self.view.unplaced.clone();
+        kept.extend(
+            self.view
+                .live
+                .iter()
+                .filter(|(path, _)| self.covers(path))
+                .map(|(_, item)| item.id),
+        );
+        let stale: Vec<_> = self
+            .previous
+            .keys()
+            .rev()
+            .filter(|path| !self.view.live.contains_key(*path))
+            .cloned()
+            .collect();
+        for path in stale {
+            let old = &self.previous[&path];
+            if kept.contains(&old.node) || self.uncertain(&path) || self.below(&path) {
+                self.blocked.insert(path, None);
                 continue;
             }
-            if let Some(ext) = self.disk.get(path) {
-                if *ext != old.external {
-                    return Err(Failure::Changed);
+            if let Some(ext) = self.disk.get(&path) {
+                let removed = if *ext == old.external {
+                    self.lease.fence().await?;
+                    self.tree
+                        .change(&path, Some((ext, old.digest)), None)
+                        .await
+                        .map(drop)
+                } else {
+                    Err(Failure::Changed)
+                };
+                if let Err(e) = removed {
+                    self.isolate(&path, e).await?;
+                    continue;
                 }
-                self.lease.fence().await?;
-                self.tree
-                    .change(path, Some((ext, old.digest)), None)
-                    .await?;
-                self.disk.remove(path);
+                self.disk.remove(&path);
             }
-            self.lease.forget(path).await?;
+            self.lease.forget(&path).await?;
+            self.previous.remove(&path);
         }
         Ok(())
     }
+
+    fn issues(&self) -> Vec<(String, Failure)> {
+        let mut found: BTreeMap<_, _> = self.view.problems.issues().collect();
+        found.extend(self.blocked.issues());
+        found.into_iter().map(|(p, e)| (p.to_owned(), e)).collect()
+    }
 }
 
-#[derive(Clone, Copy)]
+/// What a pass established. Issues and waiting items never undo the
+/// record of an earlier complete publication.
 pub(super) struct Scan {
+    /// The Sync revision this pass worked from.
     pub seq: Option<u64>,
+    /// Saved only if an identical listing needs no further work.
     pub listing: Option<Digest>,
+    /// Some live items are not visible, or a deletion is unconfirmed.
+    pub waiting: bool,
+    /// Nothing moved on either side. Keep the last reported outcome.
+    pub unchanged: bool,
+    pub issues: Vec<(String, Failure)>,
 }
 
 impl Scan {
     pub fn untracked(seq: Option<u64>) -> Self {
-        Self { seq, listing: None }
-    }
-    fn complete(seq: u64, listing: Digest) -> Self {
         Self {
-            seq: Some(seq),
-            listing: Some(listing),
+            seq,
+            listing: None,
+            waiting: false,
+            unchanged: false,
+            issues: Vec::new(),
         }
     }
 }
 
-fn fingerprint(disk: &Snapshot) -> Checked<Digest> {
+fn fingerprint(listing: &Listing) -> Checked<Digest> {
     let mut hash = blake3::Hasher::new_derive_key("sync verified external listing 1");
-    serde_json::to_writer(&mut hash, disk).map_err(|_| Failure::Unsupported)?;
+    serde_json::to_writer(&mut hash, &listing.files).map_err(|_| Failure::Unsupported)?;
+    if !listing.problems.is_empty() {
+        let issues: Vec<_> = listing
+            .problems
+            .issues()
+            .map(|(path, why)| (path, why.detail()))
+            .collect();
+        serde_json::to_writer(&mut hash, &(issues, &listing.unnamed))
+            .map_err(|_| Failure::Unsupported)?;
+    }
     Ok(*hash.finalize().as_bytes())
 }
 
 pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     if lease.writer.is_none() {
-        return protected::publish(lease).await.map(Scan::untracked);
+        return protected::publish(lease).await;
     }
     let tree = Tree::open(lease).await?;
-    let disk = lease.listing(tree.scan()).await?;
-    lease.accept(&tree, &disk).await?;
+    let first = lease.listing(tree.list()).await?;
+    if lease.pending.is_some() && !first.is_complete() {
+        // The owner approved an exact listing. Never accept part of it.
+        return Err(Failure::Incomplete);
+    }
+    lease.accept(&tree, &first.files).await?;
     // The mount guard, authenticated writer, full listing and signed
     // Sync head are all still checked. Skip only redundant replica work.
     if let Some((seq, saved)) = lease.last
-        && fingerprint(&disk)? == saved
+        && first.unsettled.is_empty()
+        && fingerprint(&first)? == saved
     {
-        return Ok(Scan::complete(seq, saved));
+        return Ok(Scan {
+            listing: Some(saved),
+            unchanged: true,
+            ..Scan::untracked(Some(seq))
+        });
     }
     let previous = lease.history().await?;
     let space = replica::resume(lease).await?;
-    let view = View::load(&space, lease.import.is_some()).await?;
+    let view = View::load(&space, lease).await?;
     let mut pass = Pass {
         lease,
         tree,
         space,
-        disk,
+        disk: first.files,
+        recheck: !first.unsettled.is_empty(),
+        unsettled: first.unsettled,
+        unnamed: first.unnamed,
+        blocked: first.problems.clone(),
         previous,
         view,
     };
     pass.moves().await?;
     pass.import().await?;
-    if pass.deletions().await? {
-        return Ok(Scan::untracked(None));
-    }
+    pass.deletions().await?;
     pass.export().await?;
     lease.fence().await?;
-    if pass.tree.scan().await? != pass.disk {
-        return Err(Failure::Changed);
-    }
-    Ok(Scan::complete(
-        pass.space.verified_info()?.seq,
-        fingerprint(&pass.disk)?,
-    ))
+    let last = pass.tree.list().await?;
+    // Outside writers may already have added or changed something else.
+    // This revision is published once all of its own items are in place.
+    let visible = pass.view.live.keys().all(|path| {
+        pass.covers(path)
+            || last
+                .files
+                .get(path)
+                .is_some_and(|ext| pass.disk.get(path) == Some(ext))
+    });
+    let quiet = !pass.recheck
+        && visible
+        && last.unsettled.is_empty()
+        && last.files == pass.disk
+        && last.problems == first.problems;
+    Ok(Scan {
+        listing: if quiet {
+            Some(fingerprint(&last)?)
+        } else {
+            None
+        },
+        waiting: !visible || !pass.blocked.is_empty() || !pass.view.problems.is_empty(),
+        issues: pass.issues(),
+        ..Scan::untracked(Some(pass.view.seq))
+    })
 }

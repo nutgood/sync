@@ -182,3 +182,46 @@ async fn child_checks_list_one_folder_and_never_misread_a_prefix() {
         );
     }
 }
+
+#[test]
+fn unusable_keys_never_hide_or_remove_their_neighbors() {
+    let prefix = Path::from("team");
+    let mut listing = Listing::default();
+    for (path, tag, is_dir) in [
+        ("a", Some("\"1\""), false),
+        ("a/b", Some("\"2\""), false),
+        ("bad\\name/x", Some("\"3\""), false),
+        ("docs/bad\\name", Some("\"4\""), false),
+        ("docs/ok", Some("\"5\""), false),
+        ("odd/bad\\name", Some("\"6\""), false),
+        ("untagged", None, false),
+        ("docs", None, true),
+        ("empty", None, true),
+    ] {
+        let meta = ObjectMeta {
+            location: Path::parse(format!("team/{path}")).unwrap(),
+            last_modified: Default::default(),
+            size: 1,
+            e_tag: tag.map(str::to_owned),
+            version: None,
+        };
+        insert(&mut listing, &prefix, path.into(), meta, is_dir);
+    }
+    listing.prune();
+    assert_eq!(
+        listing.files.keys().collect::<Vec<_>>(),
+        ["docs", "docs/ok", "empty", "odd"]
+    );
+    assert_eq!(
+        listing.problems.issues().collect::<Vec<_>>(),
+        [
+            ("a", Failure::Collision),
+            ("bad\\name/x", Failure::Name),
+            ("docs/bad\\name", Failure::Name),
+            ("odd/bad\\name", Failure::Name),
+            ("untagged", Failure::Unsupported),
+        ]
+    );
+    assert!(listing.unnamed.contains("\"4\""));
+    assert!(listing.complete().is_err());
+}

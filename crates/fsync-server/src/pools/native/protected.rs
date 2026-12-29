@@ -8,7 +8,7 @@ use fsync_proto::{
     native::{Inventory, MAGIC, PAGE},
 };
 use std::io::{Seek, Write};
-use tree::{Checked, Digest, Failure, Revision, Staged, Tree};
+use tree::{Blocked, Checked, Digest, Failure, Revision, Staged, Tree};
 use work::Lease;
 
 pub(super) const INDEX: &[u8] = b"native/index/1/";
@@ -381,13 +381,19 @@ async fn reconcile(
     .await
 }
 
-pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
+/// A damaged or unreadable copy only holds up its own file.
+pub(super) async fn publish(lease: &Lease) -> Checked<reconcile::Scan> {
     let space = lease.space;
-    let Some(seq) = run_read(lease.st.meta.clone(), move |tx| head(tx, &space)).await? else {
-        return Ok(None);
+    let current = || run_read(lease.st.meta.clone(), move |tx| head(tx, &space));
+    let Some(seq) = current().await? else {
+        return Ok(reconcile::Scan::untracked(None));
     };
     let tree = Tree::open(lease).await?;
-    let mut files = lease.listing(tree.scan()).await?;
+    let first = lease.listing(tree.list()).await?;
+    let problems = first.problems;
+    let mut files = first.files;
+    let mut blocked = Blocked::default();
+    let mut waiting = false;
     let mut after = None::<Vec<u8>>;
     loop {
         let rows = run_read(lease.st.meta.clone(), move |tx| {
@@ -406,15 +412,49 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Option<u64>> {
         after = rows.last().map(|(k, _)| k.clone());
         let done = rows.len() < PAGE;
         for (_, value) in rows {
-            let item = decode_row(Table::Host, &value)?;
-            reconcile(lease, &tree, seq, item, &mut files).await?;
+            let item: Item = decode_row(Table::Host, &value)?;
+            let path = format!("{}.fsync", item.tag);
+            let result = if problems.covers(&path) {
+                Err(Failure::Protection)
+            } else if item.issued.is_some()
+                && !files.contains_key(&path)
+                && first.unsettled.contains("")
+            {
+                // Don't replace or forget a copy which may still be there.
+                waiting = true;
+                continue;
+            } else {
+                reconcile(lease, &tree, seq, item, &mut files).await
+            };
+            if let Err(why) = result {
+                if !why.local() {
+                    return Err(why);
+                }
+                tree.check().await?;
+                // A newer inventory makes the rest of this pass obsolete.
+                if current().await? != Some(seq) {
+                    return Err(Failure::Changed);
+                }
+                blocked.insert(path, Some(why));
+            }
         }
         if done {
             break;
         }
     }
-    if tree.scan().await? != files {
+    let last = tree.list().await?;
+    let visible = files
+        .iter()
+        .all(|(path, ext)| blocked.covers(path) || last.files.get(path) == Some(ext));
+    if blocked.is_empty() && !waiting && !visible {
         return Err(Failure::Changed);
     }
-    Ok(Some(seq))
+    Ok(reconcile::Scan {
+        waiting: waiting || !blocked.is_empty() || !visible,
+        issues: blocked
+            .issues()
+            .map(|(path, why)| (path.to_owned(), why))
+            .collect(),
+        ..reconcile::Scan::untracked(Some(seq))
+    })
 }

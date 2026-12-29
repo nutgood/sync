@@ -415,3 +415,84 @@ async fn a_server_waits_for_passes_but_not_for_a_hung_mount() {
         worker.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn issues_and_churn_keep_the_last_publication_and_old_rows_load() {
+    // The row as written by releases without partial progress.
+    #[derive(Serialize)]
+    struct Old {
+        placement: u64,
+        writer: Option<AccountId>,
+        enabled: bool,
+        due: Option<Ms>,
+        lease: Option<[u8; 16]>,
+        root: Option<String>,
+        published: Option<u64>,
+        listing: Option<tree::Digest>,
+        checked_ms: Option<u64>,
+        reason: Option<String>,
+    }
+    let old = Old {
+        placement: 2,
+        writer: None,
+        enabled: true,
+        due: None,
+        lease: None,
+        root: Some("root".into()),
+        published: Some(7),
+        listing: Some([1; 32]),
+        checked_ms: Some(1),
+        reason: None,
+    };
+    let bytes = encode_row(Table::Host, &old).unwrap();
+    let state: State = decode_row(Table::Host, &bytes).unwrap();
+    assert!(state.complete_at(7) && !state.complete_at(8) && state.ready());
+    assert_eq!((state.scanned, state.attention), (None, 0));
+
+    let (_dir, _cfg, db) = crate::pools::tests::fixture();
+    let space = [4; 16];
+    let step = |issues: Vec<(&str, Failure)>, waiting| {
+        let scan = reconcile::Scan {
+            waiting,
+            issues: issues.into_iter().map(|(p, e)| (p.into(), e)).collect(),
+            ..reconcile::Scan::untracked(Some(8))
+        };
+        let bytes = bytes.clone();
+        run_write(db.clone(), move |tx| {
+            let mut state = match get::<State>(tx, STATE, &space)? {
+                Some(state) => state,
+                None => decode_row(Table::Host, &bytes)?,
+            };
+            state.settle(tx, &space, &scan)?;
+            put(tx, STATE, &space, &state)?;
+            let shown = get::<Vec<StorageIssue>>(tx, ISSUES, &space)?;
+            Ok::<_, StoreError>((state, shown.unwrap_or_default()))
+        })
+    };
+    // A missing file waits for its second scan.
+    let (state, shown) = step(vec![], true).await.unwrap();
+    assert!(shown.is_empty() && state.reason.is_none());
+    assert_eq!(state.published, Some(7));
+    assert!(!state.complete_at(7) && !state.complete_at(8));
+    // A busy file may finish by itself. A link needs a person.
+    let (state, shown) = step(vec![("a", Failure::Changed)], true).await.unwrap();
+    assert!(state.reason.is_none() && shown.len() == 1);
+    let mut many = vec![("a", Failure::Changed); 30];
+    many.push(("link", Failure::Unsupported));
+    let (state, shown) = step(many, true).await.unwrap();
+    assert!(state.reason.is_some_and(|r| !r.contains("link")));
+    assert_eq!((state.attention, shown.len()), (31, ISSUES_SHOWN));
+    assert_eq!(shown[0].path, "link");
+    assert_eq!(state.published, Some(7));
+    let (state, shown) = step(vec![], false).await.unwrap();
+    assert!(state.complete_at(8) && shown.is_empty());
+}
+
+#[test]
+fn long_paths_keep_their_names() {
+    assert_eq!(shorten("a/b"), "a/b");
+    let long = format!("{}/é/name.txt", "é/".repeat(2000));
+    let short = shorten(&long);
+    assert!(short.len() <= ISSUE_PATH + 4);
+    assert!(short.starts_with('…') && short.ends_with("/é/name.txt"));
+}

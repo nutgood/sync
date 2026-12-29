@@ -4,14 +4,13 @@
 mod access;
 mod mount;
 mod names;
+mod unnamed;
 use super::{
     error::{Fault, token},
     paths::{self, Stamp},
 };
 use crate::pools::Mount;
-use crate::pools::native::tree::{
-    self, Checked, Digest, Disk, Failure, Revision, Snapshot, Staged,
-};
+use crate::pools::native::tree::{self, Checked, Digest, Disk, Failure, Listing, Revision, Staged};
 use fsync_proto::filesystem::Kind;
 pub use mount::prepare_native_source;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
@@ -317,71 +316,154 @@ impl Files {
         Ok((dir, name))
     }
 
-    pub fn scan(&self) -> Checked<Snapshot> {
+    pub fn check(&self) -> Checked<()> {
+        self.mounted()
+    }
+
+    #[cfg(test)]
+    pub fn scan(&self) -> Checked<tree::Snapshot> {
+        self.list()?.complete()
+    }
+
+    /// Walk the whole tree. An entry which cannot be used is reported and
+    /// skipped. Losing the root or finding private staging is still fatal.
+    pub fn list(&self) -> Checked<Listing> {
         self.mounted()?;
         let mut audit = self
             .untried
             .swap(false, Ordering::Relaxed)
             .then(|| access::Audit::new(&self.stage));
-        let mut result = Snapshot::new();
+        let mut result = Listing::default();
         let mut todo = vec![String::new()];
         let mut vacant = vec![];
         while let Some(folder) = todo.pop() {
-            let dir = if folder.is_empty() {
-                self.root.try_clone()?
-            } else {
-                let (parent, name) = self.parent(&folder)?;
-                self.child_dir(&parent, name)?
-            };
-            if let Some(audit) = &mut audit {
-                audit.folder(&dir)?;
-            }
-            let before = Stamp::require(&dir)?;
-            let (names, skipped) = paths::list(&dir)?;
-            if skipped != 0 {
-                return Err(Failure::Incomplete);
-            }
-            if names.is_empty()
-                && self.attached
-                && self.names.kept(&folder)?.as_ref() == Some(&before.identity)
-            {
-                vacant.push(folder.clone());
-            }
-            for name in names {
-                if self.medium.is_some() && folder.is_empty() && name == mount::STAGING {
-                    continue;
+            match self.list_folder(&folder, &mut result, &mut audit, &mut vacant) {
+                Ok(children) => todo.extend(children),
+                Err(e) if folder.is_empty() || !e.local() => return Err(e),
+                Err(e) => {
+                    self.mounted()?;
+                    result.reject(folder, e);
                 }
-                let path = tree::child(&folder, &name)?;
-                if self.names.ignored(&path)? {
-                    continue;
-                }
-                self.check_path(&path)?;
-                let stamp = paths::current(&dir, &name)?.ok_or(Failure::Incomplete)?;
-                if stamp.kind == Kind::Folder {
-                    todo.push(path.clone());
-                } else if let Some(audit) = &mut audit {
-                    audit.file(&dir, &name, &stamp)?;
-                }
-                if result.insert(path, revision(&stamp)).is_some() {
-                    return Err(Failure::Incomplete);
-                }
-            }
-            if Stamp::require(&dir)? != before {
-                return Err(Failure::Changed);
             }
         }
+        result.prune();
         self.mounted()?;
-        // The other program has removed its files, so an earlier deletion
-        // can finish. This only ever succeeds for an empty folder.
-        for path in vacant {
+        // Only finish an earlier deletion when the same kept directory
+        // is now empty. Ignore another application's replacement.
+        for (path, identity) in vacant {
             let (dir, name) = self.parent(&path)?;
-            if fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).is_ok() {
+            if matches!(paths::current(&dir, name), Ok(Some(s)) if s.kind == Kind::Folder && s.identity == identity)
+                && fs::unlinkat(&dir, name, AtFlags::REMOVEDIR).is_ok()
+            {
                 dir.sync_all()?;
-                result.remove(&path);
+                result.files.remove(&path);
             }
         }
         self.names.settle(&mut result)?;
         Ok(result)
+    }
+
+    /// Outside writers can change a folder while it is read. Try again a
+    /// few times, then say that names missing from it are not conclusive.
+    fn list_folder(
+        &self,
+        folder: &str,
+        result: &mut Listing,
+        audit: &mut Option<access::Audit<'_>>,
+        vacant: &mut Vec<(String, String)>,
+    ) -> Checked<Vec<String>> {
+        const ATTEMPTS: usize = 3;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let dir = if folder.is_empty() {
+                self.root.try_clone()?
+            } else {
+                let (parent, name) = self.parent(folder)?;
+                self.child_dir(&parent, name)?
+            };
+            if let Some(audit) = audit.as_mut() {
+                audit.folder(&dir)?;
+            }
+            let before = Stamp::require(&dir)?;
+            let (names, skipped) = paths::list(&dir)?;
+            let empty = names.is_empty() && skipped == 0;
+            let mut found = Vec::with_capacity(names.len());
+            let mut rejected = Vec::new();
+            let mut settled = true;
+            for name in names {
+                if self.medium.is_some() && folder.is_empty() && name == mount::STAGING {
+                    continue;
+                }
+                let path = match tree::child(folder, &name) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        rejected.push((tree::label(folder, &name), Failure::Name));
+                        continue;
+                    }
+                };
+                if self.names.ignored(&path)? {
+                    continue;
+                }
+                if let Err(e) = self.check_path(&path) {
+                    rejected.push((path, e));
+                    continue;
+                }
+                match paths::current(&dir, &name) {
+                    Ok(Some(stamp)) => {
+                        if stamp.kind != Kind::Folder
+                            && let Some(audit) = audit.as_mut()
+                        {
+                            audit.file(&dir, &name, &stamp)?;
+                        }
+                        found.push((path, stamp));
+                    }
+                    Ok(None) => rejected.push((path, Failure::Unsupported)),
+                    Err(Fault::Missing) => settled = false,
+                    Err(e) => rejected.push((path, e.into())),
+                }
+            }
+            let mut unnamed = Vec::new();
+            if skipped != 0 {
+                unnamed = unnamed::list(&dir)?;
+            }
+            settled &= Stamp::require(&dir)? == before;
+            if !settled && attempt < ATTEMPTS {
+                continue;
+            }
+            if !settled {
+                result.unsettled.insert(folder.to_owned());
+            } else if empty
+                && !folder.is_empty()
+                && self.attached
+                && self.names.kept(folder)?.as_ref() == Some(&before.identity)
+            {
+                vacant.push((folder.to_owned(), before.identity));
+            }
+            // Keep the identity of anything set aside. A tracked file
+            // that was renamed to one of these has not been deleted.
+            for (path, why) in rejected {
+                let name = path.rsplit('/').next().unwrap_or(&path);
+                result
+                    .unnamed
+                    .extend(unnamed::identity(&dir, name.as_ref()));
+                result.reject(path, why);
+            }
+            for (name, identity) in unnamed {
+                result.unnamed.extend(identity);
+                result.reject(tree::label(folder, &name), Failure::Name);
+            }
+            let mut folders = Vec::new();
+            for (path, stamp) in found {
+                if stamp.kind == Kind::Folder {
+                    folders.push(path.clone());
+                }
+                if result.files.insert(path, revision(&stamp)).is_some() {
+                    return Err(Failure::Incomplete);
+                }
+            }
+            return Ok(folders);
+        }
     }
 
     /// Prepare to create a path. If another program already uses an ignored
@@ -483,6 +565,8 @@ impl Files {
     }
 
     fn journal(&self, intent: &Intent) -> Checked<()> {
+        // Renaming over an earlier intent would orphan the file it moved.
+        paths::absent(&self.work, "intent")?;
         let mut f = paths::exclusive(&self.work, "preparing")?;
         f.write_all(&serde_json::to_vec(intent).map_err(|_| Failure::Unavailable)?)?;
         f.sync_all()?;
@@ -499,7 +583,7 @@ impl Files {
         Ok(())
     }
 
-    fn recover(&self) -> Checked<()> {
+    pub fn recover(&self) -> Checked<()> {
         self.mounted()?;
         paths::unlink(&self.work, "preparing")?;
         // Only incoming contains our own bytes, which are durable in Sync.
@@ -840,6 +924,8 @@ mod tests {
         f.confirm_missing(path).unwrap();
         std::os::unix::fs::symlink(tmp.path(), root.join("bad")).unwrap();
         assert_eq!(f.scan(), Err(Failure::Incomplete));
+        let listing = f.list().unwrap();
+        assert!(listing.files.is_empty() && listing.problems.covers("bad"));
         assert!(f.mkdir("bad/escaped").is_err());
         assert!(!tmp.path().join("escaped").exists());
         std::fs::rename(&root, root.with_file_name("detached")).unwrap();

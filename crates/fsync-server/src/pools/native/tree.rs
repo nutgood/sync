@@ -1,6 +1,7 @@
 //! The boundary between Sync and an external file tree. All mutating
 //! operations require the exact revision observed by a completed scan.
 use super::*;
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, Write};
 use std::{fs::File, path::Path};
 
@@ -26,9 +27,66 @@ pub(crate) enum Failure {
     Ownership,
     #[cfg(target_os = "linux")]
     Permissions,
+    /// A name one side accepts and the other cannot hold.
+    Name,
+    /// The immutable Sync bytes of one item could not be read.
+    Content,
+    /// Progress could not be saved in the metadata store.
+    Database,
+    /// A failed replacement still owns the publication journal.
+    Interrupted,
 }
 
 impl Failure {
+    /// Whether the failure can belong to one path. Everything else casts
+    /// doubt on the root, the lease or the replica and must end the pass.
+    pub fn local(self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable
+                | Self::Changed
+                | Self::Unsupported
+                | Self::Incomplete
+                | Self::Collision
+                | Self::Protection
+                | Self::Name
+                | Self::Content
+        )
+    }
+
+    /// Expected to clear without anyone changing the item.
+    pub fn transient(self) -> bool {
+        matches!(self, Self::Changed | Self::Incomplete)
+    }
+
+    /// The outcome cannot differ until one of the two listings does.
+    pub fn settled(self) -> bool {
+        matches!(self, Self::Unsupported | Self::Name | Self::Collision)
+    }
+
+    /// Advice for the owner or operator about a single path.
+    pub(super) fn detail(self) -> &'static str {
+        match self {
+            Self::Unsupported => {
+                "This item can't sync on this volume. Links, special files, nested mounts and items over a size limit stay where they are."
+            }
+            Self::Name => {
+                "This name can't be used on both sides. Rename it without backslashes or control characters, using at most 255 bytes."
+            }
+            Self::Collision => "Another item already uses this path. Rename or move one of them.",
+            Self::Unavailable => {
+                "The server can't read or change this item. Check its owner, permissions and free space."
+            }
+            Self::Changed | Self::Incomplete => {
+                "This item changed during the check or its name is in use. Sync will try again."
+            }
+            Self::Content => {
+                "The server can't read this version from storage. Sync will try again."
+            }
+            other => other.reason(),
+        }
+    }
+
     pub(crate) fn reason(self) -> &'static str {
         match self {
             Self::Unavailable => {
@@ -59,6 +117,12 @@ impl Failure {
                 "A separately shared item would leave the imported folder. Check its contents in Drive before reconnecting the folder."
             }
             Self::Collision => "Multiple items have the same external path. Rename one in Drive.",
+            Self::Name => "An item's name cannot be used on both sides. Rename it.",
+            Self::Content => "A file could not be read from the object store.",
+            Self::Database => "The server could not save its progress. Sync will try again.",
+            Self::Interrupted => {
+                "An interrupted file replacement could not be recovered. Check the mount and its permissions."
+            }
         }
     }
 }
@@ -75,8 +139,110 @@ impl From<fsync_client::Error> for Failure {
 }
 impl From<StoreError> for Failure {
     fn from(_: StoreError) -> Self {
-        Self::Unavailable
+        Self::Database
     }
+}
+
+/// Paths at and below which nothing may be inferred, changed or removed.
+/// `None` waits quietly, for example for a second scan of a missing file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Blocked(BTreeMap<String, Option<Failure>>);
+
+impl Blocked {
+    /// The first reason wins. Later attempts usually fail because of it.
+    pub fn insert(&mut self, path: impl Into<String>, why: Option<Failure>) {
+        let slot = self.0.entry(path.into()).or_default();
+        *slot = slot.or(why);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// True for a blocked path and everything inside it.
+    pub fn covers(&self, path: &str) -> bool {
+        !self.0.is_empty() && ancestors(path).any(|p| self.0.contains_key(p))
+    }
+
+    /// True for a folder with a blocked path somewhere inside.
+    pub fn below(&self, path: &str) -> bool {
+        let start = format!("{path}/");
+        self.0
+            .range(start.clone()..)
+            .next()
+            .is_some_and(|(p, _)| p.starts_with(&start))
+    }
+
+    pub fn issues(&self) -> impl Iterator<Item = (&str, Failure)> {
+        self.0.iter().filter_map(|(p, f)| Some((p.as_str(), (*f)?)))
+    }
+}
+
+/// A path followed by each folder containing it, excluding the root.
+pub(crate) fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(parent, _)| parent))
+}
+
+/// Everything one complete walk could establish. An entry that cannot be
+/// used is reported here, and never looks like a missing file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Listing {
+    pub files: Snapshot,
+    /// These paths exist. Nothing is known about them or their contents.
+    pub problems: Blocked,
+    /// Folders that never held still. Their entries are real, but a name
+    /// missing from one may have been renamed while it was being read.
+    pub unsettled: BTreeSet<String>,
+    /// Identities of entries that have no usable path. A tracked item
+    /// with the same identity was renamed and not deleted.
+    pub unnamed: BTreeSet<String>,
+}
+
+impl Listing {
+    pub fn reject(&mut self, path: impl Into<String>, why: Failure) {
+        self.problems.insert(path, Some(why));
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.problems.is_empty() && self.unsettled.is_empty()
+    }
+
+    /// For callers that need every entry, such as an import review.
+    pub fn complete(self) -> Checked<Snapshot> {
+        if !self.problems.is_empty() {
+            return Err(Failure::Incomplete);
+        }
+        if !self.unsettled.is_empty() {
+            return Err(Failure::Changed);
+        }
+        Ok(self.files)
+    }
+
+    /// Drop what was collected at or below a path found to be unusable.
+    pub fn prune(&mut self) {
+        if !self.problems.is_empty() {
+            let problems = &self.problems;
+            self.files.retain(|path, _| !problems.covers(path));
+        }
+    }
+}
+
+/// Show a name that has no valid path. Escaping a control character or
+/// keeping a backslash means that it can never equal a usable path.
+pub(crate) fn label(parent: &str, name: &str) -> String {
+    let mut out = String::with_capacity(parent.len() + name.len() + 1);
+    if !parent.is_empty() {
+        out.push_str(parent);
+        out.push('/');
+    }
+    for c in name.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// A disk inode including birth time, or the ETag and version of an S3 key.
@@ -248,11 +414,25 @@ impl Tree {
         }
     }
 
+    /// Every entry, or an error. See [`Tree::list`] to keep going.
     pub async fn scan(&self) -> Checked<Snapshot> {
+        self.list().await?.complete()
+    }
+
+    pub async fn list(&self) -> Checked<Listing> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Disk(f) => f.scan(),
-            Self::S3(s) => s.scan().await,
+            Self::Disk(f) => f.list(),
+            Self::S3(s) => s.list().await,
+        }
+    }
+
+    /// Tell a failure of one item apart from a lost mount or bucket.
+    pub async fn check(&self) -> Checked<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.check(),
+            Self::S3(s) => s.check().await,
         }
     }
 
@@ -288,7 +468,12 @@ impl Tree {
     ) -> Checked<Option<Revision>> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Disk(f) => f.change(path, expected, next),
+            // The journal holds one intent. Finish or undo a failed change
+            // before a sibling can start, or stop publishing altogether.
+            Self::Disk(f) => f.change(path, expected, next).or_else(|e| {
+                f.recover().map_err(|_| Failure::Interrupted)?;
+                Err(e)
+            }),
             Self::S3(s) => s.change(path, expected, next).await,
         }
     }
@@ -297,6 +482,31 @@ impl Tree {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_paths_protect_their_parents_and_contents() {
+        let mut b = Blocked::default();
+        assert!(!b.covers("a") && !b.below("a"));
+        b.insert("a/b", None);
+        b.insert("a/b", Some(Failure::Changed));
+        b.insert("a/b", Some(Failure::Unsupported));
+        b.insert(label("n", "x\\y\n"), Some(Failure::Name));
+        for (path, covers, below) in [
+            ("a", false, true),
+            ("a/b", true, false),
+            ("a/b/c/d", true, false),
+            ("a/bc", false, false),
+            ("a-b", false, false),
+            ("n", false, true),
+            ("n/x", false, false),
+        ] {
+            assert_eq!((b.covers(path), b.below(path)), (covers, below), "{path}");
+        }
+        assert_eq!(
+            b.issues().collect::<Vec<_>>(),
+            [("a/b", Failure::Changed), ("n/x\\y\\n", Failure::Name)]
+        );
+    }
 
     #[tokio::test]
     async fn staged_data_never_has_a_path_and_retries_rewind() {

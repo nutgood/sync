@@ -1766,7 +1766,7 @@ fn native_disk_roundtrip() {
         device.flush().await;
         assert!(a.node("/April final.pdf").await.unwrap().is_some());
         fs::remove_file(root.join("unsupported")).unwrap();
-        assert_eq!(native_scan(&env, &a).await.state, Publication::Pending);
+        // The first scan already saw that this file was missing.
         published(&env, &a).await;
         device.flush().await;
         assert!(a.node("/April final.pdf").await.unwrap().is_none());
@@ -2438,9 +2438,17 @@ async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
             .is_err()
     );
     owner.net.set_offline(false);
-    external.write(id, &name, Some(corrupted)).await;
+    external.write(id, &name, Some(corrupted.clone())).await;
+    let late = put(&a, "/Later.txt", b"not held up").await;
+    owner.flush().await;
     assert!(restored_tree(&env, id, None).await.is_err());
-    assert_eq!(native_scan(&env, &a).await.state, Publication::Failed);
+    let damaged = native_scan(&env, &a).await;
+    assert_eq!(damaged.state, Publication::Failed);
+    assert_eq!(damaged.issue_count, 1);
+    assert_eq!(damaged.issues[0].path, name);
+    assert!(external.read(id, &name).await.unwrap() == corrupted);
+    let other = late.protected_filename().unwrap();
+    assert!(external.read(id, &other).await.is_some());
     assert!(n.read_all().await.unwrap() == bytes);
     external.write(id, &name, None).await;
     published(&env, &a).await;
@@ -2455,7 +2463,7 @@ async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
     owner.flush().await;
     published(&env, &a).await;
     assert!(external.read(id, &name).await.unwrap() == sealed);
-    drop((a, n, tiny, folder));
+    drop((a, n, late, tiny, folder));
     let saved = owner.stop().await;
     opts.initial_offset_ms = env.server.clock.offset_ms();
     let server = Rc::try_unwrap(env.server).unwrap_or_else(|_| panic!("server borrowed"));
@@ -2899,6 +2907,8 @@ fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
     });
 }
 
+#[cfg(target_os = "linux")]
+mod isolation;
 #[cfg(target_os = "linux")]
 mod server_sharing;
 

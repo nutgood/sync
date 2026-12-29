@@ -1,7 +1,7 @@
 //! Conditional operations on ordinary bucket keys. A disposable capability
 //! check is mandatory: some compatible providers silently ignore If-Match.
 use super::*;
-use crate::pools::native::tree::{self, Checked, Digest, Failure, Revision, Snapshot, Staged};
+use crate::pools::native::tree::{self, Checked, Digest, Failure, Listing, Revision, Staged};
 use object_store::{
     ObjectMeta,
     aws::AmazonS3,
@@ -236,6 +236,47 @@ fn ordinary(root: &Path, path: &str) -> Checked<Path> {
     Ok(key)
 }
 
+fn insert(listing: &mut Listing, prefix: &Path, path: String, meta: ObjectMeta, is_dir: bool) {
+    let usable = ordinary(prefix, &path).is_ok_and(|key| key == meta.location);
+    let revision = if is_dir { Ok(directory()) } else { file(meta) };
+    if !usable {
+        // The same bytes under a tracked name were probably renamed.
+        let identity = revision.map(|r| r.identity).unwrap_or_default();
+        if !identity.is_empty() {
+            listing.unnamed.insert(identity);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        for folder in tree::ancestors(parent).filter(|p| ordinary(prefix, p).is_ok()) {
+            listing
+                .files
+                .entry(folder.to_owned())
+                .or_insert_with(directory);
+        }
+        listing.reject(tree::label(parent, name), Failure::Name);
+        return;
+    }
+    // A bucket can hold both `a` and `a/b`. Neither can be placed.
+    for parent in tree::ancestors(&path).skip(1) {
+        let entry = listing
+            .files
+            .entry(parent.to_owned())
+            .or_insert_with(directory);
+        if !entry.folder {
+            listing.problems.insert(parent, Some(Failure::Collision));
+        }
+    }
+    match revision {
+        Err(why) => listing.reject(path, why),
+        Ok(revision) => {
+            if let Some(old) = listing.files.insert(path.clone(), revision)
+                && (!old.folder || !is_dir)
+            {
+                listing.reject(path, Failure::Collision);
+            }
+        }
+    }
+}
+
 impl Keys {
     pub async fn open(
         store: S3BlobStore,
@@ -263,15 +304,23 @@ impl Keys {
             dirs,
             identity,
         };
-        if source.is_none() && known.is_none() && !keys.scan().await?.is_empty() {
+        if source.is_none() && known.is_none() && !keys.list().await?.complete()?.is_empty() {
             return Err(Failure::Identity);
         }
         Ok(keys)
     }
 
-    pub async fn scan(&self) -> Checked<Snapshot> {
-        self.store.check().await.map_err(|_| Failure::Identity)?;
-        let mut snapshot = Snapshot::new();
+    pub async fn check(&self) -> Checked<()> {
+        BlobStore::check(&self.store)
+            .await
+            .map_err(|_| Failure::Identity)
+    }
+
+    /// Walk the whole prefix. A key which cannot be used is reported and
+    /// skipped. An incomplete response is still an error for all of it.
+    pub async fn list(&self) -> Checked<Listing> {
+        self.check().await?;
+        let mut listing = Listing::default();
         let _slot = self
             .store
             .permit()
@@ -288,29 +337,11 @@ impl Keys {
                     .strip_prefix(&start)
                     .ok_or(Failure::Incomplete)?
                     .to_string();
-                if ordinary(prefix, &path)? != meta.location {
-                    return Err(Failure::Incomplete);
-                }
-                let mut ancestor = path.as_str();
-                while let Some((parent, _)) = ancestor.rsplit_once('/') {
-                    if !snapshot
-                        .entry(parent.to_owned())
-                        .or_insert_with(directory)
-                        .folder
-                    {
-                        return Err(Failure::Collision);
-                    }
-                    ancestor = parent;
-                }
-                let revision = if is_dir { directory() } else { file(meta)? };
-                if let Some(old) = snapshot.insert(path, revision)
-                    && (!old.folder || !is_dir)
-                {
-                    return Err(Failure::Collision);
-                }
+                insert(&mut listing, prefix, path, meta, is_dir);
             }
         }
-        Ok(snapshot)
+        listing.prune();
+        Ok(listing)
     }
 
     /// Never interpret an error or a misread prefix as an empty list. Without
