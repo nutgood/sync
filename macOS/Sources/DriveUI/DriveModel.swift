@@ -49,12 +49,21 @@ enum Panel: Identifiable {
     }
 }
 
+/// The installed profile behind a session. Test fixtures that connect without
+/// one never register a Finder location.
+struct Enrollment {
+    let finderID: String
+    let remove: () throws -> Void
+}
+
 @MainActor
 package final class DriveModel: ObservableObject {
     @Published var status: Status?
     @Published private(set) var finder = FinderDomain.State()
     private var domain: FinderDomain?
-    private var finderPreference: String { "DriveFinderOff." + (profile?.finderID ?? "") }
+    private var finderPreference: String { "DriveFinderOff." + (enrollment?.finderID ?? "") }
+    var finderSystem: FinderSystem?
+    var reveal: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
     @Published var library = Library() {
         didSet { updateOfflineIDs() }
     }
@@ -91,7 +100,8 @@ package final class DriveModel: ObservableObject {
     }
 
     private(set) var worker: Worker?
-    private var profile: Profile?
+    private var enrollment: Enrollment?
+    private var dataDirectory: URL?
     private var watcher: FolderWatch?
     private var locationWatches: [String: (URL, FolderWatch)] = [:]
     private var watchRetry: Task<Void, Never>?
@@ -103,6 +113,7 @@ package final class DriveModel: ObservableObject {
     private var workspaceEvents: AnyCancellable?
     private var closing = false
     private var opening = false
+    private var disconnecting = false
     private let login = BrowserLogin()
     private var quickLookDirectory: URL?
 
@@ -138,32 +149,49 @@ package final class DriveModel: ObservableObject {
         disconnected = false
         do {
             let (profile, key) = try Profile.open()
-            self.profile = profile
+            let enrollment = Enrollment(finderID: profile.finderID, remove: profile.remove)
+            if UserDefaults.standard.bool(forKey: Self.signedOut(enrollment)) {
+                await retire(enrollment)
+                return
+            }
             let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/drive-desktop")
-            try await connect(executable: binary, directory: profile.directory, key: key)
+            try await connect(executable: binary, directory: profile.directory, key: key, enrollment: enrollment)
         } catch {
             await stop()
             offlineError = error.localizedDescription
         }
     }
 
-    func connect(executable: URL, directory: URL, key: Data, computerName: String? = nil) async throws {
+    func connect(executable: URL, directory: URL, key: Data, computerName: String? = nil,
+                 enrollment: Enrollment? = nil) async throws {
+        self.enrollment = enrollment
+        dataDirectory = directory
         let service = try Worker(executable: executable, directory: directory)
         worker = service
         service.receive = { [weak self] in self?.receive($0) }
         service.stopped = { [weak self] error in
             guard let self, !self.closing, self.status?.phase != "disconnected" else { return }
             self.watcher = nil
-            self.domain?.stop()
             self.stopRetryingWatches()
             self.locationWatches = [:]
             self.watchIssues = [:]
             self.watched = nil
             self.worker = nil
+            self.forgetWorkerState()
             self.offlineError = error.localizedDescription
         }
         let label = String((computerName ?? Host.current().localizedName ?? "Mac").prefix(24))
         try await service.call("unlock", ["key": key.hexadecimal, "label": "Drive for Mac · " + label])
+    }
+
+    /// The next worker must bind its own Finder channel. Its first status can
+    /// already be ready, so never compare it with one from the last worker.
+    private func forgetWorkerState() {
+        domain?.stop()
+        domain = nil
+        finder = FinderDomain.State()
+        status = nil
+        panel = nil
     }
 
     func receive(_ event: Event) {
@@ -171,10 +199,8 @@ package final class DriveModel: ObservableObject {
         case .status(let next):
             let wasReady = status?.ready == true
             status = next
-            // Test fixtures use the worker directly without a real Keychain
-            // profile. Only an installed app session registers a Finder domain.
-            if next.ready && !wasReady, let profile, let worker {
-                let session = FinderDomain(id: profile.finderID, worker: worker)
+            if next.ready && !wasReady, !closing, let enrollment, let worker {
+                let session = domain ?? FinderDomain(id: enrollment.finderID, worker: worker, system: finderSystem)
                 domain = session
                 session.changed = { [weak self, weak session] state in
                     guard let self, self.domain === session else { return }
@@ -184,6 +210,7 @@ package final class DriveModel: ObservableObject {
             } else if wasReady && !next.ready {
                 domain?.stop()
             }
+            domain?.update(next)
             if !next.ready {
                 panel = nil
                 if next.phase != "folder" { library = Library() }
@@ -373,7 +400,7 @@ package final class DriveModel: ObservableObject {
             do {
                 let kept = try await domain.remove()
                 UserDefaults.standard.set(true, forKey: finderPreference)
-                if let kept { NSWorkspace.shared.activateFileViewerSelecting([kept]) }
+                if let kept { reveal([kept]) }
             } catch {
                 self.error = error.localizedDescription
                 domain.connect()
@@ -556,43 +583,57 @@ package final class DriveModel: ObservableObject {
     }
 
     func disconnect() async {
-        guard importing == nil, saving == nil, let profile, let worker else {
+        guard !disconnecting else { return }
+        guard importing == nil, saving == nil, let enrollment, let worker else {
             error = "Finish any file copies before signing out."
             return
         }
-        if let domain, finder.registered || finder.busy {
-            do { _ = try await domain.remove() }
-            catch {
-                self.error = "Finder couldn’t preserve downloaded files. \(error.localizedDescription)"
-                domain.connect()
-                return
-            }
-        }
-        guard await run("disconnect") != nil else {
-            if !UserDefaults.standard.bool(forKey: finderPreference) { domain?.connect() }
-            return
-        }
-        UserDefaults.standard.removeObject(forKey: finderPreference)
-        domain = nil
-        finder = FinderDomain.State()
+        disconnecting = true
+        defer { disconnecting = false }
+        // The worker checks for pending changes and signs out in one step. Ask
+        // it first, so that a refusal leaves the Finder location untouched.
+        guard await run("disconnect") != nil else { return }
+        UserDefaults.standard.set(true, forKey: Self.signedOut(enrollment))
         await worker.waitForExit()
         self.worker = nil
-        self.profile = nil
         status = nil
         activity = []
         library = Library()
         clearPreview()
         go(.drive)
         do {
-            try profile.remove()
+            try enrollment.remove()
+            UserDefaults.standard.removeObject(forKey: finderPreference)
+            UserDefaults.standard.removeObject(forKey: Self.signedOut(enrollment))
+            self.enrollment = nil
             disconnected = true
         } catch { offlineError = error.localizedDescription }
     }
+        await retire(enrollment)
+    }
+
+    private static func signedOut(_ enrollment: Enrollment) -> String { "DriveSignedOut." + enrollment.finderID }
+
+    /// Finish a sign-out the worker has confirmed. Keep the profile until the
+    /// Finder location is gone, because its ID is the only way to find that
+    /// location again. "Try again" and the next launch both resume here.
+    func retire(_ enrollment: Enrollment) async {
+        self.enrollment = enrollment
+        let kept: URL?
+        do {
+            if let domain { kept = try await domain.remove() }
+            else { kept = try await FinderDomain.remove(id: enrollment.finderID, system: finderSystem) }
+        } catch {
+            offlineError = "You’re signed out, but Finder couldn’t remove the Drive location. Your downloaded files are still there. \(error.localizedDescription)"
+            return
+        }
+        domain = nil
+        finder = FinderDomain.State()
+        if let kept { reveal([kept]) }
 
     package func stop() async {
         closing = true
         domain?.stop()
-        domain = nil
         stopRetryingWatches()
         cancelLogin()
         watcher = nil
@@ -604,3 +645,4 @@ package final class DriveModel: ObservableObject {
         closing = false
     }
 }
+        forgetWorkerState()

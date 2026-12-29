@@ -1,0 +1,98 @@
+import FileProvider
+import FinderKit
+import Foundation
+
+/// The File Provider calls behind a Finder location. Tests replace them, so
+/// no suite can register, open or remove a location in the user's session.
+package struct FinderSystem {
+    package struct Registration {
+        package let domain: NSFileProviderDomain
+        package let userEnabled: Bool
+        package init(domain: NSFileProviderDomain, userEnabled: Bool) {
+            self.domain = domain
+            self.userEnabled = userEnabled
+        }
+    }
+    package struct Channel {
+        package let manager: NSFileProviderManager
+        package let connection: NSXPCConnection
+        package init(manager: NSFileProviderManager, connection: NSXPCConnection) {
+            self.manager = manager
+            self.connection = connection
+        }
+    }
+
+    package var registration: @MainActor (NSFileProviderDomainIdentifier) async throws -> Registration?
+    package var add: @MainActor (NSFileProviderDomain) async throws -> Void
+    package var remove: @MainActor (NSFileProviderDomain) async throws -> URL?
+    package var open: @MainActor (NSFileProviderDomain) async throws -> Channel
+    package var pause: @MainActor (Duration) async throws -> Void
+
+    package init(registration: @escaping @MainActor (NSFileProviderDomainIdentifier) async throws -> Registration?,
+                 add: @escaping @MainActor (NSFileProviderDomain) async throws -> Void,
+                 remove: @escaping @MainActor (NSFileProviderDomain) async throws -> URL?,
+                 open: @escaping @MainActor (NSFileProviderDomain) async throws -> Channel,
+                 pause: @escaping @MainActor (Duration) async throws -> Void) {
+        self.registration = registration
+        self.add = add
+        self.remove = remove
+        self.open = open
+        self.pause = pause
+    }
+
+    package static var live: FinderSystem {
+        FinderSystem(
+            registration: { id in
+                try await NSFileProviderManager.domains().first { $0.identifier == id }
+                    .map { Registration(domain: $0, userEnabled: $0.userEnabled) }
+            },
+            add: { try await NSFileProviderManager.add($0) },
+            remove: { try await NSFileProviderManager.remove($0, mode: .preserveDownloadedUserData) },
+            open: { domain in
+                guard let manager = NSFileProviderManager(for: domain),
+                      let service = try await manager.service(named: FinderWire.service, for: .rootContainer) else {
+                    throw NSFileProviderError(.serverUnreachable)
+                }
+                return Channel(manager: manager, connection: try await service.fileProviderConnection())
+            },
+            pause: { try await Task.sleep(for: $0) }
+        )
+    }
+}
+
+/// Space out attempts to reach an extension that is enabled but not
+/// answering. Finder must recover without the user opening Drive.
+package struct FinderRetry {
+    private var failures = 0
+    package init() {}
+    package mutating func next() -> Duration {
+        defer { failures += 1 }
+        return .seconds(min(300, 2 << min(failures, 8)))
+    }
+}
+
+/// File Provider holds back work after these errors until the app reports
+/// that the cause is gone. Signalling enumerators does not release it.
+package struct FinderAvailability: Equatable {
+    package static let held: [NSFileProviderError.Code] = [.serverUnreachable, .notAuthenticated, .insufficientQuota]
+    private let reachable, unlocked: Bool
+    private let free: UInt64?
+
+    package init(_ status: Status) {
+        reachable = status.ready && status.online && !status.paused
+        unlocked = status.ready && status.storage?.canUnlock != true
+        if let used = status.used, let quota = status.quota {
+            // Zero means that the server sets no limit.
+            free = quota == 0 ? UInt64.max : (quota > used ? quota - used : 0)
+        } else { free = nil }
+    }
+
+    package func resolved(since previous: FinderAvailability?) -> [NSFileProviderError.Code] {
+        guard let previous else { return [] }
+        var codes: [NSFileProviderError.Code] = []
+        if reachable && !previous.reachable { codes.append(.serverUnreachable) }
+        if unlocked && !previous.unlocked { codes.append(.notAuthenticated) }
+        if let free, let before = previous.free, free > before { codes.append(.insufficientQuota) }
+        return codes
+    }
+}

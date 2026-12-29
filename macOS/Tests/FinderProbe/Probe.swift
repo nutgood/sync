@@ -75,7 +75,9 @@ struct Probe {
         var ready = false
         worker.receive = { event in
             switch event {
-            case .status(let state): ready = state.state == "synced"
+            case .status(let state):
+                ready = state.state == "synced"
+                domain.update(state)
             case .library(let list): library = list
             case .activity: break
             }
@@ -129,5 +131,17 @@ struct Probe {
         }.value
         print("Download Now verified")
         try await wait("Finder edit published") { ready && library.byID[note.id]?.version != note.version }
+        // The system holds this write back after the extension refuses it.
+        // Only signalErrorResolved releases it promptly.
+        guard let costs = library.roots.first(where: { $0.name == "Costs.csv" }) else { throw DriveError.protocolError }
+        let costsURL = root.appendingPathComponent(costs.name)
+        try await worker.call("pause", ["on": true])
+        try await Task.detached {
+            try Data("Saved while Drive was paused".utf8).write(to: costsURL)
+        }.value
+        try await Task.sleep(for: .seconds(4))
+        guard library.byID[costs.id]?.version == costs.version else { throw DriveError.message("Drive uploaded while paused") }
+        try await worker.call("pause", ["on": false])
+        try await wait("Finder edit released on resume") { ready && library.byID[costs.id]?.version != costs.version }
     }
 }
