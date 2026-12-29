@@ -172,7 +172,7 @@ fn engine(err: fsync_document::Error) -> Error {
             "This document revision is unavailable. Reopen the document.".into(),
         ),
         E::Limit => Error::InvalidArgument("This edit exceeds the document limits.".into()),
-        E::Memory => Error::Host(crate::host::HostError::Other(err.to_string())),
+        E::Memory => Error::DocumentMemory,
         _ => Error::InvalidArgument(err.to_string()),
     }
 }

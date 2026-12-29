@@ -781,3 +781,50 @@ fn signed_edits_exceeding_the_merged_limit_are_exportable_after_restart() {
         assert!(local.pending().await.unwrap().is_empty());
     });
 }
+
+/// Foreground sync must report a local stop, even with an empty outbox.
+#[test]
+fn a_document_can_resume_after_local_memory_pressure() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let a = env
+            .account(
+                &env.person("fold@example.org"),
+                "A",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let sa = a.sync.space("notes").await.unwrap();
+        let doc = sa.doc("/test").await.unwrap();
+        doc.edit(&[splice(0, 0, "before")]).await.unwrap();
+        a.flush().await;
+        let b = env
+            // No concurrent poll may consume the edit before the budget
+            // takes effect. Only the explicit flush below drives B.
+            .second_device(
+                &a,
+                "B",
+                DeviceOpts {
+                    run: false,
+                    ..DeviceOpts::http_only()
+                },
+                KeyChoice::Primary,
+            )
+            .await;
+        b.flush().await;
+        let sb = b.sync.space_by_id(sa.id()).await.unwrap();
+        let copy = sb.doc("/test").await.unwrap();
+        assert_eq!(copy.read().await.unwrap().text(), "before");
+        doc.edit(&[splice(6, 0, " and after")]).await.unwrap();
+        a.flush().await;
+        let limited = fsync_document::test_memory_budget(64);
+        let stopped = b.try_flush().await;
+        drop(limited);
+        assert!(matches!(stopped, Err(Error::DocumentMemory)), "{stopped:?}");
+        assert!(b.sync.status().waiting_for_memory.contains(&sb.id()));
+        assert_eq!(copy.read().await.unwrap().text(), "before");
+        b.flush().await;
+        assert_eq!(copy.read().await.unwrap().text(), "before and after");
+        assert!(b.sync.status().waiting_for_memory.is_empty());
+    });
+}

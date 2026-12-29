@@ -75,10 +75,11 @@ pub(super) async fn list(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
 fn retry_space(e: &Error) -> bool {
     matches!(
         e,
-        Error::Server {
-            code: ErrorCode::Internal | ErrorCode::Unavailable | ErrorCode::RateLimited,
-            ..
-        }
+        Error::DocumentMemory
+            | Error::Server {
+                code: ErrorCode::Internal | ErrorCode::Unavailable | ErrorCode::RateLimited,
+                ..
+            }
     )
 }
 
@@ -91,7 +92,11 @@ async fn retry(
     let mut backoff = Backoff::new();
     loop {
         let hinted = error.problem().and_then(|p| p.retry_after).unwrap_or(0);
-        let delay = backoff.next_delay().max(hinted.saturating_mul(1000));
+        let delay = if matches!(error, Error::DocumentMemory) {
+            super::MEMORY_RETRY_MS
+        } else {
+            backoff.next_delay().max(hinted.saturating_mul(1000))
+        };
         inner.host.clock.sleep_ms(delay).await;
         if !cell.rec.borrow().followed || cell.is_faulted() {
             return Ok(());

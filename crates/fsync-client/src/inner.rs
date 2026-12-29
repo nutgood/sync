@@ -460,6 +460,19 @@ impl Inner {
         self.update_status(|s| s.online = online);
     }
 
+    pub(crate) fn document_wait(&self, cell: &SpaceCell, waiting: bool) {
+        let waiting = waiting && cell.rec.borrow().followed && !cell.is_faulted();
+        if self.status.borrow().waiting_for_memory.contains(&cell.id) != waiting {
+            self.update_status(|s| {
+                if waiting {
+                    s.waiting_for_memory.insert(cell.id);
+                } else {
+                    s.waiting_for_memory.remove(&cell.id);
+                }
+            });
+        }
+    }
+
     pub(crate) fn refresh_engine_status(&self, cell: &SpaceCell) {
         let required = cell.needs_update();
         if self.status.borrow().update_required.contains(&cell.id) != required {

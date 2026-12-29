@@ -29,6 +29,8 @@ pub struct Status {
     /// Followed spaces whose verified policy requires a newer client.
     /// These spaces can stop receiving changes even with an empty outbox.
     pub update_required: BTreeSet<SpaceId>,
+    /// Spaces waiting to retry a document that exceeded this device's memory budget.
+    pub waiting_for_memory: BTreeSet<SpaceId>,
 }
 
 /// A warning shown before completing an invitation to a new account (C-13.4).

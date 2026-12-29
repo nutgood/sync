@@ -472,7 +472,7 @@ fn only_failures_shared_by_every_device_decide_the_outcome_of_an_update() {
     }
     assert!(matches!(
         super::verdict::<()>(Err(E::Memory)),
-        Err(Error::Host(_))
+        Err(Error::DocumentMemory)
     ));
     assert!(matches!(super::verdict::<()>(Err(E::Rng)), Err(Error::Rng)));
 }

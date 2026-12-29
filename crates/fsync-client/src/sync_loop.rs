@@ -118,6 +118,9 @@ async fn catch_up_listed(
     )
     .await;
     let covered = guard(inner, cell, r).await?;
+    if covered {
+        inner.document_wait(cell, false);
+    }
     if pending && cell.rec.borrow().pending_promotion.is_none() {
         inner.wake(Wake::Refresh);
     }
@@ -516,6 +519,9 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
     for (cell, followed) in changes.values() {
         newly_followed |= *followed;
         cell.rec.borrow_mut().followed = *followed;
+        if !*followed {
+            inner.document_wait(cell, false);
+        }
         inner.refresh_engine_status(cell);
         inner.emit(Event::SpaceAccessChanged { space: cell.id });
     }
@@ -576,6 +582,9 @@ fn followed(inner: &Inner) -> Vec<Rc<SpaceCell>> {
         .collect()
 }
 
+// One stuck fold must not turn into a tight allocation loop.
+const MEMORY_RETRY_MS: u64 = 60_000;
+
 /// Catch up the other spaces even if one backend asks for a retry. Surface
 /// transport failures, including a rate limit's retry hint, to explicit flushes.
 async fn catch_up_all(inner: &Inner) -> Result<(), Error> {
@@ -585,6 +594,9 @@ async fn catch_up_all(inner: &Inner) -> Result<(), Error> {
             Ok(()) => {}
             Err(Error::Store(e)) => return Err(Error::Store(e)),
             Err(Error::Offline) => return Err(Error::Offline),
+            Err(e @ Error::DocumentMemory) => {
+                retry.get_or_insert(e);
+            }
             Err(e) if crate::membership::transient(&e) => {
                 retry.get_or_insert(e);
             }
@@ -640,6 +652,10 @@ async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<
                 continue;
             }
             Err(Error::Store(e)) => return Err(Error::Store(e)),
+            Err(Error::DocumentMemory) => {
+                pass.stopped = Some(Error::DocumentMemory);
+                MEMORY_RETRY_MS
+            }
             // Includes pulls before signing and after an accepted append.
             Err(e) if crate::membership::transient(&e) => {
                 if matches!(e, Error::Offline) {
@@ -683,7 +699,19 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
     }
     let mut retries = FlushRetries::new();
     for pass_index in 0..64 {
-        catch_up_all(inner).await?;
+        if let Err(e) = catch_up_all(inner).await {
+            if matches!(e, Error::DocumentMemory) {
+                // Let independent queues progress, but don't retry the same
+                // large fold in this foreground pass or report success.
+                let until = inner.now_ms().saturating_add(MEMORY_RETRY_MS);
+                for &id in &inner.status.borrow().waiting_for_memory {
+                    retries.insert(id, (until, Backoff::new()));
+                }
+                flush_all_settled(inner, &mut retries).await?;
+                crate::outbox::refresh_counts(inner).await?;
+            }
+            return Err(e);
+        }
         // Reconcile delegates once per explicit flush. A new history break
         // may enqueue rewraps, which this same pass must also settle.
         if pass_index == 0
@@ -701,6 +729,9 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
             let st = inner.status.borrow();
             st.pending_batches > st.blocked.len() as u64
         })? && (pass.waiting || pass.retry.is_some());
+        if matches!(pass.stopped, Some(Error::DocumentMemory)) {
+            return Err(Error::DocumentMemory);
+        }
         if !pending {
             catch_up_all(inner).await?;
             // A history-break checkpoint must follow the final committed rewrap
@@ -1351,6 +1382,7 @@ fn poll_delay(result: Result<bool, Error>, backoff: &mut Backoff) -> Result<u64,
             Ok(0)
         }
         Ok(false) => Ok(backoff.next_delay()),
+        Err(Error::DocumentMemory) => Ok(MEMORY_RETRY_MS),
         Err(Error::Store(e)) => Err(Error::Store(e)),
         Err(e) => Ok(e
             .problem()

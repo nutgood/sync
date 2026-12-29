@@ -37,6 +37,9 @@ pub enum Error {
     /// This device holds no key for the space or epoch (C-8.4).
     #[error("no key for this space or epoch")]
     KeyUnavailable,
+    /// This device cannot currently fit an otherwise valid document in memory.
+    #[error("This device needs more memory to open the document. Close other apps and try again.")]
+    DocumentMemory,
     /// The space requires a newer reducer. Leave local writes untouched.
     #[error("Update Sync before opening this space. Keep your local data.")]
     UnsupportedEngine,

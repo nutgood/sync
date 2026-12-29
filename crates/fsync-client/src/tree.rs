@@ -411,7 +411,12 @@ pub(crate) async fn prov_locked(
     st: &mut SpaceState,
 ) -> Result<Rc<ProvTree>, Error> {
     cell.check_engine()?;
-    if let Some(p) = cell.prov.borrow().clone() {
+    // An interrupted fold takes the verified tree out of memory until
+    // its group is durable. Readers that need both layers must reload
+    // that last good tree even if the old provisional copy is cached.
+    if st.tree.is_some()
+        && let Some(p) = cell.prov.borrow().clone()
+    {
         return Ok(p);
     }
     build_prov(inner, cell, st)

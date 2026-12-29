@@ -49,6 +49,7 @@ pub(crate) async fn fault_space(
     *cell.status.borrow_mut() = SpaceStatus::Faulted(report.clone());
     inner.update_status(|s| {
         s.update_required.remove(&cell.id);
+        s.waiting_for_memory.remove(&cell.id);
         if !s.faulted.contains(&cell.id) {
             s.faulted.push(cell.id);
         }
@@ -67,6 +68,9 @@ pub(crate) async fn guard<T>(
     cell: &SpaceCell,
     r: Result<T, Error>,
 ) -> Result<T, Error> {
+    if matches!(r, Err(Error::DocumentMemory)) {
+        inner.document_wait(cell, true);
+    }
     if let Err(Error::Tamper(rep)) = &r
         && !cell.is_faulted()
     {
@@ -117,7 +121,11 @@ pub(crate) async fn apply_records(
     records: Vec<(u64, Head, Vec<u8>)>,
 ) -> Result<Applied, Error> {
     cell.check_not_faulted()?;
+    let before = cell.rec.borrow().seq;
     let r = apply_inner(inner, cell, st, records).await;
+    if matches!(r, Ok(Applied::Done)) && cell.rec.borrow().seq > before {
+        inner.document_wait(cell, false);
+    }
     guard(inner, cell, r).await
 }
 
