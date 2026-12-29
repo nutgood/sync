@@ -5,6 +5,7 @@ on:
     paths: &ios-paths
       - '.github/workflows/ios.yml'
       - 'iOS/**'
+      - 'macOS/Sources/DriveKit/**'
       - 'crates/**'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
