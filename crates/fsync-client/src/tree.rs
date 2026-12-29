@@ -74,7 +74,7 @@ impl PageStore for ClientPages {
                 .await
                 .map_err(terr)?;
             if v.is_none() {
-                v = crate::objects::cache::get(&inner, &id.0)
+                v = crate::objects::cache::get_intact(&inner, &id.0)
                     .await
                     .map_err(page_error)?;
             }

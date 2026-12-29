@@ -3,15 +3,15 @@
 //! and the cache (C-10.6).
 
 use futures::{FutureExt, StreamExt, future::LocalBoxFuture, stream::FuturesOrdered};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use fsync_chunk::consts::{FRAME_LEN_PREFIX, SEGMENT};
 use fsync_chunk::plaintext::{self, Plaintext, SegmentIndex};
 use fsync_chunk::{
-    ChunkRef, Content, Manifest, ReadSpan, SubManifest, edge_list, edges_hash, open_data_chunk,
-    open_data_segments, plan_range,
+    ChunkRef, Content, Manifest, ReadSpan, SubManifest, chunk_id, edge_list, edges_hash,
+    open_data_chunk, open_data_segments, plan_range,
 };
 use fsync_proto::ErrorCode;
 use fsync_proto::api::{ChunkRead, ReadChunk, ReadRequest};
@@ -37,6 +37,15 @@ pub(crate) enum Target {
 /// A chunk this client can serve locally: `Cache`, then `Pending` (C-10.4 step 2).
 async fn local(inner: &Inner, id: &ChunkId) -> Result<Option<Vec<u8>>, Error> {
     if let Some(b) = crate::objects::cache::get(inner, &id.0).await? {
+        return Ok(Some(b));
+    }
+    Ok(inner.db.blob_get(BlobKind::Pending, &id.0).await?)
+}
+
+/// As [`local`], leaving out a cached or pinned copy that is damaged. A pending
+/// copy is returned as it is, and fails verification if it is damaged.
+async fn intact(inner: &Inner, id: &ChunkId) -> Result<Option<Vec<u8>>, Error> {
+    if let Some(b) = crate::objects::cache::get_intact(inner, &id.0).await? {
         return Ok(Some(b));
     }
     Ok(inner.db.blob_get(BlobKind::Pending, &id.0).await?)
@@ -153,7 +162,7 @@ async fn containers(
     let mut out = HashMap::new();
     let mut missing = Vec::new();
     for id in ids {
-        match local(inner, id).await? {
+        match intact(inner, id).await? {
             Some(b) => {
                 out.insert(*id, b);
             }
@@ -584,7 +593,9 @@ impl Reader {
                 async move {
                     let mut prepared = source.prepare(&host, group, false).await?;
                     if let Some(verifier) = verifier {
-                        let plain = source.verify(&prepared, verifier.as_ref()).await?;
+                        let (plain, replaced) =
+                            source.verify(&host, &prepared, verifier.as_ref()).await?;
+                        prepared.fetched.extend(replaced);
                         // Cache only requested, authenticated whole containers.
                         // Defer side effects until this group reaches the front.
                         let mut verified = Vec::new();
@@ -818,13 +829,46 @@ impl Source {
         })
     }
 
+    /// A second chance for a local chunk that failed to open. If its bytes no
+    /// longer match its ID, drop the damaged copy and get another one, which
+    /// the caller has to verify. `None` if the bytes are intact, so that the
+    /// file itself is at fault, or if they belong to a pending write.
+    async fn replacement(
+        &self,
+        inner: &Inner,
+        id: ChunkId,
+        damaged: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        if chunk_id(damaged) == id {
+            return Ok(None);
+        }
+        super::cache::discard_damaged(inner, &id.0).await?;
+        if let Some(bytes) = intact(inner, &id).await? {
+            return Ok((chunk_id(&bytes) == id).then_some(bytes));
+        }
+        let whole = ReadChunk {
+            chunk_id: id,
+            first_segment: None,
+            last_segment: None,
+        };
+        let base = self.base.clone();
+        let manifest = &self.opened.manifest_id;
+        Ok(fetch(inner, &self.s, base, manifest, vec![whole], false)
+            .await?
+            .remove(&id))
+    }
+
     // Each full span still needs its own authenticated ref,
     // even when several spans point to the same ciphertext.
+    // Also returns verified replacements of damaged local chunks.
     async fn verify(
         &self,
+        inner: &Inner,
         prepared: &Prepared,
         verifier: &dyn crate::ChunkVerifier,
-    ) -> Result<Vec<Vec<u8>>, Error> {
+    ) -> Result<(Vec<Vec<u8>>, HashMap<ChunkId, Vec<u8>>), Error> {
+        let invalid = |e| Error::Protocol(format!("data chunk: {e}"));
+        let replaced = RefCell::new(HashMap::new());
         let mut work = futures::stream::iter(&prepared.group)
             .map(|span| async {
                 let reference = &self.opened.refs[span.chunk];
@@ -838,15 +882,28 @@ impl Source {
                 {
                     return Ok(data);
                 }
-                open_data_chunk(reference, container)
-                    .map_err(|e| Error::Protocol(format!("data chunk: {e}")))
+                let failed = match open_data_chunk(reference, container) {
+                    Ok(data) => return Ok(data),
+                    Err(e) => invalid(e),
+                };
+                if !prepared.have.contains_key(&span.id) {
+                    return Err(failed);
+                }
+                let bytes = self
+                    .replacement(inner, span.id, container)
+                    .await?
+                    .ok_or(failed)?;
+                let data = open_data_chunk(reference, &bytes).map_err(invalid)?;
+                replaced.borrow_mut().insert(span.id, bytes);
+                Ok(data)
             })
             .buffered(4);
         let mut out = Vec::with_capacity(prepared.group.len());
         while let Some(piece) = work.next().await {
             out.push(piece?);
         }
-        Ok(out)
+        drop(work);
+        Ok((out, replaced.into_inner()))
     }
 
     async fn open(
@@ -882,11 +939,24 @@ impl Source {
             let x = (data_start + u64::from(sp.skip)) as usize;
             let y = x + sp.take as usize;
             if let Some(b) = have.get(&sp.id) {
-                let plain = self
-                    .read_chunk(r, b)
-                    .map_err(|e| Error::Protocol(format!("data chunk: {e}")))?;
+                let invalid = |e| Error::Protocol(format!("data chunk: {e}"));
+                let plain = match self.read_chunk(r, b) {
+                    Ok(plain) => plain,
+                    Err(e) => {
+                        let bytes = self
+                            .replacement(inner, sp.id, b)
+                            .await?
+                            .ok_or_else(|| invalid(e))?;
+                        let plain = self.read_chunk(r, &bytes).map_err(invalid)?;
+                        if cache {
+                            verified.push(sp.id);
+                        }
+                        have.insert(sp.id, bytes);
+                        plain
+                    }
+                };
                 if let Some(sink) = pin {
-                    sink.keep(inner, sp.id, b).await?;
+                    sink.keep(inner, sp.id, &have[&sp.id]).await?;
                 } else {
                     out.push(take_plain(plain, x, y)?);
                 }

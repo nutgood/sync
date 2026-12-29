@@ -141,6 +141,12 @@ signals changes. Once the client knows membership has ended it stops listing
 the selections. Reconciliation releases their protected storage. Remote
 revocation cannot erase data already downloaded.
 
+A cached or pinned container that no longer matches its ID is deleted when
+a read finds it, and fetched and verified again once. If it was pinned, the
+selections that need it report `Unavailable` until a refresh stores it again.
+Offline, that read returns `Offline`. Pending uploads are never discarded,
+even if they are damaged, since they can be the only copy of a write.
+
 ## What counts toward the limit
 
 The default `SyncPolicy.pin_limit_bytes` is 1 GiB, separate from the ordinary
@@ -176,7 +182,7 @@ the device. Fetching missing pages and objects still creates network requests.
 Run from the workspace root.
 
 ```sh
-cargo test --locked -p fsync-client --lib -- pins:: document::verification_tests
+cargo test --locked -p fsync-client --lib -- pins:: repair_tests:: document::verification_tests
 cargo test --locked -p fsync-client-native blob_layout
 cargo test --locked -p fsync-e2e --test e2e -- pins:: sqlite::pinned_database
 ./drive.sh test offline.spec.ts sqlite.spec.ts

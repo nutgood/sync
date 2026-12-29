@@ -313,6 +313,45 @@ pub(crate) async fn get(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>,
     Ok(v)
 }
 
+fn matches(id: &[u8; 32], bytes: &[u8]) -> bool {
+    fsync_chunk::chunk_id(bytes).0 == *id
+}
+
+/// As [`get`], but only if the bytes still match their ID. Discards damaged
+/// copies, so the caller can fetch the container again. For small metadata.
+/// Data chunks are hashed when they are opened, and repaired only on failure.
+pub(crate) async fn get_intact(inner: &Inner, id: &[u8; 32]) -> Result<Option<Vec<u8>>, Error> {
+    match get(inner, id).await? {
+        Some(bytes) if !matches(id, &bytes) => {
+            discard_damaged(inner, id).await?;
+            Ok(get(inner, id).await?.filter(|b| matches(id, b)))
+        }
+        found => Ok(found),
+    }
+}
+
+/// Delete the pinned and cached copies of `id` that no longer match it. Look
+/// at the stored bytes again under each area's lock: another reader may have
+/// replaced them already. Pending uploads can be the only copy of a write
+/// and are never touched.
+pub(crate) async fn discard_damaged(inner: &Inner, id: &[u8; 32]) -> Result<(), Error> {
+    crate::pins::discard_damaged(inner, id).await?;
+    let _update = inner.cache_writes.updates.lock().await;
+    let Some(bytes) = inner.db.blob_get(BlobKind::Cache, id).await? else {
+        return Ok(());
+    };
+    if matches(id, &bytes) {
+        return Ok(());
+    }
+    // As for an eviction, stop tracking it only after the store is done.
+    inner.db.blob_delete(BlobKind::Cache, id).await?;
+    let mut batch = WriteBatch::default();
+    batch.delete(table::META, cache_size_key(id));
+    inner.db.commit(batch).await?;
+    inner.cache_lru.borrow_mut().remove(id);
+    Ok(())
+}
+
 /// Deletes the least recently used `Cache` blobs beyond `cache_limit_bytes`.
 pub(crate) async fn evict(inner: &Inner) -> Result<(), Error> {
     evict_to(inner, inner.config.policy.cache_limit_bytes).await

@@ -7,6 +7,7 @@ mod applications;
 mod work;
 pub use applications::StreamPin;
 use applications::{AppKey, AppSaved};
+pub(crate) use work::discard_damaged;
 use work::{Owner, Retry, Slot, Stamp, Ticket, Work, discard, enter, give_up};
 
 use std::cell::{Cell, RefCell};

@@ -120,7 +120,8 @@ pub(super) async fn open(
         .await?
     {
         bytes
-    } else if let Some(bytes) = crate::objects::cache::get(inner, &input.manifest_id).await? {
+    } else if let Some(bytes) = crate::objects::cache::get_intact(inner, &input.manifest_id).await?
+    {
         bytes
     } else {
         fetched = true;

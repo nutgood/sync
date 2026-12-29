@@ -112,6 +112,13 @@ pub(super) struct AppSaved {
 }
 
 impl AppSaved {
+    /// A container is gone from this device. Fetch it on the next refresh.
+    pub(super) fn lost(&mut self) {
+        self.generation = None;
+        self.issue = Some(PinState::Unavailable);
+        self.retry = Retry::default();
+    }
+
     fn state(&self, cell: &SpaceCell) -> PinState {
         if let Some(issue) = self.issue {
             return issue;

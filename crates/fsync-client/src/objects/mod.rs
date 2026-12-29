@@ -770,4 +770,6 @@ pub(crate) fn expect_found(w: Walk) -> Result<NodeId, Error> {
 }
 
 #[cfg(test)]
+mod repair_tests;
+#[cfg(test)]
 pub(crate) mod tests;

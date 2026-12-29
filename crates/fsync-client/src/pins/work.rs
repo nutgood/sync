@@ -178,6 +178,15 @@ impl Work {
             .any(|p| p.get(id).is_some_and(|p| p.stored))
     }
 
+    /// The stored bytes are gone. An attempt that relied on them cannot commit.
+    fn lost(&self, id: &ChunkId) {
+        for parts in self.parts.borrow_mut().values_mut() {
+            if let Some(part) = parts.get_mut(id) {
+                part.stored = false;
+            }
+        }
+    }
+
     /// Bytes this selection holds outside every committed index.
     pub(super) fn size(&self, pins: &Pins, slot: Slot) -> u64 {
         self.parts.borrow().get(&slot).map_or(0, |parts| {
@@ -332,6 +341,50 @@ pub(super) async fn discard(inner: &Inner, slot: Slot, more: Vec<ChunkId>) -> Re
     let ids = pins.work.release(slot);
     collect(inner, ids.into_iter().chain(more)).await?;
     pins.interrupted.set(before);
+    Ok(())
+}
+
+/// Drop a pinned container whose bytes no longer match its ID. Selections
+/// that need it become unavailable until a refresh stores it again.
+pub(crate) async fn discard_damaged(inner: &Inner, id: &[u8; 32]) -> Result<(), Error> {
+    let pins = &inner.pins;
+    if !pins.has_blob(id) {
+        return Ok(());
+    }
+    let _guard = enter(inner).await?;
+    let chunk = ChunkId(*id);
+    if let Some(bytes) = inner.db.blob_get(BlobKind::Pinned, id).await?
+        && fsync_chunk::chunk_id(&bytes) == chunk
+    {
+        return Ok(());
+    }
+    // Hosts skip a write if the blob exists, so it has to go first.
+    pins.interrupted.set(true);
+    inner.db.blob_delete(BlobKind::Pinned, id).await?;
+    pins.work.lost(&chunk);
+    if pins.held.borrow_mut().remove(&chunk).is_some() {
+        pins.missing.borrow_mut().insert(chunk);
+    }
+    let mut spaces = BTreeSet::new();
+    for (key, pin) in pins.saved.borrow_mut().iter_mut() {
+        if pin.record.chunks().any(|c| c.0 == chunk) {
+            pin.generation = None;
+            pin.issue = Some(PinState::Unavailable);
+            pin.retry = Retry::default();
+            spaces.insert(key.0);
+        }
+    }
+    for (key, pin) in pins.apps.borrow_mut().iter_mut() {
+        if pin.record.chunks().any(|c| c.0 == chunk) {
+            pin.lost();
+            spaces.insert(key.0);
+        }
+    }
+    pins.interrupted.set(false);
+    for space in spaces {
+        inner.emit(Event::PinsChanged { space });
+    }
+    pins.wake();
     Ok(())
 }
 

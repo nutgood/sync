@@ -204,6 +204,10 @@ impl crate::host::LocalStore for CountingStore {
                 return Err(err);
             }
         }
+        // Real hosts keep an existing blob, whatever its bytes are.
+        if self.inner.blob_get(kind, id).await?.is_some() {
+            return Ok(());
+        }
         self.inner.blob_put(kind, id, bytes).await
     }
 
