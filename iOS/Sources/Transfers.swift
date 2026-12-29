@@ -98,14 +98,30 @@ extension DriveStore {
                 try PreparedFile.localCopy(item, root: root)
             }.value
         }
+        try Task.checkCancellation()
         guard !transferring else { throw DriveError.message("Wait for the current transfer to finish.") }
+        let id = UUID()
         transferring = true
-        defer { transferring = false }
+        downloadID = id
+        defer { transferring = false; downloadID = nil }
         let copy = try PreparedFile(name: item.name)
         var fields: [String: Any] = ["node": item.id, "destination": copy.url.path]
         if let version { fields["version"] = version }
-        let result = try await request("download", fields)
+        // Closing a preview in any way cancels its task. Stop the transfer
+        // too, so that it can't block the next one.
+        let result = try await withTaskCancellationHandler {
+            try await request("download", fields)
+        } onCancel: {
+            Task { @MainActor in self.cancelDownload(id) }
+        }
         if result.cancelled == true { throw CancellationError() }
         return copy
+    }
+
+    /// The worker cancels whichever transfer is active. Only ask while this
+    /// one still holds the slot.
+    private func cancelDownload(_ id: UUID) {
+        guard downloadID == id else { return }
+        Task { _ = try? await request("cancelTransfer") }
     }
 }

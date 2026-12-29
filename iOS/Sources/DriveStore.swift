@@ -53,6 +53,7 @@ final class DriveStore {
     var error: String?
     @ObservationIgnored private var worker: Worker?
     @ObservationIgnored private var disconnecting = false
+    @ObservationIgnored var downloadID: UUID?
 
     var privacy: SpacePrivacy? { status?.storage?.confidentiality }
     func privacy(of id: String) -> SpacePrivacy? {
@@ -174,7 +175,11 @@ final class DriveStore {
     }
 
     func disconnect() async {
-        guard let worker, let profile, !disconnecting, !transferring else { return }
+        guard let worker, let profile, !disconnecting else { return }
+        guard !transferring else {
+            error = "Finish or cancel the current transfer before disconnecting."
+            return
+        }
         disconnecting = true
         defer { disconnecting = false }
         do {

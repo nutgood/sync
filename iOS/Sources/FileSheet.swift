@@ -180,10 +180,7 @@ struct DownloadPreview: View {
                         ProgressView(value: progress.fraction)
                         Text("\(fileSize(progress.bytes)) of \(fileSize(progress.total))").font(.caption)
                     } else { ProgressView("Opening file…") }
-                    Button("Cancel", role: .cancel) {
-                        if drive.transferring { drive.send("cancelTransfer") }
-                        dismiss()
-                    }
+                    Button("Cancel", role: .cancel) { dismiss() }
                 }.padding(30)
             }
         }
@@ -201,7 +198,10 @@ struct DownloadPreview: View {
                 try Task.checkCancellation()
                 preview = text
                 copy = file
-            } catch is CancellationError { dismiss() }
+            } catch is CancellationError {
+                // Cancelled from elsewhere, not by closing this preview.
+                if !Task.isCancelled { dismiss() }
+            }
             catch { failure = error.localizedDescription }
         }
     }
