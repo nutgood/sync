@@ -5,6 +5,7 @@
   import { count, errorText, timestamp, type AdminApi, type Summary } from "./api";
   import Button from "../ui/Button.svelte";
   import ImportSettings, { type ImportChange, type Source, type Selected } from "./ImportSettings.svelte";
+  import StorageIssues from "../StorageIssues.svelte";
   import { audienceLabel } from "../serverAccess";
   import Modal from "../ui/Modal.svelte";
   import Spinner from "../ui/Spinner.svelte";
@@ -251,6 +252,7 @@
             {#if visible.checked_ms}<div><dt>Last checked</dt><dd>{timestamp(visible.checked_ms)}</dd></div>{/if}
           </dl>
           {#if visible.reason}<p class="op-warning">{visible.reason}</p>{/if}
+          <StorageIssues status={visible}/>
           {#if visible.state==="awaiting_approval"}<small>Only the owner can approve external file access from Drive.</small>{/if}
           <button class="text-button" onclick={()=>load()} disabled={busy}>Refresh status</button>
         </div>

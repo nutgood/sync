@@ -40,7 +40,13 @@ export interface StorageStatus {
   /** Items in an imported tree cannot move into separately shared spaces. */
   imported?: boolean;
   server_sharing?: ServerSharing;
+  /** Items that need attention, for the owner only. The list is limited
+   * by the server and issue_count includes the rest. */
+  issues?: StorageIssue[];
+  issue_count?: number;
 }
+/** One item which stays unchanged on both sides while others sync. */
+export interface StorageIssue { path: string; reason: string }
 /** Exact listing returned by reviewNative. Keep the ticket unchanged. */
 export interface ImportPlan {
   space_id: string;

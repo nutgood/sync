@@ -2,6 +2,7 @@
   import { CircleAlert, CircleCheck, Clock3, FolderSync, LockKeyhole } from "@lucide/svelte";
   import { message, type Bridge } from "./bridge";
   import ServerSharing from "./ServerSharing.svelte";
+  import StorageIssues from "./StorageIssues.svelte";
   import { audienceLabel } from "./serverAccess";
   import type { ImportPlan, Space, StorageStatus, ServerAccess } from "./types";
   import { readable } from "./common";
@@ -33,7 +34,7 @@
   const ready=$derived(online && !stale && phase==="published");
   const approval=$derived((phase==="awaiting_approval" || phase==="paused") && status?.can_activate);
   const label=$derived(!online || stale ? "Last known status" :
-    ready ? "Published" : phase==="failed" ? "Retrying" :
+    ready ? "Published" : phase==="failed" ? (status?.issue_count ? "Needs attention" : "Retrying") :
     phase==="paused" ? (approval ? "Paused · Review access" : "Paused") : phase==="pending" ? "Publication pending" :
     approval ? (source ? "Review import" : "Review access") : space.role==="owner" ? "Primary device needed" : "Owner approval needed");
 
@@ -195,6 +196,7 @@
           {:else if phase==="failed"}
             <p role="alert">{status.reason || "The last check failed."} The server will retry automatically.</p>
           {/if}
+          <StorageIssues {status}/>
         {/if}
         {#if sharing && (space.role==="owner" || sharing.access!=="off")}
           {#key spaceId+sharing.access+sharing.limit+sharing.can_manage}
