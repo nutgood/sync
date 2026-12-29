@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod consistency;
+#[cfg(test)]
+mod poll_tests;
 mod resume;
 mod subscriptions;
 
@@ -1500,64 +1502,124 @@ async fn poll_session(
     wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
     backoff: &mut Backoff,
     retry_live: bool,
-    mut pulls: resume::Pulls<'_>,
+    pulls: resume::Pulls<'_>,
 ) -> Result<Option<Connected>, Error> {
-    complete_invites(inner).await?;
     inner.set_online(true);
     backoff.reset();
-    let probe = reconnect(inner, retry_live);
-    futures::pin_mut!(probe);
-    pulls.follow(&BTreeSet::new(), 0);
+    // One slot is enough. A request during a flush asks for one more pass.
+    let (flush, requests) = futures::channel::mpsc::channel(0);
+    let (events, wakes) = futures::channel::mpsc::unbounded();
+    // Neither an upload nor a handler waiting for a lock may hold up the
+    // other, a shutdown or a recovered socket.
+    let mut outbox = inner.db.background(poll_outbox(inner, requests));
+    let mut spaces = inner.db.background(poll_spaces(inner, wakes, pulls));
+    let result = {
+        let stop = select(
+            Box::pin(poll_wakes(inner, wake_rx, flush, events)),
+            Box::pin(reconnect(inner, retry_live)),
+        );
+        match select(stop, select(&mut outbox, &mut spaces)).await {
+            Either::Left((Either::Left(_), _)) => Ok(None),
+            Either::Left((Either::Right((connection, _)), _)) => connection.map(Some),
+            Either::Right((Either::Left((r, _)) | Either::Right((r, _)), _)) => r.map(|_| None),
+        }
+    };
+    // Abandon requests, but let local commits reach the in-memory replica.
+    // The next session lists, follows and flushes everything again, so it
+    // needs neither the wakes nor the other errors dropped here.
+    let (outbox, spaces) = futures::join!(outbox.finish_writes(), spaces.finish_writes());
+    for finished in [outbox, spaces].into_iter().flatten() {
+        if let Err(Error::Store(e)) = finished {
+            if let Ok(Some(connected)) = &result {
+                connected.rt.close().await;
+            }
+            return Err(Error::Store(e));
+        }
+    }
+    result
+}
+
+/// Route wakes to the two workers. Return on shutdown.
+async fn poll_wakes(
+    inner: &Inner,
+    wake_rx: &mut futures::channel::mpsc::UnboundedReceiver<Wake>,
+    mut flush: futures::channel::mpsc::Sender<()>,
+    events: futures::channel::mpsc::UnboundedSender<Wake>,
+) {
+    while !inner.shutdown.get() {
+        match wake_rx.next().await {
+            None | Some(Wake::Shutdown) => return,
+            Some(Wake::Outbox(_)) => {
+                let _ = flush.try_send(()); // full: a pass is already due
+            }
+            Some(Wake::Live) => {} // long-poll has no live path
+            Some(w @ (Wake::Refresh | Wake::Followed)) => {
+                let _ = events.unbounded_send(w);
+            }
+        }
+    }
+}
+
+/// The only outbox worker of a long-poll session: one pass at a time, on
+/// connect, on request and when a space's retry is due.
+async fn poll_outbox(
+    inner: &Inner,
+    mut requests: futures::channel::mpsc::Receiver<()>,
+) -> Result<(), Error> {
     let mut retries = FlushRetries::new();
-    let mut retry_at = flush_all(inner, &mut retries)
-        .await?
-        .map(|ms| inner.now_ms().saturating_add(ms));
+    loop {
+        let request = match flush_all(inner, &mut retries).await? {
+            None => requests.next().await,
+            Some(ms) => match select(requests.next(), inner.host.clock.sleep_ms(ms)).await {
+                Either::Left((request, _)) => request,
+                Either::Right(_) => Some(()),
+            },
+        };
+        if request.is_none() {
+            return Ok(());
+        }
+    }
+}
+
+async fn poll_spaces(
+    inner: &Inner,
+    mut wakes: futures::channel::mpsc::UnboundedReceiver<Wake>,
+    mut pulls: resume::Pulls<'_>,
+) -> Result<(), Error> {
+    complete_invites(inner).await?;
+    pulls.follow(&BTreeSet::new(), 0);
     let mut last_refresh = inner.now_ms();
     let mut last_quota = inner.now_ms();
     let mut last_tick = inner.now_ms();
     loop {
-        if inner.shutdown.get() {
-            return Ok(None);
-        }
         let now = inner.now_ms();
-        let mut deadline = (last_refresh + SPACE_LIST_REFRESH_MS)
+        let deadline = (last_refresh + SPACE_LIST_REFRESH_MS)
             .min(last_quota + QUOTA_RETRY_MS)
             .min(last_tick + TICK_MS);
-        if let Some(t) = retry_at {
-            deadline = deadline.min(t);
-        }
         let sleep = inner
             .host
             .clock
             .sleep_ms(deadline.saturating_sub(now).max(1));
         let poll_next = pulls.next();
         let next = select(
-            Box::pin(wake_rx.next()),
+            wakes.next(),
             Box::pin(select(Box::pin(sleep), Box::pin(poll_next))),
         );
-        let tick = match select(&mut probe, next).await {
-            Either::Left((connection, _)) => return connection.map(Some),
-            Either::Right((tick, _)) => match tick {
-                Either::Left((w, _)) => Tick::Wake(w),
-                Either::Right((Either::Left(_), _)) => Tick::Timer,
-                Either::Right((Either::Right((event, _)), _)) => event,
-            },
+        let tick = match next.await {
+            Either::Left((w, _)) => Tick::Wake(w),
+            Either::Right((Either::Left(_), _)) => Tick::Timer,
+            Either::Right((Either::Right((event, _)), _)) => event,
         };
         match tick {
             Tick::Failed(e) => return Err(e),
-            Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(None),
+            Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(()),
             Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
                 if w == Wake::Refresh {
                     resume::list(inner).await?;
                 }
                 pulls.follow(&BTreeSet::new(), 0);
             }
-            Tick::Wake(Some(Wake::Outbox(_))) => {
-                retry_at = flush_all(inner, &mut retries)
-                    .await?
-                    .map(|ms| inner.now_ms().saturating_add(ms));
-            }
-            Tick::Wake(Some(Wake::Live)) => {} // long-poll has no live path
+            Tick::Wake(Some(Wake::Outbox(_) | Wake::Live)) => {} // see poll_wakes
             Tick::Poll(s, r) => pulls.repoll(s, r).await?,
             Tick::Timer => {
                 let now = inner.now_ms();
@@ -1576,11 +1638,6 @@ async fn poll_session(
                 if now >= last_tick + TICK_MS {
                     last_tick = now;
                     periodic(inner).await?;
-                }
-                if retry_at.is_some_and(|t| now >= t) {
-                    retry_at = flush_all(inner, &mut retries)
-                        .await?
-                        .map(|ms| inner.now_ms().saturating_add(ms));
                 }
             }
             Tick::Frame(_) | Tick::Flushed(..) => {}
