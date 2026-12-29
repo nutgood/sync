@@ -650,6 +650,42 @@ test("a briefly busy server does not stop a folder upload",async({page,drive,con
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("restoring again after a lost reply waits for the first restore",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    const original=await readFile(join(root,"Sailing notes.md"),"utf8");
+    await open(page,"Sailing notes.md").click();
+    await button(page,"Edit").click();
+    await field(page,"File contents").fill("Changed");
+    await button(page,"Save").click();
+    await expect(dialog(page)).toHaveCount(0);
+    let lose=true;
+    const keys=new Set<string>();
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(route.request().postDataJSON()?.op!=="restore")return route.continue();
+      keys.add(route.request().headers()["idempotency-key"]);
+      if(!lose)return route.continue();
+      expect((await route.fetch()).ok()).toBe(true);
+      return route.abort("failed");
+    });
+    await action(page,"Sailing notes.md","Version history");
+    await button(page,"Restore").click();
+    await button(page,"Restore version").click();
+    const alert=dialog(page).getByRole("alert");
+    await expect(alert).toContainText("may still be restoring");
+    lose=false;
+    await button(page,"Restore version").click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect(await readFile(join(root,"Sailing notes.md"),"utf8")).toBe(original);
+    expect(keys.size).toBe(1);
+    // One restore adds one version to the original and the edit.
+    await action(page,"Sailing notes.md","Version history");
+    await expect(button(page,"Download previous version")).toHaveCount(2);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("native documents move from Quick edit into full Writer and back to the same file",async({page,drive,context,browserName})=>{
   const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
   test.skip(!mirror||browserName!=="chromium","Uses the verified Office mirror with worker WebGL");

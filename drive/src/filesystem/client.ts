@@ -75,6 +75,9 @@ type Progress=(done:number,total:number)=>void;
 // The server had no room for the request and hasn't started it.
 const busy=(e:unknown)=>/unavailable|rate_limited/.test(message(e));
 const lost=(e:unknown)=>e instanceof OfflineError;
+const signedOut=(e:unknown)=>/unauthorized|signin_required|Sign in again/.test(message(e));
+// None of these say whether an earlier attempt at the request succeeded.
+const unsettled=(e:unknown)=>lost(e) || busy(e) || signedOut(e) || message(e).includes("internal");
 
 // Other people's transfers can keep a server busy for a few seconds, so
 // wait longer for it than for a connection, and at least as long as it asks.
@@ -100,9 +103,11 @@ export async function retry<T>(fn:()=>Promise<T>,signal?:AbortSignal,again=(e:un
 }
 
 export class LibraryClient {
+  // Keys of requests without a definite answer.
+  private keys=new Map<string,string>();
   constructor(readonly bridge:Bridge,readonly library:Library){}
-  async request<K extends Response["kind"]>(action:Action,kind:K):Promise<Extract<Response,{kind:K}>>{
-    const result=await this.bridge.call("filesystem",{library:this.library.id,action});
+  async request<K extends Response["kind"]>(action:Action,kind:K,key?:string):Promise<Extract<Response,{kind:K}>>{
+    const result=await this.bridge.call("filesystem",{library:this.library.id,action,key});
     if(result.kind!==kind)throw Error("Unexpected response from the library.");
     return result as Extract<Response,{kind:K}>;
   }
@@ -127,6 +132,23 @@ export class LibraryClient {
       }
       if(page.next===null)return page;
     }
+  }
+
+  // Asking again after a lost reply repeats the first key. The server then
+  // waits for that request or returns its result instead of starting another.
+  async once(action:Extract<Action,{op:"restore"}>){
+    const id=JSON.stringify(action);
+    const key=this.keys.get(id)??crypto.randomUUID();
+    this.keys.set(id,key);
+    let open=false;
+    try{return (await retry(()=>this.request(action,"entry",key),undefined,busy)).entry;}
+    catch(e){
+      open=unsettled(e);
+      // Copying a large version back can outlast the connection.
+      if(open && !busy(e) && !signedOut(e))
+        throw Error("The server may still be restoring this item. Wait a moment, then try again to check.");
+      throw e;
+    }finally{if(!open)this.keys.delete(id);}
   }
 
   async read(file:NativeEntry,start:number,end:number,signal:AbortSignal,version?:Version,

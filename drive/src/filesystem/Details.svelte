@@ -82,12 +82,12 @@
           await client.request({op:"move",target:target(dialog.file),parent:folder??dialog.file.parent,name:validate(name)},"entry");
           success(dialog.kind==="move"?"Moved to folder":"Name updated");break;
         case "restore":
-          await client.request({op:"restore",target:target(dialog.file),parent:root?0:undefined,name:validate(name)},"entry");
+          await client.once({op:"restore",target:target(dialog.file),parent:root?0:undefined,name:validate(name)});
           success("Restored from library trash");break;
         case "versions":
           if(restore){
-            await client.request({op:"restore",target:target(dialog.file),version:restore.version,
-              ...(dialog.file.deleted!==null?{name:validate(name),parent:root?0:undefined}:{})},"entry");
+            await client.once({op:"restore",target:target(dialog.file),version:restore.version,
+              ...(dialog.file.deleted!==null?{name:validate(name),parent:root?0:undefined}:{})});
             success("Saved the restored version");
             break;
           }

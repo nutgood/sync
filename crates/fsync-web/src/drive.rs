@@ -319,6 +319,8 @@ enum Command {
     Filesystem {
         library: String,
         action: fsync_proto::filesystem::Action,
+        /// Repeats an earlier mutation whose reply never arrived.
+        key: Option<String>,
     },
     FilesystemRead {
         library: String,
@@ -706,10 +708,16 @@ impl Drive {
         const WINDOW: u32 = PART * IN_FLIGHT as u32;
         match cmd {
             FilesystemSpaces => return Ok(json!(self.device()?.filesystem_spaces().await?)),
-            Filesystem { library, action } => {
-                return Ok(json!(
-                    self.device()?.filesystem(&library)?.action(action).await?
-                ));
+            Filesystem {
+                library,
+                action,
+                key,
+            } => {
+                let files = self.device()?.filesystem(&library)?;
+                return Ok(json!(match key {
+                    Some(key) => files.action_with_key(action, key).await?,
+                    None => files.action(action).await?,
+                }));
             }
             FilesystemRead { library, read } => {
                 let end = read
