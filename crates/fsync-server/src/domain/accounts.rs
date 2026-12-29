@@ -981,9 +981,8 @@ pub async fn reset_cancel(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
     let st = state.clone();
     let ctx = ctx.clone();
     let receipt = crate::idempotency::receipt();
-    let email = run_write(
-        state.meta.clone(),
-        move |tx| -> ApiResult<Option<Option<String>>> {
+    state
+        .write_effects(move |tx| {
             require_primary_holder(&st.chains, tx, &ctx)?;
             let k = tables::account::key(&ctx.account_id);
             let mut row = tables::account::T
@@ -991,21 +990,15 @@ pub async fn reset_cancel(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
                 .ok_or_else(ApiError::unauthorized)?;
             receipt.empty(tx, 204)?;
             if row.reset_effective_ms.is_none() {
-                return Ok(None);
+                return Ok::<_, ApiError>(((), vec![]));
             }
             row.reset_requested_ms = None;
             row.reset_effective_ms = None;
             tables::account::T.put(tx, &k, &row)?;
-            Ok(Some(verified_email(&row)))
-        },
-    )
-    .await?;
-    if let Some(Some(to)) = email {
-        state
-            .apply_effects(vec![Effect::Mail(messages::reset_cancelled(&to))])
-            .await;
-    }
-    Ok(())
+            let mail = verified_email(&row).map(|to| Effect::Mail(messages::reset_cancelled(&to)));
+            Ok(((), mail.into_iter().collect()))
+        })
+        .await
 }
 
 /// Applies a due reset to one account (one transaction). Returns the effects.
@@ -1188,10 +1181,10 @@ async fn delete_owned_spaces(state: &AppState, account: [u8; 32]) -> ApiResult<u
             else {
                 continue;
             };
-            let _guard = state.hub.lock_spaces(&tree).await;
+            let guard = state.hub.lock_spaces(&tree).await;
             let now = state.now_ms();
             n += state
-                .write_effects(move |tx| {
+                .write_effects_locked(guard, move |tx| {
                     let changed = mark_space_tree_deleted(tx, root, now)?;
                     let count = changed.len() as u64;
                     let effects = changed

@@ -640,7 +640,7 @@ pub async fn delete_space(state: &AppState, p: &Principal, space: [u8; 16]) -> A
         let locked = tree.clone();
         let receipt = crate::idempotency::receipt();
         let deleted = state
-            .write_effects(move |tx| {
+            .write_effects_locked(guard, move |tx| {
                 let now = st.now_ms();
                 authorize_space(&st.chains, tx, &p2, space, Need::Owner, now)?;
                 let now_tree = space_tree(tx, space)?;
@@ -660,7 +660,6 @@ pub async fn delete_space(state: &AppState, p: &Principal, space: [u8; 16]) -> A
             })
             .await?;
         if deleted {
-            drop(guard);
             return Ok(());
         }
     }

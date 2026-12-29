@@ -310,9 +310,9 @@ async fn publish(
     space: [u8; 16],
     input: Arc<Input>,
 ) -> ApiResult<CommitResponse> {
-    let _guard = st.hub.lock_spaces(&[space]).await;
+    let guard = st.hub.lock_spaces(&[space]).await;
     let state = st.clone();
-    st.write_effects(move |tx| {
+    st.write_effects_locked(guard, move |tx| {
         let now = state.now_ms();
         let (caller, upload) = match &mut access {
             Access::Request(proof) => (proof.authenticate(&state, tx, now)?, None),

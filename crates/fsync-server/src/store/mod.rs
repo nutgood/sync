@@ -8,7 +8,7 @@
 mod activity;
 mod admission;
 pub use admission::Work;
-pub(crate) use admission::{admit, maintenance};
+pub(crate) use admission::{admit, inherit, maintenance};
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))] // No distributed lock retries.
 mod retry;
 pub use crate::cluster::ClusterStore;

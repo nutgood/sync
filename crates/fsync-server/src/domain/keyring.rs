@@ -2189,7 +2189,7 @@ async fn run_locked(
         let v = verified.clone();
         let receipt = crate::idempotency::receipt();
         let res = state
-            .write_effects(move |tx| {
+            .write_effects_locked(guard, move |tx| {
                 let now = st.now_ms();
                 c.ctx()?.require_current(&st, tx, now)?;
                 let (response, effects) = append_tx(&st, tx, &c, &r, mode, &locked, &v, now)?;
@@ -2206,14 +2206,8 @@ async fn run_locked(
             })
             .await;
         match res {
-            Ok(resp) => {
-                drop(guard);
-                return Ok(resp);
-            }
-            Err(AppendError::Relock) => {
-                drop(guard);
-                continue;
-            }
+            Ok(resp) => return Ok(resp),
+            Err(AppendError::Relock) => continue,
             Err(AppendError::Api(e)) => return Err(e),
         }
     }

@@ -5,9 +5,9 @@
 //! verified account chains and keyrings (S-8) and the worker kick handles.
 //!
 //! **Effects after commit (S-2.3).** A write closure never performs I/O other than the
-//! store. It returns `(T, Vec<Effect>)` and the caller runs [`AppState::apply_effects`]
-//! after commit. In a cluster the relay records effects in the same transaction
-//! while the sequencer guard and database row locks are still held.
+//! store. It returns `(T, Vec<Effect>)` and [`AppState::write_effects`] applies them after
+//! commit, even if the caller is gone by then. In a cluster the relay records effects in
+//! the same transaction while the sequencer guard and database row locks are still held.
 
 use std::ops::Deref;
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use crate::blob::{BlobStore, ChunkLocks};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::domain::state::{ChainCache, KeyringCache};
-use crate::hub::{Hub, KillSelector, Notify, NotifyKind, SpaceEvent};
+use crate::hub::{Hub, KillSelector, Notify, NotifyKind, SequencerGuard, SpaceEvent};
 use crate::idempotency::IdemLocks;
 use crate::mail::{Email, Mailer};
 pub use crate::metrics::{StageActivity, Stages};
@@ -117,7 +117,48 @@ impl Effect {
 impl AppState {
     /// Commits a change and its realtime effects together. Cluster relays
     /// publish dependent changes in order. Only the writing node sends mail.
-    pub async fn write_effects<T, E, F>(&self, mut f: F) -> Result<T, E>
+    pub async fn write_effects<T, E, F>(&self, f: F) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<crate::StoreError> + Send + 'static,
+        F: FnMut(&mut dyn crate::WriteTx) -> Result<(T, Vec<Effect>), E> + Send + 'static,
+    {
+        self.write_effects_locked(None, f).await
+    }
+
+    /// Like [`Self::write_effects`], for a change to the spaces locked by `guard`. The
+    /// guard is released after the effects, in either case.
+    ///
+    /// The transaction cannot be recalled when the request is dropped, for example because
+    /// the client disconnected. Its effects must then still follow it, in order.
+    pub async fn write_effects_locked<T, E, F>(
+        &self,
+        guard: impl Into<Option<SequencerGuard>>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<crate::StoreError> + Send + 'static,
+        F: FnMut(&mut dyn crate::WriteTx) -> Result<(T, Vec<Effect>), E> + Send + 'static,
+    {
+        let state = self.clone();
+        let guard = guard.into();
+        let commit = crate::store::inherit(async move {
+            let _guard = guard;
+            state.commit_effects(f).await
+        });
+        // An embedded worker has neither disconnects nor suspended transactions.
+        #[cfg(target_arch = "wasm32")]
+        return commit.await;
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::runtime::spawn(commit).await.unwrap_or_else(|e| {
+            Err(E::from(crate::StoreError::Backend(format!(
+                "commit task: {e}"
+            ))))
+        })
+    }
+
+    async fn commit_effects<T, E, F>(&self, mut f: F) -> Result<T, E>
     where
         T: Send + 'static,
         E: From<crate::StoreError> + Send + 'static,

@@ -20,6 +20,18 @@ pub(crate) async fn maintenance<F: Future>(work: F) -> F::Output {
     WORKER.scope((), work).await
 }
 
+/// Keeps the caller's capacity class for work that moves to another task.
+pub(crate) fn inherit<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let worker = WORKER.try_with(|_| ()).is_ok();
+    async move {
+        if worker {
+            maintenance(work).await
+        } else {
+            work.await
+        }
+    }
+}
+
 pub(crate) async fn admit(
     store: &dyn MetaStore,
     work: Work,
@@ -37,4 +49,19 @@ pub(crate) async fn admit(
         .map_err(|_| StoreError::PoolBusy)?
         .map_err(|_| StoreError::PoolBusy)?;
     Ok(Some(slot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn another_task_keeps_the_capacity_class() {
+        let class = || async {
+            let work = inherit(async { WORKER.try_with(|_| ()).is_ok() });
+            tokio::spawn(work).await.unwrap()
+        };
+        assert!(maintenance(class()).await);
+        assert!(!class().await);
+    }
 }

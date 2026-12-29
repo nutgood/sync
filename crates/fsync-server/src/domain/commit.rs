@@ -873,10 +873,10 @@ async fn append_inner(
     if b.space_id != SpaceId(space) {
         return Err(ApiError::invalid("batch names another space"));
     }
-    let _guard = state.hub.lock_spaces(&[space]).await;
+    let guard = state.hub.lock_spaces(&[space]).await;
     let st = state.clone();
     let c = state
-        .write_effects(move |tx| {
+        .write_effects_locked(guard, move |tx| {
             let now = st.now_ms();
             caller.ctx()?.require_current(&st, tx, now)?;
             // A missing or deleted space is `not_found` before anything else (S-8 step 1).
