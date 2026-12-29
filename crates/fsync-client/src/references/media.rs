@@ -100,10 +100,30 @@ impl Library {
             chunk,
             range,
         };
-        let req = Req::new(Method::Post, "/v1/references/fetch")
+        let mut req = Req::new(Method::Post, "/v1/references/fetch")
             .cbor(q.to_cbor())
             .cancellable_read();
-        Ok(self.inner.api.send(req).await?.body)
+        // Saturated media readers return a temporary refusal. Keep the
+        // exact edition and authorization path, and reauthorize each try.
+        let mut backoff = crate::retry::Backoff::new();
+        for _ in 0..2 {
+            let error = match self.inner.api.send_ref(&mut req).await {
+                Ok(response) => return Ok(response.body),
+                Err(e) if e.code() == Some(&ErrorCode::Unavailable) => e,
+                Err(e) => return Err(e),
+            };
+            let delay = error
+                .problem()
+                .and_then(|p| p.retry_after)
+                .map_or_else(|| backoff.next_delay(), |s| s.saturating_mul(1000));
+            if delay > crate::config::BACKOFF_CAP_MS {
+                // Give the caller the requested delay instead of pinning
+                // an interactive read or retrying before the requested time.
+                return Err(error);
+            }
+            self.inner.host.clock.sleep_ms(delay).await;
+        }
+        Ok(self.inner.api.send_ref(&mut req).await?.body)
     }
 
     /// Read a bounded byte window of an exact edition. The service verifies

@@ -2318,6 +2318,61 @@ fn replaced_media_is_held_once_per_manifest_until_purge() {
 }
 
 #[test]
+fn a_busy_reference_read_retries_only_temporary_refusals() {
+    use fsync_client::{HttpResponse, ProtoErrorCode, PutSource};
+    use fsync_e2e::{Matcher, Pre};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let mut lib = create(&owner).await;
+        let data = b"An exact version";
+        let photo = lib
+            .create_file(PutSource::Bytes(data.to_vec()), "image/jpeg", b"One")
+            .await
+            .unwrap();
+        let revision = lib.revision(&photo).unwrap();
+        let ReadState::Available(item) = lib.read(&photo, revision, None).await.unwrap() else {
+            panic!()
+        };
+        let fetch = Matcher::any("/v1/references/fetch");
+        let temporary = |status| {
+            owner.net.on_request(fetch.clone(), move |_| {
+                Some(Pre::Respond(HttpResponse {
+                    status,
+                    headers: vec![("retry-after".into(), "0".into())],
+                    body: vec![],
+                }))
+            })
+        };
+        let requests = crate::util::capture(&owner.net, fetch.clone());
+        temporary(503);
+        assert_eq!(lib.read_range(&item, 0..8).await.unwrap(), &data[..8]);
+        {
+            let sent = requests.borrow();
+            assert!(sent.len() >= 2);
+            assert_eq!(sent[0].body, sent[1].body);
+        }
+        requests.borrow_mut().clear();
+        temporary(503);
+        temporary(403);
+        assert_eq!(
+            lib.read_range(&item, 0..8).await.unwrap_err().code(),
+            Some(&ProtoErrorCode::NotMember)
+        );
+        assert_eq!(requests.borrow().len(), 2);
+        requests.borrow_mut().clear();
+        for _ in 0..3 {
+            temporary(503);
+        }
+        assert_eq!(
+            lib.read_range(&item, 0..8).await.unwrap_err().code(),
+            Some(&ProtoErrorCode::Unavailable)
+        );
+        assert_eq!(requests.borrow().len(), 3);
+    });
+}
+
+#[test]
 fn a_shared_read_survives_a_concurrent_storage_move() {
     use bytes::Bytes;
     use fsync_client::PutSource;

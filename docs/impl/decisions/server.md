@@ -706,6 +706,12 @@ bounded exception: a `POST /v1/spaces/{id}/commit` whose session is only checked
 transaction can use half of the commit slots. Beyond that the session is looked up first,
 and one account gets at most 64 of the remaining slots.
 
+Each server handles up to eight shared-object media reads at once, separate from
+ordinary chunk streams. A `POST /v1/references/fetch` that waits five seconds
+for a slot gets `unavailable`. The SDK retries that read up to twice with
+backoff. It honors `Retry-After` and returns the error to the caller for waits
+over one minute. Each attempt checks access to the requested version again.
+
 ### S-7.3 Request MAC (Session level)
 
 Headers: `Authorization: FSync <session_token>`, `FSync-Timestamp: <unix seconds,
