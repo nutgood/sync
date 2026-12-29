@@ -195,7 +195,22 @@ impl Drive {
                 );
             }
             Accept { url } => {
-                let id = sync.accept_invite(&self.invite_url(&url)?, None).await?;
+                let id = match sync.accept_invite(&self.invite_url(&url)?, None).await {
+                    // The invitation exists, but isn't listed for this account
+                    // or its verified email.
+                    Err(
+                        Error::NotFound
+                        | Error::Server {
+                            code: fsync_client::ProtoErrorCode::InviteEmailMismatch,
+                            ..
+                        },
+                    ) => {
+                        return Err(Error::InvalidArgument(
+                            "This invitation is for a different account.".into(),
+                        ));
+                    }
+                    result => result?,
+                };
                 return Ok(json!(id));
             }
             Recipient { space, invite } => {

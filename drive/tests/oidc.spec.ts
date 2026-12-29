@@ -618,6 +618,7 @@ test("a display-only OIDC address cannot accept an email invitation",async ({pag
   try {
     await register(page,drive.setup,"jordan");
     provider.verified=false;
+    await inspectWorker(guest);
     await enroll(guest,drive.origin);
     // The new account's root can still be pending when Upload is enabled.
     // Wait for it so sign-out doesn't ask to leave with unsent changes.
@@ -629,6 +630,11 @@ test("a display-only OIDC address cannot accept an email invitation",async ({pag
     await button(page,"Create invitation").click();
     await guest.goto(await field(page,"Private invitation").inputValue());
     await authButton(guest).click();
+    // An outage has nothing to do with the address. Name the real problem.
+    await guest.route("**/v1/me/invites*",route=>route.abort());
+    await button(guest,"Accept invitation").click();
+    await expect(dialog(guest).getByRole("alert")).toContainText("Could not reach the drive");
+    await guest.unroute("**/v1/me/invites*");
     await button(guest,"Accept invitation").click();
     await expect(dialog(guest).getByRole("alert")).toContainText("Verify your email in Northwind");
     await expect(open(guest,"Private.txt")).toHaveCount(0);

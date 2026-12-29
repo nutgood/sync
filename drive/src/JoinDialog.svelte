@@ -29,9 +29,10 @@
         changed();
       }
     } catch (e) {
-      error = invitation && unverifiedProvider
+      const text = message(e);
+      error = unverifiedProvider && text === "This invitation is for a different account."
         ? "Verify your email in " + unverifiedProvider + " and sign in again to accept email invitations."
-        : message(e);
+        : text;
     } finally {
       busy = false;
     }
