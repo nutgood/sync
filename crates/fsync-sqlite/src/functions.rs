@@ -356,45 +356,30 @@ mod tests {
         f64::INFINITY,
     ];
 
-    /// Listed in docs/impl/portability.md. Once a dependency update removes
-    /// one of these differences, also remove it there.
+    /// Keep both targets on the same SQLite source and exercise differences
+    /// that affected constraints and generated columns on earlier releases.
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn documented_differences_between_the_two_sqlite_versions() {
+    fn sqlite_results_match_on_native_and_browser_builds() {
         let db = Engine::new("").unwrap();
-        let browser = cfg!(target_arch = "wasm32");
+        assert_eq!(rusqlite::version(), "3.55.0");
         let text = |s: &str| Value::Text(s.into());
-        for (sql, native, web) in [
-            ("substr(x'',1)", Value::Blob(vec![]), Value::Null),
-            (
-                "CAST('Inf' AS REAL)",
-                Value::Real(f64::INFINITY),
-                Value::Real(0.0),
-            ),
-            (
-                "round(0.49999999999999994)",
-                Value::Real(0.0),
-                Value::Real(1.0),
-            ),
-            ("printf('%.2g',26500.0)", text("2.7e+04"), text("2.6e+04")),
-            (
-                "date('2023-02-31','start of day')",
-                text("2023-03-03"),
-                text("2023-02-31"),
-            ),
+        for (sql, expected) in [
+            ("substr(x'',1)", Value::Blob(vec![])),
+            ("CAST('Inf' AS REAL)", Value::Real(f64::INFINITY)),
+            ("round(0.49999999999999994)", Value::Real(0.0)),
+            ("printf('%.2g',26500.0)", text("2.7e+04")),
+            ("date('2023-02-31','start of day')", text("2023-03-03")),
             (
                 "date('2024-01-31','+1 month','weekday 0','floor')",
                 text("2024-03-03"),
-                text("2024-03-01"),
             ),
             (
                 "datetime('2024-01-01','+24:00')",
                 text("2024-01-02 00:00:00"),
-                text("2024-01-01 00:00:00"),
             ),
-            ("strftime('%Y','-0100-01-01')", text("-0100"), text("-100")),
+            ("strftime('%Y','-0100-01-01')", text("-0100")),
         ] {
-            let expected = if browser { web } else { native };
             assert_eq!(eval(&db, sql), expected, "{sql}");
         }
     }

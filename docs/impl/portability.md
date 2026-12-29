@@ -34,8 +34,8 @@ The server's own SQLite storage is independent of that client feature.
 
 ### SQL functions in a shared schema
 
-The two bundled SQLite builds have different versions and compile options.
-Native hosts use 3.55.0 and browsers 3.54.1 with the locked dependencies.
+The locked native and browser builds both use SQLite 3.55.0.
+They enable different optional functions.
 Every device compiles the same schema, so the SDK
 [adds the functions](../../crates/fsync-sqlite/src/functions.rs) that one
 build lacks. Constraints, indexes, generated columns, views and triggers
@@ -62,7 +62,7 @@ The SDK replaces `log` with two arguments on every target, because SQLite
 3.55 changed it. The base must be above one. Other built-in functions and
 conversions keep the behavior of their SQLite version.
 
-| Expression | Native 3.55.0 | Browser 3.54.1 |
+| Expression | Current builds (3.55.0) | Older browsers (3.54.1) |
 | --- | --- | --- |
 | `substr(x'',1)` | Empty BLOB | `NULL` |
 | `CAST('Inf' AS REAL)`, also in arithmetic | Infinity | `0.0` |
@@ -73,22 +73,16 @@ conversions keep the behavior of their SQLite version.
 | `datetime('2024-01-01','+24:00')` | `2024-01-02 00:00:00` | `2024-01-01 00:00:00` |
 | `strftime('%Y','-0100-01-01')` | `-0100` | `-100` |
 
-These come from comparing the two sources and are not a complete list.
-The `printf` row stands for `%e` and `%g` when the first digit they drop is a
-five. Fixed notation such as `%.2f` gave equal results in a comparison of
-over 80,000 amounts, most of them at or next to a half.
+Browsers with an older copy of the app may still use SQLite 3.54.1.
+Check the expressions above when upgrading. A change in a constraint or
+generated column can hide a row on just one device. Test for an empty BLOB
+with `length`, and reject text such as `'Inf'` before converting it. Accept
+a date only if `date(d) IS d` before applying modifiers. Replicated numbers,
+including infinity, remain unchanged.
 
-In a constraint or generated column, such a difference can hide a row on
-one platform only. Test for an empty BLOB with `length`, and reject text
-such as `'Inf'` before converting it. Accept a date only if
-`date(d) IS d`, before applying modifiers to it. Replicated values do not
-differ. Every device loads the same numbers, including infinity.
-
-Run the [function tests](../../crates/fsync-sqlite/src/functions.rs)
-on both targets when updating `rusqlite` or `sqlite-wasm-rs`. Setting
-`SQLITE_WASM_RS_SOURCE_DIR` to the native 3.55.0 source does not link with
-`sqlite-wasm-rs` 0.7.0, whose C library lacks `__signbitl`. Prefer a release
-that bundles the same SQLite version as `libsqlite3-sys`.
+Update `rusqlite` and `sqlite-wasm-rs` together so they bundle the same
+SQLite source. Run the [function tests](../../crates/fsync-sqlite/src/functions.rs)
+on both targets and check the expected version and results.
 
 ## Repeat the native and web checks
 
