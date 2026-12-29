@@ -4,8 +4,10 @@
 //! commit. Everything reachable from the last committed index survives a crash.
 
 mod applications;
+mod work;
 pub use applications::StreamPin;
 use applications::{AppKey, AppSaved};
+use work::{Slot, Ticket, Work, discard, enter};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -149,7 +151,7 @@ impl Saved {
 }
 
 impl PinRecord {
-    fn chunks(&self) -> impl Iterator<Item = &JobChunk> {
+    fn chunks(&self) -> impl Iterator<Item = &JobChunk> + Clone {
         self.pages
             .iter()
             .chain(self.files.iter().flat_map(|f| &f.chunks))
@@ -174,10 +176,15 @@ impl PinRecord {
 }
 
 /// Kept in memory so listing a directory and reading a normal chunk require
-/// no additional store operations. Only one pin mutation can run at once.
+/// no additional store operations. The gate serializes local changes to the
+/// index and the pinned area. Downloads claim their containers in `work` and
+/// never hold the gate while they wait for the network.
 #[derive(Default)]
 pub(crate) struct Pins {
     gate: Mutex<()>,
+    work: Work,
+    // Moves with every change that can free or use budget.
+    revision: Cell<u64>,
     saved: RefCell<BTreeMap<Key, Saved>>,
     apps: RefCell<BTreeMap<AppKey, AppSaved>>,
     covered: RefCell<HashMap<Key, NodeId>>,
@@ -198,10 +205,27 @@ impl Pins {
         self.held.borrow().contains_key(&ChunkId(*id))
     }
 
+    fn selected(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::Node(key) => self.saved.borrow().contains_key(&key),
+            Slot::Stream(key) => self.apps.borrow().contains_key(&key),
+        }
+    }
+
+    /// Whether a committed index or a running download needs this blob.
+    fn tracked(&self, id: &ChunkId) -> bool {
+        self.contains(&id.0) || self.work.claimed(id)
+    }
+
+    fn changed(&self) {
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
     pub(crate) fn wake(&self) {
         if !self.saved.borrow().is_empty()
             || !self.apps.borrow().is_empty()
             || self.interrupted.get()
+            || !self.work.is_empty()
         {
             self.dirty.set(true);
             self.waker.wake();
@@ -347,17 +371,30 @@ impl Space {
     }
 
     /// Pin by ID, including the root. Removing a pin needs no tree reads.
+    /// It also stops a download of this selection that is still running.
     /// A failed download publishes no partial selection.
     pub async fn pin_node(&self, node: NodeId, offline: bool) -> Result<Option<PinInfo>, Error> {
         self.inner.ready_identity()?;
         let key = (self.id, node);
         let pins = &self.inner.pins;
-        let _guard = pins.gate.lock().await;
-        recover(&self.inner).await?;
         if offline {
-            update(&self.inner, key, true).await?;
+            let result = {
+                let ticket = pins.work.begin(pins, Slot::Node(key));
+                let lane = pins.work.lane(ticket.slot);
+                let _turn = ticket.run(async { Ok(lane.lock().await) }).await?;
+                update(&self.inner, key, true, &ticket).await
+            };
+            if result.is_err() {
+                // Leave nothing behind if this was a new selection.
+                drop(enter(&self.inner).await);
+            }
+            result?;
         } else {
+            pins.work.cancel(Slot::Node(key));
+            let _guard = enter(&self.inner).await?;
             remove(&self.inner, key).await?;
+            // Another selection may fit now.
+            pins.wake();
         }
         Ok(pins
             .saved
@@ -459,18 +496,12 @@ pub(crate) async fn load(inner: &Inner) -> Result<(), Error> {
         }
     });
     for id in present {
-        if !pins.contains(&id) {
+        if !pins.tracked(&ChunkId(id)) {
             inner.db.blob_delete(BlobKind::Pinned, &id).await?;
         }
     }
+    pins.changed();
     pins.interrupted.set(false);
-    Ok(())
-}
-
-async fn recover(inner: &Inner) -> Result<(), Error> {
-    if inner.pins.interrupted.get() {
-        load(inner).await?;
-    }
     Ok(())
 }
 
@@ -485,7 +516,9 @@ async fn remove(inner: &Inner, key: Key) -> Result<(), Error> {
     inner.db.commit(batch).await?;
     pins.saved.borrow_mut().remove(&key);
     pins.rebuild();
-    collect(inner, record.chunks().map(|c| c.0)).await?;
+    pins.changed();
+    let chunks = record.chunks().map(|c| c.0).collect();
+    discard(inner, Slot::Node(key), chunks).await?;
     pins.interrupted.set(false);
     inner.emit(Event::PinsChanged { space: key.0 });
     Ok(())
@@ -493,7 +526,7 @@ async fn remove(inner: &Inner, key: Key) -> Result<(), Error> {
 
 async fn collect(inner: &Inner, ids: impl Iterator<Item = ChunkId>) -> Result<(), Error> {
     for id in ids {
-        if !inner.pins.contains(&id.0) {
+        if !inner.pins.tracked(&id) {
             inner.db.blob_delete(BlobKind::Pinned, &id.0).await?;
         }
     }
@@ -519,32 +552,44 @@ pub(crate) async fn run(inner: &Inner) {
 
 pub(crate) async fn refresh(inner: &Inner) -> Result<(), Error> {
     let pins = &inner.pins;
-    if pins.saved.borrow().is_empty() && pins.apps.borrow().is_empty() && !pins.interrupted.get() {
+    if pins.saved.borrow().is_empty()
+        && pins.apps.borrow().is_empty()
+        && !pins.interrupted.get()
+        && pins.work.is_empty()
+    {
         return Ok(());
     }
     let keys: Vec<_> = {
-        let _guard = pins.gate.lock().await;
-        recover(inner).await?;
+        let _guard = enter(inner).await?;
         pins.saved.borrow().keys().copied().collect()
     };
     let mut failed = None;
     for key in keys {
-        let _guard = pins.gate.lock().await;
-        recover(inner).await?;
-        let Some(cell) = followed(inner, key.0) else {
-            remove(inner, key).await?;
+        let ticket = pins.work.begin(pins, Slot::Node(key));
+        let lane = pins.work.lane(ticket.slot);
+        let Ok(_turn) = ticket.run(async { Ok(lane.lock().await) }).await else {
             continue;
         };
-        if cell.is_faulted()
-            || pins
-                .saved
-                .borrow()
-                .get(&key)
-                .is_none_or(|p| p.state(inner, &cell) == PinState::Ready)
         {
-            continue;
+            let _guard = enter(inner).await?;
+            let Some(cell) = followed(inner, key.0) else {
+                remove(inner, key).await?;
+                continue;
+            };
+            if cell.is_faulted()
+                || pins
+                    .saved
+                    .borrow()
+                    .get(&key)
+                    .is_none_or(|p| p.state(inner, &cell) == PinState::Ready)
+            {
+                continue;
+            }
         }
-        if let Err(e) = update(inner, key, false).await {
+        if let Err(e) = update(inner, key, false, &ticket).await {
+            if !ticket.live() {
+                continue;
+            }
             let state = match e {
                 Error::Store(StoreError::QuotaExceeded) => PinState::StorageFull,
                 Error::InvalidArgument(_) => PinState::TooLarge,
@@ -569,20 +614,23 @@ pub(crate) async fn refresh(inner: &Inner) -> Result<(), Error> {
 struct Budget {
     known: RefCell<HashSet<ChunkId>>,
     documents: RefCell<HashMap<Key, u64>>,
-    staged: RefCell<HashSet<ChunkId>>,
     bytes: Cell<u64>,
     entries: Cell<usize>,
     refs: Cell<usize>,
     space: SpaceId,
+    slot: Slot,
+    revision: u64,
 }
 
 impl Budget {
-    fn new(pins: &Pins, space: SpaceId, roots: Option<(Key, Key)>, stream: Option<AppKey>) -> Self {
+    /// Everything other selections use. A promotion replaces both the
+    /// source in `slot` and any selection already at its `target`.
+    fn new(pins: &Pins, space: SpaceId, slot: Slot, target: Option<Key>) -> Self {
         let mut known = HashSet::new();
         let mut documents = HashMap::new();
         let (mut bytes, mut entries, mut refs) = (0u64, 0, 0);
         for (&other, p) in pins.saved.borrow().iter() {
-            if roots.is_some_and(|(key, replacing)| other == key || other == replacing) {
+            if slot == Slot::Node(other) || target == Some(other) {
                 continue;
             }
             entries += p.record.files.len() + p.record.folders.len() + p.record.documents.len();
@@ -595,7 +643,7 @@ impl Budget {
             }
         }
         for (&key, pin) in pins.apps.borrow().iter() {
-            if Some(key) == stream {
+            if slot == Slot::Stream(key) {
                 continue;
             }
             entries += 1;
@@ -616,11 +664,12 @@ impl Budget {
         Self {
             known: RefCell::new(known),
             documents: RefCell::new(documents),
-            staged: RefCell::default(),
             bytes: Cell::new(bytes),
             entries: Cell::new(entries),
             refs: Cell::new(refs),
             space,
+            slot,
+            revision: pins.revision.get(),
         }
     }
 
@@ -654,6 +703,49 @@ impl Budget {
         Ok(())
     }
 
+    /// Keep the containers of an unchanged object without reading them.
+    /// Claim all of them before the next await, or none.
+    fn reuse(&self, inner: &Inner, chunks: &[JobChunk]) -> Result<bool, Error> {
+        if !chunks.iter().all(|c| inner.pins.contains(&c.0.0)) {
+            return Ok(false);
+        }
+        for &chunk in chunks {
+            self.charge(inner, chunk)?;
+            inner.pins.work.claim(self.slot, chunk.0, true);
+        }
+        Ok(true)
+    }
+
+    /// Another selection may have been stored while this one downloaded.
+    /// Check the finished index against the current total under the gate.
+    fn settle<'a>(
+        &self,
+        inner: &Inner,
+        target: Option<Key>,
+        entries: usize,
+        chunks: impl Iterator<Item = &'a JobChunk> + Clone,
+        documents: &[PinDocument],
+    ) -> Result<(), Error> {
+        let pins = &inner.pins;
+        if !pins.work.complete(self.slot, chunks.clone().map(|c| c.0)) {
+            return Err(StoreError::Corrupt("an offline copy was lost".into()).into());
+        }
+        if pins.revision.get() == self.revision {
+            return Ok(());
+        }
+        let now = Self::new(pins, self.space, self.slot, target);
+        if now.entries.get().saturating_add(entries) > MAX_ENTRIES {
+            return Err(too_many());
+        }
+        for &chunk in chunks {
+            now.charge(inner, chunk)?;
+        }
+        for &doc in documents {
+            now.charge_document(inner, doc)?;
+        }
+        Ok(())
+    }
+
     fn sink(&self) -> Sink<'_> {
         Sink {
             budget: self,
@@ -680,8 +772,13 @@ impl Sink<'_> {
         }
         let n = bytes.len() as u64;
         self.budget.charge(inner, JobChunk(id, n))?;
-        if !inner.pins.contains(&id.0) && self.budget.staged.borrow_mut().insert(id) {
+        let pins = &inner.pins;
+        let slot = self.budget.slot;
+        if !pins.work.claim(slot, id, pins.contains(&id.0)) {
+            // A cleanup may be deleting an earlier copy right now.
+            let _guard = pins.gate.lock().await;
             inner.db.blob_put(BlobKind::Pinned, &id.0, bytes).await?;
+            pins.work.claim(slot, id, true);
         }
         self.chunks.borrow_mut().insert(id, n);
         Ok(())
@@ -926,11 +1023,8 @@ async fn capture(
                 if let Some(&old) = reusable.get(&node)
                     && old.version == version
                     && old.size == size
-                    && old.chunks.iter().all(|c| inner.pins.contains(&c.0.0))
+                    && budget.reuse(inner, &old.chunks)?
                 {
-                    for &chunk in &old.chunks {
-                        budget.charge(inner, chunk)?;
-                    }
                     row.files.push(old.clone());
                     continue;
                 }
@@ -975,7 +1069,12 @@ async fn capture(
     Ok((Capture::Ready(row), generation))
 }
 
-async fn update(inner: &Inner, source: Key, explicit: bool) -> Result<(), Error> {
+async fn update(
+    inner: &Inner,
+    source: Key,
+    explicit: bool,
+    ticket: &Ticket<'_>,
+) -> Result<(), Error> {
     let mut key = source;
     let mut route = inner
         .pins
@@ -987,7 +1086,7 @@ async fn update(inner: &Inner, source: Key, explicit: bool) -> Result<(), Error>
     // Match the path resolver's maximum number of nested mounts. A moved
     // marker alone never authorizes downloading an unrelated space.
     for _ in 0..64 {
-        let Some(next) = update_at(inner, source, key, explicit, &mut route).await? else {
+        let Some(next) = update_at(inner, source, key, explicit, &mut route, ticket).await? else {
             return Ok(());
         };
         let child = followed(inner, next.0).ok_or(Error::KeyUnavailable)?;
@@ -1005,6 +1104,7 @@ async fn update_at(
     key: Key,
     explicit: bool,
     route: &mut Vec<Hop>,
+    ticket: &Ticket<'_>,
 ) -> Result<Option<Key>, Error> {
     let (space, root) = key;
     let cell = followed(inner, space).ok_or(Error::KeyUnavailable)?;
@@ -1017,19 +1117,33 @@ async fn update_at(
     }
     let pins = &inner.pins;
     let old = pins.saved.borrow().get(&key).map(|p| p.record.clone());
-    let budget = Budget::new(pins, key.0, Some((key, source)), None);
-    pins.interrupted.set(true);
-    let captured = capture(inner, &cell, root, &budget, old.as_deref(), route).await;
+    let budget = Budget::new(pins, key.0, ticket.slot, Some(key));
+    let captured = ticket
+        .run(capture(inner, &cell, root, &budget, old.as_deref(), route))
+        .await;
+    // From here on only local state changes, all under the gate. A removal
+    // either stops this attempt first or finds its result committed.
+    let _guard = enter(inner).await?;
+    ticket.check()?;
     let check = captured.and_then(|row| {
         cell.check_not_faulted()?;
         followed(inner, space).ok_or(Error::KeyUnavailable)?;
+        if let (Capture::Ready(record), _) = &row {
+            let entries = record.nodes().count();
+            budget.settle(
+                inner,
+                Some(key),
+                entries,
+                record.chunks(),
+                &record.documents,
+            )?;
+        }
         Ok(row)
     });
     let (record, generation) = match check {
         Ok((Capture::Ready(row), generation)) => (row, generation),
         outcome => {
-            collect(inner, budget.staged.into_inner().into_iter()).await?;
-            pins.interrupted.set(false);
+            discard(inner, ticket.slot, Vec::new()).await?;
             let (result, generation) = outcome?;
             if !explicit && cell.prov_gen.get() == generation {
                 if let Capture::Promoted(next, mount) = result {
@@ -1059,10 +1173,12 @@ async fn update_at(
     };
     // Keep the old selection, including its protected file chunks, until the
     // new root and its ciphertext are durable. A refresh error is retryable.
+    let old = pins.saved.borrow().get(&key).map(|p| p.record.clone());
     let selection = RoutedPin {
         pin: record,
         route: std::mem::take(route),
     };
+    pins.interrupted.set(true);
     if source != key
         || old.as_deref() != Some(&selection.pin)
         || pins
@@ -1088,9 +1204,11 @@ async fn update_at(
         if let Err(e) = inner.db.commit(batch).await {
             // A failed atomic replacement leaves the previous root intact.
             // Reconcile against the store in case the host lost a reply.
-            recover(inner).await?;
+            load(inner).await?;
+            discard(inner, ticket.slot, Vec::new()).await?;
             return Err(e.into());
         }
+        pins.changed();
     }
     let retired = if source != key {
         pins.saved.borrow_mut().remove(&source)
@@ -1108,13 +1226,16 @@ async fn update_at(
     );
     pins.missing
         .borrow_mut()
-        .retain(|id| !budget.staged.borrow().contains(id));
+        .retain(|&id| !pins.work.complete(ticket.slot, std::iter::once(id)));
     pins.rebuild();
-    if let Some(old) = old {
-        collect(inner, old.chunks().map(|c| c.0)).await?;
-    }
-    if let Some(retired) = retired {
-        collect(inner, retired.record.chunks().map(|c| c.0)).await?;
+    let replaced = old
+        .iter()
+        .chain(retired.as_ref().map(|r| &r.record))
+        .flat_map(|r| r.chunks())
+        .map(|c| c.0)
+        .collect();
+    discard(inner, ticket.slot, replaced).await?;
+    if retired.is_some() {
         inner.emit(Event::PinsChanged { space: source.0 });
     }
     pins.interrupted.set(false);

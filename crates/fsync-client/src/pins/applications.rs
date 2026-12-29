@@ -97,7 +97,7 @@ cbor_record!(Record {
 });
 
 impl Record {
-    pub(super) fn chunks(&self) -> impl Iterator<Item = &JobChunk> {
+    pub(super) fn chunks(&self) -> impl Iterator<Item = &JobChunk> + Clone {
         self.pages
             .iter()
             .chain(self.objects.iter().flat_map(|item| &item.chunks))
@@ -217,9 +217,12 @@ impl EventLog {
         let space = self.space();
         let inner = &space.inner;
         inner.ready_identity()?;
-        let _guard = inner.pins.gate.lock().await;
-        recover(inner).await?;
-        remove_app(inner, StreamName::from(self).key(space.id)).await?;
+        let key = StreamName::from(self).key(space.id);
+        inner.pins.work.cancel(Slot::Stream(key));
+        let _guard = enter(inner).await?;
+        remove_app(inner, key).await?;
+        // Another selection may fit now.
+        inner.pins.wake();
         Ok(None)
     }
 
@@ -245,9 +248,18 @@ impl EventLog {
                 names.push(n);
             }
         }
-        let _guard = inner.pins.gate.lock().await;
-        recover(inner).await?;
-        update_app(inner, names[0].key(space.id), names).await?;
+        let pins = &inner.pins;
+        let key = names[0].key(space.id);
+        let result = {
+            let ticket = pins.work.begin(pins, Slot::Stream(key));
+            let lane = pins.work.lane(ticket.slot);
+            let _turn = ticket.run(async { Ok(lane.lock().await) }).await?;
+            update_app(inner, key, names, &ticket).await
+        };
+        if result.is_err() {
+            drop(enter(inner).await);
+        }
+        result?;
         self.pin_status().ok_or(Error::KeyUnavailable)
     }
 }
@@ -263,9 +275,9 @@ async fn remove_app(inner: &Inner, key: AppKey) -> Result<(), Error> {
     inner.db.commit(batch).await?;
     let old = pins.apps.borrow_mut().remove(&key);
     pins.rebuild();
-    if let Some(old) = old {
-        collect(inner, old.record.chunks().map(|c| c.0)).await?;
-    }
+    pins.changed();
+    let chunks = old.iter().flat_map(|p| p.record.chunks()).map(|c| c.0);
+    discard(inner, Slot::Stream(key), chunks.collect()).await?;
     pins.interrupted.set(false);
     inner.emit(Event::PinsChanged { space: key.0 });
     Ok(())
@@ -276,16 +288,20 @@ pub(super) async fn refresh(inner: &Inner) -> Result<(), Error> {
     let keys = pins.apps.borrow().keys().copied().collect::<Vec<_>>();
     let mut failed = None;
     for key in keys {
-        let _guard = pins.gate.lock().await;
-        recover(inner).await?;
-        let Some(cell) = followed(inner, key.0) else {
-            remove_app(inner, key).await?;
+        let ticket = pins.work.begin(pins, Slot::Stream(key));
+        let lane = pins.work.lane(ticket.slot);
+        let Ok(_turn) = ticket.run(async { Ok(lane.lock().await) }).await else {
             continue;
         };
-        if cell.is_faulted() {
-            continue;
-        }
         let names = {
+            let _guard = enter(inner).await?;
+            let Some(cell) = followed(inner, key.0) else {
+                remove_app(inner, key).await?;
+                continue;
+            };
+            if cell.is_faulted() {
+                continue;
+            }
             let apps = pins.apps.borrow();
             let Some(item) = apps.get(&key) else {
                 continue;
@@ -295,7 +311,10 @@ pub(super) async fn refresh(inner: &Inner) -> Result<(), Error> {
             }
             item.record.streams.clone()
         };
-        if let Err(err) = update_app(inner, key, names).await {
+        if let Err(err) = update_app(inner, key, names, &ticket).await {
+            if !ticket.live() {
+                continue;
+            }
             let reason = match err {
                 Error::Store(StoreError::QuotaExceeded) => PinState::StorageFull,
                 Error::InvalidArgument(_) => PinState::TooLarge,
@@ -377,11 +396,8 @@ async fn capture_app(
                     continue;
                 }
                 if let Some(previous) = reusable.get(&object.id())
-                    && previous.chunks.iter().all(|c| inner.pins.contains(&c.0.0))
+                    && budget.reuse(inner, &previous.chunks)?
                 {
-                    for &chunk in &previous.chunks {
-                        budget.charge(inner, chunk)?;
-                    }
                     record.objects.push((*previous).clone());
                 } else {
                     let sink = budget.sink();
@@ -400,38 +416,49 @@ async fn capture_app(
     Ok((record, gen_id))
 }
 
-async fn update_app(inner: &Inner, key: AppKey, names: Vec<StreamName>) -> Result<(), Error> {
+async fn update_app(
+    inner: &Inner,
+    key: AppKey,
+    names: Vec<StreamName>,
+    ticket: &Ticket<'_>,
+) -> Result<(), Error> {
     let pins = &inner.pins;
     let cell = followed(inner, key.0).ok_or(Error::KeyUnavailable)?;
     cell.check_not_faulted()?;
     let old = pins.apps.borrow().get(&key).map(|p| p.record.clone());
-    let budget = Budget::new(pins, key.0, None, Some(key));
+    let budget = Budget::new(pins, key.0, ticket.slot, None);
     if budget.entries.get() >= MAX_ENTRIES {
         return Err(too_many());
     }
-    pins.interrupted.set(true);
-    let captured = capture_app(inner, &cell, &budget, names, old.as_deref())
-        .await
-        .and_then(|record| {
-            cell.check_not_faulted()?;
-            followed(inner, key.0).ok_or(Error::KeyUnavailable)?;
-            Ok(record)
-        });
+    let captured = ticket
+        .run(capture_app(inner, &cell, &budget, names, old.as_deref()))
+        .await;
+    let _guard = enter(inner).await?;
+    ticket.check()?;
+    let captured = captured.and_then(|row| {
+        cell.check_not_faulted()?;
+        followed(inner, key.0).ok_or(Error::KeyUnavailable)?;
+        budget.settle(inner, None, 1, row.0.chunks(), &[])?;
+        Ok(row)
+    });
     let (record, generation) = match captured {
         Ok(value) => value,
         Err(err) => {
-            collect(inner, budget.staged.into_inner().into_iter()).await?;
-            pins.interrupted.set(false);
+            discard(inner, ticket.slot, Vec::new()).await?;
             return Err(err);
         }
     };
+    let old = pins.apps.borrow().get(&key).map(|p| p.record.clone());
+    pins.interrupted.set(true);
     if old.as_deref() != Some(&record) {
         let mut batch = WriteBatch::default();
         put_rec(&mut batch, table::OFFLINE_PIN, key_bytes(key), &record);
         if let Err(err) = inner.db.commit(batch).await {
-            recover(inner).await?;
+            super::load(inner).await?;
+            discard(inner, ticket.slot, Vec::new()).await?;
             return Err(err.into());
         }
+        pins.changed();
     }
     pins.apps.borrow_mut().insert(
         key,
@@ -443,11 +470,10 @@ async fn update_app(inner: &Inner, key: AppKey, names: Vec<StreamName>) -> Resul
     );
     pins.missing
         .borrow_mut()
-        .retain(|id| !budget.staged.borrow().contains(id));
+        .retain(|&id| !pins.work.complete(ticket.slot, std::iter::once(id)));
     pins.rebuild();
-    if let Some(old) = old {
-        collect(inner, old.chunks().map(|c| c.0)).await?;
-    }
+    let replaced = old.iter().flat_map(|r| r.chunks()).map(|c| c.0).collect();
+    discard(inner, ticket.slot, replaced).await?;
     pins.interrupted.set(false);
     if cell.prov_gen.get() != generation || followed(inner, key.0).is_none() {
         pins.wake();

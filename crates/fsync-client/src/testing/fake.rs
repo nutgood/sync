@@ -180,6 +180,7 @@ pub(crate) struct State {
     tamper: Option<Tamper>,
     intercept: Option<Intercept>,
     break_after: Option<BreakAfter>,
+    stall: Option<Rc<dyn Fn(&HttpRequest) -> bool>>,
     /// Requests seen (method, path).
     pub log: Vec<(Method, String)>,
     /// Session lifetime.
@@ -277,6 +278,11 @@ impl FakeServer {
     /// Processes matching requests but fails the transport afterwards (outcome unknown).
     pub(crate) fn set_break_after(&self, f: impl Fn(&HttpRequest) -> bool + 'static) {
         self.state.borrow_mut().break_after = Some(Box::new(f));
+    }
+
+    /// Leaves matching requests unanswered until the hook returns false.
+    pub(crate) fn set_stall(&self, f: impl Fn(&HttpRequest) -> bool + 'static) {
+        self.state.borrow_mut().stall = Some(Rc::new(f));
     }
 
     pub(crate) fn clear_tamper(&self) {
@@ -1775,6 +1781,13 @@ impl Transport for FakeServer {
             let path = req.url.split('?').next().unwrap().to_owned();
             self.state.borrow_mut().log.push((req.method, path));
             return futures::future::pending().await;
+        }
+        loop {
+            let hook = self.state.borrow().stall.clone();
+            if !hook.is_some_and(|f| f(&req)) {
+                break;
+            }
+            crate::testing::yield_now().await;
         }
         // Hooks are taken out while they run, so they may use the server themselves.
         let hook = self.state.borrow_mut().intercept.take();

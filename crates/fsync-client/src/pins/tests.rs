@@ -369,3 +369,178 @@ fn interrupted_stream_refresh_preserves_previous_pin_and_other_selections() {
         assert_eq!(file.pin_status().unwrap().state, PinState::Ready);
     });
 }
+
+/// Poll a bounded number of times, so a future that waits for a stalled
+/// request fails the test instead of hanging it.
+async fn promptly<T>(work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    for _ in 0..5_000 {
+        if let Poll::Ready(value) = futures::poll!(&mut work) {
+            return value;
+        }
+    }
+    panic!("waited for a stalled download");
+}
+
+/// Drive `work` until `stop`, which a stalled request is expected to reach.
+async fn until(work: &mut (impl Future + Unpin), stop: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        assert!(futures::poll!(&mut *work).is_pending());
+        if stop() {
+            return;
+        }
+    }
+    panic!("never reached the stall");
+}
+
+/// Stall chunk reads from request `from` on, while the returned flag is set.
+fn stall_reads(srv: &FakeServer, from: usize) -> (Rc<Cell<bool>>, Rc<Cell<bool>>) {
+    let (on, reached) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(false)));
+    let (active, hit) = (on.clone(), reached.clone());
+    let seen = RefCell::new(Vec::<Vec<u8>>::new());
+    srv.set_stall(move |req| {
+        if !active.get() || !req.url.ends_with("/chunks/read") {
+            return false;
+        }
+        // A waiting request asks again on every poll.
+        let mut seen = seen.borrow_mut();
+        let n = seen.iter().position(|b| *b == req.body).unwrap_or_else(|| {
+            seen.push(req.body.clone());
+            seen.len() - 1
+        });
+        hit.set(hit.get() || n >= from);
+        n >= from
+    });
+    (on, reached)
+}
+
+#[test]
+fn unpin_stops_a_stalled_refresh_and_leaves_other_selections_alone() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let a = put(&space, "/a", &data(41, 60_000)).await;
+        let b = put(&space, "/b", &data(42, 50_000)).await;
+        let c = put(&space, "/c", &data(43, 40_000)).await;
+        sync.flush().await.unwrap();
+        a.pin(true).await.unwrap();
+        b.pin(true).await.unwrap();
+        a.write(PutSource::Bytes(data(44, 70_000)), PutOptions::default())
+            .await
+            .unwrap();
+        let (on, reached) = stall_reads(&srv, 0);
+        let mut flush = Box::pin(sync.flush());
+        until(&mut flush, || reached.get()).await;
+        // Local removals never wait for the network, related or not.
+        promptly(b.pin(false)).await.unwrap();
+        assert_eq!(a.pin_status().unwrap().state, PinState::Refreshing);
+        promptly(a.pin(false)).await.unwrap();
+        assert!(held(&store).await.is_empty());
+        assert_eq!(sync.pin_usage().0, 0);
+        // The refresh gives up on its own, without the request finishing.
+        promptly(flush).await.unwrap();
+        on.set(false);
+        c.pin(true).await.unwrap();
+        assert_eq!(sync.pins().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn a_stalled_download_does_not_block_another_selection() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let a = put(&space, "/a", &data(51, 60_000)).await;
+        let b = put(&space, "/b", &data(52, 50_000)).await;
+        sync.flush().await.unwrap();
+        let (on, reached) = stall_reads(&srv, 0);
+        let mut slow = Box::pin(a.pin(true));
+        until(&mut slow, || reached.get()).await;
+        on.set(false);
+        promptly(b.pin(true)).await.unwrap();
+        assert_eq!(b.pin_status().unwrap().state, PinState::Ready);
+        on.set(true);
+        let only_b = sync.pin_usage().0;
+        // Removing a selection that is still being added cancels it.
+        assert!(futures::poll!(&mut slow).is_pending());
+        assert!(promptly(a.pin(false)).await.unwrap().is_none());
+        assert!(matches!(
+            promptly(slow).await,
+            Err(Error::Host(crate::HostError::Cancelled))
+        ));
+        assert!(a.pin_status().is_none());
+        assert_eq!(sync.pin_usage().0, only_b);
+        b.pin(false).await.unwrap();
+        assert!(held(&store).await.is_empty());
+    });
+}
+
+#[test]
+fn a_dropped_download_is_swept_without_harming_committed_pins() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let a = put(&space, "/a", &data(61, 9_000)).await;
+        let b = put(&space, "/b", &data(62, 1_500_000)).await;
+        sync.flush().await.unwrap();
+        a.pin(true).await.unwrap();
+        let committed = held(&store).await;
+        let (on, reached) = stall_reads(&srv, 1);
+        {
+            let mut slow = Box::pin(b.pin(true));
+            until(&mut slow, || reached.get()).await;
+            assert!(held(&store).await.len() > committed.len());
+        }
+        on.set(false);
+        promptly(sync.refresh_pins()).await.unwrap();
+        assert_eq!(held(&store).await, committed);
+        assert_eq!(a.pin_status().unwrap().state, PinState::Ready);
+        b.pin(true).await.unwrap();
+        assert_eq!(sync.pins().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn a_running_download_keeps_shared_bytes_of_a_removed_pin() {
+    let (srv, store, sync, space) = device(LIMIT);
+    block_on(async {
+        let shared = data(71, 90_000);
+        let first = put(&space, "/trip/a", &shared).await;
+        let other = data(72, 80_000);
+        put(&space, "/trip/b", &other).await;
+        sync.flush().await.unwrap();
+        first.pin(true).await.unwrap();
+        let (on, reached) = stall_reads(&srv, 0);
+        let mut folder = Box::pin(space.pin("/trip", true));
+        until(&mut folder, || reached.get()).await;
+        promptly(first.pin(false)).await.unwrap();
+        on.set(false);
+        assert_eq!(folder.await.unwrap().unwrap().files, 2);
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        for (path, bytes) in [("/trip/a", &shared), ("/trip/b", &other)] {
+            let node = space.node(path).await.unwrap().unwrap();
+            assert_eq!(&node.read_all().await.unwrap(), bytes);
+        }
+        space.pin("/trip", false).await.unwrap();
+        assert!(held(&store).await.is_empty());
+    });
+}
+
+#[test]
+fn concurrent_downloads_cannot_exceed_the_shared_budget() {
+    let (srv, store, sync, space) = device(160 << 10);
+    block_on(async {
+        let a = put(&space, "/a", &data(81, 90_000)).await;
+        let b = put(&space, "/b", &data(82, 90_000)).await;
+        sync.flush().await.unwrap();
+        let (on, reached) = stall_reads(&srv, 0);
+        let mut slow = Box::pin(a.pin(true));
+        until(&mut slow, || reached.get()).await;
+        on.set(false);
+        b.pin(true).await.unwrap();
+        let committed = held(&store).await;
+        assert!(matches!(slow.await, Err(Error::InvalidArgument(_))));
+        assert_eq!(held(&store).await, committed);
+        let (used, limit) = sync.pin_usage();
+        assert!(used <= limit);
+        assert_eq!(b.pin_status().unwrap().state, PinState::Ready);
+        assert!(a.pin_status().is_none());
+    });
+}
