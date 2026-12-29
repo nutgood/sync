@@ -182,7 +182,7 @@ The worker keeps the short-lived login token in memory. A signed device challeng
 
 Open the Drive address again in the same browser profile. A new tab joins the open account. Each tab has its own folder history, selection, dialogs and editor drafts. File changes, sync status and upload progress are shared. You can close the original tab after Drive has accepted an upload selection. Keep at least one tab open until the files finish syncing. A download to a local file still needs its destination tab.
 
-Preparing a large upload doesn't hold up other work. You can open or reload tabs, save edits, rename files and download from any tab meanwhile. Upload selections are prepared one after another. Emptying Trash and sharing part of a drive wait for uploads already in the queue. If an item in a drop can't be read, Drive uploads the rest and lists what it skipped.
+Preparing a large upload doesn't hold up other work. You can open or reload tabs, save edits, rename files and download from any tab meanwhile. Upload selections are prepared one after another. Copying a file or saving it offline doesn't hold up edits either. Emptying Trash and sharing part of a drive wait for uploads and copies already in the queue. If an item in a drop can't be read, Drive uploads the rest and lists what it skipped.
 
 Choose **Use another account** in the account menu to open a separate session. If several accounts are open, a new tab offers a choice. **Sign out** locks every tab for that account. An idle tab can rejoin when you sign in to that account again. A different account signing in leaves the tab locked. Other accounts and public links remain separate. Use separate profiles to simulate separate devices.
 

@@ -485,7 +485,7 @@ async function handle(client:Client, { id, request, blob, stream, preview }: Pac
 const lanes = {
   session:Promise.resolve(), uploads:Promise.resolve(), saves:Promise.resolve(), streams:Promise.resolve(),
   libraryUploads:Promise.resolve(),libraryEdits:Promise.resolve(),libraryStreams:Promise.resolve(),
-  downloads:Promise.resolve(), exports:Promise.resolve(), previews:Promise.resolve(),
+  copies:Promise.resolve(), downloads:Promise.resolve(), exports:Promise.resolve(), previews:Promise.resolve(),
   thumbnails:Promise.resolve(), pages:Promise.resolve(), writes:Promise.resolve(),
   presence:Promise.resolve(), drafts:Promise.resolve(),
 };
@@ -497,7 +497,7 @@ function enqueue<T>(lane:Lane,run:()=>Promise<T>){
 }
 // These commands rely on every selected file being stored first. Always
 // take several lanes in this order.
-const settled:Lane[] = ["uploads","saves","writes"];
+const settled:Lane[] = ["uploads","copies","saves","writes"];
 function lane({request, blob, preview, stream, libraryEdit}: Packet):Lane|Lane[]|undefined {
   switch (request.op) {
     // Opening, joining and reloading tabs must never wait for file data.
@@ -507,6 +507,8 @@ function lane({request, blob, preview, stream, libraryEdit}: Packet):Lane|Lane[]
     // short step at the end. Edits and small saves go ahead meanwhile.
     case "uploadBatch": return "uploads";
     case "upload": case "saveOffice": case "putBlob": return blob && blob.size>maxFile ? "uploads" : "saves";
+    // A copy reads and rewrites the whole file, whatever its size.
+    case "copyEntry": return "copies";
     // Sharing part of a drive moves it to a new space. Finish uploads into
     // the original folder before that, and before emptying Trash.
     case "shareLink": case "invite": case "grantService": return request.node===ROOT ? "writes" : settled;
