@@ -773,3 +773,57 @@ fn wrong_region_bounded() {
         assert_eq!(read(&s, "/x.txt").await.as_deref(), Some(&b"x"[..]));
     });
 }
+
+/// server.md note server-spaces-3: a member whose account was reset cannot sign in, but
+/// their record stays until an admin removes it. Sharing goes on in the meantime.
+#[test]
+fn a_reset_member_does_not_block_sharing() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let person = async |name: &str| {
+            let who = env.person(&format!("{name}@example.org"));
+            env.account(&who, name, DeviceOpts::default()).await
+        };
+        let alice = person("alice").await;
+        let bob = person("bob").await;
+        let carol = person("carol").await;
+        env.advance(31 * DAY);
+        let s = alice.sync.space("team").await.unwrap();
+        put(&s, "/one/x.txt", b"1").await;
+        put(&s, "/two/x.txt", b"2").await;
+        alice.flush().await;
+        invite_and_join(&alice, &s, "/one", &bob, Role::Reader, "/x.txt").await;
+        invite_and_join(&alice, &s, "/", &bob, Role::Reader, "/two/x.txt").await;
+        let gone = bob.account();
+        bob.sync.recovery().start_reset().await.unwrap();
+        env.advance(8 * DAY);
+        env.server.run_maintenance_once().await;
+        alice.flush().await;
+
+        // A new folder copies the stale record. An existing one holds it directly, and
+        // adding someone without history there wraps a new key for every member.
+        invite_and_join(&alice, &s, "/two", &carol, Role::Writer, "/x.txt").await;
+        let inv = s
+            .share(
+                "/one",
+                opts(
+                    "carol@example.org",
+                    Role::Reader,
+                    false,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap();
+        let one = carol.sync.accept_invite(&inv.link, None).await.unwrap();
+        assert_eq!(wait_read(&carol, one, "/x.txt").await, b"1");
+
+        s.remove_member(gone).await.unwrap();
+        for space in alice.sync.spaces().await.unwrap() {
+            let held = alice.sync.space_by_id(space.space_id).await.unwrap();
+            let members = held.members().await.unwrap();
+            let stale = members.iter().filter(|m| m.member.0 == gone.0).count();
+            assert_eq!(stale, usize::from(space.space_id == one));
+        }
+    });
+}

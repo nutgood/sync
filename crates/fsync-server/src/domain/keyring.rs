@@ -341,14 +341,13 @@ fn check_k10(
 }
 
 /// Person, machine and link rules of a record being added (S-9.3.1 `member` add and the
-/// genesis member rules). `registered_by`: the chain that must register a machine
-/// (`None` for inherited copies, whose registration was checked in the ancestor).
+/// root genesis member rules). `registered_by`: the chain that must register a machine.
 fn check_new_record(
     profile: fsync_proto::Confidentiality,
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
     r: &MemberRecord,
-    registered_by: Option<&AccountState>,
+    registered_by: &AccountState,
     now: Ms,
 ) -> ApiResult<()> {
     match r.kind {
@@ -380,9 +379,8 @@ fn check_new_record(
                     ));
                 }
             }
-            if let Some(chain) = registered_by
-                && (account.owner != Some(chain.account_id().0)
-                    || !chain.machine_registered(&AccountId::from(r.member)))
+            if account.owner != Some(registered_by.account_id().0)
+                || !registered_by.machine_registered(&AccountId::from(r.member))
             {
                 return Err(ApiError::invalid(
                     "the machine account is not registered in the signer's chain (spec 7.9)",
@@ -1618,7 +1616,7 @@ fn genesis_rules(
                 if m.inherited {
                     return Err(ApiError::invalid("a root space has no inherited members"));
                 }
-                check_new_record(profile, state, tx, m, Some(signer_chain), now)?;
+                check_new_record(profile, state, tx, m, signer_chain, now)?;
             }
         }
         Some(p) => {
@@ -1667,9 +1665,11 @@ fn genesis_rules(
             check_mounted_genesis(g, &pstate, pstate.len())
                 .map_err(|m| ApiError::invalid(format!("mounted genesis (spec 7.5): {m}")))?;
             for m in members {
-                // Inherited copies: account checks and K10; registration of machines was
-                // checked where they were added.
-                check_new_record(profile, state, tx, m, None, now)?;
+                // Exact copies of records the parent already holds, so nothing is
+                // granted here. An account reset or a service expiry since then ends
+                // access on its own and must not stop the parent's admins from sharing
+                // (note server-spaces-3). The key reference still has to be genuine.
+                check_k10(profile, state, tx, m, None)?;
             }
         }
     }
@@ -1784,7 +1784,7 @@ fn kind_rules(
                     state,
                     tx,
                     record,
-                    Some(signer_chain),
+                    signer_chain,
                     now,
                 )?;
             }

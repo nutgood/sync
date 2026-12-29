@@ -637,6 +637,42 @@ fn expired_namespace_policy_can_be_renewed_explicitly() {
     })
 }
 
+/// The server stops an expired service by itself. Its record must not stop the owner from
+/// sharing another folder before the next cleanup.
+#[test]
+fn an_expired_service_does_not_block_sharing_a_folder() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let s = owner.sync.space("Drive").await.unwrap();
+        put(&s, "/two/x.txt", b"2").await;
+        owner.flush().await;
+        let (service, account) = service(&env, &owner).await;
+        let grant = MachineGrant::reader(env.clock(0).now_ms() + 60_000);
+        s.delegate_machine(account, grant).await.unwrap();
+        owner.flush().await;
+        env.advance(Duration::from_secs(70));
+        let child = s
+            .share(
+                "/two",
+                crate::sharing::opts(
+                    "friend@drive.invalid",
+                    Role::Reader,
+                    true,
+                    fsync_client::Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap()
+            .space_id;
+        assert!(service.spaces().await.unwrap().is_empty());
+        assert!(service.space_by_id(child).await.is_err());
+        owner.flush().await;
+        let inner = owner.sync.space_by_id(child).await.unwrap();
+        assert!(inner.machine_members().unwrap().is_empty());
+    })
+}
+
 #[test]
 fn one_unreachable_root_does_not_block_standing_grants_or_expirations_elsewhere() {
     run_local(async {
