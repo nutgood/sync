@@ -3219,6 +3219,42 @@ fn a_deleted_new_audience_does_not_hold_up_other_drafts() {
 }
 
 #[test]
+fn an_idle_feed_restores_coverage_after_discarding_a_draft() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "contributor").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let (_, _, mut reader, mut view) = albums(&owner, &guest, [Role::Writer; 2]).await;
+        assert!(view.status().unwrap().verified);
+        for caption in ["Dropped", "Kept"] {
+            change(
+                &mut view,
+                &format!("UPDATE album_assets SET caption='{caption}' WHERE {FAMILY}"),
+            );
+        }
+        let drafts = view.drafts(0, 8).unwrap();
+        view.discard_drafts(&mut reader, &drafts[..1])
+            .await
+            .unwrap();
+        assert!(view.follow(&reader, 32768).await.unwrap().idle);
+        // The remaining draft still differs from the signed view.
+        assert!(!view.status().unwrap().verified);
+        view.discard_drafts(&mut reader, &drafts[1..])
+            .await
+            .unwrap();
+        assert!(!view.status().unwrap().verified);
+        assert!(view.follow(&reader, 32768).await.unwrap().idle);
+        let status = view.status().unwrap();
+        assert!(status.ready && status.verified);
+        assert_eq!(
+            scalar(&view, &format!("{ALBUM_ROWS} WHERE caption='Original'")),
+            V::Integer(4)
+        );
+    })
+}
+
+#[test]
 fn changes_for_other_audiences_and_long_sessions_keep_a_reader_in_place() {
     use std::sync::{Arc, Mutex};
     run_local(async {

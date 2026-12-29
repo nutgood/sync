@@ -294,6 +294,31 @@ impl Binding {
             self.validated = committed || was_validated;
         }
         self.subscription = Some(sub);
+        if result.as_ref().is_ok_and(|p| p.idle && p.verified) {
+            self.recertify(lib)?;
+        }
         result
+    }
+
+    // Editing or discarding a draft clears the coverage mark, because SQL may
+    // then differ from the signed view. An idle feed sends no page to restore
+    // it. With no drafts left, project the same verified cut once more.
+    fn recertify(&self, lib: &Library) -> Result<()> {
+        let db = &self.engine.conn;
+        let tx = db.unchecked_transaction()?;
+        self.check(lib)?;
+        let due: bool = db.query_row(
+            "SELECT verified=0 AND NOT EXISTS(SELECT 1 FROM __fsync_ref_queue)
+                FROM __fsync_ref_state",
+            [],
+            |r| r.get(0),
+        )?;
+        let catalog = self.subscription.as_ref().and_then(Subscription::catalog);
+        if let Some(catalog) = catalog.filter(|_| due) {
+            let ready = self.project(lib, catalog.rows(self.policy).map(Ok))?;
+            db.execute("UPDATE __fsync_ref_state SET ready=?1,verified=?1", [ready])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
