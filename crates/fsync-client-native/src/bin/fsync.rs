@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use fsync_client::{
-    AccountStatus, Delivery, EnrollmentOutcome, EnrollmentRequest, KeyChoice, MasterKeyCeremony,
-    NodeKind, PutOptions, Role, ShareOptions, SignUpOutcome, Sync, SyncConfig, TransferPhase,
+    AccountStatus, Delivery, EnrollmentOutcome, EnrollmentRequest, InviteId, KeyChoice,
+    MasterKeyCeremony, NodeKind, PutOptions, Role, ShareOptions, SignUpOutcome, SpaceId, Sync,
+    SyncConfig, TransferPhase,
 };
 use fsync_client_native::{DevIssuerTokens, FileMode, file_source, native_host, save_file};
 
