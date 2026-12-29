@@ -67,6 +67,11 @@ fn disconnect_cannot_drop_the_in_memory_half_of_a_log_commit() {
 
 #[test]
 fn failed_push_is_retried_without_another_write() {
+    retry_push(ErrorCode::Unavailable, None);
+    retry_push(ErrorCode::RateLimited, Some(30));
+}
+
+fn retry_push(code: ErrorCode, hint: Option<u64>) {
     let (srv, owner, space) = setup("owner@example.org");
     let (member, shared) = crate::invites::tests::join(&srv, &owner, &space, "writer@example.org");
     block_on(owner.flush()).unwrap();
@@ -100,7 +105,13 @@ fn failed_push_is_retried_without_another_write() {
         srv.set_intercept(move |r| {
             (f.get() == 0 && r.method == Method::Get && r.url.contains("/chain")).then(|| {
                 f.set(1);
-                crate::testing::flows::problem_resp(ErrorCode::Unavailable)
+                let mut response = crate::testing::flows::problem_resp(code.clone());
+                if let Some(seconds) = hint {
+                    response
+                        .headers
+                        .push(("retry-after".into(), seconds.to_string()));
+                }
+                response
             })
         });
         let start = srv.clock.now.get();
@@ -112,6 +123,7 @@ fn failed_push_is_retried_without_another_write() {
             }
         }
         assert_eq!(fails.get(), 1);
+        assert!(srv.clock.now.get() - start >= hint.unwrap_or(0) * 1000);
         assert_eq!(cell.rec().seq, expected);
         assert!(!cell.is_faulted());
     });
@@ -306,4 +318,85 @@ fn poll_redirect_and_fault_wait_for_an_in_flight_space_write() {
         assert_eq!(durable.api.as_deref(), Some(api));
         assert!(durable.fault.is_some());
     });
+}
+
+#[test]
+fn closing_a_session_never_waits_for_a_stuck_upload() {
+    for shutdown in [false, true] {
+        let (srv, sync, space) = setup("upload@example.org");
+        let bytes = vec![7; 256 * 1024];
+        block_on(space.put(
+            "/slow",
+            crate::PutSource::Bytes(bytes.clone()),
+            crate::PutOptions::default(),
+        ))
+        .unwrap();
+        srv.enable_realtime();
+        srv.state.borrow_mut().stall_uploads = true;
+        block_on(async {
+            let Connected { rt, mut expires_ms } = connect(&sync.inner).await.unwrap().unwrap();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let mut backoff = Backoff::new();
+            let mut task = Box::pin(realtime_body(
+                &sync.inner,
+                &rt,
+                &mut rx,
+                &mut backoff,
+                &mut expires_ms,
+            ));
+            let uploads = || {
+                srv.state
+                    .borrow()
+                    .log
+                    .iter()
+                    .filter(|(verb, url)| *verb == Method::Put && url.ends_with("/chunks"))
+                    .count()
+            };
+            let before = uploads();
+            for _ in 0..300 {
+                assert!(futures::poll!(&mut task).is_pending());
+                if uploads() > before {
+                    break;
+                }
+            }
+            assert!(uploads() > before, "upload never started");
+            if shutdown {
+                tx.unbounded_send(Wake::Shutdown).unwrap();
+            } else {
+                rt.close().await;
+            }
+            let mut stopped = false;
+            for _ in 0..20 {
+                if let std::task::Poll::Ready(result) = futures::poll!(&mut task) {
+                    assert_eq!(result.unwrap(), shutdown);
+                    stopped = true;
+                    break;
+                }
+            }
+            assert!(stopped, "session waited for a stalled upload");
+            drop(task);
+            assert_ne!(sync.status().pending_batches, 0);
+            srv.state.borrow_mut().stall_uploads = false;
+            sync.flush().await.unwrap();
+            assert_eq!(sync.status().pending_batches, 0);
+            let node = space.node("/slow").await.unwrap().unwrap();
+            assert_eq!(node.read_all().await.unwrap(), bytes);
+        });
+    }
+}
+
+#[test]
+fn poll_verification_failures_honor_retry_after_and_keep_backing_off() {
+    let mut backoff = Backoff::new();
+    let mut busy = fsync_proto::Problem::new(ErrorCode::RateLimited, "busy");
+    busy.retry_after = Some(30);
+    assert_eq!(
+        poll_delay(Err(Error::server(busy)), &mut backoff).unwrap(),
+        30_000
+    );
+    assert!(poll_delay(Ok(false), &mut backoff).unwrap() >= 250);
+    assert!(poll_delay(Err(Error::KeyUnavailable), &mut backoff).unwrap() >= 500);
+    assert!(poll_delay(Ok(false), &mut backoff).unwrap() >= 1000);
+    assert_eq!(poll_delay(Ok(true), &mut backoff).unwrap(), 0);
+    assert!(poll_delay(Ok(false), &mut backoff).unwrap() < 500);
 }

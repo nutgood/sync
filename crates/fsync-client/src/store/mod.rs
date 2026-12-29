@@ -5,6 +5,8 @@
 //! canonical order, written by `cbor_record!` and decoded with `MapDecoder::strict`.
 
 pub mod memory;
+mod transaction;
+pub(crate) use transaction::Background;
 
 use std::rc::Rc;
 
@@ -1148,6 +1150,7 @@ pub fn encode_uint(v: u64) -> Vec<u8> {
 #[derive(Clone)]
 pub(crate) struct Db {
     pub(crate) store: Rc<dyn DynStore>,
+    active: Rc<transaction::Scope>,
 }
 
 fn corrupt(what: &str, e: DecodeError) -> StoreError {
@@ -1156,7 +1159,10 @@ fn corrupt(what: &str, e: DecodeError) -> StoreError {
 
 impl Db {
     pub(crate) fn new(store: Rc<dyn DynStore>) -> Self {
-        Db { store }
+        Db {
+            store,
+            active: Rc::default(),
+        }
     }
 
     pub(crate) async fn get(&self, t: TableId, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1202,6 +1208,7 @@ impl Db {
         if b.is_empty() {
             return Ok(());
         }
+        let _write = self.active.writing();
         self.store.commit(b).await
     }
 
@@ -1223,7 +1230,10 @@ impl Db {
         match blobs {
             [] => self.commit(batch).await,
             [blob] if batch.is_empty() => self.store.blob_put(kind, blob.id, blob.bytes).await,
-            _ => self.store.commit_blobs(kind, blobs, batch).await,
+            _ => {
+                let _write = self.active.writing();
+                self.store.commit_blobs(kind, blobs, batch).await
+            }
         }
     }
 
@@ -1233,6 +1243,7 @@ impl Db {
         blobs: &[BlobWrite<'_>],
         batch: WriteBatch,
     ) -> Result<bool, StoreError> {
+        let _write = self.active.writing();
         self.store.replace_cache(evict, blobs, batch).await
     }
 

@@ -36,13 +36,20 @@ where
         pending: FuturesUnordered::new(),
         deferred: BTreeSet::new(),
         polling: BTreeSet::new(),
+        backoffs: BTreeMap::new(),
+        redirected: BTreeSet::new(),
     };
     pulls.refresh().await?;
     // Either side can finish first. The session can release its senders
     // before finishing a flush. Conversely a worker may still be publishing
     // a committed record when the session and its senders are dropped.
-    let (result, ()) = futures::join!(session(pulls), worker);
-    result
+    match select(Box::pin(session(pulls)), inner.db.background(worker)).await {
+        Either::Left((result, active)) => {
+            active.finish_writes().await;
+            result
+        }
+        Either::Right(((), session)) => session.await,
+    }
 }
 
 enum Done {
@@ -56,6 +63,8 @@ pub(super) struct Pulls<'a> {
     pending: FuturesUnordered<LocalBoxFuture<'a, Done>>,
     deferred: BTreeSet<SpaceId>,
     polling: BTreeSet<SpaceId>,
+    backoffs: BTreeMap<SpaceId, Backoff>,
+    redirected: BTreeSet<SpaceId>,
 }
 
 pub(super) async fn list(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
@@ -67,7 +76,7 @@ fn retry_space(e: &Error) -> bool {
     matches!(
         e,
         Error::Server {
-            code: ErrorCode::Internal | ErrorCode::Unavailable,
+            code: ErrorCode::Internal | ErrorCode::Unavailable | ErrorCode::RateLimited,
             ..
         }
     )
@@ -170,7 +179,34 @@ impl<'a> Pulls<'a> {
         new
     }
 
-    pub(super) fn poll(&mut self, cell: Rc<SpaceCell>, delay_ms: u64) {
+    /// A healthy space must not reset the backoff of a blocked one.
+    pub(super) async fn repoll(
+        &mut self,
+        id: SpaceId,
+        result: Result<Vec<u8>, Error>,
+    ) -> Result<(), Error> {
+        let mut backoff = self.backoffs.remove(&id).unwrap_or_else(Backoff::new);
+        if let Some(cell) = self.inner.space_cell(&id)
+            && let Some(delay) = after_poll(
+                self.inner,
+                &cell,
+                result,
+                &mut backoff,
+                &mut self.redirected,
+            )
+            .await?
+        {
+            if delay > 0 {
+                self.backoffs.insert(id, backoff);
+            }
+            self.poll(cell, delay);
+        } else {
+            self.redirected.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, cell: Rc<SpaceCell>, delay_ms: u64) {
         if self.deferred.contains(&cell.id) || !self.polling.insert(cell.id) {
             return;
         }

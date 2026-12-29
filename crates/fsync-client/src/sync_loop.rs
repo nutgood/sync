@@ -977,8 +977,10 @@ async fn realtime_body(
             realtime_session(inner, rt, wake_rx, backoff, expires_ms, pulls, &mut flush).await;
         // Losing the socket must not interrupt a local transaction between
         // its durable commit and publication to the in-memory replica.
-        if let Some(active) = flush {
-            active.await.0?;
+        if let Some(active) = flush
+            && let Some((finished, _)) = active.finish_writes().await
+        {
+            finished?;
         }
         result
     })
@@ -1001,8 +1003,6 @@ async fn realtime_session<'a>(
     let mut subscribed_ids: BTreeSet<SpaceId> = subscribed.iter().map(|c| c.id).collect();
     let mut pending_subs = subscriptions::Subscriptions::default();
     pending_subs.add(rt, &subscribed).await?;
-    let mut poll_backoff = Backoff::new();
-    let mut redirected: BTreeSet<SpaceId> = BTreeSet::new();
     // C-15.2 step 4: the outbox flush runs as its own future next to the receive path, so
     // PINGs are answered, keepalives sent and pushes applied during a long upload (the
     // server closes a connection it has heard nothing from for 90 s). At most one runs; a
@@ -1029,7 +1029,7 @@ async fn realtime_session<'a>(
         {
             want_flush = false;
             retry_at = None;
-            *flush_fut = Some(Box::pin(async move {
+            *flush_fut = Some(inner.db.background(async move {
                 let r = flush_all(inner, &mut fb).await;
                 (r, fb)
             }));
@@ -1249,16 +1249,7 @@ async fn realtime_session<'a>(
                 Tick::Wake(Some(Wake::Outbox(_))) => want_flush = true,
                 Tick::Wake(Some(Wake::Live)) => {} // sent at the top of the loop
                 Tick::Flushed(..) => {}            // handled above
-                Tick::Poll(s, r) => {
-                    // C-15.2: spaces beyond the subscription cap are long-polled as in C-15.4,
-                    // with the same error handling and backoff.
-                    if let Some(c) = inner.space_cell(&s)
-                        && let Some(d) =
-                            after_poll(inner, &c, r, &mut poll_backoff, &mut redirected).await?
-                    {
-                        pulls.poll(c, d);
-                    }
-                }
+                Tick::Poll(s, r) => pulls.repoll(s, r).await?,
                 Tick::Timer => {
                     let now = inner.now_ms();
                     if now >= last_rx + RT_DEAD_AFTER_MS {
@@ -1334,7 +1325,24 @@ async fn realtime_session<'a>(
 }
 
 /// A running outbox flush of the realtime loop, returning its backoff with the result.
-type FlushFuture<'a> = LocalBoxFuture<'a, (Result<Option<u64>, Error>, FlushRetries)>;
+type FlushFuture<'a> = crate::store::Background<'a, (Result<Option<u64>, Error>, FlushRetries)>;
+
+fn poll_delay(result: Result<bool, Error>, backoff: &mut Backoff) -> Result<u64, Error> {
+    match result {
+        Ok(true) => {
+            backoff.reset();
+            Ok(0)
+        }
+        Ok(false) => Ok(backoff.next_delay()),
+        Err(Error::Store(e)) => Err(Error::Store(e)),
+        Err(e) => Ok(e
+            .problem()
+            .and_then(|p| p.retry_after)
+            .filter(|&seconds| seconds > 0)
+            .map(|seconds| seconds.saturating_mul(1000))
+            .unwrap_or_else(|| backoff.next_delay())),
+    }
+}
 
 /// Handles one long-poll result (C-15.4, C-17.4) in either mode; returns the delay before
 /// the space's next poll, or `None` to stop polling it (no longer followed, or faulted).
@@ -1363,40 +1371,37 @@ pub(crate) async fn after_poll(
     let delay = match r {
         Ok(body) => {
             inner.set_online(true);
-            backoff.reset();
-            match parse_log(&s, &body) {
+            let applied = match parse_log(&s, &body) {
                 Ok(recs) if !recs.is_empty() && !c.is_faulted() => {
                     let mut st = c.state.lock().await;
-                    let r = apply_records(inner, c, &mut st, recs).await;
+                    let result = apply_records(inner, c, &mut st, recs).await;
                     drop(st);
-                    if let Err(Error::Store(e)) = &r {
-                        return Err(Error::Store(e.clone()));
+                    let progress = match result {
+                        Ok(Applied::Gap) => catch_up_covered(inner, c).await,
+                        Ok(Applied::Done) => Ok(true),
+                        Ok(Applied::Stopped(_)) => Ok(false),
+                        Err(e) => Err(e),
+                    };
+                    if progress.is_ok() {
+                        after_push(inner, &s).await?;
                     }
-                    if let Ok(Applied::Gap) = r {
-                        let _ = catch_up(inner, c).await;
-                    }
-                    after_push(inner, &s).await?;
+                    progress
                 }
-                Ok(_) => {}
+                Ok(_) => Ok(true),
                 Err(e) => {
                     let _state = c.state.lock().await;
-                    if let Err(Error::Store(e)) = guard(inner, c, Err::<(), Error>(e)).await {
-                        return Err(Error::Store(e));
-                    }
+                    guard(inner, c, Err::<bool, Error>(e)).await
                 }
-            }
-            0
+            };
+            // A successful HTTP response can still leave the cursor stuck.
+            // A failed chain fetch or a missing key must not cause a tight
+            // loop re-downloading the same page.
+            poll_delay(applied, backoff)?
         }
-        Err(Error::Store(e)) => return Err(Error::Store(e)),
         Err(Error::Server {
             code: ErrorCode::SeqTruncated,
             ..
-        }) => {
-            if let Err(Error::Store(e)) = catch_up(inner, c).await {
-                return Err(Error::Store(e));
-            }
-            0
-        }
+        }) => poll_delay(catch_up_covered(inner, c).await, backoff)?,
         Err(Error::Offline) => {
             inner.set_online(false);
             backoff.next_delay()
@@ -1424,11 +1429,7 @@ pub(crate) async fn after_poll(
             inner.wake(Wake::Refresh);
             backoff.next_delay()
         }
-        Err(e) => e
-            .problem()
-            .and_then(|p| p.retry_after)
-            .map(|x| x.saturating_mul(1000))
-            .unwrap_or_else(|| backoff.next_delay()),
+        Err(e) => poll_delay(Err(e), backoff)?,
     };
     if c.rec.borrow().followed && !c.is_faulted() {
         Ok(Some(delay))
@@ -1483,9 +1484,6 @@ async fn poll_session(
     backoff.reset();
     let probe = reconnect(inner, retry_live);
     futures::pin_mut!(probe);
-    // Spaces whose last poll was redirected (`wrong_region`): a second redirect in a row
-    // waits for backoff instead of re-polling at once.
-    let mut redirected: BTreeSet<SpaceId> = BTreeSet::new();
     pulls.follow(&BTreeSet::new(), 0);
     let mut retries = FlushRetries::new();
     let mut retry_at = flush_all(inner, &mut retries)
@@ -1537,13 +1535,7 @@ async fn poll_session(
                     .map(|ms| inner.now_ms().saturating_add(ms));
             }
             Tick::Wake(Some(Wake::Live)) => {} // long-poll has no live path
-            Tick::Poll(s, r) => {
-                if let Some(c) = inner.space_cell(&s)
-                    && let Some(d) = after_poll(inner, &c, r, backoff, &mut redirected).await?
-                {
-                    pulls.poll(c, d);
-                }
-            }
+            Tick::Poll(s, r) => pulls.repoll(s, r).await?,
             Tick::Timer => {
                 let now = inner.now_ms();
                 if now >= last_refresh + SPACE_LIST_REFRESH_MS {

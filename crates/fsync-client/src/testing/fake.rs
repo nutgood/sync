@@ -186,6 +186,7 @@ pub(crate) struct State {
     session_ms: u64,
     realtime: bool,
     pub(crate) suppress_pushes: bool,
+    pub(crate) stall_uploads: bool,
     rt_connects: u32,
     pub(crate) reject_subscriptions: VecDeque<Problem>,
     /// Clock, HTTP request count, requested positions.
@@ -1767,6 +1768,14 @@ fn summary(id: &SpaceId, sp: &FakeSpace, me: &AccountId) -> SpaceSummary {
 
 impl Transport for FakeServer {
     async fn http(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        if req.method == Method::Put
+            && req.url.contains("/chunks?")
+            && self.state.borrow().stall_uploads
+        {
+            let path = req.url.split('?').next().unwrap().to_owned();
+            self.state.borrow_mut().log.push((req.method, path));
+            return futures::future::pending().await;
+        }
         // Hooks are taken out while they run, so they may use the server themselves.
         let hook = self.state.borrow_mut().intercept.take();
         let intercepted = hook.as_ref().and_then(|f| f(&req));
