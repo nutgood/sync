@@ -254,6 +254,9 @@ async fn commit_group(
             .before_batch(inner, cell, &mut tree.state, v.seq, epoch)
             .await?;
         if let Some(id) = v.displaced_intent {
+            // A partial pull may have more writes by the restored device.
+            // Re-sign only after verifying the rest, even after cancellation.
+            cell.initial_log_covered.set(false);
             crate::outbox::displace(inner, &mut b, &s, id, v.batch.device_seq).await?;
         }
         let intents = match v.own_intent {

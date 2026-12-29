@@ -165,6 +165,27 @@ fn member_key_held(
         .map(|_| ())
 }
 
+/// A sequence row alone never proves a write is waiting for a reply.
+/// Require the live outbox entry and its exact signature as well.
+async fn pending_signature(
+    inner: &Inner,
+    space: SpaceId,
+    own: &OwnBatch,
+    device_seq: u64,
+) -> Result<Option<crate::store::SignedBatch>, Error> {
+    use crate::store::{Intent, IntentState, outbox_key};
+    let intent = inner
+        .db
+        .get_rec::<Intent>(table::OUTBOX, &outbox_key(&space, own.intent_id))
+        .await?;
+    Ok(intent
+        .filter(|i| i.id == own.intent_id && i.state == IntentState::Sent)
+        .and_then(|i| i.signed)
+        .filter(|s| {
+            s.device_seq == device_seq && fsync_proto::ids::batch_id(&s.bytes.0) == own.batch_id
+        }))
+}
+
 /// C-9.2 steps 0–8 for the record `(seq, head, bytes)`.
 pub(crate) async fn verify_record(
     inner: &Inner,
@@ -369,23 +390,37 @@ pub(crate) async fn verify_record(
             Some(o) if o.batch_id == batch.id() => own_intent = Some(o.intent_id),
             Some(o) if promotion.is_some() => displaced_intent = Some(o.intent_id),
             Some(o) => {
-                let append = inner.space_cell(&ctx.space).and_then(|c| c.append.get());
-                if let Some(a) = append
-                    && a.device_seq == batch.device_seq
-                    && a.intent == o.intent_id
-                {
-                    if !a.refused {
-                        return Ok(Outcome::Stop(Stop::AwaitingAppend));
-                    }
-                    // e2e-8: after bad_device_seq, adopt the already verified
-                    // signature from the restored device's newer history.
-                } else {
-                    return Err(ctx.tamper(
-                        seq,
-                        TamperCheck::DeviceSeqCollision,
-                        "a batch this device did not sign uses its device_seq",
-                    ));
+                use crate::outbox::AppendReply;
+                let reply = inner
+                    .space_cell(&ctx.space)
+                    .and_then(|c| c.append.get())
+                    .filter(|a| a.device_seq == batch.device_seq && a.intent == o.intent_id)
+                    .map(|a| a.reply);
+                if reply == Some(AppendReply::Waiting) {
+                    return Ok(Outcome::Stop(Stop::AwaitingAppend));
                 }
+                let signed = pending_signature(inner, ctx.space, &o, batch.device_seq).await?;
+                match (reply, signed) {
+                    // A cancelled request, a lost reply or a restart leaves
+                    // no guard. Wait for the outbox to retry the exact bytes.
+                    (None, Some(_)) => return Ok(Outcome::Stop(Stop::AwaitingAppend)),
+                    (Some(AppendReply::Occupied), Some(_)) => {}
+                    // A stale keyring refusal precedes the server's
+                    // sequence check. Wait for the verified new keyring.
+                    (Some(AppendReply::StaleKeyring), Some(s)) => {
+                        if view.state.len() <= s.keyring_len {
+                            return Ok(Outcome::Stop(Stop::AwaitingAppend));
+                        }
+                    }
+                    _ => {
+                        return Err(ctx.tamper(
+                            seq,
+                            TamperCheck::DeviceSeqCollision,
+                            "a batch this device did not sign uses its device_seq",
+                        ));
+                    }
+                }
+                displaced_intent = Some(o.intent_id);
             }
             None => {
                 // Local store restored from a backup: `GroupCtx::advance` raises

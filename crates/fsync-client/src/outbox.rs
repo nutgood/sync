@@ -851,8 +851,8 @@ async fn sign(
     cell.check_not_faulted()?;
     let needs_pull = {
         let rec = cell.rec.borrow();
-        // Even a positive sequence may be only a prefix of a promotion.
-        rec.pending_promotion.is_some() || (rec.parent.is_some() && !cell.initial_log_covered.get())
+        // A restored root can be behind just like a partially loaded child.
+        rec.pending_promotion.is_some() || !cell.initial_log_covered.get()
     };
     if needs_pull {
         drop(st);
@@ -1039,8 +1039,8 @@ async fn unsign(
     Ok(true)
 }
 
-/// A delayed conditional share won this device position. Release the
-/// newer signature in the same commit that verifies the share. Never
+/// A verified promotion or a write from before a restore won this device
+/// position. Release the newer signature in the same commit. Never
 /// rewind the counter or report a receipt for the displaced intent.
 pub(crate) async fn displace(
     inner: &Inner,
@@ -1244,7 +1244,15 @@ pub(crate) async fn sync_trash_deletes(
 pub(crate) struct Appending {
     pub intent: u64,
     pub device_seq: u64,
-    pub refused: bool,
+    pub reply: AppendReply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppendReply {
+    Waiting,
+    Accepted,
+    Occupied,
+    StaleKeyring,
 }
 
 pub(crate) struct AppendGuard<'a>(&'a SpaceCell);
@@ -1255,7 +1263,7 @@ impl<'a> AppendGuard<'a> {
         cell.append.set(Some(Appending {
             intent,
             device_seq,
-            refused: false,
+            reply: AppendReply::Waiting,
         }));
         Self(cell)
     }
@@ -1266,17 +1274,19 @@ impl<'a> AppendGuard<'a> {
         };
         // Only the refusal for this exact append permits reconciliation.
         // Publish it before looking up the current row or awaiting any lock.
-        if let Err(Error::Server {
-            code: ErrorCode::BadDeviceSeq,
-            problem,
-        }) = result
-            && problem.seq.is_some_and(|seq| seq >= current.device_seq)
-        {
-            current.refused = true;
-            self.0.append.set(Some(current));
-        } else {
-            self.0.append.set(None);
-        }
+        current.reply = match result {
+            Ok(_) => AppendReply::Accepted,
+            Err(Error::Server {
+                code: ErrorCode::BadDeviceSeq,
+                problem,
+            }) if problem.seq.is_some_and(|seq| seq >= current.device_seq) => AppendReply::Occupied,
+            Err(Error::Server {
+                code: ErrorCode::StaleKeyring,
+                ..
+            }) => AppendReply::StaleKeyring,
+            _ => AppendReply::Waiting,
+        };
+        self.0.append.set(Some(current));
     }
 }
 

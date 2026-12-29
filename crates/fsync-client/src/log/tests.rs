@@ -536,6 +536,7 @@ fn own_batches() {
     let mut env = Env::new();
     let s = env.sp.space_id;
     let cell = env.cell();
+    cell.initial_log_covered.set(true);
     let intent = block_on(crate::outbox::enqueue(
         &env.inner,
         &s,
@@ -602,6 +603,108 @@ fn own_batches() {
         env.tamper_check(env.apply(vec![r])),
         TamperCheck::DeviceSeqCollision
     );
+}
+
+/// A disappearing HTTP request leaves the durable signed intent unresolved.
+/// The next pull must wait for the retry without adopting a conflicting
+/// record on the mere assumption that a backup was restored.
+#[test]
+fn interrupted_append_recovery_waits_for_a_definite_answer() {
+    for received in [false, true] {
+        let mut env = Env::new();
+        let s = env.sp.space_id;
+        let cell = env.cell();
+        cell.initial_log_covered.set(true);
+        let id = block_on(crate::outbox::enqueue(
+            &env.inner,
+            &s,
+            "recover".into(),
+            vec![meta(2)],
+            vec![],
+            0,
+            |_| WriteBatch::default(),
+        ))
+        .unwrap();
+        block_on(crate::outbox::sign_intent(&env.inner, &cell, id)).unwrap();
+        let r = env.serve(env.next(1));
+        let mut problem = crate::Problem::new(crate::ProtoErrorCode::BadDeviceSeq, "retry");
+        problem.seq = Some(1);
+        let refused = Err(Error::server(problem));
+        {
+            let request = crate::outbox::AppendGuard::start(&cell, id, 1);
+            if received {
+                // The recovery pull never completed.
+                request.received(&refused);
+            }
+        }
+        assert_eq!(
+            env.apply(vec![r.clone()]).unwrap(),
+            Applied::Stopped(verify::Stop::AwaitingAppend)
+        );
+        assert_eq!(cell.rec().seq, 0);
+        let request = crate::outbox::AppendGuard::start(&cell, id, 1);
+        request.received(&refused);
+        assert_eq!(env.apply(vec![r]).unwrap(), Applied::Done);
+        assert_eq!(cell.rec().seq, 1);
+        let queue = block_on(crate::outbox::intents(&env.inner, &s)).unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, id);
+        assert!(queue[0].signed.is_none());
+        assert!(!cell.initial_log_covered.get());
+    }
+}
+
+#[test]
+fn an_accepted_append_cannot_displace_a_different_pending_signature() {
+    let mut env = Env::new();
+    let cell = env.cell();
+    cell.initial_log_covered.set(true);
+    let id = block_on(crate::outbox::enqueue(
+        &env.inner,
+        &cell.id,
+        "new".into(),
+        vec![meta(2)],
+        vec![],
+        0,
+        |_| WriteBatch::default(),
+    ))
+    .unwrap();
+    block_on(crate::outbox::sign_intent(&env.inner, &cell, id)).unwrap();
+    let request = crate::outbox::AppendGuard::start(&cell, id, 1);
+    request.received(&Ok(false));
+    let other = env.serve(env.next(1));
+    assert_eq!(
+        env.tamper_check(env.apply(vec![other])),
+        TamperCheck::DeviceSeqCollision
+    );
+}
+
+#[test]
+fn a_reopened_root_waits_for_log_coverage_before_signing() {
+    let env = Env::new();
+    let cell = env.cell();
+    let id = block_on(crate::outbox::enqueue(
+        &env.inner,
+        &cell.id,
+        "offline".into(),
+        vec![meta(2)],
+        vec![],
+        0,
+        |_| WriteBatch::default(),
+    ))
+    .unwrap();
+    env.t.expect_error(
+        Method::Get,
+        "/v1/spaces/",
+        crate::host::TransportError::Timeout,
+    );
+    assert!(matches!(
+        block_on(crate::outbox::sign_intent(&env.inner, &cell, id)),
+        Err(Error::Offline)
+    ));
+    assert_eq!(cell.rec().device_seq, 0);
+    let queue = block_on(crate::outbox::intents(&env.inner, &cell.id)).unwrap();
+    assert!(queue[0].signed.is_none());
 }
 
 /// C-9.3 step 1 / spec 7.1: an op that does not open under the held key has no effect,

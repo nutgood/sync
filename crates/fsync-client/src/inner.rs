@@ -128,8 +128,8 @@ pub(crate) struct SpaceCell {
     /// and `Sync::flush` may both drive it; without this lock two workers could interleave
     /// on the same intent (e2e fix).
     pub outbox: Mutex<()>,
-    /// An initial child log can span several pages with our own batches.
-    /// Require a covered pull before the first signature after open.
+    /// Reopened roots and mounted children can both have unseen batches
+    /// from this device. Check the log before choosing our first sequence.
     pub initial_log_covered: Cell<bool>,
     /// Lost promotion replies resolved by a verified pull. Only a handle
     /// from this session can still point to the original, replaced node.

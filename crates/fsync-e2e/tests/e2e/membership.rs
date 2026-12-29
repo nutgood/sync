@@ -413,7 +413,28 @@ fn wrong_region_redirect() {
 /// store → adopt the server's value), no tamper finding.
 #[test]
 fn stale_keyring_and_device_seq_recovery() {
-    run_local(async {
+    restore_after(Recovery::Concurrent);
+}
+
+#[test]
+fn restored_write_survives_interrupted_reconciliation() {
+    restore_after(Recovery::LostPull);
+}
+
+#[test]
+fn restored_write_survives_a_keyring_change_before_resend() {
+    restore_after(Recovery::NewKeyring);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    Concurrent,
+    LostPull,
+    NewKeyring,
+}
+
+fn restore_after(recovery: Recovery) {
+    run_local(async move {
         let env = TestEnv::default_env().await;
         let a1 = env
             .account(
@@ -485,7 +506,10 @@ fn stale_keyring_and_device_seq_recovery() {
             .open_device(
                 &stopped.person,
                 "A1-restored",
-                DeviceOpts::http_only(),
+                DeviceOpts {
+                    run: recovery == Recovery::Concurrent,
+                    ..DeviceOpts::http_only()
+                },
                 copy,
                 net,
             )
@@ -496,10 +520,15 @@ fn stale_keyring_and_device_seq_recovery() {
         let lag = Rc::new(Cell::new(true));
         let bad = Rc::new(Cell::new(0usize));
         let (l1, b1) = (lag.clone(), bad.clone());
+        let refusal = if recovery == Recovery::NewKeyring {
+            "stale_keyring"
+        } else {
+            "bad_device_seq"
+        };
         restored.net.on_http(Matcher::append(), move |_, resp| {
             if resp.status == 409
                 && serde_json::from_slice::<serde_json::Value>(&resp.body)
-                    .is_ok_and(|v| v["code"] == "bad_device_seq")
+                    .is_ok_and(|v| v["code"] == refusal)
             {
                 b1.set(b1.get() + 1);
                 l1.set(false);
@@ -520,6 +549,8 @@ fn stale_keyring_and_device_seq_recovery() {
                 Action::Keep
             });
         let l3 = lag.clone();
+        let dropped = Rc::new(Cell::new(false));
+        let did_drop = dropped.clone();
         restored
             .net
             .on_http(Matcher::call(calls::LOG_GET), move |_, resp| {
@@ -527,19 +558,43 @@ fn stale_keyring_and_device_seq_recovery() {
                     fsync_e2e::net::mutate_log_records_raw(resp, |recs| {
                         recs.retain(|r| r.seq <= seq_c)
                     });
+                } else if recovery == Recovery::LostPull && !did_drop.replace(true) {
+                    return Action::Drop;
                 }
                 Action::Keep
             });
         let s = restored.sync.space_by_id(sid).await.unwrap();
         put(&s, "/z.txt", b"after restore").await;
-        if let Err(e) = restored.try_flush().await {
+        let result = if recovery == Recovery::NewKeyring {
+            let mut gate = restored.net.hold(Matcher::append());
+            let sync = restored.sync.clone();
+            let pending = tokio::task::spawn_local(async move { sync.flush().await });
+            gate.arrived().await;
+            s2.share(
+                "/",
+                opts(
+                    "later@example.org",
+                    Role::Reader,
+                    true,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .expect("keyring advances before this device learns of its earlier writes");
+            gate.release();
+            pending.await.unwrap()
+        } else {
+            restored.try_flush().await
+        };
+        if let Err(e) = result {
             panic!(
                 "restored flush failed {e:?}, bad seq replies {}, space {:?}",
                 bad.get(),
                 s.status()
             );
         }
-        assert!(bad.get() >= 1, "bad_device_seq");
+        assert!(bad.get() >= 1, "{refusal}");
+        assert_eq!(dropped.get(), recovery == Recovery::LostPull);
         assert!(s.pending().await.unwrap().is_empty(), "committed");
         assert!(restored.sync.debug_state(sid).await.unwrap().device_seq > ds);
         let mut restored = restored;

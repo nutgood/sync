@@ -1623,7 +1623,9 @@ Pre-state: `space.{seq, head, base_seq}`, verified keyring of `K_v = keyring_n +
 7. Every `anchor_check` row with `log_seq == seq` MUST equal `h` (`KeyringFork`).
 8. Own batch: if `batch.device_id` is this device and an `own_batch` row exists for
    `device_seq`, `batch.id()` MUST equal its `batch_id`; equal → the intent
-   committed; different → `DeviceSeqCollision`. A batch from this device with no
+   committed. For a mismatch, check for a pending write as described in
+   Implementation note e2e-8. An unexplained mismatch is a `DeviceSeqCollision`.
+   A batch from this device with no
    `own_batch` row (local store restored from backup) sets `space.device_seq =
    max(space.device_seq, batch.device_seq)`.
 
@@ -4186,13 +4188,21 @@ This replaces Implementation note e2e-2, which un-signed before catching up on t
 word alone: a server that commits a batch and still answers `bad_device_seq` with
 `problem.seq >= device_seq` made the client adopt its own committed batch, re-sign the
 intent at `device_seq + 1` and commit its ops twice. The client now catches up first, as
-C-17.4 says. While that catch-up runs (only after such a `bad_device_seq`), C-9.2 step 8
-compares the bytes: a batch of this device at the intent's `device_seq` equal to the
-`own_batch` row means the intent committed; a different batch genuinely signed by this
-device there (a store restored from an older copy, C-20.3 E-29) is adopted like a batch
-with no `own_batch` row instead of being reported as `DeviceSeqCollision`. If the intent is
-still pending afterwards, it is un-signed with `space.device_seq = max(problem.seq,
-space.device_seq)` and re-signed. Outside that window step 8 is unchanged.
+C-17.4 says. Reopened roots and mounted children also check the log through the reported
+tip before their first signature. A newly created root starts empty.
+
+An exact match for `own_batch` means the write committed, even after a refused request.
+A different verified batch from the same device can come from before a restore. When
+the matching signed intent is still waiting for a reply, verification stops at that
+record and the outbox retries the same bytes. This works across a restart or failed
+recovery pull. The client only accepts the different batch on a definite
+`bad_device_seq` with a high enough sequence, or after a `stale_keyring` refusal
+and verification of the newer keyring. The server checks the keyring first.
+
+The commit which accepts the earlier write also puts the displaced intent back in
+the queue. It receives a fresh signature after the rest of the log arrives. Without
+a matching signed intent, or if the server confirmed the conflicting write, the
+client still reports `DeviceSeqCollision`.
 
 ## Implementation note e2e-9: `Node::at` of a version behind an unopenable epoch (C-3.6, C-20.3 E-13)
 

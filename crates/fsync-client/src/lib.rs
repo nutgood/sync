@@ -894,6 +894,9 @@ impl Sync {
         put_rec(&mut b, table::META, store::space_create_key(&s), &pending);
         inner.db.commit(b).await?;
         let cell = SpaceCell::new(s, rec);
+        // Only this fresh genesis can be known empty without a pull.
+        // A resumed creation may come from a restored copy of the store.
+        cell.initial_log_covered.set(true);
         inner.spaces.borrow_mut().insert(s, cell.clone());
         finish_create(inner, &cell, &pending).await?;
         Ok(self.handle(s))
