@@ -667,3 +667,216 @@ fn plaintext_key_is_for_plaintext_spaces_only() {
     block_on(clear.complete_invite(shared.invite_id, true)).unwrap();
     assert_eq!(block_on(clear.members()).unwrap().len(), 2);
 }
+
+/// Loses the reply of the next request whose URL ends with `path`.
+fn lose_reply(srv: &FakeServer, path: &'static str) {
+    let lost = std::cell::Cell::new(false);
+    srv.set_break_after(move |req| {
+        !lost.get() && req.url.ends_with(path) && {
+            lost.set(true);
+            true
+        }
+    });
+}
+
+fn account(sync: &Sync) -> crate::AccountId {
+    match sync.account_status() {
+        crate::AccountStatus::Ready { account_id, .. } => account_id,
+        x => panic!("{x:?}"),
+    }
+}
+
+/// C-13.1 step 4: when the email fails, the error names the invitation that exists. It is
+/// sent again, not created again. An invitation with a secret is never sent by the server.
+#[test]
+fn failed_instance_delivery_can_be_resent() {
+    let (srv, a, s) = setup("alice@example.org");
+    let share = || block_on(s.share("/", opts("bob@example.org", true, Delivery::Instance)));
+    let down = || {
+        let p = fsync_proto::Problem::new(fsync_proto::ErrorCode::RateLimited, "slow down");
+        crate::host::HttpResponse {
+            status: p.status,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&p).unwrap(),
+        }
+    };
+    srv.set_intercept(move |req| req.url.ends_with("/send").then(down));
+    let Err(Error::InviteNotSent {
+        space_id,
+        invite_id,
+        cause,
+    }) = share()
+    else {
+        panic!("not sent")
+    };
+    assert_eq!(space_id, s.id());
+    assert_eq!(cause.code(), Some(&fsync_proto::ErrorCode::RateLimited));
+    assert!(block_on(s.resend_invite(invite_id)).is_err());
+    srv.set_intercept(|_| None);
+    assert!(srv.state.borrow().invites_sent.is_empty());
+    block_on(s.resend_invite(invite_id)).unwrap();
+    assert_eq!(srv.state.borrow().invites_sent, [invite_id]);
+    let listed = block_on(s.invites()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].self_delivered);
+
+    // The reply to the invitation itself is lost, so it was never sent. The list has it.
+    lose_reply(&srv, "/v1/keyring");
+    assert!(share().is_err());
+    let listed = block_on(s.invites()).unwrap();
+    assert_eq!(listed.len(), 2);
+    let unsent = listed.iter().find(|i| i.invite_id != invite_id).unwrap();
+    block_on(s.resend_invite(unsent.invite_id)).unwrap();
+    assert_eq!(
+        srv.state.borrow().invites_sent,
+        [invite_id, unsent.invite_id]
+    );
+
+    block_on(s.cancel_invite(invite_id)).unwrap();
+    let own =
+        block_on(s.share("/", opts("eve@example.org", true, Delivery::SelfDelivered))).unwrap();
+    assert!(
+        block_on(s.invites())
+            .unwrap()
+            .iter()
+            .any(|i| i.invite_id == own.invite_id && i.self_delivered)
+    );
+    for id in [invite_id, own.invite_id] {
+        assert!(matches!(
+            block_on(s.resend_invite(id)),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert!(matches!(
+        block_on(s.resend_invite(fsync_proto::ids::InviteId([9; 16]))),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(srv.state.borrow().invites_sent.len(), 2);
+    let _ = a;
+}
+
+/// C-13.3 step 6: the reply to an acceptance is lost. Accepting again succeeds, before and
+/// after an admin completes it, but not from another account or once access was removed.
+#[test]
+fn lost_acceptance_reply_can_be_retried() {
+    let (srv, a, s) = setup("alice@example.org");
+    let inv =
+        block_on(s.share("/", opts("bob@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let store = MemoryStore::new();
+    let b = open(&srv, &store, "bob@example.org", "laptop");
+    signed_up(&b);
+    let carol = invitee(&srv, "carol@example.org", false);
+    lose_reply(&srv, "/accept");
+    assert!(block_on(b.accept_invite(&inv.link, None)).is_err());
+    let raw = srv.state.borrow().acceptances[&inv.invite_id].raw.clone();
+    drop(b);
+    let b = open(&srv, &store, "bob@example.org", "laptop");
+    assert_eq!(
+        block_on(b.accept_invite(&inv.link, None)).unwrap(),
+        inv.space_id
+    );
+    assert_eq!(srv.state.borrow().acceptances[&inv.invite_id].raw, raw);
+    // Without the secret it is another acceptance, which would not be complete.
+    assert!(matches!(
+        block_on(b.accept_invite(&inv.invite_id.to_hex(), None)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(block_on(carol.accept_invite(&inv.link, None)).is_err());
+
+    block_on(s.complete_invite(inv.invite_id, true)).unwrap();
+    block_on(b.accept_invite(&inv.link, None)).unwrap();
+    assert!(block_on(carol.accept_invite(&inv.link, None)).is_err());
+    block_on(s.remove_member(account(&b))).unwrap();
+    assert!(matches!(
+        block_on(b.accept_invite(&inv.link, None)),
+        Err(Error::InvalidArgument(_))
+    ));
+    let _ = a;
+}
+
+/// S-9.9: the invitee resets their account after accepting. The invitation opens again for
+/// the new account, and an admin is warned about it as usual.
+#[test]
+fn reset_account_accepts_again() {
+    let (srv, a, s) = setup("alice@example.org");
+    let inv =
+        block_on(s.share("/", opts("bob@example.org", true, Delivery::SelfDelivered))).unwrap();
+    let old = invitee(&srv, "bob@example.org", false);
+    block_on(old.accept_invite(&inv.link, None)).unwrap();
+    srv.reset_account("bob@example.org");
+    assert_eq!(block_on(s.invites()).unwrap()[0].status, "pending");
+    assert!(block_on(s.complete_invite(inv.invite_id, true)).is_err());
+
+    let new = invitee(&srv, "bob@example.org", true);
+    assert_ne!(account(&new), account(&old));
+    block_on(new.accept_invite(&inv.link, None)).unwrap();
+    let mut ev = a.events();
+    block_on(crate::invites::complete_pending(&a.inner)).unwrap();
+    let warned = events(&mut ev).into_iter().any(|e| {
+        matches!(
+            e,
+            Event::InviteAwaitingConfirmation {
+                warning: Some(_),
+                ..
+            }
+        )
+    });
+    assert!(warned);
+    // Approval of the account seen before the reset does not reach the new one.
+    assert!(block_on(s.complete_invite_for(inv.invite_id, account(&old))).is_err());
+    block_on(s.complete_invite_for(inv.invite_id, account(&new))).unwrap();
+    assert_eq!(block_on(s.members()).unwrap().len(), 2);
+}
+
+/// A member, here inherited from the parent, learns at once that an invitation adds nothing.
+/// Someone who joined the parent after accepting is reported to the admin instead.
+#[test]
+fn inherited_member_is_told_when_accepting() {
+    let (srv, a, s) = setup("alice@example.org");
+    let (b, _) = join(&srv, &a, &s, "bob@example.org");
+    block_on(s.put(
+        "/docs/x",
+        PutSource::Bytes(b"x".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let inv = block_on(s.share(
+        "/docs",
+        opts("bob@example.org", true, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let docs = block_on(a.space_by_id(inv.space_id)).unwrap();
+    let held = |who: &Sync| {
+        let members = block_on(docs.members()).unwrap();
+        members
+            .iter()
+            .any(|m| m.member == account(who).into() && m.inherited)
+    };
+    assert!(held(&b));
+    let Err(Error::InvalidArgument(why)) = block_on(b.accept_invite(&inv.link, None)) else {
+        panic!("refused")
+    };
+    assert!(why.contains("already has access"), "{why}");
+    assert_eq!(block_on(docs.invites()).unwrap()[0].status, "pending");
+    block_on(docs.cancel_invite(inv.invite_id)).unwrap();
+
+    let carol = invitee(&srv, "carol@example.org", false);
+    let child = block_on(docs.share("/", opts("carol@example.org", true, Delivery::Instance)));
+    let child = child.unwrap();
+    block_on(carol.accept_invite(&child.link, None)).unwrap();
+    let root = block_on(s.share(
+        "/",
+        opts("carol@example.org", true, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    block_on(carol.accept_invite(&root.link, None)).unwrap();
+    block_on(s.complete_invite(root.invite_id, true)).unwrap();
+    assert!(held(&carol));
+    let Err(Error::InvalidArgument(why)) = block_on(docs.complete_invite(child.invite_id, true))
+    else {
+        panic!("refused")
+    };
+    assert!(why.contains("through a parent folder"), "{why}");
+    block_on(docs.cancel_invite(child.invite_id)).unwrap();
+}

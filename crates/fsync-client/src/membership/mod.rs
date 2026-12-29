@@ -308,8 +308,21 @@ pub(crate) async fn add_member_checked(
         check(&cell)?;
         let mut d0 = Draft::of(&cell)?;
         admin_check(inner, &d0, &id)?;
-        if d0.state.member_at(d0.state.len(), &record.member).is_some() {
-            return Err(Error::InvalidArgument("already a member".into()));
+        if let Some(held) = d0.state.member_at(d0.state.len(), &record.member) {
+            // The server refuses the acceptance of a member, unless they joined afterwards.
+            return Err(Error::InvalidArgument(
+                match (invite_id.is_some(), held.inherited) {
+                    (true, true) => {
+                        "already a member through a parent folder, change their role there \
+                         and cancel this invitation"
+                    }
+                    (true, false) => {
+                        "already a member, change their role and cancel this invitation"
+                    }
+                    _ => "already a member",
+                }
+                .into(),
+            ));
         }
         if record.role.is_admin() {
             check_admin_reach(inner, &s, descs, &record, true)?;

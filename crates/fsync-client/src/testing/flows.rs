@@ -2289,3 +2289,150 @@ fn refused_recovery_completion_keeps_the_master_key() {
     assert!(matches!(r.account_status(), AccountStatus::Ready { .. }));
     assert!(recovers(&srv, email, &old));
 }
+
+fn pairing(srv: &FakeServer, store: &MemoryStore, email: &str) -> Sync {
+    let b = open(srv, store, email, "candidate");
+    block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    b
+}
+
+/// Nothing that ends a pairing reaches an account the device got another way.
+fn pairing_is_over(b: &Sync) {
+    let before = (b.account_status(), b.inner.identity().unwrap().device_id());
+    assert!(matches!(
+        block_on(b.cancel_enrollment()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(block_on(b.withdraw_enrollment()).unwrap(), None);
+    assert!(block_on(b.await_enrollment()).is_err());
+    let after = (b.account_status(), b.inner.identity().unwrap().device_id());
+    assert_eq!(after, before);
+}
+
+/// C-18.1, C-18.2: a person without an account asked for approval first and then signed up.
+/// Cancelling late used to delete the only device of the new account.
+#[test]
+fn sign_up_replaces_a_pending_enrollment() {
+    let srv = server();
+    let store = MemoryStore::new();
+    let b = pairing(&srv, &store, "first@example.org");
+    assert!(matches!(
+        block_on(b.sign_up()).unwrap(),
+        SignUpOutcome::Created { .. }
+    ));
+    pairing_is_over(&b);
+    confirm(&b);
+    pairing_is_over(&b);
+    drop(b);
+    let b = open(&srv, &store, "first@example.org", "candidate");
+    pairing_is_over(&b);
+    let s = block_on(b.create_space("notes")).unwrap();
+    block_on(b.flush()).unwrap();
+    assert_eq!(block_on(s.info()).unwrap().seq, 1);
+}
+
+/// C-18.4: the same for recovery. A wrong key leaves the request alone, and a waiting
+/// `await_enrollment` ends.
+#[test]
+fn recovery_replaces_a_pending_enrollment() {
+    let srv = server();
+    let email = "rescue@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "owner");
+    let master = signed_up(&a);
+    let other = signed_up(&open(&srv, &MemoryStore::new(), "x@example.org", "x"));
+    let store = MemoryStore::new();
+    let b = pairing(&srv, &store, email);
+    assert!(block_on(b.recover(&other)).is_err());
+    assert!(matches!(
+        b.account_status(),
+        AccountStatus::PendingEnrollment { .. }
+    ));
+    let recover = async {
+        for _ in 0..8 {
+            yield_now().await;
+        }
+        b.recover(&master).await
+    };
+    let (waited, recovered) = block_on(futures::future::join(b.await_enrollment(), recover));
+    recovered.unwrap();
+    assert_eq!(waited.unwrap(), EnrollmentOutcome::Declined);
+    pairing_is_over(&b);
+    // Another recovery would replace the keys of a working device.
+    let device = b.inner.identity().unwrap().device_id();
+    assert!(matches!(
+        block_on(b.recover(&master)),
+        Err(Error::InvalidArgument(_))
+    ));
+    drop(b);
+    let b = open(&srv, &store, email, "candidate");
+    assert_eq!(b.inner.identity().unwrap().device_id(), device);
+    pairing_is_over(&b);
+    assert_eq!(block_on(a.devices().list()).unwrap().len(), 2);
+}
+
+/// A recovery cut at any request never mixes the old request with the new keys, in the same
+/// process or after a restart, and can be repeated or cancelled.
+#[test]
+fn interrupted_recovery_leaves_no_pending_enrollment() {
+    let mut cuts = 0;
+    for restart in [true, false] {
+        for last in 0.. {
+            let srv = server();
+            let email = "rescue-cut@example.org";
+            let a = open(&srv, &MemoryStore::new(), email, "owner");
+            let master = signed_up(&a);
+            let store = MemoryStore::new();
+            let mut b = pairing(&srv, &store, email);
+            cut_after(&srv, last);
+            let result = block_on(b.recover(&master));
+            reconnect(&srv);
+            if result.is_ok() {
+                break;
+            }
+            if restart {
+                drop(b);
+                b = open(&srv, &store, email, "candidate");
+            }
+            match b.account_status() {
+                // Nothing was sent yet, so the request can still be approved.
+                AccountStatus::PendingEnrollment { .. } => {
+                    block_on(b.recover(&master)).unwrap();
+                }
+                AccountStatus::NoAccount => {
+                    cuts += 1;
+                    assert!(block_on(b.await_enrollment()).is_err());
+                    if last % 2 == 0 {
+                        block_on(b.cancel_enrollment()).unwrap();
+                    }
+                    block_on(b.recover(&master)).unwrap();
+                }
+                AccountStatus::Ready { .. } => cuts += 1,
+                x => panic!("{x:?}"),
+            }
+            pairing_is_over(&b);
+            assert!(block_on(b.holds_primary_key()).unwrap());
+        }
+    }
+    assert!(cuts > 3, "{cuts}");
+}
+
+/// Older versions kept the request in the store of a recovered device, where it would still
+/// arm `cancel_enrollment`.
+#[test]
+fn stored_request_of_a_recovered_device_is_ignored() {
+    use crate::store::{meta_key, table};
+    let srv = server();
+    let email = "stale-request@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "owner");
+    let master = signed_up(&a);
+    let store = MemoryStore::new();
+    let b = pairing(&srv, &store, email);
+    let row = block_on(b.inner.db.get(table::META, meta_key::ENROLLMENT)).unwrap();
+    block_on(b.recover(&master)).unwrap();
+    let mut old = crate::host::WriteBatch::default();
+    old.put(table::META, meta_key::ENROLLMENT, row.unwrap());
+    block_on(b.inner.db.commit(old)).unwrap();
+    drop(b);
+    let b = open(&srv, &store, email, "candidate");
+    pairing_is_over(&b);
+}

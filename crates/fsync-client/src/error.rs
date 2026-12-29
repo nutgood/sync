@@ -2,7 +2,7 @@
 
 use fsync_crypto::CryptoError;
 use fsync_proto::codec::{Decode, DecodeError, Decoder, Encode, Encoder, MapDecoder};
-use fsync_proto::ids::{AccountId, SpaceId};
+use fsync_proto::ids::{AccountId, InviteId, SpaceId};
 use fsync_proto::{ErrorCode, Problem};
 
 use crate::host::{HostError, StoreError};
@@ -67,6 +67,18 @@ pub enum Error {
     /// The space is faulted after a tamper finding (C-9.4).
     #[error("space is faulted")]
     SpaceFaulted(SpaceId),
+    /// [`crate::Space::share`] created the invitation, but the server may not have sent its
+    /// email. Do not share again, which would create a second one: call
+    /// [`crate::Space::resend_invite`] or [`crate::Space::cancel_invite`].
+    #[error("the invitation was created, but its email may not have been sent: {cause}")]
+    InviteNotSent {
+        /// The space of the invitation, which `share` may have created for the path.
+        space_id: SpaceId,
+        /// The invitation.
+        invite_id: InviteId,
+        /// Why sending failed.
+        cause: Box<Error>,
+    },
     /// The local store failed.
     #[error("store: {0}")]
     Store(#[from] StoreError),

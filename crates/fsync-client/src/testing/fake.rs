@@ -211,7 +211,10 @@ pub(crate) struct FakeServer {
 }
 
 fn problem(code: ErrorCode, title: &str) -> HttpResponse {
-    let p = Problem::new(code, title);
+    problem_response(Problem::new(code, title))
+}
+
+fn problem_response(p: Problem) -> HttpResponse {
     HttpResponse {
         status: p.status,
         headers: vec![("content-type".into(), "application/problem+json".into())],
@@ -1603,10 +1606,14 @@ impl FakeServer {
             .unwrap_or_default()
     }
 
-    /// The acceptance of `i`, unless its device was removed since (server.md S-9.9).
+    /// The acceptance of `i`, unless its device was removed or its account was reset since
+    /// (server.md S-9.9).
     fn live_acceptance(&self, i: &InviteId) -> Option<FakeAcceptance> {
         let st = self.state.borrow();
         let a = st.acceptances.get(i)?;
+        if !st.emails.values().any(|x| *x == a.account) {
+            return None;
+        }
         let acc: fsync_proto::invite::Acceptance = from_slice(&a.raw).ok()?;
         st.accounts
             .get(&a.account)?
@@ -1698,12 +1705,31 @@ impl FakeServer {
     }
 
     fn accept(&self, a: &AccountId, i: &InviteId, body: &[u8]) -> R {
+        use fsync_proto::api::InviteStatus;
         let (s, p) = self.invite_public(i)?;
-        if p.status != fsync_proto::api::InviteStatus::Pending {
-            return Err(problem(ErrorCode::InviteUsed, "not pending"));
-        }
         let acc: fsync_proto::invite::Acceptance =
             from_slice(body).map_err(|_| problem(ErrorCode::InvalidRequest, "acceptance"))?;
+        let accepted = || HttpResponse {
+            status: 202,
+            headers: vec![],
+            body: b"{}".to_vec(),
+        };
+        let member = {
+            let st = self.state.borrow();
+            let k = &st.spaces[&s].keyring;
+            k.member_at(k.len(), &MemberId::from(*a)).is_some()
+        };
+        if p.status != InviteStatus::Pending {
+            let first = self.live_acceptance(i).filter(|f| f.account == *a);
+            let first =
+                first.and_then(|f| from_slice::<fsync_proto::invite::Acceptance>(&f.raw).ok());
+            let current =
+                p.status == InviteStatus::Accepted || p.status == InviteStatus::Completed && member;
+            if current && first.is_some_and(|f| f.signed_body() == acc.signed_body()) {
+                return Ok(accepted());
+            }
+            return Err(problem(ErrorCode::InviteUsed, "not pending"));
+        }
         if acc.invite_id != *i || acc.space_id != s || acc.account_id != *a {
             return Err(problem(ErrorCode::InvalidRequest, "acceptance fields"));
         }
@@ -1732,6 +1758,11 @@ impl FakeServer {
         acc.verify(&dev.dsig_public)
             .map_err(|_| problem(ErrorCode::InvalidRequest, "signature"))?;
         drop(st);
+        if member {
+            let mut p = Problem::new(ErrorCode::InvalidRequest, "already a member");
+            p.r#type.push_str(":already_member");
+            return Err(problem_response(p));
+        }
         let now = self.now() / 1000;
         self.state.borrow_mut().acceptances.insert(
             *i,
@@ -1742,11 +1773,7 @@ impl FakeServer {
                 at: now,
             },
         );
-        Ok(HttpResponse {
-            status: 202,
-            headers: vec![],
-            body: b"{}".to_vec(),
-        })
+        Ok(accepted())
     }
 
     fn invites_admin(
@@ -1792,6 +1819,12 @@ impl FakeServer {
             });
         }
         Ok(out)
+    }
+
+    /// The reset of an account took effect: its identity is free for a new account. The
+    /// chain stays readable, as on the real server.
+    pub(crate) fn reset_account(&self, email: &str) {
+        self.state.borrow_mut().emails.remove(email).unwrap();
     }
 
     /// Sets an upload quota (bytes) for every account.

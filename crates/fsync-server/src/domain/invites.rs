@@ -22,7 +22,7 @@ use crate::hub::NotifyKind;
 use crate::mail::messages;
 use crate::ratelimit::{invite_day_rate, invite_minute_rate};
 use crate::state::{AppState, Effect};
-use crate::store::tables::{self, AcceptanceRec, InviteRow};
+use crate::store::tables::{self, AcceptanceRec, AccountStatus, InviteRow};
 use crate::store::{Dir, KeyRange, ReadTx, StoreError, run_read};
 
 /// The status of an invite at `now` (S-9.9: pending/accepted past expiry read as
@@ -41,10 +41,10 @@ pub fn status_at(row: &InviteRow, now: Ms) -> InviteStatus {
     }
 }
 
-/// Returns an accepted invite to `pending` when its acceptance can no longer be completed
-/// because the device that signed it was removed or lost the key it named. Admin devices
-/// refuse such an acceptance, so the invitee has to be able to accept again. The stored row
-/// keeps the old acceptance until then.
+/// Returns an accepted invite to `pending` when its acceptance can never be completed: the
+/// device that signed it was removed or lost the key it named, or the account was reset,
+/// which leaves its chain as it was. The invitee has to be able to accept again. An operator
+/// hold ends, so it keeps the acceptance. The stored row keeps the old one until then.
 fn reopen_stale(
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
@@ -58,10 +58,14 @@ fn reopen_stale(
     };
     let acc: Acceptance = fsync_proto::from_slice(&a.raw)
         .map_err(|e| ApiError::internal(format!("stored acceptance: {e}")))?;
-    let usable = state
-        .chains
-        .load(tx, &a.account_id)?
-        .is_none_or(|c| c.holds_key(&acc.device_id, &acc.account_key_id));
+    let reset = tables::account::T
+        .get(tx, &tables::account::key(&a.account_id))?
+        .is_some_and(|x| x.status == AccountStatus::Reset);
+    let usable = !reset
+        && state
+            .chains
+            .load(tx, &a.account_id)?
+            .is_none_or(|c| c.holds_key(&acc.device_id, &acc.account_key_id));
     if !usable {
         row.status = "pending".into();
         row.acceptance = None;
@@ -78,6 +82,60 @@ fn check_usable(row: &InviteRow, now: Ms) -> ApiResult<()> {
         _ if row.expires_ms <= now => Err(ApiError::new(ErrorCode::InviteExpired)),
         _ => Ok(()),
     }
+}
+
+/// Whether `body` repeats the acceptance `row` already holds, so that a caller who lost the
+/// first reply learns that it worked. Only the account that accepted can tell, and only while
+/// the acceptance still leads, or led, to its membership. The signature may differ because
+/// signing is randomized. Another device, key or link secret is another acceptance.
+fn repeats(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    s: &SessionCtx,
+    row: &InviteRow,
+    body: &[u8],
+    now: Ms,
+) -> ApiResult<bool> {
+    let Some(held) = row
+        .acceptance
+        .as_ref()
+        .filter(|a| a.account_id == s.account_id)
+    else {
+        return Ok(false);
+    };
+    let current = match status_at(row, now) {
+        InviteStatus::Accepted => true,
+        InviteStatus::Completed => is_member(tx, &row.space_id, &s.account_id)?,
+        _ => false,
+    };
+    if !current || !invited(s, row) {
+        return Ok(false);
+    }
+    let Ok(acc) = fsync_proto::from_slice::<Acceptance>(body) else {
+        return Ok(false);
+    };
+    let first: Acceptance = fsync_proto::from_slice(&held.raw)
+        .map_err(|e| ApiError::internal(format!("stored acceptance: {e}")))?;
+    Ok(acc.signed_body() == first.signed_body()
+        && state.chains.load(tx, &s.account_id)?.is_some_and(|c| {
+            c.device(&acc.device_id)
+                .is_some_and(|d| acc.verify(&d.dsig_public).is_ok())
+        }))
+}
+
+/// The verified email of the session equals the invited address (S-9.9).
+fn invited(s: &SessionCtx, row: &InviteRow) -> bool {
+    s.email
+        .as_deref()
+        .is_some_and(|e| email_lc(e) == row.email_lc)
+}
+
+fn is_member(
+    tx: &mut (impl ReadTx + ?Sized),
+    space: &[u8; 16],
+    account: &[u8; 32],
+) -> Result<bool, StoreError> {
+    tables::member::T.exists(tx, &tables::member::key(space, account))
 }
 
 /// The delivery link `{public_url}/invite/{invite_id hex}` (S-9.9).
@@ -245,13 +303,15 @@ pub async fn accept(
             let now = st.now_ms();
             // 1.
             let (mut row, space) = load_invite(&st, tx, &invite)?;
-            check_usable(&row, now)?;
+            if let Err(used) = check_usable(&row, now) {
+                if repeats(&st, tx, &s, &row, &body, now)? {
+                    receipt.empty(tx, 202)?;
+                    return Ok(((), Vec::new()));
+                }
+                return Err(used);
+            }
             // 2. The verified email of the session equals the invited address.
-            let matches = s
-                .email
-                .as_deref()
-                .is_some_and(|e| e.to_ascii_lowercase() == row.email_lc);
-            if !matches {
+            if !invited(&s, &row) {
                 return Err(ApiError::new(ErrorCode::InviteEmailMismatch));
             }
             // 3.
@@ -288,6 +348,13 @@ pub async fn accept(
             }
             if acc.suite < space.min_suite {
                 return Err(ApiError::new(ErrorCode::SuiteRejected));
+            }
+            // No admin device could complete it: a member is changed, not added.
+            if is_member(tx, &row.space_id, &s.account_id)? {
+                return Err(
+                    ApiError::invalid("this account is already a member of the space")
+                        .kind("already_member"),
+                );
             }
             // 5.
             row.status = "accepted".into();

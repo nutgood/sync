@@ -4,7 +4,6 @@
 
 use fsync_crypto::secret::{InviteSecret, MacKey};
 use fsync_crypto::wrap::{kem_unwrap, kem_wrap};
-use fsync_proto::Confidentiality;
 use fsync_proto::api::{InviteAdmin, InviteStatus};
 use fsync_proto::codec::{Bytes, Encode, from_slice};
 use fsync_proto::ids::{AccountId, InviteId, KeyId, MemberId, SpaceId};
@@ -13,6 +12,7 @@ use fsync_proto::json::{b64_decode, b64_encode};
 use fsync_proto::keyring::{
     InviteBody, InviteCreate, KeyringBody, MemberKind, MemberRecord, MemberWrap, Role,
 };
+use fsync_proto::{Confidentiality, ErrorCode};
 use zeroize::Zeroizing;
 
 use crate::api::Auth;
@@ -186,9 +186,17 @@ pub(crate) async fn create(
         })
     })
     .await?;
-    // Step 4.
+    // Step 4. The invitation exists by now, so a failure must not look like one to repeat.
     if opts.delivery == crate::Delivery::Instance {
-        inner.api.invite_send(&s, &invite_id).await?;
+        inner
+            .api
+            .invite_send(&s, &invite_id)
+            .await
+            .map_err(|e| Error::InviteNotSent {
+                space_id: s,
+                invite_id,
+                cause: Box::new(e),
+            })?;
     }
     Ok(Invitation {
         invite_id,
@@ -228,6 +236,37 @@ async fn secret_wraps(
         return Err(Error::Protocol("a space without admins".into()));
     }
     Ok(out)
+}
+
+/// C-13.1 step 4 again, for an instance-delivered invitation that is still pending.
+pub(crate) async fn resend(inner: &Inner, s: SpaceId, invite: InviteId) -> Result<(), Error> {
+    inner.ready_identity()?;
+    let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
+    cell.check_not_faulted()?;
+    let find = || {
+        cell.view()
+            .and_then(|v| v.state.invite_at(v.state.len(), &invite))
+    };
+    let info = match find() {
+        Some(i) => i,
+        // Its entry can be committed without this device having read it back.
+        None => {
+            crate::sync_loop::catch_up(inner, &cell).await?;
+            find().ok_or(Error::NotFound)?
+        }
+    };
+    if info.invite.secret.is_some() {
+        // The server does not know the secret, and an acceptance without it is refused.
+        return Err(Error::InvalidArgument(
+            "share the link of this invitation yourself, the server cannot send it".into(),
+        ));
+    }
+    if !info.is_open() {
+        return Err(Error::InvalidArgument(
+            "the invitation is already cancelled or completed".into(),
+        ));
+    }
+    inner.api.invite_send(&s, &invite).await
 }
 
 /// C-13.5: a further `invite` entry with the cancel marker.
@@ -274,11 +313,16 @@ pub(crate) async fn accept(
     let (invite, secret) = parse(link_or_id)?;
     // Step 2.
     let public = inner.api.invite_public(&invite).await?;
-    if public.status != InviteStatus::Pending {
-        return Err(Error::InvalidArgument(format!(
-            "the invitation is {:?}",
-            public.status
-        )));
+    let unusable =
+        || Error::InvalidArgument(format!("the invitation is {:?}", public.status).to_lowercase());
+    // An earlier attempt may have succeeded without its reply arriving. Only the server
+    // knows who accepted, so repeat the acceptance.
+    let repeat = matches!(
+        public.status,
+        InviteStatus::Accepted | InviteStatus::Completed
+    );
+    if !repeat && public.status != InviteStatus::Pending {
+        return Err(unusable());
     }
     // Step 3.
     let id = inner.ready_identity()?;
@@ -340,10 +384,18 @@ pub(crate) async fn accept(
         secret.as_ref().map(|i| i.mac_key()),
     )?;
     let idem = crate::retry::idempotency_key()?;
-    inner
-        .api
-        .invite_accept(&invite, acc.to_cbor(), idem)
-        .await?;
+    match inner.api.invite_accept(&invite, acc.to_cbor(), idem).await {
+        Err(Error::Server {
+            code: ErrorCode::InviteUsed,
+            ..
+        }) if repeat => return Err(unusable()),
+        Err(Error::Server { problem, .. }) if problem.kind() == Some("already_member") => {
+            return Err(Error::InvalidArgument(
+                "this account already has access, an administrator can change its role".into(),
+            ));
+        }
+        result => result?,
+    }
     // Step 7: follow the space once listed.
     inner.wake(crate::inner::Wake::Refresh);
     Ok(s)
@@ -728,6 +780,7 @@ pub(crate) async fn admin_views(inner: &Inner, s: SpaceId) -> Result<Vec<InviteA
                 email: info.invite.email,
                 role: info.invite.role,
                 with_history: info.invite.with_history,
+                self_delivered: info.invite.secret.is_some(),
                 status: serde_json::to_value(status)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_string))

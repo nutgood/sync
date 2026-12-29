@@ -239,6 +239,7 @@ pub(crate) async fn sign_up(inner: &Inner) -> Result<SignUpOutcome, Error> {
     akeys.insert((key_id, 0), Rc::new(primary));
     *inner.master_pending.borrow_mut() = Some(Zeroizing::new(pending.master.clone()));
     inner.ceremony_groups.set(None);
+    *inner.enrollment.borrow_mut() = None;
     install_identity(inner, rec, device, akeys);
     // Step 9.
     finish_session(inner).await?;
@@ -705,8 +706,9 @@ fn is_pending(inner: &Inner, id: &str) -> bool {
 pub(crate) async fn cancel_enrollment(inner: &Inner) -> Result<(), Error> {
     let _g = inner.account_lock.lock().await;
     let en = inner.enrollment.borrow().clone();
-    // An interrupted self-enrollment has no request, only its local keys.
-    if en.is_none() && !unfinished(inner) {
+    // An interrupted self-enrollment has no request, only its local keys. A device with an
+    // account has something to cancel only while it waits for the primary key.
+    if !unfinished(inner) && (en.is_none() || !inner.plaintext_only()) {
         return Err(Error::InvalidArgument("no enrollment pending".into()));
     }
     if let Some(en) = en
@@ -738,10 +740,11 @@ pub(crate) async fn withdraw_enrollment(inner: &Inner) -> Result<Option<String>,
     Ok(Some(en.enrollment_id))
 }
 
+/// Drops the request, and the identity only if it never got past it.
 async fn clear_enrollment(inner: &Inner) -> Result<(), Error> {
     let mut b = WriteBatch::default();
     b.delete(table::META, meta_key::ENROLLMENT);
-    if inner.plaintext_only() {
+    if !unfinished(inner) {
         inner.db.commit(b).await?;
         *inner.enrollment.borrow_mut() = None;
         return Ok(());
@@ -1053,6 +1056,11 @@ pub(crate) async fn self_enroll(
 /// C-18.4 steps 1–6.
 pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery, Error> {
     let _g = inner.account_lock.lock().await;
+    if inner.identity_rec.borrow().is_some() && !unfinished(inner) {
+        return Err(Error::InvalidArgument(
+            "this device already has an account".into(),
+        ));
+    }
     // Step 1.
     let tok = inner.api.id_token(false).await?;
     let mk = MasterKey::parse(master_text)
@@ -1099,19 +1107,22 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
         device_id,
         account_id,
     };
-    let mut b = WriteBatch::default();
-    put_device(&mut b, &device);
-    put_identity(
-        &mut b,
-        &IdentityRecord {
-            state: IdentityState::PendingEnrollment,
-            ..rec.clone()
-        },
-    );
-    inner.db.commit(b).await?;
+    let pending = IdentityRecord {
+        state: IdentityState::PendingEnrollment,
+        ..rec.clone()
+    };
     let cd = chain_device(&device, &inner.config.device_label);
     let client_id = inner.config.client_id.clone();
     let dkem = device.kem.public_key().clone();
+    let mut b = WriteBatch::default();
+    put_device(&mut b, &device);
+    put_identity(&mut b, &pending);
+    // This replaces a pairing request, whose device keys are gone from here on.
+    b.delete(table::META, meta_key::ENROLLMENT);
+    inner.db.commit(b).await?;
+    *inner.enrollment.borrow_mut() = None;
+    install_identity(inner, pending, device, BTreeMap::new());
+    let id = inner.identity()?;
     let chain = append_entry(
         inner,
         &account_id,
@@ -1155,8 +1166,7 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
     let mut b = WriteBatch::default();
     put_identity(&mut b, &rec);
     inner.db.commit(b).await?;
-    install_identity(inner, rec, device, BTreeMap::new());
-    let id = inner.identity()?;
+    *inner.identity_rec.borrow_mut() = Some(rec);
     refresh_holdings(inner, &id, &chain).await?;
     // Step 6.
     finish_session(inner).await?;

@@ -346,7 +346,12 @@ pub(crate) async fn load_identity(inner: &Inner) -> Result<(), Error> {
     let rec: Option<IdentityRecord> = inner.db.get_rec(table::META, meta_key::IDENTITY).await?;
     let enrollment: Option<EnrollmentRecord> =
         inner.db.get_rec(table::META, meta_key::ENROLLMENT).await?;
-    *inner.enrollment.borrow_mut() = enrollment;
+    // Older versions kept the request of a device that was recovered instead. Only a device
+    // without an account, or one waiting for the primary key, can still have one.
+    let settled = rec
+        .as_ref()
+        .is_some_and(|r| matches!(r.state, IdentityState::Ready | IdentityState::Unconfirmed));
+    *inner.enrollment.borrow_mut() = enrollment.filter(|_| !settled);
     let Some(rec) = rec else {
         return Ok(());
     };

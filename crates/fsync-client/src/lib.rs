@@ -188,6 +188,9 @@ pub struct InviteAdminView {
     pub role: Role,
     /// With history.
     pub with_history: bool,
+    /// Whether the link carries a secret and only its creator can deliver it. Otherwise the
+    /// server sends it, again with [`Space::resend_invite`].
+    pub self_delivered: bool,
     /// Status (`pending`, `accepted`, ...).
     pub status: String,
     /// Whether this device holds a wrap of the MAC key (C-23.7).
@@ -581,7 +584,8 @@ impl Sync {
 
     /// Abandon this device's pending enrollment to use account recovery. Its
     /// remote request remains visible until declined or expired. Also abandons a
-    /// self-enrollment or recovery that was interrupted.
+    /// self-enrollment or recovery that was interrupted. Refused once this device has an
+    /// account, so a late call never removes a working device.
     pub async fn cancel_enrollment(&self) -> Result<(), Error> {
         account::onboard::cancel_enrollment(&self.inner).await
     }
@@ -637,7 +641,8 @@ impl Sync {
         account::onboard::request_plaintext_access(&self.inner).await
     }
 
-    /// Recovery with the master key text (C-18.4).
+    /// Recovery with the master key text (C-18.4). Replaces a pending enrollment once the
+    /// key is verified. Refused if this device already has an account.
     pub async fn recover(&self, master_key: &str) -> Result<Recovery, Error> {
         account::onboard::recover(&self.inner, master_key).await
     }
@@ -990,6 +995,7 @@ impl Sync {
 
     /// Accepts an invitation (C-13.3): `link_or_id` is the link (with the secret fragment
     /// when self-delivered) or the bare hex invite ID; `key` overrides the account key.
+    /// If the reply was lost, call it again on the same device with the same arguments.
     pub async fn accept_invite(
         &self,
         link_or_id: &str,
@@ -1933,6 +1939,13 @@ impl Space {
         account: AccountId,
     ) -> Result<(), Error> {
         invites::complete(&self.inner, self.id, invite, true, Some(account)).await
+    }
+
+    /// Has the server email a pending [`Delivery::Instance`] invitation again, for instance
+    /// after [`Error::InviteNotSent`]. The server limits how often it sends one. A
+    /// self-delivered invitation is refused: share its [`Space::invite_link`].
+    pub async fn resend_invite(&self, invite: InviteId) -> Result<(), Error> {
+        invites::resend(&self.inner, self.id, invite).await
     }
 
     /// Cancels an invitation (C-13.5).

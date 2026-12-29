@@ -128,6 +128,13 @@ enum Cmd {
         #[arg(long)]
         email_delivery: bool,
     },
+    /// Have the instance email an invitation again (after `share --email-delivery` failed).
+    Resend {
+        /// Space of the invitation (hex).
+        space: String,
+        /// Invitation (hex).
+        invitation: String,
+    },
     /// Accept an invitation link.
     Accept { link: String },
     /// Show account, sync and space status.
@@ -472,12 +479,31 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
                     },
                 )
                 .await
-                .map_err(e)?;
+                .map_err(|x| match &x {
+                    // Sharing again would create a second invitation.
+                    fsync_client::Error::InviteNotSent {
+                        space_id,
+                        invite_id,
+                        ..
+                    } => format!(
+                        "{x}\nsend it again with: resend {} {}",
+                        space_id.to_hex(),
+                        invite_id.to_hex()
+                    ),
+                    _ => e(x),
+                })?;
             // The server already created the invitation. Preserve the link
             // even if a subsequent, unrelated sync fails.
             println!("invitation {}", hex::encode(inv.invite_id.0));
             println!("{}", inv.link);
             sync.flush().await.map_err(e)?;
+        }
+        Cmd::Resend { space, invitation } => {
+            let id = SpaceId::from_hex(&space).ok_or("not a space ID")?;
+            let invite = InviteId::from_hex(&invitation).ok_or("not an invitation ID")?;
+            let space = sync.space_by_id(id).await.map_err(e)?;
+            space.resend_invite(invite).await.map_err(e)?;
+            println!("invitation sent");
         }
         Cmd::Accept { link } => {
             let space = sync.accept_invite(&link, None).await.map_err(e)?;
@@ -665,6 +691,7 @@ mod tests {
             vec!["ls"],
             vec!["ls", "/docs"],
             vec!["share", "/docs", "bob@example.org", "--role", "reader"],
+            vec!["resend", "00", "01"],
             vec!["accept", "https://x/invite#secret"],
             vec!["status"],
         ] {

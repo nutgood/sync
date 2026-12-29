@@ -131,9 +131,25 @@ async fn invitation_flow() {
         .scbor(&bs, &format!("/v1/invites/{invh}/accept"), acc.clone())
         .await;
     assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
-    h.scbor(&bs, &format!("/v1/invites/{invh}/accept"), acc.clone())
+    // The reply was lost: the same acceptance, signed again, succeeds and changes nothing.
+    let again = acceptance(&b, sp.id, inv);
+    assert_ne!(again, acc, "signatures are randomized");
+    let accept = format!("/v1/invites/{invh}/accept");
+    assert_eq!(h.scbor(&bs, &accept, again.clone()).await.status, 202);
+    // It needs a valid signature, the same link secret and the same account.
+    let mut other: fsync_proto::invite::Acceptance = fsync_proto::from_slice(&acc).unwrap();
+    other.sig.0[40] ^= 1;
+    h.scbor(&bs, &accept, fsync_proto::codec::Encode::to_cbor(&other))
         .await
         .expect(409, "invite_used");
+    other.mac = Some(Default::default());
+    other.sign(&b.dev.sig).unwrap();
+    h.scbor(&bs, &accept, fsync_proto::codec::Encode::to_cbor(&other))
+        .await
+        .expect(409, "invite_used");
+    for body in [acceptance(&c, sp.id, inv), acc.clone()] {
+        h.scbor(&cs, &accept, body).await.expect(409, "invite_used");
+    }
     h.sjson(&s, Method::POST, &send, &json!({}))
         .await
         .expect(409, "invite_used");
@@ -164,6 +180,100 @@ async fn invitation_flow() {
     let v = h.get(&format!("/v1/invites/{invh}")).await.ok();
     assert_eq!(v["status"], "completed");
     h.sget(&bs, &format!("/v1/spaces/{}", sp.hex())).await.ok();
+
+    // The admin may be faster than the retry. Once Bob was removed it is no success.
+    assert_eq!(h.scbor(&bs, &accept, again.clone()).await.status, 202);
+    let gone = sp.remove_member(fsync_proto::ids::MemberId(b.id), &a);
+    let e = sp.epoch(&a, true);
+    keyring(&h, &s, vec![gone, e]).await.ok();
+    h.scbor(&bs, &accept, again)
+        .await
+        .expect(409, "invite_used");
+}
+
+/// An account reset leaves the old chain as it was, but nobody can complete its acceptance.
+/// The person's new account can accept instead. Another account with the same address could
+/// too, as with any pending invitation, but not while the first one still counts.
+#[tokio::test]
+async fn resetting_the_accepting_account_reopens_the_invite() {
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let mut sp = create(&h, &a, &s).await;
+    let (old, os) = person(&h, "bob@example.org").await;
+    let inv = [0x51; 16];
+    let accept = format!("/v1/invites/{}/accept", hex::encode(inv));
+    let admin = format!("/v1/spaces/{}/invites", sp.hex());
+    let e = sp.invite(
+        inv,
+        "bob@example.org",
+        Role::Writer,
+        exp_in(&h, 30 * 86_400),
+        &a,
+    );
+    keyring(&h, &s, vec![e]).await.ok();
+    let first = acceptance(&old, sp.id, inv);
+    assert_eq!(h.scbor(&os, &accept, first).await.status, 202);
+    let token = json!({"id_token": h.srv.issue_id_token("bob@example.org")});
+    h.post_json("/v1/me/reset", &token).await.ok();
+    // A requested reset can still be cancelled.
+    h.advance_secs(6 * 86_400);
+    h.srv.run_maintenance_once().await;
+    let s = h.session(&a).await;
+    let list = h.sget(&s, &admin).await.ok();
+    assert_eq!(list["items"][0]["status"], "accepted");
+    h.advance_secs(86_400 + 1);
+    h.srv.run_maintenance_once().await;
+
+    let s = h.session(&a).await;
+    let list = h.sget(&s, &admin).await.ok();
+    assert_eq!(list["items"][0]["status"], "pending");
+    assert_eq!(list["items"][0]["acceptance"], Value::Null);
+    let (new, ns) = person(&h, "bob@example.org").await;
+    assert_ne!(new.id, old.id);
+    // The new account cannot speak for the old one.
+    h.scbor(&ns, &accept, acceptance(&old, sp.id, inv))
+        .await
+        .expect(400, "invalid_request");
+    let r = h.scbor(&ns, &accept, acceptance(&new, sp.id, inv)).await;
+    assert_eq!(r.status, 202, "{}", String::from_utf8_lossy(&r.body));
+    let list = h.sget(&s, &admin).await.ok();
+    assert_eq!(list["items"][0]["acceptance"]["account_id"], new.hex());
+    assert!(list["items"][0]["acceptance"]["account_reset_at"].is_string());
+
+    // The reset account cannot be added, the new one can.
+    let mut stale = sp.clone();
+    let add = stale.add_member(record(&old, Role::Writer, false), &a, Some(inv));
+    keyring(&h, &s, vec![add])
+        .await
+        .expect(400, "invalid_request");
+    let add = sp.add_member(record(&new, Role::Writer, false), &a, Some(inv));
+    keyring(&h, &s, vec![add]).await.ok();
+}
+
+/// An inherited member cannot be added again, so the invitation is refused when they accept
+/// and not when an admin approves. It stays open for whoever else has the address.
+#[tokio::test]
+async fn a_member_cannot_accept_an_invitation() {
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let (b, bs) = person(&h, "bob@example.org").await;
+    let (mut root, g) = Sp::genesis(&a, &[(&b, Role::Reader)]);
+    let e0 = root.epoch(&a, false);
+    h.scbor(&s, "/v1/spaces", space_create(&g, &e0)).await.ok();
+    let (mut child, g) = root.child_genesis(&a, &a);
+    let e0 = child.epoch(&a, false);
+    keyring(&h, &s, vec![g, e0]).await.ok();
+    for (sp, id) in [(&mut child, [0x61; 16]), (&mut root, [0x62; 16])] {
+        let e = sp.invite(id, "bob@example.org", Role::Writer, exp_in(&h, 3600), &a);
+        keyring(&h, &s, vec![e]).await.ok();
+        let path = format!("/v1/invites/{}", hex::encode(id));
+        let r = h
+            .scbor(&bs, &format!("{path}/accept"), acceptance(&b, sp.id, id))
+            .await;
+        let p: fsync_proto::Problem = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!((r.status, p.kind()), (400, Some("already_member")));
+        assert_eq!(h.get(&path).await.ok()["status"], "pending");
+    }
 }
 
 /// Removing the device that accepted returns the invite to pending for everyone who can see
