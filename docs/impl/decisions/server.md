@@ -2354,7 +2354,7 @@ consecutive failures.
 | ManifestDrops | kicked + 10 s | S-9.4.5 |
 | StagedChunks | 1 h | `owner_chunk_staged` rows with `staged_ms + 7 d <= now`: if `chunk_ref == 0`, unmarked, no `mstate[O,C]`: delete the owner row (uncharge), see "owner row deletion" (spec 10.1 "deleted after 7 days") |
 | Gc | 1 h | `owner_chunk_del` rows with `del_ms + 30 d <= now`: if still `chunk_ref == 0` and marked: owner row deletion (spec 10.4 "MUST NOT be physically deleted until 30 days later") |
-| BlobDeletes | kicked + 60 s | Files use `blob_delete[C]` under a stripe lock and recheck `blob[C]` is absent. Shared storage fences `object_reap` generations, confirms each deletion and reschedules failures. |
+| BlobDeletes | kicked + 60 s | Files use `blob_delete[C]` under a stripe lock and recheck `blob[C]` is absent. One sweep per pass, because uploads in progress also have rows. Shared storage fences `object_reap` generations, confirms each deletion and reschedules failures. |
 | NamespaceRefresh | 1 h | S-9.12.2 |
 | Housekeeping | 5 min | expired `session`, `pending_session` (> 60 s), `enrollment` (expired + 1 d), `idem` (> 24 h), `lease` rows; rate-limit buckets idle > 1 h |
 

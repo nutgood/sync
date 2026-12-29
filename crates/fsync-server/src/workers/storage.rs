@@ -214,26 +214,31 @@ pub async fn run_gc(state: &AppState) -> Result<u64, ApiError> {
 
 /// BlobDeletes (S-12.1): for each `blob_delete[C]`, under the stripe lock, re-check
 /// that no `blob[C]` row came back (a concurrent upload), delete the file, then the queue
-/// row. Runs until the queue is empty.
+/// row. One sweep per pass: uploads in progress also have rows here, so under load the
+/// queue may never be empty. Rows added behind the cursor wait for the next kick or tick.
 pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
+    let mut total = 0;
+    let mut failure = None;
+    // An unavailable pool must not hold up the other queues.
     #[cfg(not(target_arch = "wasm32"))]
-    if state.pools.enabled() && !state.blobs.shared() {
-        crate::pools::moves::release_files(state).await?;
+    if state.pools.enabled()
+        && !state.blobs.shared()
+        && let Err(e) = crate::pools::moves::release_files(state).await
+    {
+        failure = Some(e);
     }
-    let mut total = if state.blobs.shared() || state.pools.enabled() {
-        crate::domain::objects::reap_pools(state).await?
-    } else {
-        0
-    };
-    if state.blobs.shared() {
-        return Ok(total);
+    if state.blobs.shared() || state.pools.enabled() {
+        match crate::domain::objects::reap_pools(state).await {
+            Ok(n) => total += n,
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
     }
     let mut after: Option<Vec<u8>> = None;
-    let mut failure = None;
-
-    loop {
+    let mut more = !state.blobs.shared();
+    while more {
         let cursor = after.take();
-        let wrapped = cursor.is_none();
         let keys = run_read(state.meta.clone(), move |tx| {
             let range = cursor
                 .as_deref()
@@ -241,15 +246,7 @@ pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
             tables::blob_delete::T.scan_keys(tx, range, BATCH, Dir::Asc)
         })
         .await?;
-        if keys.is_empty() {
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            if !wrapped {
-                continue;
-            }
-            return Ok(total);
-        }
+        more = keys.len() == BATCH;
         after = keys.last().cloned();
 
         for page in keys.chunks(16) {
@@ -271,6 +268,7 @@ pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
             }
         }
     }
+    failure.map_or(Ok(total), Err)
 }
 
 /// Keep the stripes through the acknowledgement. Even after an ambiguous
