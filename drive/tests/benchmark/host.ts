@@ -50,7 +50,8 @@ export function benchmarkStorage(installations: number, env = process.env): Stor
 
 // Both deployments run on loopback with a fresh account. In split mode,
 // only Sync traffic uses the shaped link. The UI loads before timing.
-export async function transferHost({settings, root}: StorageTarget = {settings: {}}, clientId?: string) {
+// A standalone app can also share its server with the Drive UI at webRoot.
+export async function transferHost({settings, root}: StorageTarget = {settings: {}}, clientId?: string, webRoot?: string) {
   const backend = settings.FSYNC_REQUIRE_NFS ? "postgres-nfs" : settings.FSYNC_FDB_CLUSTER_FILE ? "foundationdb-s3" :
     settings.FSYNC_S3_BUCKET ? "postgres-s3" : settings.FSYNC_DATABASE_URL_FILE ? "postgres-files" : "sqlite-files";
   const { DRIVE_BENCH_WEB: assets, DRIVE_BENCH_WEB_BIN, DRIVE_WEB_BIN } = process.env;
@@ -60,7 +61,7 @@ export async function transferHost({settings, root}: StorageTarget = {settings: 
   if (layout && (clientId || backend!=="sqlite-files" || root)) throw Error("Use a fresh standalone local file pool for byte accounting");
   const storage = await measurementPool(layout);
   if (storage) settings = {...settings, FSYNC_STORAGE_FILE:storage.config};
-  const server = new Instance(bin ? ["--api-only"] : [], { ...settings }, root);
+  const server = new Instance(bin && !webRoot ? ["--api-only"] : [], { ...settings }, root);
   const link = await relay().catch(async (error) => {
     await server.cleanup();
     await storage?.cleanup();
@@ -79,7 +80,7 @@ export async function transferHost({settings, root}: StorageTarget = {settings: 
     server.environment.DRIVE_PUBLIC_URL = clientId ? link.origin : app;
     if (clientId) server.environment.FSYNC_BROWSER_APPS = JSON.stringify([{origin: app, clientId}]);
     if (bin) server.environment.FSYNC_PUBLIC_URL = link.origin;
-    await server.start(true, resolve(bin ? "dist-admin" : assets || "dist"));
+    await server.start(true, resolve(webRoot ?? (bin ? "dist-admin" : assets || "dist")));
     await web?.start();
     return { link, app, storage, setup: server.setup, backend, deployment: bin ? "split" : "combined", cleanup };
   } catch (error) {

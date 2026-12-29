@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { test } from "./benchmark/devices";
 import { openDevices, visible } from "./benchmark/sdk";
+import { holdStore, trackWorker } from "./sdk-faults";
 import { expect, inspectWorker } from "./fixtures";
 
 test.skip(process.env.DRIVE_SDK_TEST !== "1", "Requires the standalone browser example");
@@ -103,6 +104,30 @@ test("a replica in use elsewhere reports a distinct error and opens once release
   } finally { await cleanup(); }
 });
 
+test("a password protects a replica and hands over after a reload", async ({devices}) => {
+  const {page, peer} = devices;
+  const {app, cleanup} = await openDevices(page, peer);
+  const unlock = (tab: Page, password?: string) => tab.evaluate(password => window.example.open(
+    "sample", null, "First", Date.now(), {password}).then(state => state.phase, error => error.name + ": " + error.message), password);
+  try {
+    const tab = await page.context().newPage();
+    await tab.goto(app);
+    // An automatic session in another tab still owns the replica.
+    expect(await unlock(tab, "first")).toContain("DeviceBusyError");
+    await page.evaluate(() => window.example.space.put("/kept", new Blob(["kept"])));
+    await page.goto("about:blank");
+    expect(await unlock(tab, "first")).toBe("ready");
+    await tab.reload();
+    expect(await unlock(tab, "second")).toContain("Check your browser password");
+    expect(await unlock(tab)).toContain("Check your browser password");
+    expect(await unlock(tab, "first")).toBe("ready");
+    expect(await tab.evaluate(async () => {
+      await window.example.select();
+      return (await window.example.space.read("/kept")).text();
+    })).toBe("kept");
+  } finally { await cleanup(); }
+});
+
 test("closing reports the outcome of local saves already in progress", async ({devices}) => {
   test.skip(process.env.SYNC_WASM_SQLITE === "0", "File-only build");
   const {page, peer} = devices;
@@ -165,31 +190,140 @@ test("a save that outlasts the shutdown limit has an unknown outcome instead of 
 
 test("a crashed worker rejects outstanding requests and the replica reopens", async ({devices}) => {
   const {page, peer} = devices;
-  await page.addInitScript(() => {
-    const Native = window.SharedWorker;
-    if (!Native) return;
-    window.SharedWorker = class extends Native {
-      constructor(url: string | URL, options?: string | WorkerOptions) {
-        super(url, options);
-        Object.assign(window, {workerPort: this.port});
-      }
-    };
-  });
+  await trackWorker(page);
   const {link, cleanup} = await openDevices(page, peer);
   try {
-    test.skip(!await page.evaluate(() => "workerPort" in window), "Worker sharing unavailable");
+    test.skip(!await page.evaluate(() => typeof SharedWorker === "function"), "Worker sharing unavailable");
     link.down.delay = later;
     const outcome = await page.evaluate(async () => {
       const app = window.example;
       const pending = app.sync.enrollments().then(() => "done", error => error.message);
       // A malformed private message raises an uncaught error in the worker.
-      (window as typeof window & {workerPort: MessagePort}).workerPort.postMessage({id: 12345});
+      window.workerPort.postMessage({id: 12345});
       const message = await pending;
       await new Promise(resolve => setTimeout(resolve, 0));
       return {message, reported: app.error?.message};
     });
     const message = "Sync worker stopped unexpectedly.";
     expect(outcome).toEqual({message, reported: message});
+    link.online(false);
+    link.down.delay = 0;
+    expect(await resume(page)).toBe("ready");
+  } finally { await cleanup(); }
+});
+
+for (const shared of [true, false]) for (const operation of ["execute", "put"] as const) {
+  test("a " + (shared ? "shared" : "dedicated") + " worker crash during " + operation + " leaves an unknown outcome", async ({devices}) => {
+    test.skip(operation === "execute" && process.env.SYNC_WASM_SQLITE === "0", "File-only build");
+    const {page, peer} = devices;
+    if (!shared) await inspectWorker(page);
+    await trackWorker(page);
+    const {cleanup} = await openDevices(page, peer);
+    try {
+      if (operation === "execute") await page.evaluate(() => window.example.loadLibrary(true));
+      const release = await holdStore(page);
+      const outcome = await page.evaluate(async operation => {
+        const {db, space, sync} = window.example;
+        const name = (work: Promise<unknown>) => work.then(() => "done", error => error.name);
+        const saving = name(operation === "put" ? space.put("/crash", new Blob(["x"])) :
+          db.execute("INSERT INTO tracks VALUES (1,'crash',0,NULL)"));
+        await new Promise(resolve => setTimeout(resolve, 200));
+        window.workerPort.postMessage({id: 12345});
+        return {saving: await saving, later: await name(sync.status())};
+      }, operation);
+      expect(outcome).toEqual({saving: "UnknownOutcomeError", later: "Error"});
+      await release();
+      // The commit is atomic. Either result is valid, and the replica works.
+      expect(await resume(page)).toBe("ready");
+      const count = await page.evaluate(async operation => {
+        const app = window.example;
+        if (operation === "execute") return app.loadLibrary();
+        return (await app.space.list()).length;
+      }, operation);
+      expect([0, 1]).toContain(count);
+      await page.evaluate(async () => {
+        await window.example.space.put("/after", new Blob(["after"]));
+        await window.example.space.flush();
+      });
+    } finally { await cleanup(); }
+  });
+}
+
+test("the last tab to close waits for a save from a tab that closed before it", async ({devices}) => {
+  // A file write can still be cancelled at this point. A statement cannot.
+  test.skip(process.env.SYNC_WASM_SQLITE === "0", "File-only build");
+  const {page, peer} = devices;
+  const {app, link, cleanup} = await openDevices(page, peer);
+  try {
+    test.skip(!await page.evaluate(() => typeof SharedWorker === "function"), "Worker sharing unavailable");
+    const tab = await page.context().newPage();
+    await tab.goto(app);
+    expect(await resume(tab)).toBe("ready");
+    await page.evaluate(async () => {
+      await window.example.loadLibrary(true);
+      await window.example.sync.flush();
+    });
+    // An engine with no work of its own stops at once and cannot hide this.
+    link.online(false);
+    await expect.poll(() => page.evaluate(async () => (await window.example.sync.status()).online)).toBe(false);
+    await page.waitForTimeout(500);
+    const release = await holdStore(page);
+    await page.evaluate(async () => {
+      const {db, sync} = window.example;
+      const saving = db.execute("INSERT INTO tracks VALUES (1,'kept',0,NULL)").then(() => "saved", error => error.name);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      window.closing = Promise.all([saving, sync.close()]).then(([result]) => result);
+    });
+    const other = tab.evaluate(async () => {
+      const started = performance.now();
+      await window.example.sync.close();
+      return performance.now() - started;
+    });
+    await page.waitForTimeout(500);
+    await release();
+    expect(await page.evaluate(() => window.closing)).toBe("saved");
+    expect(await other).toBeLessThan(3000);
+    expect(await resume(tab)).toBe("ready");
+    expect(await tab.evaluate(() => window.example.loadLibrary())).toBe(1);
+  } finally { await cleanup(); }
+});
+
+test("a request that the worker cannot read rejects every pending call", async ({devices, browserName}) => {
+  test.skip(browserName !== "chromium", "Requires a cross-origin isolated page with a shared worker");
+  const {page, peer} = devices;
+  await trackWorker(page);
+  // The browser cannot tell that a rewritten page came from this computer.
+  await page.context().grantPermissions(["local-network-access"]);
+  await page.context().route("**/", async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, headers: {...response.headers(), "cross-origin-embedder-policy": "credentialless"}});
+  });
+  const {link, cleanup} = await openDevices(page, peer);
+  try {
+    expect(await page.evaluate(() => crossOriginIsolated && typeof SharedWorker === "function")).toBe(true);
+    if (process.env.SYNC_WASM_SQLITE !== "0") {
+      // The SDK copies shared memory in the page before sending it.
+      expect(await page.evaluate(async () => {
+        const app = window.example;
+        await app.loadLibrary(true);
+        const bytes = new Uint8Array(new SharedArrayBuffer(8), 2, 3);
+        bytes.set([1, 2, 3]);
+        await app.db.execute("INSERT INTO tracks VALUES (1,'shared',0,?)", [bytes]);
+        return [...(await app.db.query("SELECT cover FROM tracks")).rows[0][0] as Uint8Array];
+      })).toEqual([1, 2, 3]);
+    }
+    link.down.delay = later;
+    const outcome = await page.evaluate(async () => {
+      const app = window.example;
+      const pending = app.sync.enrollments().then(() => "done", error => error.message);
+      window.workerPort.postMessage({id: 12345, action: {op: "status"}, extra: new SharedArrayBuffer(8)});
+      const settled = await Promise.race([pending, new Promise(resolve => setTimeout(() => resolve("waiting"), 5000))]);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return {settled, reported: app.error?.message, next: await app.sync.status().then(() => "done", error => error.name)};
+    });
+    expect(outcome.settled).not.toBe("waiting");
+    expect(outcome.reported).toContain("could not read a request");
+    expect(outcome.next).toBe("SyncError");
     link.online(false);
     link.down.delay = 0;
     expect(await resume(page)).toBe("ready");
@@ -250,14 +384,35 @@ test("a failing token callback blocks neither offline access nor renewal by devi
   } finally { await cleanup(); }
 });
 
-test("a missing sign-in is distinct from a cancelled request", async ({devices}) => {
+test("a missing sign-in is distinct from a cancelled request and from a broken callback", async ({devices}) => {
   const {page, peer} = devices;
   const {app, cleanup} = await openDevices(page, peer);
   try {
     const tab = await page.context().newPage();
+    // Reach the limit of a callback that never finishes without waiting for it.
+    await tab.addInitScript(() => {
+      window.setTimeout = new Proxy(window.setTimeout, {apply(target, receiver, args) {
+        if (args[1] === 30_000) args[1] = 100;
+        return Reflect.apply(target, receiver, args);
+      }});
+    });
     await tab.goto(app);
-    expect(await tab.evaluate(() => window.example.open("nobody", null, "New")
-      .then(state => state.phase, error => error.name))).toBe("SignInRequiredError");
+    const open = (kind: string) => tab.evaluate(async kind => {
+      const reported: string[] = [];
+      const name = await window.example.open("nobody", null, "New", Date.now(), {
+        getToken: (() => {
+          if (kind === "never") return new Promise(() => {});
+          return kind === "number" ? 5 : kind === "null" ? null : undefined;
+        }) as () => null,
+        onTokenError: error => { reported.push((error as Error).name); },
+      }).then(state => state.phase, error => error.name);
+      await window.example.sync.close();
+      return {name, reported: [...new Set(reported)]};
+    }, kind);
+    expect(await open("null")).toEqual({name: "SignInRequiredError", reported: []});
+    expect(await open("undefined")).toEqual({name: "SignInRequiredError", reported: []});
+    expect(await open("number")).toEqual({name: "SyncError", reported: ["TypeError"]});
+    expect(await open("never")).toEqual({name: "SyncError", reported: ["TimeoutError"]});
   } finally { await cleanup(); }
 });
 
@@ -383,5 +538,57 @@ test("SQL REAL values survive a write, a read and synchronization bit for bit", 
       const {rows} = await window.example.db.query("SELECT cover FROM tracks WHERE id >= 0 ORDER BY id");
       return rows.length === values.length && rows.every(([value], i) => value === values[i]);
     }, values)).toBe(true);
+  } finally { await cleanup(); }
+});
+
+test("a constraint conflict can be repaired with every kind of SQL value", async ({devices}) => {
+  test.skip(process.env.SYNC_WASM_SQLITE === "0", "File-only build");
+  const {page, peer} = devices;
+  const {link, cleanup} = await openDevices(page, peer);
+  try {
+    await page.evaluate(async () => {
+      const app = window.example;
+      app.db = await app.space.sqlite.create("stock", {version: 1,
+        ddl: "CREATE TABLE stock (id INTEGER PRIMARY KEY, n INTEGER CHECK (n >= 0), note)",
+        rules: [{table: "stock", column: "n", merge: "counter"}]});
+      await app.db.execute("INSERT INTO stock VALUES (1,1,NULL),(2,1,NULL),(3,1,NULL),(4,1,NULL),(5,1,NULL)");
+      await app.sync.flush();
+    });
+    await expect.poll(() => peer.evaluate(async () => {
+      await window.example.sync.flush();
+      return (await window.example.space.sqlite.catalogue()).length;
+    })).toBe(1);
+    await peer.evaluate(async () => {
+      const {sqlite} = window.example.space;
+      const [found] = await sqlite.catalogue();
+      window.example.db = await sqlite.open(found.name, found.schema);
+      await window.example.db.refresh();
+    });
+    // Each device takes the last item. Together they break the constraint.
+    link.online(false);
+    for (const tab of [page, peer]) await tab.evaluate(() => window.example.db.execute("UPDATE stock SET n = n - 1"));
+    link.online(true);
+    for (const tab of [page, peer]) await expect.poll(() => tab.evaluate(async () => {
+      await window.example.sync.flush();
+      return (await window.example.db.refresh()).conflictCount;
+    }), {timeout: 30_000}).toBe(5);
+    const repaired = await page.evaluate(async () => {
+      const {db} = window.example;
+      const refused: string[] = [];
+      const repair = async (note: Parameters<typeof db.adjust>[2][number][1]) => {
+        const [{guard}] = db.state.conflicts;
+        await db.adjust(0, guard, [["n", 0], ["note", note]]).catch(error => refused.push(error.name));
+      };
+      for (const note of [NaN, 2 ** 60]) await repair(note);
+      const unchanged = db.state.conflictCount;
+      for (const note of [1n, 2n ** 60n, {real: 2 ** 60}, 6.02e23, new Uint8Array([7, 8])]) await repair(note);
+      const {rows} = await db.query("SELECT note, typeof(note) FROM stock ORDER BY typeof(note), note");
+      return {refused, unchanged, left: db.state.conflictCount,
+        rows: rows.map(([note, type]) => [note instanceof Uint8Array ? [...note].join() : String(note), type])};
+    });
+    expect(repaired).toEqual({
+      refused: ["TypeError", "TypeError"], unchanged: 5, left: 0,
+      rows: [["7,8", "blob"], ["1", "integer"], [String(2n ** 60n), "integer"], [String(2 ** 60), "real"], ["6.02e+23", "real"]],
+    });
   } finally { await cleanup(); }
 });

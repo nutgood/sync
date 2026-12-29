@@ -23,10 +23,27 @@ test("SQL numbers keep their exact value and only ambiguous integers are refused
   for (const value of [NaN, Infinity, {real: Infinity}, {real: "1"}, {}]) await expect(bind([value])).rejects.toThrow(TypeError);
 });
 
-test("connecting waits for a closing worker and recovers from a lost connection", async () => {
+test("SQL conflict repairs encode values like parameters and keep the tagged forms", async () => {
+  let buffers: unknown;
+  const adjust = async (...values: unknown[]) => {
+    const action = {kind: "adjust", values: values.map((value, i) => ["c" + i, value])};
+    await executeSql(action, async payload => { buffers = payload; return {value: null}; });
+    return action.values.map(([, value]) => value);
+  };
+  const bytes = new Uint8Array([1, 2]);
+  expect(await adjust(1, "x", null, true, 1n, 2.5, {real: 2 ** 60}, bytes))
+    .toEqual([1, "x", null, true, {integer: "1"}, {real: "2.5"}, {real: String(2 ** 60)}, {buffer: 0}]);
+  expect(buffers).toEqual([bytes]);
+  const tagged = [{integer: "9007199254740993"}, {real: "1e300"}, {blob: "0aff"}, {blob: "0aff", bytes: 900}];
+  expect(await adjust(...tagged)).toEqual(tagged);
+  for (const value of [NaN, Infinity, {real: NaN}, {}, undefined]) await expect(adjust(value)).rejects.toThrow(TypeError);
+  await expect(adjust(2 ** 60)).rejects.toThrow("bigint");
+});
+
+// Script the first reply of each successive worker. Undefined never replies.
+async function handoff(replies: (boolean | undefined)[]) {
   const locks = navigator.locks;
   const original = Object.getOwnPropertyDescriptor(globalThis, "SharedWorker");
-  const replies = [false, false, undefined, true];
   const leases: string[] = [];
   const open = new Set<MessagePort>();
   class FakeWorker {
@@ -47,16 +64,42 @@ test("connecting waits for a closing worker and recovers from a lost connection"
   try {
     const config = {origin: "https://sync.example.com", namespace: "n", clientId: "c", account: "a", label: "l"};
     const link = await join(config, "sync.wasm", () => {});
-    expect(leases).toHaveLength(4);
-    expect(new Set(leases).size).toBe(4);
+    expect(replies).toHaveLength(0);
+    expect(new Set(leases).size).toBe(leases.length);
     // Every abandoned attempt released its lease. Only the last tab is live.
     await expect.poll(async () => (await locks.query()).held!.map(lock => lock.name)
-      .filter(name => leases.includes(name!))).toEqual([leases[3]]);
+      .filter(name => leases.includes(name!))).toEqual([leases.at(-1)]);
     link.dispose();
   } finally {
     for (const port of open) port.close();
     if (original) Object.defineProperty(globalThis, "SharedWorker", original);
     else Reflect.deleteProperty(globalThis, "SharedWorker");
+  }
+}
+
+test("connecting waits for a closing worker and recovers from a lost connection", () =>
+  handoff([false, false, undefined, true]));
+
+test("a worker that is slow to answer still gets its full time to close", async () => {
+  const schedule = globalThis.setTimeout;
+  const now = performance.now;
+  let elapsed = 0;
+  // Skip the silent waits, but let the clock show that they passed.
+  globalThis.setTimeout = new Proxy(schedule, {apply(target, receiver, args) {
+    const [callback, ms] = args;
+    if (ms >= 4000) args.splice(0, 2, () => { elapsed += ms; callback(); }, 0);
+    return Reflect.apply(target, receiver, args);
+  }});
+  performance.now = () => now.call(performance) + elapsed;
+  try {
+    await handoff([undefined, undefined, false, true]);
+    expect(elapsed).toBe(12_000);
+    // A worker that keeps refusing is still reported.
+    performance.now = () => (elapsed += 6000);
+    await expect(handoff([false, false, false, false])).rejects.toMatchObject({name: "DeviceBusyError"});
+  } finally {
+    globalThis.setTimeout = schedule;
+    performance.now = now;
   }
 });
 
