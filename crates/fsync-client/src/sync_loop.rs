@@ -26,9 +26,9 @@ use futures::stream::FuturesUnordered;
 use crate::api::realtime::{RtConn, realtime_url};
 use crate::checkpoint::Mode;
 use crate::config::{
-    LOG_PAGE_LIMIT, LONG_POLL_WAIT_S, QUOTA_RETRY_MS, RT_DEAD_AFTER_MS, RT_PING_INTERVAL_MS,
-    SPACE_LIST_REFRESH_MS, SPACE_PAGE_LIMIT, SUBSCRIBE_PER_CONNECTION, SUBSCRIBE_PER_MESSAGE,
-    TICK_MS,
+    DOCUMENT_RETRY_MS, LOG_PAGE_LIMIT, LONG_POLL_WAIT_S, QUOTA_RETRY_MS, RT_DEAD_AFTER_MS,
+    RT_PING_INTERVAL_MS, SPACE_LIST_REFRESH_MS, SPACE_PAGE_LIMIT, SUBSCRIBE_PER_CONNECTION,
+    SUBSCRIBE_PER_MESSAGE, TICK_MS,
 };
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::events::Event;
@@ -257,6 +257,8 @@ async fn catch_up_locked(
             return Ok(false);
         }
     }
+    // C-12.5: extend and compare only a tree of this build's document rules.
+    crate::checkpoint::rules::refresh(inner, cell, st).await?;
     let mut redirected = false;
     loop {
         let rec = cell.rec();
@@ -427,6 +429,10 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
         return Ok(());
     }
     for c in followed(inner) {
+        // A quiet space has no other reason to pull again.
+        if c.checkpoint_stopped() && c.recent_checkpoint_stop(inner.now_ms()).is_none() {
+            keep(catch_up(inner, &c).await)?;
+        }
         keep(crate::checkpoint::tick(inner, &c, Mode::Background).await)?;
     }
     keep(crate::membership::run_duties(inner, Mode::Background).await)?;
@@ -613,9 +619,6 @@ fn followed(inner: &Inner) -> Vec<Rc<SpaceCell>> {
         .cloned()
         .collect()
 }
-
-// One stuck fold must not turn into a tight allocation loop.
-const DOCUMENT_RETRY_MS: u64 = 60_000;
 
 /// Catch up the other spaces even if one backend asks for a retry. Surface
 /// transport failures, including a rate limit's retry hint, to explicit flushes.

@@ -64,6 +64,8 @@ pub const SUBSCRIBE_PER_CONNECTION: usize = 10_000;
 pub const QUOTA_RETRY_MS: u64 = 15 * 60_000;
 /// Periodic tick of the background loop (checkpoint cadence evaluation, C-12.1).
 pub const TICK_MS: u64 = 60_000;
+/// One stopped document replay must not turn into a tight allocation loop.
+pub const DOCUMENT_RETRY_MS: u64 = 60_000;
 /// Pages of `GET /v1/spaces` (C-15.1).
 pub const SPACE_PAGE_LIMIT: u32 = 1000;
 /// Most entries the server returns per `GET .../keyring` and `GET .../chain` response

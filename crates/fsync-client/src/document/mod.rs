@@ -24,7 +24,7 @@ pub(crate) mod snapshot;
 mod tags;
 
 #[cfg(test)]
-mod verification_tests;
+pub(crate) mod verification_tests;
 
 use std::rc::Rc;
 
@@ -35,7 +35,7 @@ use fsync_tree::{NodeRecord, TreeOp, TreeState, kind};
 use crate::inner::{Inner, SpaceCell, SpaceState};
 use crate::objects::Stage;
 use crate::tree::{ClientPages, ProvTree, terr};
-use crate::{Error, LinkSpace, Node, NodeId, Space, objects, tree};
+use crate::{DeviceId, Error, LinkSpace, Node, NodeId, Space, objects, tree};
 pub(crate) use pending::{
     can_sign, export_draft, has_draft, is_snapshot, is_tag, reapply, snapshot_allowed,
 };
@@ -176,6 +176,27 @@ fn engine(err: fsync_document::Error) -> Error {
         E::Engine => Error::DocumentEngine,
         _ => Error::InvalidArgument(err.to_string()),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Updates which the engine rules of a simulated build reject.
+    static REJECTED: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Judge these updates by the rules of another build, until cleared.
+#[cfg(test)]
+pub(crate) fn test_reject(updates: Vec<Vec<u8>>) {
+    REJECTED.with(|r| *r.borrow_mut() = updates);
+}
+
+/// The verdict on one signed update.
+fn judge(replica: &Replica, author: DeviceId, update: &[u8]) -> Result<Option<Replica>, Error> {
+    #[cfg(test)]
+    if REJECTED.with(|r| r.borrow().iter().any(|u| u == update)) {
+        return Ok(None);
+    }
+    verdict(replica.apply(author, update))
 }
 
 /// `None` is a verdict every device reaches for this input. A failure of this

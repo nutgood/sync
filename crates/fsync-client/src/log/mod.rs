@@ -125,7 +125,11 @@ pub(crate) async fn apply_records(
 ) -> Result<Applied, Error> {
     cell.check_not_faulted()?;
     let before = cell.rec.borrow().seq;
-    let r = apply_inner(inner, cell, st, records).await;
+    let r = async {
+        crate::checkpoint::rules::before_records(inner, cell, st).await?;
+        apply_inner(inner, cell, st, records).await
+    }
+    .await;
     if matches!(r, Ok(Applied::Done)) && cell.rec.borrow().seq > before {
         inner.document_wait(cell, None);
     }
@@ -349,6 +353,9 @@ async fn commit_group(
     rec.tree_last = tree.last_record();
     rec.pending_docs = tree.pending_docs();
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+    if cell.rules_current.get() {
+        crate::checkpoint::rules::mark(&mut b, &s, &rec);
+    }
     inner.db.commit(b).await?;
     st.tree = Some(tree);
     for (v, _) in &group {

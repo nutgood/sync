@@ -132,6 +132,13 @@ impl DocumentStop {
             _ => None,
         }
     }
+
+    fn error(self) -> Error {
+        match self {
+            Self::Memory => Error::DocumentMemory,
+            Self::Engine => Error::DocumentEngine,
+        }
+    }
 }
 
 /// One space (C-2.11).
@@ -162,7 +169,15 @@ pub(crate) struct SpaceCell {
     // Replay and reapplying a local edit make progress independently. An
     // empty successful pull says nothing about an edit waiting to be signed.
     replay_stop: Cell<Option<DocumentStop>>,
+    // New log records can arrive while the replay of retained ones for a
+    // checkpoint is stopped. Keep the time so that they do not repeat it.
+    checkpoint_stop: Cell<Option<(DocumentStop, u64)>>,
     signing_stop: Cell<Option<(u64, DocumentStop)>>,
+    /// The stored tree is known to follow this build's document rules
+    /// (C-12.5). `false` also if nobody has looked yet.
+    pub rules_current: Cell<bool>,
+    /// The last time that a rebuild lacked keys, records or objects.
+    pub rebuild_tried: Cell<Option<u64>>,
     /// Last committed record (mutated only under `state`).
     pub rec: RefCell<SpaceRecord>,
     /// Last committed keyring view.
@@ -199,6 +214,9 @@ impl SpaceCell {
             recovered_mounts: RefCell::new(BTreeMap::new()),
             append: Cell::new(None),
             replay_stop: Cell::new(None),
+            checkpoint_stop: Cell::new(None),
+            rules_current: Cell::new(false),
+            rebuild_tried: Cell::new(None),
             signing_stop: Cell::new(None),
             rec: RefCell::new(rec),
             view: RefCell::new(None),
@@ -212,6 +230,18 @@ impl SpaceCell {
 
     pub(crate) fn replay_stopped(&self) -> bool {
         self.replay_stop.get().is_some()
+    }
+
+    pub(crate) fn checkpoint_stopped(&self) -> bool {
+        self.checkpoint_stop.get().is_some()
+    }
+
+    /// The stop of a checkpoint replay that is not due for a retry yet.
+    pub(crate) fn recent_checkpoint_stop(&self, now: u64) -> Option<Error> {
+        self.checkpoint_stop
+            .get()
+            .filter(|(_, at)| now.abs_diff(*at) < crate::config::DOCUMENT_RETRY_MS)
+            .map(|(stop, _)| stop.error())
     }
 
     pub(crate) fn rec(&self) -> SpaceRecord {
@@ -523,6 +553,18 @@ impl Inner {
         self.refresh_document_status(cell);
     }
 
+    /// `None` once the retained log was replayed. Other failures say nothing
+    /// about an earlier stop.
+    pub(crate) fn checkpoint_wait(&self, cell: &SpaceCell, cause: Option<&Error>) {
+        let stop = DocumentStop::from_error(cause);
+        if cause.is_some() && stop.is_none() {
+            return;
+        }
+        cell.checkpoint_stop
+            .set(stop.map(|stop| (stop, self.now_ms())));
+        self.refresh_document_status(cell);
+    }
+
     pub(crate) fn signing_wait(&self, cell: &SpaceCell, id: u64, cause: Option<&Error>) {
         if let Some(stop) = DocumentStop::from_error(cause) {
             cell.signing_stop.set(Some((id, stop)));
@@ -566,11 +608,13 @@ impl Inner {
     fn refresh_document_status(&self, cell: &SpaceCell) {
         if !cell.rec.borrow().followed || cell.is_faulted() {
             cell.replay_stop.set(None);
+            cell.checkpoint_stop.set(None);
             cell.signing_stop.set(None);
         }
         let stop = cell
             .replay_stop
             .get()
+            .or_else(|| cell.checkpoint_stop.get().map(|(cause, _)| cause))
             .or_else(|| cell.signing_stop.get().map(|(_, cause)| cause));
         let memory = stop == Some(DocumentStop::Memory);
         let engine = stop == Some(DocumentStop::Engine);

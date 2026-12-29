@@ -1,0 +1,456 @@
+//! Replicas whose tree was folded by a build with other document rules, and
+//! document stops of this device while it verifies a checkpoint.
+
+use fsync_proto::codec::{Bytes, from_slice};
+use pollster::block_on;
+
+use crate::document::{Document, Edit, test_reject};
+use crate::store::memory::MemoryStore;
+use crate::store::table;
+use crate::testing::fake::FakeServer;
+use crate::testing::flows::{open, second_device, server, signed_up};
+use crate::{Error, Space, Sync, WriteBatch};
+
+const USER: &str = "rules@example.org";
+
+/// The laptop keeps its store, so that a later build can reopen it.
+fn laptop() -> (FakeServer, MemoryStore, Sync, Space) {
+    let (srv, store) = (server(), MemoryStore::new());
+    let sync = open(&srv, &store, USER, "laptop");
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    (srv, store, sync, space)
+}
+
+fn type_text(doc: &Document, text: &str) {
+    block_on(doc.edit(&[Edit::Splice {
+        at: 0,
+        delete: 0,
+        insert: text.into(),
+    }]))
+    .unwrap();
+}
+
+/// The update bytes of every document edit in the queue.
+fn queued(space: &Space) -> Vec<Vec<u8>> {
+    let cell = space.cell().unwrap();
+    block_on(crate::outbox::active_intents(&space.inner, &cell.id))
+        .unwrap()
+        .iter()
+        .flat_map(|i| &i.ops)
+        .filter(|op| op.kind == "doc")
+        .map(|op| from_slice::<Bytes>(&op.body).unwrap().0)
+        .collect()
+}
+
+fn text(space: &Space, path: &str) -> String {
+    block_on(async { space.doc(path).await?.read().await })
+        .unwrap()
+        .text()
+}
+
+fn state_hash(space: &Space) -> [u8; 32] {
+    block_on(async {
+        let cell = space.cell().unwrap();
+        let mut st = cell.state.lock().await;
+        crate::log::ensure_tree(&space.inner, &cell, &mut st)
+            .await
+            .unwrap();
+        st.tree
+            .as_ref()
+            .unwrap()
+            .state
+            .state_hash()
+            .await
+            .unwrap()
+            .0
+    })
+}
+
+/// Forget which rules folded the tree, as a build without them would.
+fn as_older_build(space: &Space) {
+    let mut b = WriteBatch::default();
+    b.delete(table::META, super::rules::key(&space.id()));
+    block_on(space.inner.db.commit(b)).unwrap();
+}
+
+struct Upgrade {
+    srv: FakeServer,
+    store: MemoryStore,
+    phone: Sync,
+    there: Space,
+    id: crate::SpaceId,
+}
+
+/// The laptop's old build recorded the phone's edit "two " as invalid.
+fn rejected_edit() -> Upgrade {
+    let (srv, store, sync, space) = laptop();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "one");
+    block_on(sync.flush()).unwrap();
+    let phone = second_device(&srv, &sync, USER);
+    let there = block_on(phone.space_by_id(space.id())).unwrap();
+    type_text(&block_on(there.doc("/plan")).unwrap(), "two ");
+    let update = queued(&there);
+    block_on(phone.flush()).unwrap();
+    test_reject(update);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(text(&space, "/plan"), "one");
+    as_older_build(&space);
+    test_reject(Vec::new());
+    Upgrade {
+        srv,
+        store,
+        phone,
+        there,
+        id: space.id(),
+    }
+}
+
+impl Upgrade {
+    fn reopen(&self) -> (Sync, Space) {
+        let sync = open(&self.srv, &self.store, USER, "laptop");
+        let space = block_on(sync.space_by_id(self.id)).unwrap();
+        (sync, space)
+    }
+}
+
+/// `(seq, base seq, objections)`.
+fn position(space: &Space) -> (u64, Option<u64>, Vec<u32>) {
+    let rec = space.cell().unwrap().rec();
+    (rec.seq, rec.tree_base.map(|b| b.seq), rec.objections)
+}
+
+fn is_current(space: &Space) -> bool {
+    block_on(super::rules::current(&space.inner, &space.cell().unwrap())).unwrap()
+}
+
+/// Without the rebuild this tree never matches its own log, nor any
+/// checkpoint made of it.
+#[test]
+fn an_edit_rejected_by_an_older_build_returns_before_the_next_checkpoint() {
+    let up = rejected_edit();
+    let (sync, space) = up.reopen();
+    // The draft of an offline edit survives the rebuild below it.
+    type_text(&block_on(space.doc("/plan")).unwrap(), "draft ");
+    let cp = block_on(space.checkpoint_now()).unwrap();
+    let agreed = (cp.seq, Some(cp.seq), Vec::new());
+    assert_eq!(position(&space), agreed);
+    let merged = text(&space, "/plan");
+    assert!(merged.contains("two ") && merged.contains("draft ") && merged.ends_with("one"));
+    assert_eq!(
+        block_on(async { space.doc("/plan").await?.tags().await }).unwrap(),
+        Vec::<String>::new()
+    );
+    block_on(up.phone.flush()).unwrap();
+    assert_eq!(position(&up.there), agreed);
+    assert_eq!(text(&up.there, "/plan"), merged);
+    // A device that replays the log from its start agrees.
+    let fresh = second_device(&up.srv, &sync, USER);
+    let anew = block_on(fresh.space_by_id(space.id())).unwrap();
+    assert_eq!(position(&anew), agreed);
+    assert_eq!(state_hash(&anew), state_hash(&space));
+}
+
+/// An older build also accepted edits that every new device drops.
+#[test]
+fn an_edit_accepted_by_an_older_build_stays_readable_as_a_private_version() {
+    let (srv, store, sync, space) = laptop();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "one");
+    block_on(sync.flush()).unwrap();
+    type_text(&doc, "two ");
+    let update = queued(&space);
+    block_on(sync.flush()).unwrap();
+    as_older_build(&space);
+    drop((doc, sync));
+    test_reject(update);
+
+    let sync = open(&srv, &store, USER, "laptop");
+    let space = block_on(sync.space_by_id(space.id())).unwrap();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    // Offline, nothing changes yet.
+    assert_eq!(text(&space, "/plan"), "two one");
+    // This edit follows the one that is about to disappear.
+    type_text(&doc, "three ");
+    block_on(sync.flush()).unwrap();
+    assert_eq!(text(&space, "/plan"), "one");
+    let held = block_on(space.pending()).unwrap();
+    assert_eq!(held.len(), 1);
+    let draft = block_on(sync.pending_document(space.id(), held[0].intent)).unwrap();
+    assert_eq!(draft.text(), "three two one");
+    let saved = || {
+        srv.set_intercept(|r| panic!("a local version used the network: {}", r.url));
+        assert_eq!(block_on(doc.tags()).unwrap(), ["Before update"]);
+        let old = block_on(doc.at_tag("Before update")).unwrap();
+        assert_eq!(old.text(), "two one");
+        srv.set_intercept(|_| None);
+    };
+    saved();
+    block_on(sync.discard_pending_write(space.id(), held[0].intent)).unwrap();
+    let cp = block_on(space.checkpoint_now()).unwrap();
+    assert_eq!(position(&space), (cp.seq, Some(cp.seq), Vec::new()));
+    let fresh = second_device(&srv, &sync, USER);
+    let anew = block_on(fresh.space_by_id(space.id())).unwrap();
+    assert_eq!(state_hash(&anew), state_hash(&space));
+    // Going back and forth between builds does not pile up copies.
+    as_older_build(&space);
+    space.cell().unwrap().rules_current.set(false);
+    block_on(sync.flush()).unwrap();
+    saved();
+    test_reject(Vec::new());
+}
+
+/// Sharing without history restarts each document and keeps private copies
+/// of the old one. A replay writes both again, from other verdicts.
+#[test]
+fn a_rebuild_across_a_history_break_keeps_the_private_copies() {
+    let (srv, store, sync, space) = laptop();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "one");
+    block_on(sync.flush()).unwrap();
+    type_text(&doc, "two ");
+    let update = queued(&space);
+    block_on(sync.flush()).unwrap();
+    // A trashed document starts over empty. Its content is only kept here.
+    let node = block_on(space.node("/plan")).unwrap().unwrap();
+    block_on(node.delete()).unwrap();
+    block_on(sync.flush()).unwrap();
+    // Without the checkpoint after it, the break stays above the base.
+    srv.set_intercept(|r| {
+        r.url.contains("/chunks/").then(|| crate::HttpResponse {
+            status: 503,
+            headers: Vec::new(),
+            body: Vec::new(),
+        })
+    });
+    crate::document::verification_tests::grant_without_history(&srv, &sync, &space);
+    block_on(space.mkdir("/after")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let cell = space.cell().unwrap();
+    assert_eq!(cell.rec().tree_base, None);
+    srv.set_intercept(|_| None);
+    as_older_build(&space);
+    drop((doc, node, cell, sync));
+    test_reject(update);
+
+    let sync = open(&srv, &store, USER, "laptop");
+    let space = block_on(sync.space_by_id(space.id())).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(is_current(&space));
+    let trashed = block_on(async { space.directory().await?.trash_roots().await }).unwrap();
+    assert_eq!(trashed.len(), 1);
+    let node = block_on(space.node_by_id(trashed[0].id)).unwrap().unwrap();
+    block_on(node.undelete()).unwrap();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    let mut texts = Vec::new();
+    for name in block_on(doc.tags()).unwrap() {
+        texts.push((name.clone(), block_on(doc.at_tag(&name)).unwrap().text()));
+    }
+    assert!(
+        texts.contains(&("Before update".into(), "two one".into())),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&("Before sharing (epoch 1)".into(), "one".into())),
+        "{texts:?}"
+    );
+    test_reject(Vec::new());
+}
+
+/// Only an upgrade costs a replay. The simulated panic would stop any.
+#[test]
+fn a_current_replica_and_a_space_without_documents_are_not_replayed() {
+    let (srv, store, sync, space) = laptop();
+    let files = block_on(sync.create_space("no documents")).unwrap();
+    block_on(files.mkdir("/a")).unwrap();
+    type_text(&block_on(space.doc("/plan")).unwrap(), "one");
+    block_on(sync.flush()).unwrap();
+    as_older_build(&files);
+    assert!(is_current(&space));
+    drop(sync);
+    let sync = open(&srv, &store, USER, "laptop");
+    let space = block_on(sync.space_by_id(space.id())).unwrap();
+    let files = block_on(sync.space_by_id(files.id())).unwrap();
+    assert!(is_current(&space));
+    assert!(!is_current(&files));
+    let _panic = fsync_document::test_engine_panic();
+    block_on(sync.flush()).unwrap();
+    assert!(is_current(&files));
+}
+
+/// An older build opened the store in between and moved the tree.
+#[test]
+fn a_tree_extended_by_an_older_build_is_replayed_again() {
+    let up = rejected_edit();
+    let (sync, space) = up.reopen();
+    block_on(sync.flush()).unwrap();
+    assert!(is_current(&space));
+    let row = block_on(sync.inner.db.get(table::META, &super::rules::key(&up.id)))
+        .unwrap()
+        .unwrap();
+    type_text(&block_on(up.there.doc("/plan")).unwrap(), "three ");
+    let update = queued(&up.there);
+    block_on(up.phone.flush()).unwrap();
+    test_reject(update);
+    block_on(sync.flush()).unwrap();
+    test_reject(Vec::new());
+    let mut b = WriteBatch::default();
+    b.put(table::META, super::rules::key(&up.id), row);
+    block_on(sync.inner.db.commit(b)).unwrap();
+    drop((sync, space));
+    let (sync, space) = up.reopen();
+    assert!(!is_current(&space));
+    block_on(sync.flush()).unwrap();
+    assert_eq!(text(&space, "/plan"), "three two one");
+}
+
+/// A stop or a crash during the rebuild leaves the old tree in place, and
+/// the space neither moves on nor signs until a retry succeeds.
+#[test]
+fn an_interrupted_rebuild_keeps_the_old_tree_and_starts_over() {
+    let up = rejected_edit();
+    let (sync, space) = up.reopen();
+    let cell = space.cell().unwrap();
+    let before = position(&space);
+    block_on(space.mkdir("/waiting")).unwrap();
+    type_text(&block_on(up.there.doc("/plan")).unwrap(), "three ");
+    block_on(up.phone.flush()).unwrap();
+    {
+        let _panic = fsync_document::test_engine_panic();
+        let stopped = block_on(sync.flush());
+        assert!(matches!(stopped, Err(Error::DocumentEngine)), "{stopped:?}");
+        assert!(matches!(
+            block_on(space.checkpoint_now()),
+            Err(Error::DocumentEngine)
+        ));
+    }
+    assert!(sync.status().document_errors.contains(&up.id));
+    assert_eq!(position(&space), before);
+    assert_eq!(text(&space, "/plan"), "one");
+    assert_eq!(block_on(space.pending()).unwrap().len(), 1);
+    up.store.fail_next_commit();
+    let crashed = block_on(async {
+        let mut st = cell.state.lock().await;
+        super::rules::refresh(&sync.inner, &cell, &mut st).await
+    });
+    assert!(matches!(crashed, Err(Error::Store(_))), "{crashed:?}");
+    drop((sync, space));
+
+    let (sync, space) = up.reopen();
+    assert_eq!(position(&space), before);
+    assert_eq!(text(&space, "/plan"), "one");
+    block_on(sync.flush()).unwrap();
+    assert!(sync.status().document_errors.is_empty());
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    assert_eq!(text(&space, "/plan"), "three two one");
+}
+
+/// Being out of date explains nothing about another device's checkpoint.
+#[test]
+fn a_false_checkpoint_is_still_disputed_after_an_upgrade() {
+    let up = rejected_edit();
+    let there = up.there.cell().unwrap();
+    block_on(super::write(&up.phone.inner, &there, Some([7; 32]))).unwrap();
+    let (sync, space) = up.reopen();
+    block_on(sync.flush()).unwrap();
+    assert_eq!(text(&space, "/plan"), "two one");
+    let (_, base, objections) = position(&space);
+    assert_eq!((base, objections.len()), (None, 1));
+}
+
+/// A checkpoint written with the current rules replaces a base that the
+/// server released, together with the stale tree on top of it.
+#[test]
+fn a_released_base_is_replaced_during_an_upgrade() {
+    let up = rejected_edit();
+    let cp = block_on(up.there.checkpoint_now()).unwrap();
+    type_text(&block_on(up.there.doc("/plan")).unwrap(), "three ");
+    block_on(up.phone.flush()).unwrap();
+    up.srv.truncate(&up.id, cp.seq + 1);
+    let (sync, space) = up.reopen();
+    block_on(sync.flush()).unwrap();
+    assert!(is_current(&space));
+    let (seq, base, objections) = position(&space);
+    assert_eq!((base, objections), (Some(cp.seq), Vec::new()));
+    assert_eq!(seq, position(&up.there).0);
+    assert_eq!(text(&space, "/plan"), "three two one");
+    assert_eq!(state_hash(&space), state_hash(&up.there));
+}
+
+/// Without its log a device can judge no checkpoint, its own included.
+#[test]
+fn a_replica_without_its_log_keeps_working_but_writes_no_checkpoint() {
+    let up = rejected_edit();
+    let (sync, space) = up.reopen();
+    let mut b = WriteBatch::default();
+    b.delete(table::BATCH_LOG, crate::store::seq_key(&up.id, 2));
+    block_on(sync.inner.db.commit(b)).unwrap();
+    block_on(up.there.checkpoint_now()).unwrap();
+    block_on(space.mkdir("/new")).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(!is_current(&space));
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    assert_eq!(text(&space, "/plan"), "one");
+    let refused = block_on(space.checkpoint_now());
+    assert!(
+        matches!(refused, Err(Error::InvalidArgument(_))),
+        "{refused:?}"
+    );
+    let (_, base, objections) = position(&space);
+    assert_eq!((base, objections), (None, Vec::new()));
+}
+
+/// The log is already verified. Only the checkpoint replay stops.
+#[test]
+fn a_document_stop_while_verifying_a_checkpoint_is_shown_and_retried() {
+    let (srv, _store, sync, space) = laptop();
+    type_text(&block_on(space.doc("/plan")).unwrap(), "one");
+    block_on(sync.flush()).unwrap();
+    let phone = second_device(&srv, &sync, USER);
+    let there = block_on(phone.space_by_id(space.id())).unwrap();
+    let cell = there.cell().unwrap();
+    let cp = block_on(space.checkpoint_now()).unwrap();
+    phone
+        .inner
+        .ckpt_seen
+        .borrow_mut()
+        .insert((space.id(), cp.keyring_n));
+    block_on(phone.flush()).unwrap();
+    phone.inner.ckpt_seen.borrow_mut().clear();
+    assert_eq!(cell.rec().seq, cp.seq);
+    assert_eq!(cell.rec().tree_base, None);
+    {
+        let _panic = fsync_document::test_engine_panic();
+        let stopped = block_on(phone.flush());
+        assert!(matches!(stopped, Err(Error::DocumentEngine)), "{stopped:?}");
+    }
+    assert!(phone.status().document_errors.contains(&space.id()));
+    assert_eq!(cell.rec().objections, Vec::<u32>::new());
+    assert_eq!(cell.rec().tree_base, None);
+    assert_eq!(text(&there, "/plan"), "one");
+    // New records neither hide the warning nor repeat the replay.
+    block_on(space.mkdir("/more")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let served = |after: u64| {
+        let page = block_on(phone.inner.api.log_get(&space.id(), after, 100, None, None));
+        crate::sync_loop::parse_log(&space.id(), &page.unwrap()).unwrap()
+    };
+    block_on(async {
+        let mut st = cell.state.lock().await;
+        let records = served(cp.seq);
+        crate::log::apply_records(&phone.inner, &cell, &mut st, records)
+            .await
+            .unwrap();
+    });
+    assert!(cell.rec().seq > cp.seq);
+    assert!(phone.status().document_errors.contains(&space.id()));
+    // The background loop waits a minute before it tries again.
+    block_on(crate::sync_loop::periodic(&phone.inner)).unwrap();
+    assert_eq!(cell.rec().tree_base, None);
+    srv.clock.advance(crate::config::DOCUMENT_RETRY_MS);
+    block_on(crate::sync_loop::periodic(&phone.inner)).unwrap();
+    assert!(phone.status().document_errors.is_empty());
+    assert_eq!(cell.rec().tree_base.map(|b| b.seq), Some(cp.seq));
+}

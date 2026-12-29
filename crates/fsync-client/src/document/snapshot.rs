@@ -48,7 +48,7 @@ cbor_record!(Stored {
     snapshot: "snapshot"
 });
 
-fn key(space: SpaceId, node: NodeId) -> Vec<u8> {
+pub(super) fn key(space: SpaceId, node: NodeId) -> Vec<u8> {
     [&space.0[..], &node.0].concat()
 }
 

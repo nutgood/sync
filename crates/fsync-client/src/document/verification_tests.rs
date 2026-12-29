@@ -400,7 +400,11 @@ fn a_mismatched_snapshot_never_makes_a_document_safe_to_truncate() {
 
 /// Give someone access to the current content only, which starts a new
 /// history for every document in the space.
-fn grant_without_history(srv: &crate::testing::fake::FakeServer, admin: &crate::Sync, s: &Space) {
+pub(crate) fn grant_without_history(
+    srv: &crate::testing::fake::FakeServer,
+    admin: &crate::Sync,
+    s: &Space,
+) {
     use crate::invites::tests::{invitee, opts};
     let inv = block_on(s.share(
         "/",

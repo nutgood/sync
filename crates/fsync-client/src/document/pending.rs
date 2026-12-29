@@ -6,7 +6,7 @@ use fsync_proto::codec::{Bytes, from_slice};
 use fsync_proto::op::{OpPlain, PayloadBody, SnapshotBody};
 use fsync_tree::{Input, TreeOp, TreeState, kind};
 
-use super::{Content, Edit, Frontier, snapshot, tags, verdict};
+use super::{Content, Edit, Frontier, judge, snapshot, tags, verdict};
 use crate::inner::{Inner, SpaceCell, SpaceState};
 use crate::store::{Intent, PlainOp, cbor_record, outbox_key, put_rec, table};
 use crate::tree::{ClientPages, terr};
@@ -206,7 +206,7 @@ pub(crate) async fn reapply(
     };
     if referenced {
         // Later local edits name these exact operation IDs. Do not orphan them.
-        let Some(expected) = verdict(replica.apply(device, &update(&intent.ops[0])?))? else {
+        let Some(expected) = judge(&replica, device, &update(&intent.ops[0])?)? else {
             return Ok(false);
         };
         if change.replica.state_hash() != expected.state_hash() {
@@ -310,7 +310,7 @@ pub(super) async fn replay(
                     continue;
                 }
                 let author = inner.ready_identity()?.device_id();
-                *doc = verdict(doc.apply(author, &update(&op)?))?.ok_or_else(unavailable)?;
+                *doc = judge(doc, author, &update(&op)?)?.ok_or_else(unavailable)?;
             }
         }
     }
@@ -405,7 +405,7 @@ pub(crate) async fn can_sign(
     match input {
         Input::Doc(_) => {
             let author = inner.ready_identity()?.device_id();
-            Ok(verdict(replica.apply(author, &update(op)?))?.is_some())
+            Ok(judge(&replica, author, &update(op)?)?.is_some())
         }
         Input::Meta(m) => {
             let min_epoch = snapshot::last_break_epoch(cell).unwrap_or(0);

@@ -135,8 +135,7 @@ pub(super) async fn version(
             .await?
             .remove(name)
             .ok_or(Error::NotFound)?;
-        prior =
-            history::archived_replica(inner, archived.space, archived.node, archived.epoch).await?;
+        prior = history::archived_replica(inner, &archived.image).await?;
         if archived.tag.is_empty() {
             return Ok(prior.content().clone());
         }

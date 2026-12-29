@@ -19,6 +19,15 @@ pub(crate) struct Fold {
 }
 
 impl Fold {
+    /// The replica this fold produced, if it changed the document.
+    pub(super) fn replica(&self, node: NodeId) -> Option<&Replica> {
+        self.changed.get(&node)
+    }
+
+    pub(super) fn archives(&self) -> &WriteBatch {
+        &self.archives
+    }
+
     /// Persist once per document, in the same commit as the tree and log.
     pub(crate) fn persist(self, batch: &mut WriteBatch, space: SpaceId) {
         batch.extend(self.archives);
@@ -117,7 +126,7 @@ impl Fold {
                         &fetched
                     }
                 };
-                let Some(next) = super::verdict(current.apply(device, &data))? else {
+                let Some(next) = super::judge(current, device, &data)? else {
                     return invalid(
                         state,
                         cell.id,

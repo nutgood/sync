@@ -5,6 +5,9 @@
 pub(crate) mod pending;
 #[cfg(test)]
 mod receipt_tests;
+pub(crate) mod rules;
+#[cfg(test)]
+mod rules_tests;
 
 use std::rc::Rc;
 
@@ -415,11 +418,11 @@ async fn adopt(
                 cell,
                 st,
                 tree,
-                TreeBase {
+                Some(TreeBase {
                     seq: c.info.seq,
                     cp_id: c.info.manifest_id,
                     epoch: c.epoch,
-                },
+                }),
             )
             .await?;
         } else {
@@ -725,6 +728,10 @@ async fn install(
     rec.tree_last = None;
     rec.pending_docs = Vec::new();
     let mut b = WriteBatch::default();
+    if !rules::current(inner, cell).await? {
+        let folded = crate::document::fold::Fold::default();
+        crate::document::history::keep_replaced(inner, cell, &tree.state, &folded, &mut b).await?;
+    }
     for t in [table::DEV_SEQ, table::TREE_OVERLAY, table::BATCH_LOG] {
         for (k, _) in inner.db.scan_prefix(t, &s.0).await? {
             b.delete(t, k);
@@ -762,8 +769,10 @@ async fn install(
         write.settle(inner, s, &tree, &mut b, &mut receipts).await?;
     }
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+    rules::mark(&mut b, &s, &rec);
     inner.db.commit(b).await?;
     *cell.rec.borrow_mut() = rec;
+    cell.rules_current.set(true);
     st.tree = Some(tree);
     crate::tree::invalidate(cell);
     let finished = receipts.finish(inner, s).await;
@@ -899,45 +908,28 @@ pub(crate) async fn fold(
     if to <= from {
         return Ok(documents);
     }
-    let rows = inner
-        .db
-        .scan(
-            table::BATCH_LOG,
-            &seq_key(&s, from + 1),
-            Some(&seq_key(&s, to.saturating_add(1))),
-            usize::MAX,
-        )
-        .await?;
-    if rows.len() as u64 != to - from {
-        return Err(Error::Protocol(format!(
-            "batch_log does not hold ({from}, {to}]"
-        )));
-    }
-    for (_, raw) in rows {
-        let (seq, _, b) = fsync_proto::log::split_log_record(&raw).map_err(|e| {
-            Error::Store(crate::host::StoreError::Corrupt(format!("batch_log: {e}")))
-        })?;
-        let batch: fsync_proto::log::Batch = fsync_proto::from_slice(b).map_err(|e| {
-            Error::Store(crate::host::StoreError::Corrupt(format!("batch_log: {e}")))
-        })?;
-        let epoch = batch.ops.first().map(|o| o.epoch).unwrap_or(0);
-        let keys = Deriver::new(inner).epoch_keys(&s, epoch);
-        let ops = crate::log::apply::decode_ops(inner, &s, view, keys.as_deref(), &batch, seq)
-            .map_err(|_| Error::KeyUnavailable)?;
-        documents
-            .before_batch(inner, cell, state, seq, epoch)
-            .await?;
-        for op in ops {
+    let mut log = rules::Retained::new(s, from, to);
+    while let Some(rows) = log.next(inner).await? {
+        for (seq, batch) in rows {
+            let epoch = batch.ops.first().map(|o| o.epoch).unwrap_or(0);
+            let keys = Deriver::new(inner).epoch_keys(&s, epoch);
+            let ops = crate::log::apply::decode_ops(inner, &s, view, keys.as_deref(), &batch, seq)
+                .map_err(|_| Error::KeyUnavailable)?;
             documents
-                .apply(
-                    inner,
-                    cell,
-                    state,
-                    OpPos { seq, idx: op.index },
-                    batch.device_id,
-                    op.input,
-                )
+                .before_batch(inner, cell, state, seq, epoch)
                 .await?;
+            for op in ops {
+                documents
+                    .apply(
+                        inner,
+                        cell,
+                        state,
+                        OpPos { seq, idx: op.index },
+                        batch.device_id,
+                        op.input,
+                    )
+                    .await?;
+            }
         }
     }
     Ok(documents)
@@ -1061,19 +1053,24 @@ fn future_compact_version_neither_rebases_nor_objects() {
 
 /// Rebase (C-11.2, C-12.2 step 7, C-12.3): the verified tree becomes checkpoint `(seq, m)`
 /// plus the retained tail `(seq, space.seq]` folded onto it; `tree_base`, the overlay rows,
-/// `tree_last` and `batch_log` rows `<= seq` change in one commit.
+/// `tree_last` and `batch_log` rows `<= seq` change in one commit. The base may
+/// also be the one it had, to fold the tail again (C-12.5).
 async fn rebase(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut SpaceState,
     mut t: VerifiedTree,
-    base: TreeBase,
+    base: Option<TreeBase>,
 ) -> Result<(), Error> {
     let s = cell.id;
     let mut rec = cell.rec();
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
-    let documents = fold(inner, cell, &view, &mut t.state, base.seq, rec.seq).await?;
+    let base_seq = base.map_or(0, |b| b.seq);
+    let documents = fold(inner, cell, &view, &mut t.state, base_seq, rec.seq).await?;
     let mut b = WriteBatch::default();
+    if !rules::current(inner, cell).await? {
+        crate::document::history::keep_replaced(inner, cell, &t.state, &documents, &mut b).await?;
+    }
     documents.persist(&mut b, s);
     b.delete_range(
         table::TREE_OVERLAY,
@@ -1084,14 +1081,16 @@ async fn rebase(
     b.delete_range(
         table::BATCH_LOG,
         seq_key(&s, 0),
-        seq_key(&s, base.seq.saturating_add(1)),
+        seq_key(&s, base_seq.saturating_add(1)),
     );
-    rec.tree_base = Some(base);
+    rec.tree_base = base;
     rec.tree_last = t.last_record();
     rec.pending_docs = t.pending_docs();
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
+    rules::mark(&mut b, &s, &rec);
     inner.db.commit(b).await?;
     *cell.rec.borrow_mut() = rec;
+    cell.rules_current.set(true);
     st.tree = Some(t);
     crate::tree::invalidate(cell);
     inner.pins.wake();
@@ -1134,32 +1133,42 @@ pub(crate) async fn process(
             continue;
         }
         inner.ckpt_seen.borrow_mut().insert((s, n));
-        match verify_entry(inner, cell, n, &body).await {
-            Ok(Verdict::Good(cp, keys)) => {
-                let state = TreeState::from_checkpoint(
-                    reader(inner, &s, &keys, &cp, &body.manifest_id),
-                    cp.seq,
-                );
-                let base = TreeBase {
-                    seq: cp.seq,
-                    cp_id: body.manifest_id,
-                    epoch: keys.epoch,
-                };
-                rebase(inner, cell, st, VerifiedTree { state }, base).await?;
+        let r = async {
+            match verify_entry(inner, cell, n, &body).await? {
+                Verdict::Good(cp, keys) => {
+                    let state = TreeState::from_checkpoint(
+                        reader(inner, &s, &keys, &cp, &body.manifest_id),
+                        cp.seq,
+                    );
+                    let base = TreeBase {
+                        seq: cp.seq,
+                        cp_id: body.manifest_id,
+                        epoch: keys.epoch,
+                    };
+                    rebase(inner, cell, st, VerifiedTree { state }, Some(base)).await?;
+                }
+                Verdict::Bad(why) => object(inner, cell, n, &why).await?,
+                Verdict::Skip => return Ok(false),
             }
-            Ok(Verdict::Bad(why)) => object(inner, cell, n, &why).await?,
-            Ok(Verdict::Skip) => {
-                inner.ckpt_seen.borrow_mut().remove(&(s, n));
-            }
-            Err(e @ (Error::Offline | Error::Store(_) | Error::Tamper(_))) => {
-                inner.ckpt_seen.borrow_mut().remove(&(s, n));
+            Ok(true)
+        }
+        .await;
+        if matches!(r, Ok(true)) {
+            continue;
+        }
+        inner.ckpt_seen.borrow_mut().remove(&(s, n));
+        match r {
+            Err(e @ (Error::Offline | Error::Store(_) | Error::Tamper(_))) => return Err(e),
+            // This device stopped, which says nothing about the checkpoint.
+            // Show it and leave the entry for the delayed retry.
+            Err(e) if e.is_document_stop() => {
+                inner.checkpoint_wait(cell, Some(&e));
                 return Err(e);
             }
-            Err(_) => {
-                inner.ckpt_seen.borrow_mut().remove(&(s, n));
-            }
+            _ => {}
         }
     }
+    inner.checkpoint_wait(cell, None);
     Ok(())
 }
 
@@ -1492,6 +1501,12 @@ async fn write_when_ready(
         if !reason.holds(inner, cell).await? {
             return Ok(None);
         }
+        if !rules::refresh(inner, cell, &mut st).await? {
+            return Err(Error::InvalidArgument(
+                "This device cannot replay its local history, so it cannot vouch for a checkpoint."
+                    .into(),
+            ));
+        }
         let progress = snapshot::stage(inner, cell, &mut st, previous, background).await?;
         if !matches!(progress, Progress::Safe) {
             // Sending and then verifying the signed snapshot requires this
@@ -1568,7 +1583,11 @@ async fn write_when_ready(
         // Step 7: verified from the server like anyone's; then rebased.
         let r = crate::keyring::fetch_keyring(inner, cell).await;
         crate::log::guard(inner, cell, r).await?;
-        process(inner, cell, &mut st).await?;
+        match process(inner, cell, &mut st).await {
+            // It is published. The status shows that verification is pending.
+            Err(e) if e.is_document_stop() => {}
+            r => r?,
+        }
         drop(st);
         inner.ckpt_due.borrow_mut().remove(&s);
         cell.snapshots.borrow_mut().clear();

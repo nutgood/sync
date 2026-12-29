@@ -135,6 +135,9 @@ pub mod meta_key {
     pub const ENROLLMENT: &[u8] = b"enrollment";
     /// `"next_intent"`.
     pub const NEXT_INTENT: &[u8] = b"next_intent";
+    /// Prefix of `"document-rules\0" || space_id[16]`: which document rules
+    /// folded the verified tree of a space (C-12.5).
+    pub const DOCUMENT_RULES_PREFIX: &[u8] = b"document-rules\0";
     /// `"revoke-duty"`: a device revocation whose steps 2–4 are not all done
     /// (`RevokeDuty`, C-14.4; Implementation note client-21).
     pub const REVOKE_DUTY: &[u8] = b"revoke-duty";

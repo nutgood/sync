@@ -4,18 +4,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fsync_document::Replica;
-use fsync_proto::codec::Bytes;
+use fsync_proto::codec::{Bytes, from_slice};
 use fsync_proto::ids::Hash32;
+use fsync_tree::keys::{self, Key};
 use fsync_tree::{MetaOp, NodeRecord, ROOT, TreeState, kind};
 
 use super::{snapshot, tags};
+use crate::host::WriteOp;
 use crate::inner::{Inner, SpaceCell};
 use crate::keyring::keys::Deriver;
-use crate::store::{PlainOp, put_rec, table};
+use crate::store::{PlainOp, decode_overlay_value, put_rec, table};
 use crate::tree::{ClientPages, terr};
 use crate::{DeviceId, Error, NodeId, SpaceId, StoreError, WriteBatch};
 
-pub(super) struct Boundary {
+pub(crate) struct Boundary {
     epoch: u32,
     author: DeviceId,
     space: SpaceId,
@@ -23,7 +25,7 @@ pub(super) struct Boundary {
 
 /// At most one reset per log position, including consecutive changes of
 /// membership between batches. Only inspect epochs anchored at seq - 1.
-pub(super) fn boundary(cell: &SpaceCell, seq: u64, epoch: u32) -> Option<Boundary> {
+pub(crate) fn boundary(cell: &SpaceCell, seq: u64, epoch: u32) -> Option<Boundary> {
     let view = cell.view()?;
     for e in (1..=epoch).rev() {
         let n = view.state.epoch_entry(e)?;
@@ -136,6 +138,139 @@ fn label_prefix(space: SpaceId, node: NodeId) -> Vec<u8> {
 
 fn parent_key(space: SpaceId, node: NodeId) -> Vec<u8> {
     [&space.0[..], &node.0, &[2]].concat()
+}
+
+/// A document as it was before a rebuild (C-12.5), in the order of rebuilds.
+/// The empty row keeps listing versions independent of their size.
+fn replaced_prefix(space: SpaceId, node: NodeId) -> Vec<u8> {
+    [&space.0[..], &node.0, &[3]].concat()
+}
+
+fn replaced_key(space: SpaceId, node: NodeId, state: &[u8]) -> Vec<u8> {
+    [&space.0[..], &node.0, &[4], state].concat()
+}
+
+/// Whether `next` still has every change of the `old` replica, so that
+/// nothing is lost by replacing it.
+fn contains(next: &Replica, old: &snapshot::Stored) -> Result<bool, Error> {
+    let Some(prior) = super::verdict(Replica::restore(&old.snapshot, old.state.0))? else {
+        // These rules no longer open it. Keep the bytes.
+        return Ok(false);
+    };
+    Ok(super::verdict(next.version_hash(&prior.content().frontier))? == Some(old.state.0))
+}
+
+/// Another build accepted changes which these rules reject. The shared
+/// document loses them on every device, but the content someone could read
+/// here stays available as a private version.
+async fn keep(
+    inner: &Inner,
+    out: &mut WriteBatch,
+    space: SpaceId,
+    node: NodeId,
+    old: &snapshot::Stored,
+) -> Result<(), Error> {
+    let key = replaced_key(space, node, &old.state.0);
+    if inner.db.get(table::DOCUMENT_ARCHIVE, &key).await?.is_some() {
+        return Ok(());
+    }
+    let mut label = replaced_prefix(space, node);
+    label.extend_from_slice(&inner.now_ms().to_be_bytes());
+    label.extend_from_slice(&old.state.0);
+    out.put(table::DOCUMENT_ARCHIVE, label, Vec::new());
+    put_rec(out, table::DOCUMENT_ARCHIVE, key, old);
+    Ok(())
+}
+
+/// Compare the documents of the stored tree with those of `next`, which is
+/// about to replace it, and add what must survive to the same commit. Reads
+/// the stored overlay only, because the pages of its base may be released.
+pub(crate) async fn keep_replaced(
+    inner: &Inner,
+    cell: &SpaceCell,
+    next: &TreeState<ClientPages>,
+    folded: &super::fold::Fold,
+    out: &mut WriteBatch,
+) -> Result<(), Error> {
+    let s = cell.id;
+    let corrupt = |e: String| Error::Store(StoreError::Corrupt(format!("overlay: {e}")));
+    for (key, value) in inner.db.scan_prefix(table::TREE_OVERLAY, &s.0).await? {
+        let Ok(Key::Node(node)) = keys::parse(&key[16..]) else {
+            continue;
+        };
+        let Some(record) = decode_overlay_value(&value).map_err(|e| corrupt(e.to_string()))? else {
+            continue;
+        };
+        let record = NodeRecord::decode(&record).map_err(|e| corrupt(e.to_string()))?;
+        let Some(old) = record.doc else {
+            continue;
+        };
+        let now = next.record(node).await.map_err(terr)?.and_then(|r| r.doc);
+        if now.as_ref().is_some_and(|d| d.state == old.state) {
+            continue;
+        }
+        // Content that never reached this device cannot be lost here.
+        let Some(old) = inner
+            .db
+            .get_rec::<snapshot::Stored>(table::DOCUMENT, &snapshot::key(s, node))
+            .await?
+            .filter(|row| row.state.0 == old.state)
+        else {
+            continue;
+        };
+        let fetched;
+        let replica = match (folded.replica(node), &now) {
+            (Some(replica), _) => Some(replica),
+            (None, None) => None,
+            (None, Some(doc)) => match snapshot::verified(inner, cell, node, doc).await {
+                Ok((replica, _)) => {
+                    // Reading this document must keep working offline.
+                    snapshot::persist(out, s, node, &replica);
+                    fetched = replica;
+                    Some(&fetched)
+                }
+                Err(e) if crate::checkpoint::rules::missing(&e) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        if match replica {
+            Some(replica) => !contains(replica, &old)?,
+            None => true,
+        } {
+            keep(inner, out, s, node, &old).await?;
+        }
+    }
+    // A replay also writes the private copies of a history break again.
+    for op in &folded.archives().ops {
+        let WriteOp::Put { key, value, .. } = op else {
+            continue;
+        };
+        if key.get(32) != Some(&0) || key.get(..16) != Some(&s.0[..]) {
+            continue;
+        }
+        let Some(node) = NodeId::from_bytes(&key[16..32]) else {
+            continue;
+        };
+        let Some(old) = inner
+            .db
+            .get_rec::<snapshot::Stored>(table::DOCUMENT_ARCHIVE, key)
+            .await?
+        else {
+            continue;
+        };
+        let new: snapshot::Stored = from_slice(value).map_err(|_| self::corrupt())?;
+        if new.state == old.state {
+            continue;
+        }
+        let kept = match super::verdict(Replica::restore(&new.snapshot, new.state.0))? {
+            Some(replica) => contains(&replica, &old)?,
+            None => false,
+        };
+        if !kept {
+            keep(inner, out, s, node, &old).await?;
+        }
+    }
+    Ok(())
 }
 
 struct Parent {
@@ -283,7 +418,8 @@ fn save_archive(
 pub(super) struct Archive {
     pub(super) node: NodeId,
     pub(super) space: SpaceId,
-    pub(super) epoch: u32,
+    /// Key of the replica in the same table.
+    pub(super) image: Vec<u8>,
     pub(super) tag: Vec<u8>,
 }
 
@@ -349,8 +485,34 @@ pub(super) async fn archived(
                 Archive {
                     node,
                     space,
-                    epoch,
+                    image: image_key(space, node, epoch),
                     tag,
+                },
+            );
+        }
+        let prefix = replaced_prefix(space, node);
+        for (key, _) in inner
+            .db
+            .scan_prefix(table::DOCUMENT_ARCHIVE, &prefix)
+            .await?
+        {
+            let state = key.get(prefix.len() + 8..).ok_or_else(corrupt)?;
+            let base = "Before update";
+            let mut name = base.to_owned();
+            let mut n = 1;
+            while record.meta.contains_key(&format!("{}{name}", tags::PREFIX))
+                || result.contains_key(&name)
+            {
+                n += 1;
+                name = format!("{base} ({n})");
+            }
+            result.insert(
+                name,
+                Archive {
+                    node,
+                    space,
+                    image: replaced_key(space, node, state),
+                    tag: Vec::new(),
                 },
             );
         }
@@ -379,15 +541,10 @@ pub(super) async fn archived(
     Ok(result)
 }
 
-pub(super) async fn archived_replica(
-    inner: &Inner,
-    space: SpaceId,
-    node: NodeId,
-    epoch: u32,
-) -> Result<Replica, Error> {
+pub(super) async fn archived_replica(inner: &Inner, image: &[u8]) -> Result<Replica, Error> {
     let prior = inner
         .db
-        .get_rec::<snapshot::Stored>(table::DOCUMENT_ARCHIVE, &image_key(space, node, epoch))
+        .get_rec::<snapshot::Stored>(table::DOCUMENT_ARCHIVE, image)
         .await?
         .ok_or_else(corrupt)?;
     super::verdict(Replica::restore(&prior.snapshot, prior.state.0))?.ok_or_else(corrupt)
