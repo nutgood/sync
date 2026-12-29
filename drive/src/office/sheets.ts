@@ -1,4 +1,4 @@
-import { dateKind, showDate, typedDate, typedNumber, type DateKind, type Typed } from "./values";
+import { dateKind, keptText, showDate, typedDate, typedNumber, typedText, type Format, type Typed } from "./values";
 import { type Cell, type Row, type Page, all, first, create, attr, officeNS, textNS, tableNS, paragraph } from "./xml";
 
 export function letter(col:number){
@@ -14,16 +14,48 @@ function column(cell:Element,next:number){
 // A phonetic guide repeats the text in kana. It isn't part of the value.
 export const inlineText=(el:Element)=>all(el,"t").filter(t=>t.parentElement?.localName!=="rPh").map(t=>t.textContent??"").join("");
 
-export type Dates={kinds:(DateKind|undefined)[];from1904:boolean};
-// Dates are ordinary numbers. Only the cell format tells them apart.
-export function dateStyles(styles:Document|undefined,workbook:Document):Dates {
+const on=(value?:string)=>value==="1" || value==="true";
+export type Styles={format:(cell:Element)=>Format|undefined;from1904:boolean};
+// Dates are ordinary numbers. Only the cell format tells them apart, and
+// only the format says that digits are meant as text. Without a readable
+// style sheet, no number is taken for a date and no text for a number.
+export function cellStyles(styles:Document|undefined,workbook:Document):Styles {
   const codes=new Map(styles?all(styles,"numFmt").map(el=>[attr(el,"numFmtId"),attr(el,"formatCode")??""]):[]);
-  const formats=styles && first(styles,"cellXfs");
-  return {from1904:["1","true"].includes(attr(first(workbook,"workbookPr"),"date1904")??""),
-    kinds:formats?Array.from(formats.children).map(el=>{
-      const id=attr(el,"numFmtId");
-      return dateKind(Number(id),codes.get(id));
-    }):[]};
+  const formats=Array.from((styles && first(styles,"cellXfs"))?.children??[]).map(el=>{
+    const id=attr(el,"numFmtId");
+    const code=codes.get(id);
+    return id==="49" || code?.trim()==="@" || on(attr(el,"quotePrefix")) ? "text" : dateKind(Number(id),code);
+  });
+  return {from1904:on(attr(first(workbook,"workbookPr"),"date1904")),
+    format:cell=>styles ? formats[Number(attr(cell,"s")??0)] : "unknown"};
+}
+
+// OpenDocument cells name a style, which can inherit its data style. The
+// names of automatic styles are only unique within their own part.
+export function odfStyles(content:Document,styles:Document|undefined){
+  const parts=[content,styles].map(doc=>({
+    cells:new Map(doc?all(doc,"style",styleNS).filter(el=>attr(el,"family")==="table-cell").map(el=>[attr(el,"name"),el]):[]),
+    data:new Map(doc?all(doc,"*",numberNS).map(el=>[attr(el,"name"),el.localName]):[]),
+  }));
+  const known=new Map<string,Format|undefined>();
+  const resolve=(name:string,depth=0):Format|undefined=>{
+    const at=parts.findIndex(part=>part.cells.has(name));
+    const style=parts[at]?.cells.get(name);
+    if(!style) return styles?undefined:"unknown";
+    const data=attr(style,"data-style-name");
+    if(data===undefined){
+      const parent=attr(style,"parent-style-name");
+      return parent===undefined || depth>20 ? undefined : resolve(parent,depth+1);
+    }
+    const kind=parts[at].data.get(data)??parts[1-at].data.get(data);
+    // Quick edit doesn't write OpenDocument dates. Don't store a plain
+    // number where it would be shown as one.
+    return kind==="text-style"?"text":!kind || kind==="date-style" || kind==="time-style"?"unknown":undefined;
+  };
+  return (name="Default")=>{
+    if(!known.has(name)) known.set(name,resolve(name));
+    return known.get(name);
+  };
 }
 
 // Typing over a value and changing it back must restore the stored cell,
@@ -37,21 +69,24 @@ function keep(el:Element){
   };
 }
 
-function cell(el:Element,col:number,strings:string[],matrix:boolean,{kinds,from1904}:Dates):Cell{
+function cell(el:Element,col:number,strings:string[],matrix:boolean,{format,from1904}:Styles):Cell{
   const type=attr(el,"t");
   const raw=first(el,"v")?.textContent??"";
   const formula=first(el,"f");
   const text=type==="s"?strings[Number(raw)]??"":type==="inlineStr"?inlineText(el):type==="b"?(raw==="1"?"TRUE":"FALSE"):raw;
   const numeric=!!raw && (type===undefined||type==="n");
-  const kind=numeric || !text ? kinds[Number(attr(el,"s")??0)] : undefined;
+  const style=format(el);
+  const kind=style==="date" || style==="time" ? style : undefined;
   const date=numeric && kind ? showDate(raw,kind,from1904) : undefined;
-  const calendar=!!kind && (!!date || !text);
-  const typed=(value:string):Typed=>value===shown || (text && !numeric) ? {}
-    : calendar ? typedDate(value,kind,from1904) : typedNumber(value,numeric);
-  const shown=date??text;
+  const calendar=!!kind && (!!date || !numeric);
+  const typed=(value:string):Typed=>value===shown ? {} : item.literal ? keptText(value)
+    : !numeric ? typedText(value,text,style,from1904)
+    : calendar ? typedDate(value,kind,from1904) : typedNumber(value,true);
+  // Text fields only hold line feeds.
+  const shown=date??text.replace(/\r\n?/g,"\n");
   let restore:(()=>void)|undefined;
   const protectedCell=formula || matrix || type==="b" || type==="e" || type==="d";
-  return {text:shown,col,numeric,check:protectedCell?undefined:typed,formula:formula ? "="+formula.textContent : matrix?"Array result":undefined,
+  const item:Cell={text:shown,col,numeric,check:protectedCell?undefined:typed,formula:formula ? "="+formula.textContent : matrix?"Array result":undefined,
     write:protectedCell ? undefined : value=>{
       restore??=keep(el);
       if(value===shown){restore();return;}
@@ -73,9 +108,10 @@ function cell(el:Element,col:number,strings:string[],matrix:boolean,{kinds,from1
       if(ext) el.appendChild(ext);
       return number!==undefined && calendar ? showDate(number,kind,from1904) : number;
     }};
+  return item;
 }
 
-export function grid(doc:Document,title:string,strings:string[],results:Set<Element>,dates:Dates):Page{
+export function grid(doc:Document,title:string,strings:string[],results:Set<Element>,styles:Styles):Page{
   const rows:Row[]=[];
   const sheet=first(doc,"sheetData");
   if(!sheet) throw Error("This worksheet is missing its grid.");
@@ -87,7 +123,7 @@ export function grid(doc:Document,title:string,strings:string[],results:Set<Elem
     for(const c of all(el,"c")){
       const col=column(c,position);
       position=col+1;
-      if(col<256 && cells.length<256) cells.push(cell(c,col,strings,results.has(c),dates));
+      if(col<256 && cells.length<256) cells.push(cell(c,col,strings,results.has(c),styles));
     }
     if(cells.length) rows.push({index,cells});
     if(rows.length>=2000) break;
@@ -95,6 +131,8 @@ export function grid(doc:Document,title:string,strings:string[],results:Set<Elem
   return {title,lines:[],rows};
 }
 
+const styleNS="urn:oasis:names:tc:opendocument:xmlns:style:1.0";
+const numberNS="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0";
 const extension="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0";
 function clearValue(c:Element){
   for(const attr of ["value-type","value","string-value","date-value","time-value","boolean-value","currency"]){
@@ -196,8 +234,19 @@ export function protectMatrices(doc:Document,odf:boolean,results:Set<Element>){
   return true;
 }
 
-export function table(sheet:Element,n:number,results:Set<Element>):Page{
+// A cell without a style takes the one of its row, or else of its column.
+function columnStyles(sheet:Element){
+  const names:(string|undefined)[]=[];
+  for(const el of all(sheet,"table-column",tableNS)){
+    const name=attr(el,"default-cell-style-name");
+    for(let n=repeat(el,"columns");n>0 && names.length<256;n--) names.push(name);
+  }
+  return names;
+}
+
+export function table(sheet:Element,n:number,results:Set<Element>,format:ReturnType<typeof odfStyles>):Page{
   const title=attr(sheet,"name")||"Sheet "+n;
+  const columns=columnStyles(sheet);
   const rows:Row[]=[];
   let index=1;
   for(const row of all(sheet,"table-row",tableNS)){
@@ -216,7 +265,8 @@ export function table(sheet:Element,n:number,results:Set<Element>):Page{
       const text=numeric ? attr(c,"value")??"" : lines.map(l=>l.text).join(" ") || attr(c,"string-value") || "";
       const canWrite=!formula && count===1 && many===1 && c.localName==="table-cell" && p.length<=1 &&
         (!type || type==="string" || numeric) && (!p.length || !!line?.write);
-      const typed=(value:string):Typed=>value===text || (text && !numeric) ? {} : typedNumber(value,numeric);
+      const style=canWrite && !numeric ? format(attr(c,"style-name")??attr(row,"default-cell-style-name")??columns[col]) : undefined;
+      const typed=(value:string):Typed=>value===text ? {} : numeric ? typedNumber(value,true) : typedText(value,text,style);
       let restore:(()=>void)|undefined;
       if(text || canWrite || formula) cells.push({col,text,numeric,formula,check:canWrite?typed:undefined,write:canWrite ? value=>{
         restore??=keep(c);

@@ -4,6 +4,8 @@ import { all, attr, first, type Cell, type Page } from "./xml";
 import { reference } from "./sheets";
 
 const decode=(s:string)=>s.replace(/_x([\da-f]{4})_/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)));
+// Excel escapes line breaks in a name, but not in the heading itself.
+const encode=(s:string)=>s.replace(/[\t\n\r]/g,c=>"_x"+c.charCodeAt(0).toString(16).padStart(4,"0")+"_");
 const fold=(s:string)=>decode(s).replace(/\s+/g," ").trim().toLowerCase();
 
 // Formulas name columns too, including as text inside INDIRECT. Quick edit
@@ -34,6 +36,7 @@ export function linkTable(table:Element,page:Page,used:(name:string)=>boolean,sl
     if(!write) return;
     // A heading must be text. Leave an already inconsistent one alone.
     if(cell.numeric || !text){cell.write=undefined;return;}
+    cell.literal=true;
     cell.check=value=>{
       if(value===text) return;
       const name=fold(value);
@@ -44,7 +47,7 @@ export function linkTable(table:Element,page:Page,used:(name:string)=>boolean,sl
     };
     cell.write=value=>{
       const shown=write(value);
-      columns[i].setAttribute("name",value===text?names[i]:value);
+      columns[i].setAttribute("name",value===text?names[i]:encode(value));
       changed();
       return shown;
     };
@@ -53,9 +56,10 @@ export function linkTable(table:Element,page:Page,used:(name:string)=>boolean,sl
     const {write}=cell;
     const column=columns[i];
     if(!write || !["none",undefined].includes(attr(column,"totalsRowFunction"))) return;
+    cell.literal=!cell.numeric;
     cell.write=value=>{
       const shown=write(value);
-      if(value) column.setAttribute("totalsRowLabel",value);
+      if(value) column.setAttribute("totalsRowLabel",encode(value));
       else column.removeAttribute("totalsRowLabel");
       changed();
       return shown;

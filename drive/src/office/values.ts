@@ -4,9 +4,12 @@
 export type Verdict={error?:string;note?:string};
 export type Typed=Verdict & {number?:string};
 export type DateKind="date"|"time";
+// How a cell shows its value, where that decides what typing into it means.
+export type Format=DateKind|"text"|"unknown";
 
 export const decimal=(s:string)=>/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s) && s.replace(/[^0-9]/g,"").length<=15;
 const asText="Saved as text. Formulas such as SUM skip this cell.";
+const asDate="Saved as text. Formulas don’t read it as a date.";
 const plain="Enter a plain number such as 1250 or 12.5. Use the full editor for other formats.";
 
 // Percentages and exponents mean the same everywhere. Normalize them to
@@ -21,19 +24,36 @@ function number(value:string){
   return Number.isFinite(n)?String(n):undefined;
 }
 
+const figures=(text:string)=>/\d/.test(text) && /^[\d\s.,'’:\/%()+\-−–$€£¥]+$/.test(text);
+// The value stays text. Say so if it reads like a number or a date.
+export function keptText(value:string):Typed {
+  const text=value.trim();
+  const grouped=/^[+\-−]?\d{1,3}(?:[.,'’\s]\d{3})+(?:[.,]\d+)?$/.test(text);
+  if(grouped || number(text)!==undefined || /^\d{16,}$/.test(text)) return {note:asText};
+  return typedDate(text,"date",false).number!==undefined ? {note:asDate} : {};
+}
+
+// A placeholder such as n/a gives way to a number or a date, as an empty
+// cell does. Digits already stored as text, such as an ID, stay text.
+export function typedText(value:string,old:string,format?:Format,from1904=false):Typed {
+  if(format==="text") return {};
+  if(format==="unknown" || figures(old)) return keptText(value);
+  if(!format) return typedNumber(value,false);
+  if(!old || figures(value)) return typedDate(value,format,from1904);
+  return /\d/.test(value) ? {note:asDate} : {};
+}
+
 export function typedNumber(value:string,numeric:boolean):Typed {
   const text=value.trim();
   if(!numeric){
     // An empty cell also takes phone numbers, dates and codes as text.
-    if(decimal(value)) return {number:value};
-    const grouped=/^[+\-−]?\d{1,3}(?:[.,'’\s]\d{3})+(?:[.,]\d+)?$/.test(text);
-    return grouped || number(text)!==undefined ? {note:asText} : {};
+    return decimal(value) ? {number:value} : keptText(value);
   }
   if(!text) return value?{note:asText}:{};
   const n=number(text);
   if(n!==undefined) return {number:n};
   if(/^\d{16,}$/.test(text)) return {note:asText};
-  return /\d/.test(text) && /^[\d\s.,'’:\/%()+\-−–$€£¥]+$/.test(text) ? {error:plain} : {note:asText};
+  return figures(text) ? {error:plain} : {note:asText};
 }
 
 // Built-in formats, then the tokens of a custom one. Elapsed times such as

@@ -70,7 +70,9 @@ async function open(blob:Blob, ext:Extension,template=false) {
       if(length<=10*1024*1024 && source.length<=6*1024*1024) parts[path]=source;
     }
   }
-  const styles=ext==="xlsx" && files["xl/styles.xml"]?.length<=4*1024*1024 ? decoder.decode(files["xl/styles.xml"]) : undefined;
+  // Undefined when there are too many styles to read, empty without any.
+  const sheet=ext==="xlsx"?files["xl/styles.xml"]:ext==="ods"?files["styles.xml"]:undefined;
+  const styles=!sheet?"":sheet.length<=4*1024*1024?decoder.decode(sheet):undefined;
   return {parts,styles,readonly,limited:length>10*1024*1024 || !parts[main]};
 }
 

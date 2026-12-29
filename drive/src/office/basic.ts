@@ -1,7 +1,7 @@
 import { Archive, type PackageParts } from "./archive";
 import { formats, type Extension } from "./formats";
 import { all, attr, create, documentPages, drawNS, first, parse, slide, tableNS, type Cell, type Line, type Page } from "./xml";
-import { dateStyles, grid, inlineText, invalidate, protectMatrices, table } from "./sheets";
+import { cellStyles, grid, inlineText, invalidate, odfStyles, protectMatrices, table } from "./sheets";
 import { columnUses, linkTable, slicers, tablePaths } from "./tables";
 
 function ordered(meta:Document,relations:Document|undefined,presentation:boolean){
@@ -23,6 +23,14 @@ function ordered(meta:Document,relations:Document|undefined,presentation:boolean
 export function pageText(page:Page){
   return page.rows ? [page.title,...page.rows.map(row=>row.cells.map(c=>c.text).join("  "))].join("\n")
     : page.lines.map(line=>line.text).join("\n");
+}
+
+// Styles have no effect on the size budget. A workbook with too many of
+// them still opens, with its dates shown as serial numbers.
+function stylesheet(xml:string|undefined){
+  if(xml===undefined || xml.split("<",100_001).length>100_000) return;
+  try {return parse(xml||"<styles/>");}
+  catch { /* The full editor can still make sense of them. */ }
 }
 
 export class Basic {
@@ -107,8 +115,9 @@ export class Basic {
       const content=doc(path);
       if(!content) return;
       const safe=ext!=="ods" || protectMatrices(content,true,results);
+      const format=ext==="ods" && odfStyles(content,stylesheet(styles));
       const pages=ext==="odp" ? all(content,"page",drawNS).map((p,i)=>({...slide(p,i+1,true),index:i})) :
-        ext==="ods" ? all(content,"table",tableNS).map((t,i)=>({...table(t,i+1,results),index:i})) : documentPages(content,ext==="odt");
+        format ? all(content,"table",tableNS).map((t,i)=>({...table(t,i+1,results,format),index:i})) : documentPages(content,ext==="odt");
       if(!safe) disableCells(pages);
       accept(path,pages);
       return;
@@ -120,9 +129,7 @@ export class Basic {
     const refs=doc(presentation?"ppt/_rels/presentation.xml.rels":"xl/_rels/workbook.xml.rels");
     const shared=parts["xl/sharedStrings.xml"] && doc("xl/sharedStrings.xml");
     const strings=shared ? all(shared,"si").map(inlineText) : [];
-    // Styles have no effect on the size budget. A workbook with too many of
-    // them still opens, with its dates shown as serial numbers.
-    const dates=presentation?undefined:dateStyles(styles && styles.split("<",100_001).length<=100_000 ? parse(styles) : undefined,meta);
+    const look=presentation?undefined:cellStyles(stylesheet(styles),meta);
     const used=columnUses(this.docs.values());
     let incomplete=false;
     for(const {path,title,hidden,index} of ordered(meta,refs,presentation)){
@@ -131,8 +138,8 @@ export class Basic {
       if(!presentation && !protectMatrices(part,false,results)) incomplete=true;
       if(hidden) continue;
       if(presentation && attr(part.documentElement,"show")==="0") continue;
-      if(!dates){accept(path,[{...slide(part.documentElement,this.pages.length+1,false),index}]);continue;}
-      const page={...grid(part,title,strings,results,dates),index};
+      if(!look){accept(path,[{...slide(part.documentElement,this.pages.length+1,false),index}]);continue;}
+      const page={...grid(part,title,strings,results,look),index};
       const tables=tablePaths(part,path,()=>doc(path.replace(/[^/]+$/,"_rels/$&.rels")));
       for(const name of tables??[]){
         const table=doc(name);

@@ -2,7 +2,7 @@ import { unzipSync } from "fflate";
 import type { Page } from "@playwright/test";
 import { expect, test } from "./modules";
 import { odf, tableXlsx, xlsx } from "./office-fixtures";
-import { dateKind, showDate, typedDate, typedNumber } from "../src/office/values";
+import { dateKind, showDate, typedDate, typedNumber, typedText } from "../src/office/values";
 
 test("numbers and dates are read without guessing a locale",()=>{
   for(const [typed,stored] of [["1250","1250"],["-12.50","-12.50"],["1e5","100000"],["50%","0.5"],["1.1%","0.011"],[" 007 ","7"],[".5","0.5"],["−3","-3"]])
@@ -12,8 +12,8 @@ test("numbers and dates are read without guessing a locale",()=>{
   for(const typed of ["n/a","-","12345678901234567"]) expect(typedNumber(typed,true),typed).toEqual({note:expect.stringContaining("Saved as text")});
   // An empty cell still accepts any text, with a warning for lost numbers.
   expect(typedNumber("1250",false)).toEqual({number:"1250"});
-  for(const typed of ["555-0100","2026-01-05","007a","Inlet"]) expect(typedNumber(typed,false)).toEqual({});
-  for(const typed of ["1,250","50%"]) expect(typedNumber(typed,false).note).toBeTruthy();
+  for(const typed of ["555-0100","2026-02-30","007a","Inlet"]) expect(typedNumber(typed,false)).toEqual({});
+  for(const typed of ["1,250","50%","2026-01-05","12345678901234567"]) expect(typedNumber(typed,false).note).toBeTruthy();
 
   expect([14,22,45,46,0,2].map(id=>dateKind(id))).toEqual(["date","date","time",undefined,undefined,undefined]);
   expect(["yyyy\\-mm","h:mm AM/PM","[h]:mm","[Red]0.00","0\"d\"","mmm","General"].map(code=>dateKind(170,code)))
@@ -31,7 +31,25 @@ test("numbers and dates are read without guessing a locale",()=>{
   for(const text of ["2026-02-30","1/5/2026","2026","1900-01-05","25:00"]) expect(typedDate(text,"date",false).error,text).toBeTruthy();
 });
 
+test("typing over text only makes a number or date where neither can be meant as text",()=>{
+  expect(typedText("1250","n/a")).toEqual({number:"1250"});
+  for(const typed of ["n/a?","Week 12","Tide 3"]) expect(typedText(typed,"n/a"),typed).toEqual({});
+  for(const typed of ["1,250","50%","2026-03-01"]) expect(typedText(typed,"n/a").note,typed).toContain("Saved as text");
+  // Digits that are already text are an ID or a code, as is any text cell.
+  for(const old of ["1249","00123","555-0100","2025/26"]) expect(typedText("1250",old),old).toEqual({note:expect.stringContaining("SUM")});
+  for(const typed of ["1250","00124","2026-03-01"]) expect(typedText(typed,"n/a","text"),typed).toEqual({});
+  expect(typedText("1250","n/a","unknown")).toEqual({note:expect.stringContaining("SUM")});
+  expect(typedText("2026-03-01","TBD","date")).toEqual({number:"46082"});
+  expect(typedText("06:30","TBD","time")).toEqual({number:"0.2708333333333333"});
+  expect(typedText("3/1/2026","TBD","date").error).toContain("YYYY-MM-DD");
+  expect(typedText("March 1, 2026","TBD","date").note).toContain("date");
+  for(const typed of ["Pending",""]) expect(typedText(typed,"TBD","date"),typed).toEqual({});
+});
+
 type Edits=[ref:string,value:string][];
+function unzip(data:Buffer){
+  return Object.fromEntries(Object.entries(unzipSync(data)).map(([k,v])=>[k,new TextDecoder().decode(v)]));
+}
 // Apply edits the way the grid does and return the saved package.
 async function quick(page:Page,ext:"xlsx"|"ods",data:Buffer,edits:Edits){
   const out=await page.evaluate(async({ext,data,edits})=>{
@@ -57,6 +75,7 @@ async function quick(page:Page,ext:"xlsx"|"ods",data:Buffer,edits:Edits){
   const parts=Object.fromEntries(Object.entries(unzipSync(Buffer.from(out.saved,"base64"))).map(([k,v])=>[k,new TextDecoder().decode(v)]));
   return {...out,parts};
 }
+const text=(ref:string,s:string,style="")=>'<c r="'+ref+'"'+style+' t="inlineStr"><is><t>'+s+'</t></is></c>';
 const cellXml=(sheet:string,ref:string)=>sheet.match(new RegExp('<c r="'+ref+'"[^>]*?(?:/>|>.*?</c>)'))?.[0];
 
 test("Excel dates, phonetic guides and table headings survive Quick edit",async({sources:page})=>{
@@ -76,6 +95,107 @@ test("Excel dates, phonetic guides and table headings survive Quick edit",async(
   expect(cellXml(sheet,"D3")).toContain("<v>1250</v>");
   expect(cellXml(sheet,"A2")).toBe('<c r="A2" t="s"><v>0</v></c>');
   expect(parts["xl/sharedStrings.xml"]).toContain("トウキョウ");
+});
+
+test("a number or date typed over a placeholder is stored as one",async({sources:page})=>{
+  const sheet=unzip(tableXlsx())["xl/worksheets/sheet2.xml"];
+  const styles=unzip(tableXlsx())["xl/styles.xml"];
+  const data=tableXlsx({
+    "xl/styles.xml":styles.replace('</cellXfs>','<xf numFmtId="49"/><xf numFmtId="0" quotePrefix="1"/></cellXfs>'),
+    "xl/worksheets/sheet2.xml":sheet.replace('</sheetData>','<row r="4">'+text("A4","n/a")+text("B4","TBD",' s="1"')+text("C4","A-17",' s="5"')+
+      text("D4","00123")+'<c r="E4" s="5"/>'+text("F4","n/a",' s="6"')+text("G4","n/a")+'</row></sheetData>'),
+  });
+  const {errors,parts}=await quick(page,"xlsx",data,[
+    ["A4","1"],["A4","12"],["A4","1250"],["B4","2026-03-01"],["C4","1250"],["D4","00124"],["E4","1250"],["F4","1250"],["G4","5"],["G4","n/a"],["A1","2026"],
+  ]);
+  expect(Object.values(errors).filter(Boolean)).toEqual([]);
+  const saved=parts["xl/worksheets/sheet2.xml"];
+  expect(cellXml(saved,"A4")).toBe('<c r="A4" t="n"><v>1250</v></c>');
+  expect(cellXml(saved,"B4")).toBe('<c r="B4" s="1" t="n"><v>46082</v></c>');
+  for(const [ref,value] of [["C4","1250"],["D4","00124"],["E4","1250"],["F4","1250"]]){
+    expect(cellXml(saved,ref),ref).toContain('t="inlineStr"');
+    expect(cellXml(saved,ref),ref).toContain(">"+value+"</t>");
+  }
+  expect(cellXml(saved,"G4")).toBe(text("G4","n/a"));
+  // The table repeats its heading as text. A number would break the pair.
+  expect(cellXml(saved,"A1")).toContain('t="inlineStr"');
+  expect(parts["xl/tables/table1.xml"]).toContain('name="2026"');
+  // Without readable styles, an ID can't be told from a placeholder.
+  const heavy=await quick(page,"xlsx",tableXlsx({"xl/styles.xml":styles.replace("</styleSheet>","<x/>".repeat(100_001)+"</styleSheet>"),
+    "xl/worksheets/sheet2.xml":sheet.replace('</sheetData>','<row r="4">'+text("A4","n/a")+'</row></sheetData>')}),[["A4","1250"]]);
+  expect(cellXml(heavy.parts["xl/worksheets/sheet2.xml"],"A4")).toContain('t="inlineStr"');
+});
+
+test("an OpenDocument placeholder gives way to a number except in a text cell",async({sources:page})=>{
+  const cell=(s:string,style="")=>'<table:table-cell'+(style&&' table:style-name="'+style+'"')+' office:value-type="string"><text:p>'+s+'</text:p></table:table-cell>';
+  const ns=' xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"';
+  const style=(name:string,extra:string)=>'<style:style style:name="'+name+'" style:family="table-cell" '+extra+'/>';
+  const data=await odf("ods",s=>s.replace("<office:body>",'<office:automatic-styles'+ns+'><number:text-style style:name="N100"/><number:date-style style:name="N37"/><number:number-style style:name="N2"/>'+
+      style("code",'style:data-style-name="N100"')+style("child",'style:parent-style-name="code"')+style("day",'style:data-style-name="N37"')+style("sum",'style:data-style-name="N2"')+'</office:automatic-styles><office:body>')
+    .replace(/<table:table-column.*?(?=<table:table-row>)/,'<table:table-column table:number-columns-repeated="5"/><table:table-column table:default-cell-style-name="code"/>')
+    .replace("<table:table-row>","<table:table-row>"+
+      cell("n/a")+cell("n/a","code")+cell("n/a","child")+cell("TBD","day")+cell("n/a","sum")+cell("n/a")));
+  const {parts}=await quick(page,"ods",data,["A1","B1","C1","D1","E1","F1"].map(ref=>[ref,"1250"]));
+  const cells=[...parts["content.xml"].matchAll(/<table:table-cell[^>]*>(?=<text:p>1250<)/g)].map(m=>/value-type="float" office:value="1250"/.test(m[0]));
+  expect(cells).toEqual([true,false,false,false,true,false]);
+});
+
+// Mount the grid itself. The browser field between the user and the cell
+// is part of what has to preserve the value.
+async function grid(page:Page,ext:"xlsx"|"ods",data:Buffer){
+  return page.evaluateHandle(async({ext,data})=>{
+    const load=(path:string)=>import(path);
+    const [{Basic},{default:Sheet},{mount}]=await Promise.all([load("/src/office/basic.ts"),load("/src/office/Sheet.svelte"),load("/@id/svelte")]);
+    const basic=await new Basic(ext).load(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))]));
+    mount(Sheet,{target:document.body,props:{rows:basic.pages[0].rows,change:(cell:{write?:(s:string)=>void},s:string)=>cell.write?.(s)}});
+    return basic;
+  },{ext,data:data.toString("base64")});
+}
+
+test("typing in a cell keeps its line breaks",async({sources:page})=>{
+  const sheet=unzip(tableXlsx())["xl/worksheets/sheet2.xml"];
+  const xlsx=await grid(page,"xlsx",tableXlsx({"xl/worksheets/sheet2.xml":sheet.replace(">Harbor<",">Harbor\nname<")
+      .replace('</sheetData>','<row r="4">'+text("A4","One&#13;&#10;Two")+text("B4","Pier 4\nHarbour Rd\n\nInlet")+'</row></sheetData>'),
+    "xl/tables/table1.xml":unzip(tableXlsx())["xl/tables/table1.xml"].replace('name="Harbor"','name="Harbor_x000a_name"')}));
+  const cell=(ref:string)=>page.getByLabel(ref,{exact:true});
+  await cell("B4").focus();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("s");
+  await expect(cell("B4")).toHaveValue("Pier 4\nHarbour Rd\n\nInlets");
+  // Arrows move between lines first. Enter moves on and never adds a line.
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowDown");
+  await expect(cell("B4")).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowUp");
+  await expect(cell("B3")).toBeFocused();
+  await cell("A4").focus();
+  await page.keyboard.press("Enter");
+  await expect(cell("A4")).toHaveValue("One\nTwo");
+  await cell("A1").focus();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("s");
+  await cell("B3").focus();
+  await page.keyboard.press("Control+End");
+  for(const [key,typed] of [["Shift+Enter","m"],["Alt+Enter","n"]]){
+    await page.keyboard.press(key);
+    await page.keyboard.type(typed);
+  }
+  await expect(cell("B3")).toHaveValue("4\nm\nn");
+  const parts=await xlsx.evaluate(basic=>basic.parts());
+  const saved=parts["xl/worksheets/sheet2.xml"];
+  expect(cellXml(saved.replaceAll("\n","|"),"B4")).toContain(">Pier 4|Harbour Rd||Inlets</t>");
+  expect(cellXml(saved.replaceAll("\n","|"),"B3")).toContain(">4|m|n</t>");
+  expect(saved.replaceAll("\n","|")).toContain(">Harbor|names</t>");
+  expect(parts["xl/tables/table1.xml"]).toContain('name="Harbor_x000a_names"');
+
+  await page.evaluate(()=>document.body.replaceChildren());
+  const ods=await grid(page,"ods",await odf("ods",s=>s.replace("<table:table-row>",
+    '<table:table-row><table:table-cell office:value-type="string"><text:p>North<text:line-break/>South</text:p></table:table-cell>')));
+  await cell("A1").focus();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("!");
+  expect((await ods.evaluate(basic=>basic.parts()))["content.xml"]).toContain("<text:p>North<text:line-break/>South!</text:p>");
 });
 
 test("rejected values and unsafe heading changes leave the stored cells alone",async({sources:page})=>{

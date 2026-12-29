@@ -15,7 +15,10 @@ export type Line={
   // Returns the stored form when it differs from what was typed.
   write?:(value:string)=>string|void;
 };
-export type Cell=Line & {col:number;numeric?:boolean;formula?:string;check?:(value:string)=>Verdict|undefined};
+export type Cell=Line & {col:number;numeric?:boolean;formula?:string;
+  // Something else in the file repeats this cell as text, even if it is a year.
+  literal?:boolean;
+  check?:(value:string)=>Verdict|undefined};
 export type Row={index:number;cells:Cell[]};
 // The index counts every sheet or slide in the file, including hidden ones.
 export type Page={title:string;lines:Line[];rows?:Row[];index?:number};
