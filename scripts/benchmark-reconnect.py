@@ -9,6 +9,7 @@ import asyncio
 import os
 from pathlib import Path
 import statistics
+import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
@@ -47,6 +48,24 @@ async def responses(reader, writer, delay):
         writer.close()
 
 
+async def run_test(executable, case, env):
+    """Run one ignored test and stream its output. A renamed test matches nothing and exits 0."""
+    child = await asyncio.create_subprocess_exec(
+        executable, "--ignored", "--exact", case, "--nocapture",
+        env=env, stdout=asyncio.subprocess.PIPE, limit=1 << 24,
+    )
+    ran = False
+    async for line in child.stdout:
+        text = line.decode(errors="replace")
+        print(text, end="", flush=True)
+        ran |= "1 passed;" in text
+    status = await child.wait()
+    if status == 0 and not ran:
+        print(f"{executable} has no test {case}", file=sys.stderr)
+        return 1
+    return status
+
+
 async def run(args):
     key = "FSYNC_TEST_DATABASE_URL_FILE"
     url = urlsplit(Path(os.environ[key]).read_text().strip())
@@ -81,11 +100,8 @@ async def run(args):
             test = "subscribe_while_appending" if args.appending else "subscribe"
             if args.listing:
                 test = "list_spaces"
-            child = await asyncio.create_subprocess_exec(
-                args.test_bin, "--ignored", "--exact", f"reconnect::{test}_across_replicas",
-                "--nocapture", env={**os.environ, key: str(file)},
-            )
-            return await child.wait()
+            return await run_test(args.test_bin, f"reconnect::{test}_across_replicas",
+                                  {**os.environ, key: str(file)})
 
 
 if __name__ == "__main__":

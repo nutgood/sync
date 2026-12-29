@@ -99,12 +99,15 @@ def main():
     parser.add_argument("--clients", type=int, nargs="+", default=[1, 8, 32])
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument("--trials", type=int, default=3)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="New JSON file")
     args = parser.parse_args()
+    if args.output.exists():
+        parser.error(f"{args.output} exists, choose a new --output")
     dsn = Path(os.environ["FSYNC_TEST_DATABASE_URL_FILE"]).read_text().strip()
     env = client_env(dsn)
     schema = "syncbench_" + secrets.token_hex(8)
     data = {"seconds": args.seconds, "samples": []}
+    mode = "x"  # Create the report with the first sample, then extend it.
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(f"create schema {schema}")
         try:
@@ -136,7 +139,9 @@ def main():
                                       **trial(env, cases[name], clients, args.seconds))
                         print(sample, flush=True)
                         data["samples"].append(sample)
-                        args.output.write_text(json.dumps(data, indent=2) + "\n")
+                        with args.output.open(mode) as f:
+                            f.write(json.dumps(data, indent=2) + "\n")
+                        mode = "w"
                 order = order[1:] + order[:1]
         finally:
             conn.execute(f"drop schema {schema} cascade")

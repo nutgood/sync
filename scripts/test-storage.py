@@ -41,8 +41,10 @@ def run():
     for medium in ("nfs", "smb"):
         parser.add_argument("--" + medium, type=Path,
                             help="writable test mount supporting private mode 0700, each case uses a fresh temporary child")
-    parser.add_argument("--report", type=Path, help="CSV results, including untested combinations")
+    parser.add_argument("--report", type=Path, help="new CSV file for the results, including untested combinations")
     args = parser.parse_args()
+    if args.report and args.report.exists():
+        parser.error(f"{args.report} exists, choose a new --report")
     mounts = {m: getattr(args, m) for m in ("nfs", "smb")}
     for mount in mounts.values():
         if mount is not None and not mount.is_dir():
@@ -75,7 +77,7 @@ def run():
             from fdb_support import Cluster
             cluster = Cluster(tmp / "fdb", cleanup, 1)
         if args.report:
-            report = cleanup.enter_context(args.report.open("w", newline=""))
+            report = cleanup.enter_context(args.report.open("x", newline=""))
             writer = csv.writer(report, lineterminator="\n")
             writer.writerow(["metadata", "medium", "layout", "profile", "assignment", "result"])
         for metadata, medium in itertools.product(

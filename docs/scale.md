@@ -59,7 +59,7 @@ The output separates heap, primary indexes, TOAST, auxiliary storage and logical
 
 Set a count to zero to skip that sample. Change `--fanout` to the observed number of data chunks per manifest, `--owners` to vary locality and `--seed` to repeat with new keys. The payload bytes are reused within a sample. Do not infer WAL, compression or write throughput from this generator. Its fresh indexes exclude long-term fragmentation and the fixed guard table, and it does not model raw application databases, old versions, repeated edges or a nonuniform tenant distribution. Recheck your actual relations over time.
 
-For a separate comparison of PostgreSQL commit, notification and snapshot costs, install `pgbench` 17 or newer and run `$HOME/.cache/sync-bench/bin/python scripts/benchmark-postgres.py --clients 1 8 32 --seconds 5 --trials 3 --output commits.json`. The harness uses synthetic transactions on its own test tables. WAL and synchronous standby settings affect the result.
+For a separate comparison of PostgreSQL commit, notification and snapshot costs, install `pgbench` 17 or newer and run `$HOME/.cache/sync-bench/bin/python scripts/benchmark-postgres.py --clients 1 8 32 --seconds 5 --trials 3 --output commits.json`. It requires a new output file. The harness uses synthetic transactions on its own test tables. WAL and synchronous standby settings affect the result.
 
 ## Measure FoundationDB space
 

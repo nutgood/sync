@@ -40,13 +40,15 @@ def run():
                         help="also start a disposable FoundationDB cluster")
     parser.add_argument("--s3", action="store_true", help="include RustFS file reads")
     parser.add_argument("--sqlite-only", action="store_true", help="omit server databases")
-    parser.add_argument("--report", type=Path, help="CSV test results and wall times")
+    parser.add_argument("--report", type=Path, help="New CSV file for test results and wall times")
     parser.add_argument("--filter", default="", help="substring of a Rust test name")
     args = parser.parse_args()
     if args.profile not in profiles:
         parser.error("FSYNC_TEST_PROFILE must be e2ee or plaintext")
     if args.sqlite_only and args.foundationdb:
         parser.error("--foundationdb is incompatible with --sqlite-only")
+    if args.report and args.report.exists():
+        parser.error(f"{args.report} exists, choose a new --report")
     executable = e2e_binary(args.foundationdb)
     clean = {k: v for k, v in os.environ.items()
              if not k.startswith(("FSYNC_", "DRIVE_", "AWS_"))}
@@ -77,7 +79,7 @@ def run():
         if args.s3:
             objects = provision_s3(tmp, container)
         if args.report:
-            report = cleanup.enter_context(args.report.open("w", newline=""))
+            report = cleanup.enter_context(args.report.open("x", newline=""))
             writer = csv.writer(report, lineterminator="\n")
             writer.writerow(["metadata", "medium", "case", "passed", "seconds", "default_profile"])
         for backend in backends:
