@@ -4,8 +4,9 @@
 Requires Docker, boto3 and the Rust test toolchain. The containers are
 temporary and bound to loopback. No existing endpoint is accepted.
 
-Every ignored test in the workspace needs an entry below, so a new one cannot
-go unnoticed. The command stops before starting storage if one is missing.
+Every ignored test in the default workspace build needs an entry below.
+The command stops before starting storage if one is missing. The
+FoundationDB drill selects its own feature-specific tests.
 """
 
 import argparse

@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parents[1]
 def e2e_binary(foundationdb):
     built = subprocess.check_output(
         [
-            "cargo", "test", "--locked", "-p", "fsync-e2e", "--test", "e2e",
+            "cargo", "test", "--locked", "--test", "e2e",
             "--no-run", "--message-format=json-render-diagnostics",
-            *(["--features", "fsync-server/foundationdb"] if foundationdb else []),
+            *(["-p", "fsync-e2e", "--features", "fsync-server/foundationdb"]
+              if foundationdb else ["--workspace"]),
         ],
         cwd=ROOT,
         text=True,
@@ -28,12 +29,16 @@ def e2e_binary(foundationdb):
     )
 
 
-def run_exact(executable, case, *args, env):
+def run_exact(executable, case, *args, env, timeout=180):
     """Run one test by its full name. A renamed test matches nothing and exits successfully."""
-    proc = subprocess.run(
-        [executable, *args, "--exact", case, "--nocapture"],
-        env=env, stdout=subprocess.PIPE, text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [executable, *args, "--exact", case, "--nocapture"],
+            env=env, stdout=subprocess.PIPE, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"{case} timed out after {timeout} seconds", flush=True)
+        return False
     print(proc.stdout, flush=True)
     return proc.returncode == 0 and "1 passed;" in proc.stdout
 

@@ -177,6 +177,16 @@ class ReferenceResults(unittest.TestCase):
                 child.return_value = subprocess.CompletedProcess([], code, output)
                 self.assertEqual(drill_support.run_exact("e2e", "storage::case", env={}), expected)
 
+    def test_stalled_test_reports_the_case(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as log:
+            binary = Path(tmp) / "test"
+            binary.write_text("#!/bin/sh\nexec sleep 10\n")
+            binary.chmod(0o700)
+            self.assertFalse(drill_support.run_exact(
+                binary, "storage::stalled", env=dict(os.environ), timeout=0.2,
+            ))
+            self.assertIn("storage::stalled timed out", log.getvalue())
+
     def test_failed_container_start_is_cleaned_up(self):
         for failing in ("run", "port"):
             calls = []
