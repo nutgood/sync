@@ -32,6 +32,38 @@ replicated logical changes. Its [Cargo features](../../crates/fsync-sqlite/Cargo
 select bundled SQLite on native hosts and `sqlite-wasm-rs` for the browser.
 The server's own SQLite storage is independent of that client feature.
 
+### SQL functions in a shared schema
+
+The two bundled SQLite builds have different versions and compile options.
+Native hosts use 3.55.0 and browsers 3.54.1 with the locked dependencies.
+Every device compiles the same schema, so the SDK
+[adds the functions](../../crates/fsync-sqlite/src/functions.rs) that one
+build lacks. Constraints, indexes, generated columns, views and triggers
+can use the following on every target, in addition to SQLite's core, date,
+JSON, aggregate and window functions.
+
+- `soundex`. The native build includes it. The SDK supplies it in browsers.
+- `acos`, `acosh`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `ceil`,
+  `ceiling`, `cos`, `cosh`, `degrees`, `exp`, `floor`, `ln`, `log`,
+  `log10`, `log2`, `mod`, `pi`, `pow`, `power`, `radians`, `sin`, `sinh`,
+  `sqrt`, `tan`, `tanh` and `trunc`. The browser build includes them. The
+  SDK supplies them on native hosts.
+
+Rounding, `sqrt` and `mod` are exact. The last digit of the others, such
+as `sin` or `pow`, depends on the platform's math library. Avoid comparing
+their results for equality in a constraint or a unique index, since devices
+could then disagree on which rows are valid. Generated columns are computed
+on each device and never transmitted.
+
+An exported file keeps its schema text. Another SQLite tool needs the same
+functions to write to it.
+
+The SDK replaces `log` with two arguments on every target, because SQLite
+3.55 changed it. The base must be above one. Other built-in functions keep
+the behavior of their SQLite version. `round`, for example, can differ for
+values just below a half. Run the [function tests](../../crates/fsync-sqlite/src/functions.rs)
+on both targets when updating `rusqlite`.
+
 ## Repeat the native and web checks
 
 From the repository root, use a host C/C++ toolchain for the native build.

@@ -181,6 +181,7 @@ impl Engine {
             }),
         )?;
         crate::sequence::register(&conn)?;
+        crate::functions::register(&conn)?;
         let db = Self { conn, mode, steps };
         db.confined(SCHEMA, || {
             db.conn.execute_batch(ddl)?;

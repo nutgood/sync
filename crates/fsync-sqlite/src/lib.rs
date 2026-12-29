@@ -34,6 +34,7 @@ pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 mod basis;
 mod catalog;
+mod functions;
 mod history;
 mod image;
 mod incremental;
