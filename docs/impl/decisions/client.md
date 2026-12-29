@@ -4197,14 +4197,18 @@ An exact match for `own_batch` means the write committed, even after a refused r
 A different verified batch from the same device can come from before a restore. When
 the matching signed intent is still waiting for a reply, verification stops at that
 record and the outbox retries the same bytes. This works across a restart or failed
-recovery pull. The client only accepts the different batch on a definite
+recovery pull. During a retry, the client accepts the different batch on a definite
 `bad_device_seq` with a high enough sequence, or after a `stale_keyring` refusal
 and verification of the newer keyring. The server checks the keyring first.
 
 The commit which accepts the earlier write also puts the displaced intent back in
-the queue. It receives a fresh signature after the rest of the log arrives. Without
-a matching signed intent, or if the server confirmed the conflicting write, the
-client still reports `DeviceSeqCollision`.
+the queue. It receives a fresh signature after the rest of the log arrives. A
+durable refusal such as `not_writer` can also precede the sequence check.
+If the exact signed intent is blocked, a different verified batch at that
+sequence releases the signature in the same commit. The intent stays blocked
+until the user retries or discards it. Without a matching signed intent, or
+if the server confirmed the conflicting write, the client still reports
+`DeviceSeqCollision`.
 
 ## Implementation note e2e-9: `Node::at` of a version behind an unopenable epoch (C-3.6, C-20.3 E-13)
 

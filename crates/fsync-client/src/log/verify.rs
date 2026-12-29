@@ -17,7 +17,9 @@ use crate::api::Auth;
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::inner::{Inner, KeyringView};
 use crate::keyring::verified_head;
-use crate::store::{OwnBatch, SpaceRecord, dev_seq_key, own_batch_key, table};
+use crate::store::{
+    IntentState, OwnBatch, SignedBatch, SpaceRecord, dev_seq_key, own_batch_key, table,
+};
 
 /// Why verification of a space stops without a tamper report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,23 +167,27 @@ fn member_key_held(
         .map(|_| ())
 }
 
-/// A sequence row alone never proves a write is waiting for a reply.
-/// Require the live outbox entry and its exact signature as well.
+/// A sequence row alone cannot establish an unresolved or refused write.
+/// Require a live outbox entry and its exact signature as well.
 async fn pending_signature(
     inner: &Inner,
     space: SpaceId,
     own: &OwnBatch,
     device_seq: u64,
-) -> Result<Option<crate::store::SignedBatch>, Error> {
-    use crate::store::{Intent, IntentState, outbox_key};
+) -> Result<Option<(IntentState, SignedBatch)>, Error> {
+    use crate::store::{Intent, outbox_key};
     let intent = inner
         .db
         .get_rec::<Intent>(table::OUTBOX, &outbox_key(&space, own.intent_id))
         .await?;
     Ok(intent
-        .filter(|i| i.id == own.intent_id && i.state == IntentState::Sent)
-        .and_then(|i| i.signed)
-        .filter(|s| {
+        .filter(|i| {
+            i.id == own.intent_id
+                && (i.state == IntentState::Sent
+                    || (i.state == IntentState::Blocked && i.blocked.is_some()))
+        })
+        .and_then(|i| Some((i.state, i.signed?)))
+        .filter(|(_, s)| {
             s.device_seq == device_seq && fsync_proto::ids::batch_id(&s.bytes.0) == own.batch_id
         }))
 }
@@ -401,13 +407,16 @@ pub(crate) async fn verify_record(
                 }
                 let signed = pending_signature(inner, ctx.space, &o, batch.device_seq).await?;
                 match (reply, signed) {
+                    // A refusal can be durable before the log has caught up.
+                    // A matching batch above still confirms the original append.
+                    (None, Some((IntentState::Blocked, _))) => {}
                     // A cancelled request, a lost reply or a restart leaves
                     // no guard. Wait for the outbox to retry the exact bytes.
                     (None, Some(_)) => return Ok(Outcome::Stop(Stop::AwaitingAppend)),
                     (Some(AppendReply::Occupied), Some(_)) => {}
                     // A stale keyring refusal precedes the server's
                     // sequence check. Wait for the verified new keyring.
-                    (Some(AppendReply::StaleKeyring), Some(s)) => {
+                    (Some(AppendReply::StaleKeyring), Some((_, s))) => {
                         if view.state.len() <= s.keyring_len {
                             return Ok(Outcome::Stop(Stop::AwaitingAppend));
                         }

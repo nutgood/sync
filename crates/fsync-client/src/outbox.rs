@@ -1068,11 +1068,15 @@ async fn queue_unsigned(
     signed: SignedBatch,
 ) -> Result<(), Error> {
     let id = intent.id;
-    intent.state = if signed.commit_after.is_some() && !intent.uploads.is_empty() {
-        IntentState::Queued
-    } else {
-        IntentState::Ready
-    };
+    // Catch-up can displace a signature after a definitive refusal. Keep
+    // that refusal and the user's choice to retry or discard the write.
+    if intent.state != IntentState::Blocked {
+        intent.state = if signed.commit_after.is_some() && !intent.uploads.is_empty() {
+            IntentState::Queued
+        } else {
+            IntentState::Ready
+        };
+    }
     b.delete(table::OWN_BATCH, own_batch_key(s, signed.device_seq));
     for mut row in compact::members(inner, s, id, &signed).await? {
         row.state = IntentState::Queued;

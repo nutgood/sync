@@ -655,6 +655,57 @@ fn interrupted_append_recovery_waits_for_a_definite_answer() {
 }
 
 #[test]
+fn a_restored_refusal_preserves_the_block_until_the_user_decides() {
+    use crate::store::IntentState;
+    for committed in [false, true] {
+        let mut env = Env::new();
+        let cell = env.cell();
+        cell.initial_log_covered.set(true);
+        let s = cell.id;
+        let id = block_on(crate::outbox::enqueue(
+            &env.inner,
+            &s,
+            "recover".into(),
+            vec![meta(2)],
+            vec![],
+            0,
+            |_| WriteBatch::default(),
+        ))
+        .unwrap();
+        block_on(crate::outbox::sign_intent(&env.inner, &cell, id)).unwrap();
+        let intent = block_on(crate::outbox::intents(&env.inner, &s))
+            .unwrap()
+            .remove(0);
+        let original = intent.signed.as_ref().unwrap().bytes.0.clone();
+        // The original reply was lost. The reader's next append was refused
+        // before the sequence check. Only the verified log tells us what won.
+        block_on(crate::outbox::block(
+            &env.inner,
+            &s,
+            intent,
+            crate::ProtoErrorCode::NotWriter,
+        ))
+        .unwrap();
+        let r = env.serve(if committed { original } else { env.next(1) });
+        assert_eq!(env.apply(vec![r]).unwrap(), Applied::Done);
+        assert_eq!(cell.rec().seq, 1);
+        let queue = block_on(crate::outbox::intents(&env.inner, &s)).unwrap();
+        if committed {
+            assert!(queue.is_empty());
+        } else {
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].id, id);
+            assert_eq!(queue[0].state, IntentState::Blocked);
+            assert_eq!(queue[0].blocked.as_deref(), Some("not_writer"));
+            assert!(queue[0].signed.is_none());
+            block_on(crate::outbox::cancel(&env.inner, &cell, id)).unwrap();
+            // Cancelling the displaced signature cannot rewind a verified sequence.
+            assert_eq!(cell.rec().device_seq, 1);
+        }
+    }
+}
+
+#[test]
 fn an_accepted_append_cannot_displace_a_different_pending_signature() {
     let mut env = Env::new();
     let cell = env.cell();
