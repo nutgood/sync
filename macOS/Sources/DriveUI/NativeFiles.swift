@@ -89,31 +89,41 @@ struct NativeFilesSheet: View {
     let onChange: (NativePublication) -> Void
     @State private var latest: NativePublication?
     @State private var plan: NativeImport?
+    @State private var check: NativeReview?
     @State private var error: String?
     @State private var working = false
     @State private var submitting = false
+    @State private var attempt = 0
+    @State private var seen = 0
+    private struct Attempt: Equatable { let number: Int; let connected: Bool }
     private var status: NativePublication { latest ?? initial }
     private var connected: Bool { model.status?.online == true && model.status?.paused == false }
 
     var body: some View {
-        NativeFilesDetails(name: name, status: status, plan: plan,
+        NativeFilesDetails(name: name, status: status, plan: plan, check: check,
                            loading: working || (latest == nil && error == nil && connected),
                            saving: submitting, error: connected ? error : "Reconnect and resume sync to check the current status.",
-                           close: { dismiss() }, reload: { Task { await refresh() } },
+                           close: { dismiss() }, reload: { attempt += 1 },
+                           stop: { Task { await stop() } },
                            approve: { Task { await approve() } })
             .interactiveDismissDisabled(submitting)
-            .task(id: connected) {
+            // Closing the sheet ends the task, but not the server's check.
+            .task(id: Attempt(number: attempt, connected: connected)) {
                 guard connected else { return }
-                await refresh()
+                let restart = attempt != seen
+                seen = attempt
+                await refresh(restart: restart)
             }
     }
 
-    private func refresh() async {
-        guard let worker = model.worker, !working, !submitting else { return }
+    private func refresh(restart: Bool) async {
+        guard let worker = model.worker, !submitting else { return }
         working = true
-        defer { working = false }
+        // A replaced task must not hide the progress of the next one.
+        defer { if !Task.isCancelled { working = false } }
         error = nil
         plan = nil
+        check = nil
         do {
             guard let fresh = try await worker.call("storageStatus", ["node": root]).publication,
                   fresh.spaceID == initial.spaceID, fresh.confidentiality == initial.confidentiality,
@@ -122,14 +132,26 @@ struct NativeFilesSheet: View {
             latest = fresh
             onChange(fresh)
             if fresh.canApprove, let name = fresh.source {
-                let fields = ["node": root, "space": fresh.spaceID]
-                guard let snapshot = try await worker.call("reviewNative", fields).plan,
-                      snapshot.spaceID == fresh.spaceID, snapshot.name == name else { throw DriveError.protocolError }
+                let snapshot = try await NativeReview.follow(
+                    root: root, space: fresh.spaceID, source: name, restart: restart,
+                    call: { try await worker.call($0, $1) }, progress: { check = $0 })
                 guard !Task.isCancelled else { return }
                 plan = snapshot
             }
         } catch {
+            guard !Task.isCancelled else { return }
             self.error = error.localizedDescription
+        }
+    }
+
+    /// The next progress report ends the wait.
+    private func stop() async {
+        guard let worker = model.worker, let latest, let check else { return }
+        do {
+            let command = ["action": "cancel", "id": check.id]
+            try await worker.call("importReview", ["node": root, "space": latest.spaceID, "command": command])
+        } catch {
+            if working { self.error = error.localizedDescription }
         }
     }
 
@@ -145,6 +167,7 @@ struct NativeFilesSheet: View {
             dismiss()
         } catch {
             plan = nil
+            check = nil
             self.error = error.localizedDescription
         }
     }
@@ -156,11 +179,13 @@ struct NativeFilesDetails: View {
     let name: String
     let status: NativePublication
     let plan: NativeImport?
+    var check: NativeReview?
     var loading = false
     var saving = false
     var error: String?
     var close: () -> Void
     var reload: () -> Void
+    var stop: () -> Void = {}
     var approve: () -> Void
 
     private var reviewing: Bool { status.canApprove }
@@ -221,8 +246,22 @@ struct NativeFilesDetails: View {
                                 metric("Folders", plan.folders.formatted())
                                 metric("Total size", Format.bytes(plan.bytes))
                             }
+                            if let leftOut = check?.leftOut {
+                                Text(leftOut).font(.callout).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         } else if loading {
-                            Text("Checking files and folders…").foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Checking files and folders…")
+                                if let check {
+                                    Text(check.found).monospacedDigit()
+                                    if let reason = check.reason { Text(reason) }
+                                    Text("You can close this window. The check continues on the server.").font(.callout)
+                                }
+                            }
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.padding(14).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 12))
                 }
@@ -252,7 +291,10 @@ struct NativeFilesDetails: View {
             if let error { Notice(text: error) }
             HStack {
                 Spacer()
-                Button(reviewing ? "Cancel" : "Close", action: close)
+                if loading, let check, check.state == .running, !check.id.isEmpty {
+                    Button("Stop checking", action: stop)
+                }
+                Button(reviewing && !loading ? "Cancel" : "Close", action: close)
                     .keyboardShortcut(.cancelAction).disabled(saving)
                 if error != nil {
                     Button("Check again", action: reload).disabled(loading || saving)

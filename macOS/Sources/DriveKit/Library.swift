@@ -349,6 +349,7 @@ package struct Status: Decodable {
 package struct Reply: Decodable {
     package let publication: NativePublication?
     package let plan: NativeImport?
+    package let review: NativeReview?
     #if os(macOS)
     package let finder: FinderReply?
     #endif

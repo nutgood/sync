@@ -45,6 +45,35 @@ final class DriveKitTests: XCTestCase {
         XCTAssertNil(old.publication)
     }
 
+    @MainActor
+    func testImportReviewReportsProgressAndSurvivesInterruptions() async throws {
+        func reply(_ state: String, _ extra: String = "") throws -> Reply {
+            let payload = #"{"review":{"space_id":"abc","name":"Studio","id":"run","state":"\#(state)","files":3,"folders":1,"bytes":40,"skipped":[{"name":"@eaDir","count":2}],"elapsed_ms":9\#(extra)}}"#
+            return try JSONDecoder().decode(Reply.self, from: Data(payload.utf8))
+        }
+        let plan = #","plan":{"space_id":"abc","name":"Studio","files":3,"folders":1,"bytes":40,"ticket":"snapshot"}"#
+        var replies = [try reply("running"), nil, try reply("interrupted"), try reply("ready", plan)]
+        var actions: [String?] = []
+        var states: [NativeReview.Phase] = []
+        let result = try await NativeReview.follow(
+            root: Item.root, space: "abc", source: "Studio", restart: true,
+            call: { action, fields in
+                XCTAssertEqual(action, "importReview")
+                actions.append((fields["command"] as? [String: String])?["action"])
+                guard let next = replies.removeFirst() else { throw DriveError.closed }
+                return next
+            }, progress: { states.append($0.state); XCTAssertTrue($0.leftOut?.contains("@eaDir (2)") == true) })
+        XCTAssertEqual(result.files, 3)
+        XCTAssertEqual(actions, ["restart", nil, nil, "start"])
+        XCTAssertEqual(states, [.running, .interrupted, .ready])
+        let failed = try reply("failed", #","reason":"No access""#)
+        do {
+            _ = try await NativeReview.follow(root: Item.root, space: "abc", source: "Studio", restart: false,
+                                              call: { _, _ in failed }, progress: { _ in })
+            XCTFail("A failed check has no plan")
+        } catch { XCTAssertEqual(error.localizedDescription, "No access") }
+    }
+
     func testRecoveryFileMatchesNumberedGroupsOnScreen() throws {
         let key = (["FSMK1"] + (1...15).map { String(format: "%04d", $0) }).joined(separator: "-")
         let recovery = try XCTUnwrap(RecoverySheet(text: key, challenge: [2, 16]))

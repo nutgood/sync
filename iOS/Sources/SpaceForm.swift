@@ -112,9 +112,11 @@ struct StorageView: View {
     @Environment(DriveStore.self) private var drive
     @State private var publication: NativePublication?
     @State private var plan: NativeImport?
+    @State private var check: NativeReview?
     @State private var busy = false
     @State private var consent = false
     @State private var failure: String?
+    @State private var refresh = 0
 
     var body: some View {
         List {
@@ -139,6 +141,14 @@ struct StorageView: View {
                             LabeledContent("Files", value: String(plan.files))
                             LabeledContent("Folders", value: String(plan.folders))
                             LabeledContent("Total", value: fileSize(plan.bytes))
+                            if let leftOut = check?.leftOut { Text(leftOut).foregroundStyle(.secondary) }
+                        } else if busy, let check {
+                            Text(check.found).monospacedDigit()
+                            if let reason = check.reason { Text(reason).foregroundStyle(.secondary) }
+                            Text("You can leave this screen. The check continues on the server.").foregroundStyle(.secondary)
+                            if check.state == .running, !check.id.isEmpty {
+                                Button("Stop checking") { Task { await stop(value) } }
+                            }
                         }
                         Text("Anyone with access to the folder or bucket can read your files. External writers can change and delete them in Drive.")
                         Text("You can revoke the publishing service on the web. Files already published stay on the server.")
@@ -152,34 +162,52 @@ struct StorageView: View {
             }
             if let failure { Text(failure).foregroundStyle(.secondary) }
             if busy { ProgressView("Checking storage…") }
-            else { Button("Refresh", systemImage: "arrow.clockwise") { Task { await load() } } }
+            else { Button("Refresh", systemImage: "arrow.clockwise") { refresh += 1 } }
         }
         .navigationTitle("Storage")
         .toolbarTitleDisplayMode(.inline)
-        .task { await load() }
-        .refreshable { await load() }
+        // Leaving the screen ends the task, but not the server's check.
+        .task(id: refresh) { await load(restart: refresh > 0) }
+        .refreshable { refresh += 1 }
     }
 
-    private func load() async {
-        guard !busy else { return }
+    private func load(restart: Bool) async {
         busy = true
-        defer { busy = false }
+        // A replaced task must not hide the progress of the next one.
+        defer { if !Task.isCancelled { busy = false } }
         consent = false
         failure = nil
         plan = nil
+        check = nil
         publication = nil
         do {
             guard let status = try await drive.request("storageStatus", ["node": node]).publication else {
                 throw DriveError.protocolError
             }
+            guard !Task.isCancelled else { return }
             publication = status
             if status.canApprove, let source = status.source {
-                let fields = ["node": node, "space": status.spaceID]
-                guard let result = try await drive.request("reviewNative", fields).plan,
-                      result.spaceID == status.spaceID && result.name == source else { throw DriveError.protocolError }
+                let result = try await NativeReview.follow(
+                    root: node, space: status.spaceID, source: source, restart: restart,
+                    call: { try await drive.request($0, $1) }, progress: { check = $0 })
+                guard !Task.isCancelled else { return }
                 plan = result
             }
-        } catch { failure = error.localizedDescription }
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = error.localizedDescription
+        }
+    }
+
+    /// The next progress report ends the wait.
+    private func stop(_ value: NativePublication) async {
+        guard let check else { return }
+        do {
+            let command = ["action": "cancel", "id": check.id]
+            _ = try await drive.request("importReview", ["node": node, "space": value.spaceID, "command": command])
+        } catch {
+            if busy { failure = error.localizedDescription }
+        }
     }
 
     private func approve(_ value: NativePublication) async {
@@ -191,6 +219,7 @@ struct StorageView: View {
             guard let fresh = try await drive.request("enableNative", fields).publication,
                   fresh.spaceID == value.spaceID else { throw DriveError.protocolError }
             plan = nil
+            check = nil
             publication = fresh
         } catch { failure = error.localizedDescription }
     }
