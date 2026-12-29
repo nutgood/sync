@@ -2144,3 +2144,106 @@ fn lost_maintenance_replies_leave_no_outbox_rows() {
         assert_eq!(left[0].id(), draft.id());
     });
 }
+
+#[test]
+fn a_shared_read_survives_a_concurrent_storage_move() {
+    use bytes::Bytes;
+    use fsync_client::PutSource;
+    use fsync_server::{
+        AppState, BlobError, BlobKey, BlobStore, blob::BoxFut, run_write, store::tables,
+        testing::TestServer,
+    };
+    use std::sync::{Arc, OnceLock, atomic::*};
+
+    /// Moves each chunk to a new location while it is being read.
+    struct Moving {
+        store: Arc<dyn BlobStore>,
+        state: Arc<OnceLock<AppState>>,
+        moves: Arc<AtomicU64>,
+    }
+    impl BlobStore for Moving {
+        fn shared(&self) -> bool {
+            true
+        }
+        fn put(&self, key: BlobKey, data: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
+            self.store.put(key, data)
+        }
+        fn len(&self, key: BlobKey) -> BoxFut<'_, Result<Option<u64>, BlobError>> {
+            self.store.len(key)
+        }
+        fn delete(&self, key: BlobKey) -> BoxFut<'_, Result<(), BlobError>> {
+            self.store.delete(key)
+        }
+        fn get_range(
+            &self,
+            key: BlobKey,
+            offset: u64,
+            len: u64,
+        ) -> BoxFut<'_, Result<Bytes, BlobError>> {
+            Box::pin(async move {
+                let data = self.store.get_range(key, offset, len).await?;
+                let Some(state) = self.state.get() else {
+                    return Ok(data);
+                };
+                let size = self.store.len(key).await?.unwrap();
+                let whole = self.store.get_range(key, 0, size).await?;
+                let n = self.moves.fetch_add(1, Ordering::SeqCst);
+                let mut next = [0xee; 32];
+                next[..8].copy_from_slice(&n.to_be_bytes());
+                self.store.put(BlobKey(next), whole).await?;
+                run_write(state.meta.clone(), move |tx| {
+                    let rows = tables::blob::T.scan(
+                        tx,
+                        fsync_server::store::KeyRange::all(),
+                        1024,
+                        fsync_server::store::Dir::Asc,
+                    )?;
+                    for (at, mut row) in rows {
+                        if row.object == Some(key.0) {
+                            row.object = Some(next);
+                            tables::blob::T.put(tx, &at, &row)?;
+                        }
+                    }
+                    Ok::<_, fsync_server::StoreError>(())
+                })
+                .await
+                .unwrap();
+                Ok(data)
+            })
+        }
+    }
+
+    run_local(async {
+        let state = Arc::new(OnceLock::new());
+        let moves = Arc::new(AtomicU64::new(0));
+        let mut opts = options();
+        let config = opts.config.get_or_insert_with(Config::default);
+        config.spaces.allow_plaintext = true;
+        let server = TestServer::with_blob_layer(opts, |store| {
+            Arc::new(Moving {
+                store,
+                state: state.clone(),
+                moves: moves.clone(),
+            })
+        })
+        .await
+        .unwrap();
+        let env = TestEnv {
+            server: std::rc::Rc::new(server),
+        };
+        let owner = device(&env, "owner").await;
+        let mut lib = create(&owner).await;
+        let content = crate::util::data("Moving", 200_000);
+        let photo = lib
+            .create_file(PutSource::Bytes(content.clone()), "image/jpeg", b"One")
+            .await
+            .unwrap();
+        let revision = lib.revision(&photo).unwrap();
+        let ReadState::Available(item) = lib.read(&photo, revision, None).await.unwrap() else {
+            panic!()
+        };
+        assert!(state.set(env.server.server().state().clone()).is_ok());
+        assert_eq!(lib.read_range(&item, 0..200_000).await.unwrap(), content);
+        assert!(moves.load(Ordering::SeqCst) > 1);
+    });
+}

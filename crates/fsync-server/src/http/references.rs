@@ -245,7 +245,10 @@ async fn fetch(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
         .await?;
     // The object-store read is asynchronous. Reauthorize after waiting for
     // storage and before sending any bytes. Never redirect to a bucket URL.
-    if authorize().await? != plan {
+    // A storage pool can move the same chunk meanwhile. Its physical location
+    // is not part of what the reader was authorized to receive.
+    let current = authorize().await?;
+    if (current.id, current.size) != (plan.id, plan.size) {
         return Err(ApiError::not_found());
     }
     Ok((
