@@ -128,7 +128,11 @@ pub fn cors() -> CorsLayer {
 
 /// S-7.3.1: every response carries `Date` computed from the server `Clock`.
 async fn date_header(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let mut resp = next.run(req).await;
+    let resp = next.run(req).await;
+    dated(&state, resp)
+}
+
+pub(crate) fn dated(state: &AppState, mut resp: Response) -> Response {
     if let Ok(v) = HeaderValue::from_str(&imf_fixdate(state.now_ms())) {
         resp.headers_mut().insert(header::DATE, v);
     }

@@ -22,11 +22,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
+use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
+use tower::{Layer, ServiceExt};
 
 use crate::{ApiError, AppState, Workers};
 
@@ -152,17 +154,30 @@ pub(crate) async fn available(State(state): State<AppState>, req: Request, next:
     if req.uri().path() == "/healthz" {
         return next.run(req).await;
     }
+    let method = req.method().clone();
     let mut epoch = state.coordination.restarts();
     if !state.serving() {
-        return ApiError::unavailable().into_response();
+        return unavailable(&state, method).await;
     }
     // A request might be waiting for a pool slot, a backend query or a
     // long poll. A lost session must release it even behind a TCP proxy.
     tokio::select! {
         biased;
-        _ = epoch.changed() => ApiError::unavailable().into_response(),
+        _ = epoch.changed() => unavailable(&state, method).await,
         response = next.run(req) => response,
     }
+}
+
+/// This gate is outside the router. Its refusals need the same CORS (S-7.8) and `Date`
+/// (S-7.3.1) headers, or a browser reports a network error instead of a retryable one.
+async fn unavailable(state: &AppState, method: Method) -> Response {
+    let mut request = Request::new(axum::body::Body::empty());
+    *request.method_mut() = method;
+    let refuse = tower::service_fn(|_: Request| async {
+        Ok::<_, std::convert::Infallible>(ApiError::unavailable().into_response())
+    });
+    let Ok(response) = crate::http::cors().layer(refuse).oneshot(request).await;
+    crate::http::dated(state, response.map(axum::body::Body::new))
 }
 
 #[derive(Default)]
@@ -300,5 +315,47 @@ async fn supervise(state: AppState, started: Startup) {
         let jitter = crate::ids::random_u64().unwrap_or(0) % (delay / 2);
         sleep(Duration::from_millis(delay + jitter)).await;
         delay = (delay * 2).min(2000);
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod gate_tests {
+    use super::*;
+    use crate::testing::TestServer;
+
+    /// S-7.8, S-7.3.1: a browser can read a refusal of a server that is not serving.
+    #[tokio::test]
+    async fn refusals_are_readable_across_origins() {
+        let server = TestServer::start(Default::default()).await;
+        let state = server.server().state().clone();
+        let gate = axum::middleware::from_fn_with_state(state.clone(), available);
+        let app = server.server().router().layer(gate);
+        let send = |method: Method, path: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("origin", "https://app.example.org")
+                .header("access-control-request-method", "POST")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap() }
+        };
+        let path = "/.well-known/fsync.json";
+        assert_eq!(send(Method::GET, path).await.status(), 200);
+        state.coordination.stop();
+        let refused = send(Method::GET, path).await;
+        assert_eq!(refused.status(), 503);
+        assert_eq!(refused.headers()["access-control-allow-origin"], "*");
+        assert_eq!(refused.headers()["retry-after"], "1");
+        assert!(refused.headers().contains_key("date"));
+        // Otherwise the browser never sends the actual request.
+        let preflight = send(Method::OPTIONS, path).await;
+        assert_eq!(preflight.status(), 200);
+        assert!(
+            preflight
+                .headers()
+                .contains_key("access-control-allow-headers")
+        );
     }
 }

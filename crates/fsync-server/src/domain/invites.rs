@@ -490,6 +490,15 @@ pub fn page_html(v: Option<&InvitePublic>) -> String {
         }
         None => "<h1>Invitation not found</h1>".to_string(),
     };
+    html(&body)
+}
+
+/// The invitation may exist, but could not be read.
+pub fn unavailable_html() -> String {
+    html("<h1>Temporarily unavailable</h1>\n<p>Open this invitation again in a moment.</p>")
+}
+
+fn html(body: &str) -> String {
     format!(
         "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>Sync invitation</title></head>\n<body>\n{body}\n</body></html>\n"
     )

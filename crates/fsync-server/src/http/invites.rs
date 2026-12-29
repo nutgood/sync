@@ -97,19 +97,21 @@ async fn list_mine(
 
 /// `GET /invite/{invite_id}` (Public): a minimal HTML page (not part of the protocol).
 async fn page(State(st): State<AppState>, _ip: PublicIp, Path(invite): Path<String>) -> Response {
-    let v = match super::parse_hex::<16>(&invite, "invite_id") {
-        Ok(id) => invites::get(&st, id).await.ok(),
-        Err(_) => None,
+    let found = match super::parse_hex::<16>(&invite, "invite_id") {
+        Ok(id) => invites::get(&st, id).await,
+        Err(e) => Err(e),
     };
-    let status = if v.is_some() {
-        StatusCode::OK
-    } else {
-        StatusCode::NOT_FOUND
+    let (status, page) = match found {
+        Ok(v) => (StatusCode::OK, invites::page_html(Some(&v))),
+        Err(e) if e.status().is_server_error() => {
+            (StatusCode::SERVICE_UNAVAILABLE, invites::unavailable_html())
+        }
+        Err(_) => (StatusCode::NOT_FOUND, invites::page_html(None)),
     };
     (
         status,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        invites::page_html(v.as_ref()),
+        page,
     )
         .into_response()
 }
