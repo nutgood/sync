@@ -18,6 +18,8 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import random
+import secrets
 import subprocess
 import tempfile
 
@@ -27,6 +29,7 @@ LINKS = {
     "local": (0, 0, 0), "fiber": (1000, 1000, 10), "remote": (200, 200, 150),
     "home": (50, 250, 40), "mobile": (10, 40, 90),
 }
+SEED = "inputs.seed"
 LAYOUTS = ("managed", "native")
 MODES = ("e2ee", "plaintext")
 FIELDS = (
@@ -106,6 +109,34 @@ def export(paths, output, links, workloads, trials, selection_only=False):
         writer = csv.DictWriter(f, (*FIELDS, *counts), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows[key] for key in keys)
+
+
+def write_inputs(folder, seed, trial, sizes):
+    """Create the files the browser tests would otherwise fill with new random bytes.
+
+    A resumed trial recreates the same incompressible contents from the seed.
+    """
+    folder.mkdir()
+    files = [(f"selection-{trial}-{i}.bin", 64_000) for i in range(24)]
+    files += [(f"bench-{mb}-{trial}.bin", mb * 1_000_000) for mb in sizes]
+    for name, size in files:
+        source = random.Random(f"{seed}/{name}")
+        with (folder / name).open("xb") as out:
+            for _ in range(size // 4000):
+                out.write(source.randbytes(4000))
+    return {name for name, _ in files}
+
+
+def study_seed(out, resume):
+    path = out / SEED
+    if resume:
+        # Studies from before the seed was saved used random inputs.
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"Cannot recreate the inputs without {path}")
+        return path.read_text().strip()
+    seed = secrets.token_hex(16)
+    path.write_text(seed + "\n")
+    return seed
 
 
 def pending(path, mode, layout, trial, links, sizes):
@@ -212,16 +243,22 @@ def main():
             p.error("Resume requires an unfinished report directory")
         names = {f"{build.prefix}{mode}-{layout}-{trial}.jsonl" for build in builds.values()
                  for mode, layout, trial in product(MODES, LAYOUTS, range(1, args.trials + 1))}
+        names.add(SEED)
         if any(path.name not in names for path in args.out.iterdir()):
             p.error("Unexpected entries in the report directory")
     else:
         args.out.mkdir(parents=True)
+    seed = study_seed(args.out, args.resume)
     paths = defaultdict(list)
     for trial in range(1, args.trials + 1):
         with tempfile.TemporaryDirectory(prefix="drive-measure-") as tmp:
+            folder = Path(tmp) / "inputs"
+            inputs = write_inputs(folder, seed, trial, sizes)
             for layout, mode, name in order(trial, builds):
                 print(f"Trial {trial}  {layout}  {mode}  {name}", flush=True)
                 paths[name].append(run(builds[name], Path(tmp), mode, layout, trial, links, sizes))
+            if {path.name for path in folder.iterdir()} != inputs:
+                raise ValueError("A browser test created its own input")
     workloads = [24 * 64_000] + [n * 1_000_000 for n in sizes]
     # Validate every series before publishing either CSV.
     with tempfile.TemporaryDirectory(dir=args.out) as results:

@@ -6,6 +6,7 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+import zlib
 
 
 bench = runpy.run_path(str(Path(__file__).with_name("benchmark-space-storage.py")))
@@ -123,6 +124,32 @@ class StorageMeasurements(unittest.TestCase):
             path.symlink_to(Path(tmp) / "unrelated")
             with self.assertRaises(ValueError):
                 plan(*args)
+
+    def test_resumed_trials_recreate_the_same_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed = bench["study_seed"](root, False)
+            self.assertEqual(bench["study_seed"](root, True), seed)
+
+            def contents(name, seed, trial):
+                names = bench["write_inputs"](root / name, seed, trial, [1])
+                files = {p.name: p.read_bytes() for p in (root / name).iterdir()}
+                self.assertEqual(names, files.keys())
+                return files
+
+            first = contents("first", seed, 2)
+            self.assertEqual(first, contents("resumed", seed, 2))
+            # Names the browser tests look for. They would fill in a missing file.
+            self.assertEqual(first.keys(), {"bench-1-2.bin", *(f"selection-2-{i}.bin" for i in range(24))})
+            self.assertEqual({len(data) for data in first.values()}, {64_000, 1_000_000})
+            self.assertEqual(len(set(first.values())), 25)
+            self.assertGreater(len(zlib.compress(first["bench-1-2.bin"])), 1_000_000)
+            self.assertFalse(set(first.values()) & set(contents("other", seed, 3).values()))
+            self.assertFalse(set(first.values()) & set(contents("study", "other", 2).values()))
+
+    def test_resume_needs_the_input_seed(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            bench["study_seed"](Path(tmp), True)
 
     def test_incomplete_or_incomparable(self):
         for changes in [

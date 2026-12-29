@@ -116,8 +116,10 @@ python3 scripts/benchmark-space-storage.py /tmp/drive-zip --full --selection-onl
 
 After an interruption, repeat the command with `--resume`, the same builds,
 link profiles and trial count. The runner checks each saved measurement and
-runs only the missing combinations. It rejects incomplete lines, duplicate
-measurements, unexpected files and directories with a finished CSV.
+runs only the missing combinations. It recreates the inputs of a trial from
+`inputs.seed` in the output directory. It rejects a directory without that
+seed, incomplete lines, duplicate measurements, unexpected files and
+directories with a finished CSV.
 
 The short run has eight verified measurements. Each full trial has 100.
 For each layout and confidentiality mode the runner starts disposable Sync
@@ -125,6 +127,9 @@ and Drive processes on different loopback origins. Two Chromium profiles
 share an account. Single files have 1, 10, 100 or 1,000 decimal MB. Each
 batch is 24 files of 64,000 bytes. The four combinations use the same
 source bytes in a trial. The run order reverses on even trials.
+The published samples predate `inputs.seed`. In those runs a resumed trial
+would have generated new random files of the same sizes. The CSV files do
+not record whether a trial was resumed.
 
 | Link | Upload Mbps | Download Mbps | Round trip ms |
 | --- | ---: | ---: | ---: |
