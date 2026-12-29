@@ -579,3 +579,73 @@ impl H {
 pub fn rand32() -> [u8; 32] {
     fsync_crypto::rng::random32().unwrap()
 }
+
+/// Occupies the database's writer until dropped.
+pub struct HeldWriter {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl H {
+    pub fn host(&self) -> &str {
+        self.srv.url.trim_start_matches("http://")
+    }
+
+    /// A signed request on its own connection, which the caller may close at any time.
+    /// `headers` are extra header lines.
+    pub async fn raw(
+        &self,
+        s: &Sess,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        headers: &str,
+    ) -> tokio::net::TcpStream {
+        self.raw_part(s, method, target, body, headers, body.len())
+            .await
+    }
+
+    /// Like [`Self::raw`], sending only the first `sent` bytes of the body.
+    pub async fn raw_part(
+        &self,
+        s: &Sess,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        headers: &str,
+        sent: usize,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let ts = self.ts();
+        let mac = s.key.request_mac(method, target, &body_hash(body), ts);
+        let mut request = format!(
+            "{method} {target} HTTP/1.1\r\nhost: {}\r\nauthorization: FSync {}\r\n\
+             fsync-timestamp: {ts}\r\nfsync-mac: {}\r\ncontent-length: {}\r\n{headers}\r\n\r\n",
+            self.host(),
+            s.token,
+            b64_encode(&mac),
+            body.len(),
+        )
+        .into_bytes();
+        request.extend_from_slice(&body[..sent]);
+        let mut conn = tokio::net::TcpStream::connect(self.host()).await.unwrap();
+        conn.write_all(&request).await.unwrap();
+        conn
+    }
+
+    /// Needs a multi-threaded runtime.
+    pub async fn hold_writer(&self) -> HeldWriter {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let mut started = Some(started);
+        let meta = self.srv.server().state().meta.clone();
+        tokio::spawn(fsync_server::run_write(meta, move |_| {
+            if let Some(started) = started.take() {
+                let _ = started.send(());
+            }
+            let _ = released.recv();
+            Ok::<_, fsync_server::ApiError>(())
+        }));
+        wait.await.unwrap();
+        HeldWriter { _release: release }
+    }
+}

@@ -553,6 +553,9 @@ impl SessionCtx {
         if state.cfg.cluster {
             tx.prefetch(&mut self.check_keys())?;
             lookup_session_tx(&state.chains, tx, &self.token_hash, now)?;
+        } else if now >= self.expires_ms {
+            // It may have expired while this waited for its turn.
+            return Err(ApiError::unauthorized());
         }
         Ok(())
     }

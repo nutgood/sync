@@ -173,6 +173,16 @@ async fn hello_session(st: &AppState, token: &str) -> ApiResult<SessionLookup> {
     lookup_session(st, th).await
 }
 
+/// How a connection whose session lookup failed is closed. Only a session known to be
+/// invalid may look like a logout to the client.
+fn refusal(e: &ApiError) -> (u16, &'static str) {
+    if *e.code() == ErrorCode::Unauthorized {
+        (close::UNAUTHORIZED, "unauthorized")
+    } else {
+        (close::GOING_AWAY, "session unavailable")
+    }
+}
+
 /// A pending (re)authentication: HELLO answered with CHALLENGE, waiting for PROVE.
 struct Pending {
     lookup: SessionLookup,
@@ -257,8 +267,9 @@ async fn handshake(st: &AppState, inbox: &mut Inbox, out: &Outbox) -> Option<Ses
     let lookup = match hello_session(st, &h.session_token).await {
         Ok(l) => l,
         Err(e) => {
+            let (code, reason) = refusal(&e);
             send(reject(hello_id, e)).await;
-            fail(close::UNAUTHORIZED, "unauthorized").await;
+            fail(code, reason).await;
             return None;
         }
     };
@@ -659,9 +670,14 @@ impl Conn {
         }
     }
 
+    fn expired(&self) -> Option<Flow> {
+        (self.st.now_ms() >= self.session.expires_ms)
+            .then_some(Flow::Close(close::UNAUTHORIZED, "session expired"))
+    }
+
     async fn on_tick(&mut self) -> Flow {
-        if self.st.now_ms() >= self.session.expires_ms {
-            return Flow::Close(close::UNAUTHORIZED, "session expired");
+        if let Some(flow) = self.expired() {
+            return flow;
         }
         let now = crate::runtime::time::Instant::now();
         if now.duration_since(self.last_rx) >= IDLE_CLOSE {
@@ -677,6 +693,10 @@ impl Conn {
     /// S-11.4: one client message. It may be large, so it is dropped before a reply waits
     /// for the client.
     async fn on_message(&mut self, message: Received) -> Flow {
+        // Messages are read before the tick. A backlog must not outlive the session.
+        if let Some(flow) = self.expired() {
+            return flow;
+        }
         let b = &message.bytes;
         let (ty, id, body) = match split_message(b) {
             Ok((t, i, body)) => (t.to_string(), i, b.slice_ref(body)),
@@ -905,8 +925,9 @@ impl Conn {
         let lookup = match hello_session(&self.st, &token).await {
             Ok(l) => l,
             Err(e) => {
+                let (code, reason) = refusal(&e);
                 self.send(reject(id, e)).await;
-                return Flow::Close(close::UNAUTHORIZED, "unauthorized");
+                return Flow::Close(code, reason);
             }
         };
         if lookup.ctx.account_id != self.session.account_id
@@ -1186,7 +1207,8 @@ impl Conn {
 
     /// Re-runs `authorize_space(Read)` for `spaces` (spec 14.2, AUTHZ-2): a subscription
     /// the device no longer reaches is dropped; a machine member's expiry is refreshed.
-    /// `delivered`: the client has the keyring entries that may have ended its membership.
+    /// `delivered`: the client has the keyring entries that may have ended its membership,
+    /// unless the keyring has advanced past them since.
     async fn reauthorize(&mut self, spaces: &[[u8; 16]], delivered: bool) {
         if spaces.is_empty() {
             return;
@@ -1213,7 +1235,13 @@ impl Conn {
                             ErrorCode::NotMember | ErrorCode::KeyNotHeld | ErrorCode::NotFound
                         ) =>
                     {
-                        Err(*e.code() == ErrorCode::NotMember)
+                        // From the same snapshot. The entry that ended the access may
+                        // still be queued behind the ones already delivered.
+                        let keyring_len = tables::space_head::T
+                            .get(tx, &tables::space_head::key(s))?
+                            .filter(|_| *e.code() != ErrorCode::NotFound)
+                            .map_or(0, |h| h.keyring_len);
+                        Err((*e.code() == ErrorCode::NotMember, keyring_len))
                     }
                     Err(e) => return Err(e),
                 };
@@ -1252,8 +1280,12 @@ impl Conn {
                         sub.can_send_live = can_send_live;
                     }
                 }
-                Err(removed) => {
-                    if self.subs.remove(&s).is_some() && removed && !delivered {
+                Err((removed, keyring_len)) => {
+                    let Some(sub) = self.subs.remove(&s) else {
+                        continue;
+                    };
+                    let missed = sub.delivered_n.saturating_add(1) < keyring_len;
+                    if missed || (removed && !delivered) {
                         self.access_lost().await;
                         return;
                     }

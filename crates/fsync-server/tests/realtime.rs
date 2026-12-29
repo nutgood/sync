@@ -3,6 +3,8 @@
 #[path = "realtime/backpressure.rs"]
 mod backpressure;
 mod common;
+#[path = "realtime/lifecycle.rs"]
+mod lifecycle;
 #[path = "realtime/limits.rs"]
 mod limits;
 #[path = "realtime/reconnect.rs"]
