@@ -101,9 +101,9 @@ When replacing a file Sync tries to retain its UID, GID, permissions and support
 
 - Opening a folder refreshes that folder. Background scans walk the tree and wait `scan_seconds` between passes (5–86400, default 60). Discovery can take longer on a large tree. An ambiguous metadata change on a large file leaves the last indexed row visible while Sync compares its bytes in the background. Refresh after a scan. A busy file can temporarily reject reads or edits.
 - `history = "managed"` is the default. It avoids copying a whole collection on attach. Sync protects the previous contents of a file it replaces and moves Drive deletions into private Trash. An external deletion or overwrite may leave no recoverable bytes.
-- `history = "full"` snapshots each observed file version, including files already on disk. Plan for a second copy of the collection plus history. If the scanner has yet to reach a file up to 1 MiB, a complete read tries to save that version before returning. Partial reads and larger files stay on the normal scan schedule. Reads still work if history storage is full or the copy workers are busy. A file modified twice between scans may have only its last state captured. Check the owner's storage view for uncaptured items before relying on any version. Neither mode replaces backups.
-- `keep` limits retained versions per file (1–100, default 5). Optional `max_history_bytes` bounds the space for snapshots. Sync can refuse a replacement if it cannot protect the incumbent. Free space or increase the budget before retrying.
-- Trash is separate per library. **Empty trash** requires an owner and the current revision. Optional `trash_days` automatically purges eligible deletions after 1–36500 days. Omit it to keep Trash until an owner empties it. Reclamation runs in the background.
+- `history = "full"` snapshots each observed file version, including files already on disk. Plan for a second copy of the collection plus history. If the scanner has yet to reach a file up to 1 MiB, a complete read tries to save that version before returning. Partial reads and larger files stay on the normal scan schedule. Reads still work if history storage is full or the copy workers are busy. A file modified twice between scans may have only its last state captured. Check the owner's storage view for uncaptured items before relying on any version. Moving a file or folder to Trash needs no history space. Trash keeps the original, and Sync makes no extra copy of files it has yet to snapshot. Neither mode replaces backups.
+- `keep` limits retained versions per file (1–100, default 5). Optional `max_history_bytes` bounds the space for snapshots. Sync can refuse a replacement if it cannot protect the incumbent. Free space or increase the budget before retrying. When a scan runs out of space it logs one warning with the number of files left without a snapshot, and tries again on the next scan.
+- Trash is separate per library. **Empty trash** requires an owner and the revision of the listing they reviewed. Sync refuses it if anything was deleted since. Changes to other files do not interfere. Optional `trash_days` automatically purges eligible deletions after 1–36500 days. Omit it to keep Trash until an owner empties it. Reclamation runs in the background, in short steps that leave the library available.
 - Upload reservations default to 256 GiB in total (`max_staged_bytes`). `max_user_staged_bytes` can set a smaller per-account limit. At most 256 unfinished uploads per library and 64 per account can be active. Unfinished transfers expire after one day without a successful part. `min_free_bytes` defaults to 64 MiB. Leave space for the staged upload, a private copy, retained versions, Trash and external writes. Apply any overall limit at the filesystem as well.
 - An optional `ignore` list **replaces** the defaults. Each pattern matches a single case-sensitive name, with at most one `*`. Defaults are `.nfs*`, `.snapshot`, `.snapshots`, `#recycle`, `@eaDir`, `~$*`, `.~lock.*#` and `.DS_Store`. Sync skips symlinks, hard-linked regular files, special files, nested mounts and unsupported names. A folder containing skipped entries cannot be moved to Trash. Resolve those entries from the host first.
 
@@ -151,8 +151,11 @@ Clients can send the non-mutating `reviewMigration` action via
 `sync.filesystem(id)?.action(Action::ReviewMigration).await?`. The `migration`
 reply contains `blocked` and a `review` with counts of files, folders,
 bytes, readers, editors, earlier versions, Trash, uploads, pending work,
-ignored entries and unsupported entries, plus a `changed` flag. A failed
-or interrupted check cannot establish readiness.
+ignored entries and unsupported entries, plus a `changed` flag. A large library
+takes longer than one request. While `running` is true the counts are
+incomplete and `blocked` stays true. Repeat the same action to wait for the
+result. The server abandons a check that nobody asks about for a minute. A
+failed or interrupted check cannot establish readiness.
 
 ## Client integration
 
@@ -176,5 +179,17 @@ When implementing the HTTP client directly, follow these rules.
 2. Set `start` to that verified position and generate a fresh random 16-byte `attempt` in hex. Keep both fixed when retrying parts of the same source. `offset` is an absolute file position. A different device cannot use the upload handle.
 3. Keep at most four parts outstanding. The server waits for missing earlier bytes and only acknowledges a contiguous, flushed prefix. Already queued adjacent parts from the same session and upload attempt may share a single file flush and catalog commit. The server limits extra parts using recent storage speed and the library’s free-space reserve. A part’s acknowledgment covers at least its own end. Responses can arrive out of order. Track the contiguous confirmed prefix, and check `UploadStatus` after an interruption. The server compares overlapping bytes on retries, even if a part changed size. A new attempt can take over only at the current offset. A competing attempt must recheck the prefix.
 4. Use a stable idempotency key when retrying a mutation whose response was lost. A dropped `Finish` reply can follow a successful save. Recover the receipt before reporting the result. Use a new name on `Finish` to keep a conflicting upload.
+
+A listing longer than one page can change between requests. Compare `scope` on each page. It advances only if that folder, or Trash, changed. `revision` covers the whole library and is the cursor for `Changes` and `EmptyTrash`. Keep the one from the **first** page.
+
+Some `invalid_request` problems have a longer `type` that names the reason.
+
+| `type` ends in | Meaning |
+| --- | --- |
+| `:file_owner` | The API user may not preserve or restore the file's owner. See `preserve_owner` |
+| `:file_permissions` | Permissions, ACLs or special mode bits cannot be preserved |
+| `:host_permissions` | The host denied the API access to the file or folder |
+| `:ignored_name` | The library's `ignore` list excludes the name |
+| `:unsupported_entries` | The folder contains links, excluded names or other entries that Sync cannot manage |
 
 Do not put these bytes in the encrypted-space outbox or rely on the host to keep the contents private.
