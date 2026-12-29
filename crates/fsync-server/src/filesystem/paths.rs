@@ -291,13 +291,6 @@ impl Dirs {
         }
         Ok(file)
     }
-
-    pub fn remove_object(&self, id: &str) -> Result<()> {
-        if !valid_token(id) {
-            return Err(Fault::State("invalid history key"));
-        }
-        unlink(&self.objects, id)
-    }
 }
 
 pub(super) fn copy_exact(source: &File, output: &File, size: u64) -> Result<()> {
@@ -554,36 +547,100 @@ fn identity(f: &File) -> Result<String> {
     ))
 }
 
+/// Work allowed while holding the library lock. Always admit a first batch
+/// so that a very slow mount makes progress too.
+pub(super) struct Budget {
+    left: usize,
+    until: std::time::Instant,
+}
+impl Budget {
+    const BATCH: usize = 16;
+    pub fn new(entries: usize, time: std::time::Duration) -> Self {
+        Self {
+            left: entries,
+            until: std::time::Instant::now() + time,
+        }
+    }
+    pub fn spent(&self) -> bool {
+        self.left == 0
+    }
+    fn take(&mut self) {
+        self.left = self.left.saturating_sub(1);
+        if self.left.is_multiple_of(Self::BATCH) && std::time::Instant::now() >= self.until {
+            self.left = 0;
+        }
+    }
+}
+
+pub(super) fn remove_tree(parent: &File, key: &str) -> Result<()> {
+    let mut unlimited = Budget {
+        left: usize::MAX,
+        until: std::time::Instant::now() + std::time::Duration::from_secs(86_400),
+    };
+    prune_tree(parent, key, &mut unlimited).map(|_| ())
+}
+
 /// Only descend through validated directory handles in private storage.
 /// Unknown entries are retained for the operator rather than followed.
-pub(super) fn remove_tree(parent: &File, key: &str) -> Result<()> {
-    fn remove(parent: &File, key: &str, depth: u16) -> Result<()> {
+/// Returns false if entries remain once the budget is spent. Every call
+/// starts from the top, so a restart needs no record of the position.
+pub(super) fn prune_tree(parent: &File, key: &str, budget: &mut Budget) -> Result<bool> {
+    fn remove(parent: &File, key: &str, depth: u16, budget: &mut Budget) -> Result<bool> {
         if depth > 256 {
             return Err(Fault::State("private tree is too deep"));
         }
+        if budget.spent() {
+            return Ok(false);
+        }
         match inspect(parent, key) {
-            Err(Fault::Missing) => Ok(()),
+            Err(Fault::Missing) => Ok(true),
             Err(e) => Err(e),
             Ok(None) => Err(Fault::State("unexpected entry in private tree")),
-            Ok(Some(stamp)) if stamp.kind == Kind::File => unlink(parent, key),
+            Ok(Some(stamp)) if stamp.kind == Kind::File => {
+                unlink(parent, key)?;
+                budget.take();
+                Ok(true)
+            }
             Ok(Some(_)) => {
                 let child = dir(parent, key)?;
-                let (entries, skipped) = list(&child)?;
-                if skipped != 0 {
-                    return Err(Fault::State("unexpected names in private tree"));
-                }
+                // Do not enumerate a huge directory again for each batch.
+                let (entries, more) = some_names(&child, budget.left)?;
                 for name in entries {
-                    remove(&child, &name, depth + 1)?;
+                    if !remove(&child, &name, depth + 1, budget)? {
+                        return Ok(false);
+                    }
+                }
+                if more {
+                    return Ok(false);
                 }
                 fs::unlinkat(parent, key, AtFlags::REMOVEDIR)?;
-                Ok(())
+                budget.take();
+                Ok(true)
             }
         }
     }
     if !valid_token(key) {
         return Err(Fault::State("invalid private key"));
     }
-    remove(parent, key, 0)
+    remove(parent, key, 0, budget)
+}
+
+fn some_names(parent: &File, limit: usize) -> Result<(Vec<String>, bool)> {
+    let mut names = Vec::new();
+    for entry in fs::Dir::read_from(parent)? {
+        let entry = entry?;
+        match entry.file_name().to_str() {
+            Ok("." | "..") => continue,
+            Ok(n) if valid_name(n) => {
+                if names.len() >= limit {
+                    return Ok((names, true));
+                }
+                names.push(n.to_owned());
+            }
+            _ => return Err(Fault::State("unexpected names in private tree")),
+        }
+    }
+    Ok((names, false))
 }
 
 /// A different inode from the original, even on reflink-capable volumes.

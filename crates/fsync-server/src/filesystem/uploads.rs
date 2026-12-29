@@ -421,7 +421,14 @@ impl Catalog {
         })
     }
 
+    /// Reclaim private entries for a bounded time. Returns `limit` if more
+    /// work is due, so the caller can release the library in between.
     pub fn clean(&self, limit: usize) -> Result<usize> {
+        // Same target as an upload batch, short of the 5 s request queue.
+        let budget = paths::Budget::new(1024, Duration::from_millis(250));
+        self.clean_with(limit, budget)
+    }
+    pub(super) fn clean_with(&self, limit: usize, mut budget: paths::Budget) -> Result<usize> {
         self.harvest(limit)?;
         let now = self.clock.now_ms();
         let mut stmt=self.db.prepare_cached("SELECT kind,key FROM reclaim WHERE retry<=?
@@ -439,13 +446,19 @@ impl Catalog {
             return Ok(0);
         }
         self.atomic(||{
+            let mut more = false;
             for (kind,key) in &rows{
                 let result=match kind.as_str(){
-                    "work"=>paths::remove_tree(&self.dirs.work,key),
-                    "trash"=>paths::remove_tree(&self.dirs.trash,key),
-                    "object"=>self.dirs.remove_object(key),
+                    "work"=>paths::prune_tree(&self.dirs.work,key,&mut budget),
+                    "trash"=>paths::prune_tree(&self.dirs.trash,key,&mut budget),
+                    "object"=>paths::prune_tree(&self.dirs.objects,key,&mut budget),
                     _=>Err(Fault::State("invalid cleanup kind")),
                 };
+                // The record stays until the last entry is gone.
+                if matches!(result, Ok(false)) {
+                    more = true;
+                    break;
+                }
                 if let Err(e)=result{
                     tracing::warn!(space=%self.info.id,kind,error=%e,"private item cleanup deferred");
                     self.db.execute("UPDATE reclaim SET retry=? WHERE kind=? AND key=?",
@@ -455,7 +468,7 @@ impl Catalog {
                 }
             }
             for dir in [&self.dirs.trash,&self.dirs.objects,&self.dirs.work]{dir.sync_all()?;}
-            Ok(rows.len())
+            Ok(if more {limit} else {rows.len()})
         })
     }
 }

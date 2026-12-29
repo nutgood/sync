@@ -2780,6 +2780,63 @@ fn uncaptured_items_move_to_trash_without_room_for_a_copy() {
 }
 
 #[test]
+fn cleanup_of_a_large_tree_yields_and_resumes_after_a_restart() {
+    use super::paths::Budget;
+    use std::time::Duration;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let clock = ManualClock::new(10);
+    let db = open(d, &cfg.replace("full", "managed"), clock.clone()).unwrap();
+    let root = d.join("photos");
+    for sub in ["one", "two/deeper"] {
+        fs::create_dir_all(root.join("tree").join(sub)).unwrap();
+        for i in 0..150 {
+            fs::write(root.join("tree").join(sub).join(i.to_string()), "x").unwrap();
+        }
+    }
+    db.scan(0).unwrap();
+    let tree = db.named(0, "tree").unwrap().unwrap().entry;
+    let gone = db.delete(tree.target()).unwrap();
+    db.purge(Some(gone.target()), None).unwrap();
+    let left = || {
+        fn count(path: &std::path::Path) -> usize {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| {
+                    1 + if e.path().is_dir() {
+                        count(&e.path())
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        }
+        count(&d.join("state/trash"))
+    };
+    assert_eq!(left(), 304);
+    let small = |db: &Catalog| db.clean_with(128, Budget::new(100, Duration::from_secs(60)));
+    assert_eq!(small(&db).unwrap(), 128);
+    assert_eq!(left(), 204);
+    // Other requests run between two passes and see a consistent index.
+    fs::write(root.join("new"), "listed").unwrap();
+    db.scan(0).unwrap();
+    assert!(db.named(0, "new").unwrap().is_some());
+    drop(db);
+    let db = open(d, &cfg.replace("full", "managed"), clock).unwrap();
+    // A slow mount runs out of time but always finishes a first batch.
+    assert_eq!(
+        db.clean_with(128, Budget::new(1024, Duration::ZERO))
+            .unwrap(),
+        128
+    );
+    assert_eq!(left(), 188);
+    while db.clean(128).unwrap() == 128 {}
+    assert_eq!(left(), 0);
+    assert_eq!(db.clean(128).unwrap(), 0);
+}
+
+#[test]
 fn pages_name_their_own_snapshot_and_trash_ignores_unrelated_changes() {
     let (t, cfg) = setup();
     let d = t.path();
