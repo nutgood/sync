@@ -15,6 +15,9 @@
   let check=$state(false);
   let active=true;
   let request=0;
+  // Whether the latest attempt to cancel ended the request. After a failed
+  // attempt the same request can still be approved.
+  let cancelled:Promise<boolean>|undefined;
 
   onMount(()=>{
     void start();
@@ -36,9 +39,11 @@
         changed();
         busy=false;
         const result=await bridge.call("wait");
+        if (await cancelled) return;
         if (result.phase==="ready" && request===ticket) done();
       }
     } catch (err) {
+      if (await cancelled) return;
       if (ticket===request) {error=message(err); phase=undefined;changed();}
     } finally { if (ticket===request) busy=false; }
   }
@@ -54,9 +59,11 @@
     } finally {busy=false;}
   }
   async function cancel() {
-    request++;
     busy=true;
-    try { await bridge.call("cancelPair"); changed(); close(); }
+    error="";
+    const attempt=bridge.call("cancelPair");
+    cancelled=attempt.then(()=>true,()=>false);
+    try { await attempt; changed(); close(); }
     catch (err) { error=message(err); }
     finally {busy=false;}
   }

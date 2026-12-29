@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, choose, dialog, field, heading, open, screenshot, sync } from "./actions";
-import { expect, finishSetup, Instance, prepareNativeSource, test } from "./fixtures";
+import { expect, finishSetup, inspectWorker, Instance, prepareNativeSource, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { Desktop, readableMac } from "./desktop";
 
@@ -136,6 +136,32 @@ test("a readable OIDC session stays separate from an encrypted vault until expli
     await expect(button(fresh, "Confidential")).toBeVisible();
     await button(fresh, "My drive").first().click();
     await expect(open(fresh, "Shared.txt")).toBeVisible();
+  } finally { await other.close(); await close(); }
+});
+
+test("a failed cancellation leaves the approval request working",async ({page,browser}) => {
+  const { drive, close } = await host();
+  const other = await browser.newContext();
+  try {
+    await readable(page, drive.origin);
+    await button(page, "Unlock encrypted spaces").click();
+    await finishSetup(page, true);
+    await sync(page);
+    const fresh = await other.newPage();
+    await inspectWorker(fresh);
+    await readable(fresh, drive.origin);
+    await button(fresh, "Unlock encrypted spaces").click();
+    await expect(fresh.locator(".pair-values strong")).toHaveCount(2);
+    await other.route("**/v1/enrollments/*", route =>
+      route.request().method() === "DELETE" ? route.abort() : route.continue());
+    await button(fresh, "Cancel request").click();
+    await expect(dialog(fresh).getByRole("alert")).toBeVisible({timeout:60_000});
+    await expect(fresh.getByText("Waiting for approval…")).toBeVisible();
+    await button(page, "Devices").click();
+    await field(page, "Both values match my other device").check();
+    await button(page, "Approve device").click();
+    await expect(dialog(fresh)).toHaveCount(0);
+    await expect(button(fresh, "Unlock encrypted spaces")).toHaveCount(0);
   } finally { await other.close(); await close(); }
 });
 
