@@ -254,3 +254,58 @@ fn a_forgotten_peer_makes_an_unseen_text_edit_concurrent() {
         );
     }
 }
+
+/// Each peer counts towards the lifetime limit of a text cell.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_replay_continues_the_text_peers_of_its_handle() {
+    let l = Layout::compile(
+        &Schema::new("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)").column(
+            "t",
+            "body",
+            Merge::Text,
+        ),
+    )
+    .unwrap();
+    let replay = |log: &[(DeviceId, Vec<u8>)], previous: &Model| {
+        let mut m = Model::default();
+        for (who, data) in log {
+            m.apply(&l, *who, data).unwrap();
+        }
+        m.keep_peers(previous);
+        m
+    };
+    let doc = |m: &Model| {
+        let row = m.rows.values().next().unwrap().values().next().unwrap();
+        let model::Cell::Text { doc, .. } = &row[1] else {
+            panic!()
+        };
+        (doc.content().text(), doc.content().frontier.len())
+    };
+    let mut handles = [(A, Model::default()), (B, Model::default())];
+    let seed = change(&l, &handles[0].1, A, "INSERT INTO t VALUES(1,'')").unwrap();
+    let mut log = vec![(A, seed)];
+    let edit = "UPDATE t SET body=body||'x'";
+    for _ in 0..50 {
+        // Both save before they see the other change.
+        let seen = log.clone();
+        for (who, model) in &mut handles {
+            *model = replay(&seen, model);
+            let data = change(&l, model, *who, edit).unwrap();
+            model.apply_local(&l, *who, &data).unwrap();
+            log.push((*who, data));
+        }
+    }
+    let [(_, a), _] = &mut handles;
+    *a = replay(&log, a);
+    assert_eq!(doc(a), ("x".repeat(100), 2));
+
+    // The outbox no longer has this write. Its counters are not used again,
+    // even if it reaches the log after all.
+    let cancelled = change(&l, a, A, edit).unwrap();
+    a.apply_local(&l, A, &cancelled).unwrap();
+    *a = replay(&log, a);
+    let next = change(&l, a, A, edit).unwrap();
+    log.extend([(A, next), (A, cancelled)]);
+    assert_eq!(doc(&replay(&log, a)), ("x".repeat(102), 3));
+}

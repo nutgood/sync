@@ -304,6 +304,9 @@ impl Database {
             self.replay()
         };
         replay.read(&self.layout, &reader, after, None).await?;
+        if !uncertain {
+            replay.model.keep_peers(&self.model);
+        }
         if rebuild || replay.model.seen != self.model.seen || replay.generation != self.generation {
             let view = Projection::build(&self.layout, &replay.model)?;
             self.view = view;

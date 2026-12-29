@@ -779,6 +779,38 @@ impl Model {
         }
     }
 
+    /// Continue the text peers of this handle after replaying the log. Each
+    /// new peer counts towards the lifetime limit of a document. Only for a
+    /// handle that knows the outcome of all its writes. A cancelled one
+    /// leaves the replayed peer behind its counter, which then stays unused.
+    pub(crate) fn keep_peers(&mut self, previous: &Self) {
+        let mut peers = BTreeMap::new();
+        for (key, versions) in &previous.rows {
+            for (birth, row) in versions {
+                for (i, cell) in row.iter().enumerate() {
+                    if let Cell::Text { peer: Some(p), .. } = cell {
+                        peers.insert((key.table, *birth, i), *p);
+                    }
+                }
+            }
+        }
+        if peers.is_empty() {
+            return;
+        }
+        for (key, versions) in &mut self.rows {
+            for (birth, row) in versions {
+                for (i, cell) in row.iter_mut().enumerate() {
+                    if let Cell::Text { doc, peer } = cell
+                        && let Some(p) = peers.get(&(key.table, *birth, i))
+                        && doc.content().frontier.get(&p.id) == Some(&p.next)
+                    {
+                        *peer = Some(*p);
+                    }
+                }
+            }
+        }
+    }
+
     /// Replay in causal order. A deleted birth stays absent. Delayed edits to
     /// it can never attach themselves to a later row reusing the same SQL key.
     /// Stage the entire delta first so malformed input has no partial effects.

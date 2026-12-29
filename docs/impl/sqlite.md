@@ -716,7 +716,7 @@ before committing to an import or schema change.
 | SQLite | 32,768 main database pages (128 MiB) for local SQL, 4 MiB length limit for a value or encoded row, 512 columns |
 | Statement | 512 KiB SQL, up to 4,096 parameter positions |
 | Query result | 10,000 rows and an 8 MiB result budget. Page with a stable order and `LIMIT`. Drive displays up to 250 rows and previews up to 256 bytes of a BLOB. |
-| Collaborative text cell | 512 KiB visible text, 512 KiB update, 4,000,000-byte document snapshot |
+| Collaborative text cell | 512 KiB visible text, 512 KiB update, 4,000,000-byte document snapshot, 4,096 editing sessions over its lifetime. Each opened `Database` that edits the cell adds one. A refresh or replay keeps it, unless a write was cancelled or its outcome is unknown. |
 
 Use schema definitions for DDL. Application SQL runs with an authorizer
 and execution budget. Transaction control, arbitrary `ATTACH`, extensions,

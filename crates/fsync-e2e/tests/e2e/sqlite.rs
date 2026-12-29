@@ -1771,3 +1771,66 @@ fn both_offline_inserts_survive_a_typed_composite_key_move() {
         }
     });
 }
+
+/// The number of peers in the only text cell of a database.
+async fn text_peers(space: &Space, name: &str) -> usize {
+    let stream = space.stream(&format!("org.fsync.sqlite/{name}"), 1);
+    let entries = stream.unwrap().reader().await.unwrap().read(0, 64).await;
+    let mut doc = fsync_document::Replica::default();
+    for e in entries.unwrap() {
+        let Some(at) = e.data.windows(4).position(|w| w == b"loro") else {
+            continue;
+        };
+        // A CBOR byte string of up to 255 or up to 65,535 bytes.
+        let len = match e.data[..at] {
+            [.., 0x59, hi, lo] => usize::from(u16::from_be_bytes([hi, lo])),
+            [.., 0x58, n] => usize::from(n),
+            _ => panic!("unexpected length"),
+        };
+        doc = doc.apply(e.device, &e.data[at..at + len]).unwrap();
+    }
+    doc.content().frontier.len()
+}
+
+#[test]
+fn interleaved_saves_do_not_use_up_the_peers_of_a_text_cell() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let user = env
+            .account(
+                &env.person("autosave@example.org"),
+                "Desk",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = user.sync.space("notes").await.unwrap();
+        let schema = Schema::new("CREATE TABLE n(id INTEGER PRIMARY KEY, body TEXT)").column(
+            "n",
+            "body",
+            Merge::Text,
+        );
+        let mut a = Database::open(&space, "notes", schema.clone())
+            .await
+            .unwrap();
+        a.execute("INSERT INTO n VALUES(1,'')", []).await.unwrap();
+        let mut b = Database::open(&space, "notes", schema).await.unwrap();
+        for round in 0..8 {
+            // Each handle finds the other's write among its pending ones
+            // and has to replay the stream.
+            for db in [&mut a, &mut b] {
+                db.execute("UPDATE n SET body=body||'x'", []).await.unwrap();
+            }
+            if round % 3 == 0 {
+                user.flush().await;
+            }
+            for db in [&mut a, &mut b] {
+                db.refresh().await.unwrap();
+                assert_eq!(
+                    db.query("SELECT body FROM n", []).unwrap().rows,
+                    [[text(&"x".repeat(2 * (round + 1)))]]
+                );
+            }
+        }
+        assert_eq!(text_peers(&space, "notes").await, 2);
+    });
+}
