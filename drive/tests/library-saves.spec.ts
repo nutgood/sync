@@ -114,3 +114,14 @@ for(const stage of ["first","repeated"]) test("a discarded Office edit isn’t p
   await page.clock.runFor(300_000);
   expect(await lib.evaluate(lib=>lib.contents())).toEqual({"Log.odt":"original"});
 });
+
+test("temporary server refusals are explained",async({sources:page})=>{
+  const lib=await start(page);
+  const text=await lib.evaluate(lib=>["rate_limited","unauthorized","signin_required","internal","unavailable","not_writer"]
+    .map(code=>lib.reason(Error("Sync server returned "+code))));
+  expect(text).toEqual([
+    "The server is busy. Try again in a moment.","Sign in again to use this library.","Sign in again to use this library.",
+    "The server ran into a problem. Try again in a moment.","Can’t reach this library. Check your connection and try again.",
+    "This library is read-only for your account.",
+  ]);
+});

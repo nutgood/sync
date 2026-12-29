@@ -27,7 +27,9 @@ const refusals:Record<string,string>={
   too_many_entries:"This folder has too many items. Ask the library’s operator to split it into smaller folders.",
   unsupported_entries:"This folder contains links, excluded files or other items the library can’t manage. Remove them on the server first.",
 };
+const signIn="Sign in again to use this library.";
 export function reason(e:unknown) {
+  if (e instanceof Unconfirmed) return e.message;
   if (conflict(e)) return "The item changed or that name is taken. Refresh the folder before trying again.";
   const text=message(e);
   if (text.includes("not_found")) return "This item or folder is no longer available. Go back to the library and refresh.";
@@ -37,6 +39,9 @@ export function reason(e:unknown) {
   const refusal=refusals[/invalid_request\/(\w+)/.exec(text)?.[1]??""];
   if (refusal) return refusal;
   if (text.includes("invalid_request")) return "Check the name and destination. Folders with unsupported items can’t be moved to Trash.";
+  if (signedOut(e)) return signIn;
+  if (text.includes("rate_limited")) return "The server is busy. Try again in a moment.";
+  if (text.includes("returned internal")) return "The server ran into a problem. Try again in a moment.";
   if (text.includes("unavailable") || e instanceof OfflineError) return "Can’t reach this library. Check your connection and try again.";
   return text;
 }
@@ -81,7 +86,7 @@ const busy=(e:unknown)=>/unavailable|rate_limited/.test(message(e));
 const lost=(e:unknown)=>e instanceof OfflineError;
 const signedOut=(e:unknown)=>/unauthorized|signin_required|Sign in again/.test(message(e));
 // None of these say whether an earlier attempt at the request succeeded.
-const unsettled=(e:unknown)=>lost(e) || busy(e) || signedOut(e) || message(e).includes("internal");
+export const unsettled=(e:unknown)=>lost(e) || busy(e) || signedOut(e) || message(e).includes("internal");
 const unconfirmed=(upload:string,what:string,e:unknown)=>new Unconfirmed(upload,
   "Couldn’t confirm "+what+". "+(signedOut(e)?"Sign in again":"Check your connection")+" and save again.");
 

@@ -1,5 +1,4 @@
-import { message,OfflineError } from "../bridge";
-import { conflict,copyName,display,reason,Unconfirmed,type LibraryClient } from "./client";
+import { conflict,copyName,display,reason,Unconfirmed,unsettled,type LibraryClient } from "./client";
 import { Saves } from "./saves";
 import type { NativeEntry } from "./types";
 import type { Browser } from "./browser.svelte";
@@ -49,9 +48,8 @@ export class ServerDocuments {
         if(old)throw new DocumentConflict();
         throw Error("That name is already used. Choose a different name.");
       }
-      const unconfirmed=e instanceof Unconfirmed;
-      if(unconfirmed || e instanceof OfflineError || /unavailable|rate_limited/.test(message(e)))
-        throw new DocumentUnreachable(reason(e),unconfirmed);
+      if(e instanceof Unconfirmed || unsettled(e))
+        throw new DocumentUnreachable(reason(e),e instanceof Unconfirmed);
       throw Error(reason(e));
     }
   }
