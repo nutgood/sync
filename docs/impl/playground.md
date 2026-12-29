@@ -69,7 +69,7 @@ To write your own SQL, open **SQLite sync** in the playground. Here you can chan
 
 ## Try the API
 
-In **Playground**, open **API explorer** and pick a group of calls. Choose **Run all** to start a tour. Select a chapter to replay its requests and see what the server saved. Each tour uses its own server, so you can return to your workspace afterward.
+In **Playground**, open **API explorer** and pick a group of calls. Choose **Run all** to start a tour. Select a chapter to replay its requests and see what the server saved. Each tour uses its own server, so you can return to your workspace afterward. If you leave the playground while a tour is starting, the tour stops.
 
 - **Core API** runs the [40 calls in the draft](api-coverage.md). These include a WebSocket connection for live updates.
 - **Extensions** runs 19 more calls for tasks such as sending groups of requests and following changes to shared objects.

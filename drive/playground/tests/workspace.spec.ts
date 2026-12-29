@@ -128,3 +128,41 @@ test("upload to the device that was open when the reader chose the file", async 
   await expect(device("Laptop")).toContainText("1 pending");
   await expect(device("Phone")).toContainText("1 item");
 });
+
+test("keep the API tour until the reader confirms a reset", async ({ page }) => {
+  await page.goto(offline + "#playground");
+  await button(page, "API explorer").click();
+  await button(page, "Apps · 7").click();
+  await button(page, "Run all 7").click();
+  const result = page.getByText("7 of 7 calls verified", { exact: true });
+  await expect(result).toBeVisible({ timeout: 50_000 });
+  await button(page, "Reset playground").click();
+  const dialog = page.getByRole("dialog", { name: "Reset playground?" });
+  await expect(dialog).toContainText("The API tour and its results will close.");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(result).toBeVisible();
+  await button(page, "Reset playground").click();
+  await dialog.getByRole("button", { name: "Reset playground" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(button(page, "Send & sync")).toBeVisible();
+  await expect(button(page, "Back to workspace")).toHaveCount(0);
+  expect(await page.evaluate(() => window.audit.workers)).toBe(1);
+});
+
+test("cancel a tour that is still starting when the reader opens the guide", async ({ page }) => {
+  await page.goto(offline + "#playground");
+  await button(page, "API explorer").click();
+  await button(page, "Apps · 7").click();
+  await button(page, "Run all 7").click();
+  await expect(page.getByText("Starting isolated tour…")).toBeVisible();
+  await button(page, "Guide").click();
+  await expect(button(page, "Open both copies")).toBeEnabled();
+  // One worker for the lesson and one for the workspace.
+  expect(await page.evaluate(() => window.audit.workers)).toBe(2);
+  await button(page, "Playground").click();
+  await expect(button(page, "Send & sync")).toBeVisible();
+  await expect(button(page, "Back to workspace")).toHaveCount(0);
+  await button(page, "Run all 7").click();
+  await expect(page.getByText("7 of 7 calls verified", { exact: true })).toBeVisible({ timeout: 50_000 });
+});

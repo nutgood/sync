@@ -38,6 +38,7 @@
     lab.modal=null;
     course.menu=false;
     if(learning){
+      cancelTour();
       lab.pause();
       const lesson=lessons.find(l=>l.id===id)??lessons[0];
       if(!course.started||course.lesson!==lesson)void course.start(lesson.id);
@@ -76,12 +77,16 @@
   let guided=$state<Lab>();
   let starting=$state(false);
   let lab=$derived(guided??primary);
+  let startup:Lab|undefined;
   async function tour(set:ApiSet){
     if(starting||primary.busy)return;
     starting=true;
     primary.pause();
-    const run=new Lab();
+    const run=startup=new Lab();
     await run.start(set==="apps");
+    // The reader has opened another page. That also closed this server.
+    if(startup!==run)return;
+    startup=undefined;
     starting=false;
     if(!run.ready){primary.error=run.failure;return}
     run.tourSet=set;
@@ -90,7 +95,13 @@
     window.scrollTo({top:0});
     await guide(run);
   }
+  function cancelTour(){
+    startup?.dispose();
+    startup=undefined;
+    starting=false;
+  }
   function closeTour(){
+    cancelTour();
     guided?.dispose();
     guided=undefined;
   }
@@ -105,6 +116,7 @@
   let file=$state(initialFile);
   let text=$state(initialText);
   async function reset(){
+    closeTour();
     file=initialFile;
     text=initialText;
     history.replaceState(null,"","#playground");
@@ -146,7 +158,7 @@
     return ()=>{
       narrow.removeEventListener("change",closeMenu);
       window.removeEventListener("hashchange",route);
-      primary.dispose();guided?.dispose();course.lab.dispose();
+      primary.dispose();startup?.dispose();guided?.dispose();course.lab.dispose();
     }
   });
   $effect(()=>{
@@ -179,7 +191,7 @@
     <button class="btn" aria-label="Restart lesson" onclick={()=>course.start(course.lesson.id)} disabled={!!course.lab.busy}><RotateCcw size={15}/><span>Restart lesson</span></button>
     {:else}
     <button class="btn quiet" aria-label="How it works" onclick={()=>lab.modal="guide"}><CircleHelp size={16}/><span>How it works</span></button>
-    <button class="btn" aria-label="Reset playground" disabled={starting} onclick={()=>{closeTour();primary.modal="reset"}}><RotateCcw size={15}/><span>Reset</span></button>
+    <button class="btn" aria-label="Reset playground" disabled={starting} onclick={()=>lab.modal="reset"}><RotateCcw size={15}/><span>Reset</span></button>
     {/if}
   </div>
 </header>
@@ -273,9 +285,9 @@
 </div>
 
 </div>
-<dialog class={{wide:lab.modal==="files"||lab.modal==="device"}} bind:this={panel} onclose={()=>lab.modal=null}>
+<dialog aria-labelledby="dialog-title" class={{wide:lab.modal==="files"||lab.modal==="device"}} bind:this={panel} onclose={()=>lab.modal=null}>
   <div class="modal-header">
-    <h2>{lab.modal==="guide"?"How it works":lab.modal==="reset"?"Reset playground?":lab.modal==="network"?"Network controls":"Browse files"}</h2>
+    <h2 id="dialog-title">{lab.modal==="guide"?"How it works":lab.modal==="reset"?"Reset playground?":lab.modal==="network"?"Network controls":"Browse files"}</h2>
     <button class="icon" aria-label="Close" onclick={()=>lab.modal=null}><X size={18}/></button>
   </div>
   <div class="modal-body">
@@ -289,7 +301,7 @@
       </ol>
       <p>All identities are disposable. Use sample data. Closing or reloading the tab clears the entire instance.</p>
     {:else if lab.modal==="reset"}
-      <p>This clears the files, accounts and history in your playground. You get a fresh server and two devices. Your lesson stays open.</p>
+      <p>This clears the files, accounts and history in your playground. You get a fresh server and two devices. {#if guided}The API tour and its results will close. {/if}Your lesson stays open.</p>
       <div class="row"><button class="btn" onclick={()=>lab.modal=null}>Cancel</button><button class="btn primary" onclick={reset}>Reset playground</button></div>
     {:else if lab.modal==="network"&&lab.current}
       {#each lab.current.devices.slice(0,2) as d,i}
