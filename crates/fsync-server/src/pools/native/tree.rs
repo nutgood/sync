@@ -22,7 +22,9 @@ pub(crate) enum Failure {
     Collision,
     Protection,
     ImportedMount,
+    #[cfg(target_os = "linux")]
     Ownership,
+    #[cfg(target_os = "linux")]
     Permissions,
 }
 
@@ -36,9 +38,11 @@ impl Failure {
                 "A file changed while it was being published. Retrying with a fresh listing."
             }
             Self::Unsupported => "A file or folder cannot be represented safely on this volume.",
+            #[cfg(target_os = "linux")]
             Self::Ownership => {
                 "Sync can’t keep an existing item’s owner or group. Ask the host to change the ownership or give Sync permission to keep it, then try again."
             }
+            #[cfg(target_os = "linux")]
             Self::Permissions => {
                 "Sync can’t read, create or replace an item here and keep its permissions. Ask the host to check write access and inherited access rules, then try again."
             }
