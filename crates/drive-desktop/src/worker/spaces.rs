@@ -70,12 +70,24 @@ impl Worker {
     }
 
     pub(super) async fn cancel_unlock(&mut self) -> Result<()> {
-        let sync = self.readable_session()?;
-        if sync.pending_upgrade().is_some() {
-            sync.cancel_enrollment().await?;
-        }
+        // Forget the request here without the network. It may be unreachable,
+        // and paused sync must not keep the person waiting.
+        let sync = self.readable_session()?.clone();
+        let request = sync.withdraw_enrollment().await?;
         if let Some(task) = self.pairing.take() {
             task.abort();
+        }
+        if !sync.plaintext_only() {
+            // Another device approved it first.
+            return self.approved().await;
+        }
+        if let Some(id) = request {
+            let net = self.network.clone();
+            tokio::task::spawn_local(async move {
+                // Best effort. An unanswered request expires on the server.
+                let devices = sync.devices();
+                let _ = net.resumable(async || devices.decline(&id).await).await;
+            });
         }
         self.detail = None;
         Ok(())

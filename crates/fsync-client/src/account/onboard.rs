@@ -657,6 +657,16 @@ pub(crate) fn unfinished(inner: &Inner) -> bool {
         .is_some_and(|r| r.state == IdentityState::PendingEnrollment)
 }
 
+/// Clear the local request only, so cancelling also works while offline.
+pub(crate) async fn withdraw_enrollment(inner: &Inner) -> Result<Option<String>, Error> {
+    let _g = inner.account_lock.lock().await;
+    let Some(en) = inner.enrollment.borrow().clone() else {
+        return Ok(None);
+    };
+    clear_enrollment(inner).await?;
+    Ok(Some(en.enrollment_id))
+}
+
 async fn clear_enrollment(inner: &Inner) -> Result<(), Error> {
     let mut b = WriteBatch::default();
     b.delete(table::META, meta_key::ENROLLMENT);

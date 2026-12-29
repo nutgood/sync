@@ -430,6 +430,9 @@ impl Worker {
             .as_ref()
             .ok_or_else(|| message("Drive is starting."))
     }
+    fn suspended(&self) -> bool {
+        !self.removed && matches!(self.db.profile(), Ok(Some(p)) if p.paused)
+    }
     fn target(&self, id: NodeId, write: bool) -> Result<Target> {
         self.mounts.target(self.space()?, id, write)
     }
@@ -560,11 +563,22 @@ impl Worker {
         self.pair_ticket += 1;
         let ticket = self.pair_ticket;
         let tx = self.tx.clone();
+        let net = self.network.clone();
         self.pairing = Some(tokio::task::spawn_local(async move {
-            let _ = tx.send(Notice::Paired(
-                ticket,
-                s.await_enrollment().await.map_err(Error::from),
-            ));
+            let waiting = || {
+                s.pending_upgrade().is_some()
+                    || matches!(s.account_status(), AccountStatus::PendingEnrollment { .. })
+            };
+            let result = loop {
+                match net.resumable(async || s.await_enrollment().await).await {
+                    // The request outlives a short loss of connection.
+                    Err(fsync_client::Error::Offline) if waiting() => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    result => break result,
+                }
+            };
+            let _ = tx.send(Notice::Paired(ticket, result.map_err(Error::from)));
         }));
         Ok(())
     }
@@ -664,8 +678,10 @@ impl Worker {
                     Ok((items, mounts))
                 };
                 let items = match tokio::time::timeout(Duration::from_secs(4), cached).await {
+                    Err(_) | Ok(Err(Error::Sync(fsync_client::Error::Offline))) => {
+                        Err(message("Resume sync to refresh the file list."))
+                    }
                     Ok(result) => result,
-                    Err(_) => Err(message("Resume sync to refresh the file list.")),
                 };
                 let _ = tx.send(Notice::CachedLibrary(revision, items));
             });
@@ -687,16 +703,17 @@ impl Worker {
         }
         self.refreshing = true;
         let tx = self.tx.clone();
+        let net = self.network.clone();
         tokio::task::spawn_local(async move {
-            let result = async {
-                if retry {
-                    sync.retry_blocked().await?;
-                }
-                sync.flush().await?;
-                Ok(())
-            }
-            .await;
-            let _ = tx.send(Notice::Refreshed(result));
+            let result = net
+                .resumable(async || {
+                    if retry {
+                        sync.retry_blocked().await?;
+                    }
+                    sync.flush().await
+                })
+                .await;
+            let _ = tx.send(Notice::Refreshed(result.map_err(Error::from)));
         });
         Ok(())
     }
@@ -724,8 +741,10 @@ impl Worker {
         self.control.stop.set(false);
         let control = self.control.clone();
         self.scanning = true;
+        let net = self.network.clone();
+        let pauses = net.pauses();
         tokio::task::spawn_local(async move {
-            let scan = async {
+            let mut scan = async {
                 let mut out = if profile.binding.is_some() {
                     locations::scan(db, sync.clone(), space.clone(), control).await?
                 } else {
@@ -741,6 +760,15 @@ impl Worker {
                 Ok(out)
             }
             .await;
+            // A pause fails requests midway. Check again after it instead of
+            // reporting those files as broken.
+            let cut = match &scan {
+                Ok(out) => !out.issues.is_empty(),
+                Err(e) => matches!(e, Error::Sync(fsync_client::Error::Offline)),
+            };
+            if cut && net.pauses() != pauses {
+                scan = Err(Error::Changed);
+            }
             let _ = tx.send(Notice::Scanned(scan));
         });
         Ok(())
@@ -979,6 +1007,9 @@ impl Worker {
     fn respond(&self, id: u64, reply: Result<Value>) -> io::Result<()> {
         self.output(match reply {
             Ok(value) => json!({"id":id,"result":value}),
+            Err(Error::Sync(fsync_client::Error::Offline)) if self.suspended() => {
+                json!({"id":id,"error":"Resume sync to load this from your server."})
+            }
             Err(e) => json!({"id":id,"error":e.public()}),
         })
     }
@@ -1069,6 +1100,10 @@ pub async fn serve_connection(
     worker.shut_down().await;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "worker/tests.rs"]
+mod sessions;
 
 #[cfg(test)]
 mod tests {

@@ -103,23 +103,23 @@ impl Worker {
             total: Rc::new(Cell::new(size)),
             transfer: self.session()?.transfer(),
         };
+        let net = self.network.clone();
         self.transfer(id, job, async move {
-            let source = get_node(from.space, from.node).await?;
-            let folder = get_node(to.space.clone(), to.node).await?;
-            let new_id = if document {
-                source
-                    .document()
-                    .await?
-                    .copy_to(version.0, &folder, &name, mode)
-                    .await?
-                    .node()
-                    .id()
-            } else {
-                source
-                    .copy_file_to(version, &folder, &name, mode)
-                    .await?
-                    .id()
-            };
+            // The copy enters the outbox last, so a failed one left nothing.
+            let new_id = net
+                .resumable(async || {
+                    let source = get_node(&from.space, from.node).await?;
+                    let folder = get_node(&to.space, to.node).await?;
+                    if document {
+                        let source = source.document().await?;
+                        let copy = source.copy_to(version.0, &folder, &name, mode).await?;
+                        Ok(copy.node().id())
+                    } else {
+                        let copy = source.copy_file_to(version, &folder, &name, mode).await?;
+                        Ok(copy.id())
+                    }
+                })
+                .await?;
             Ok(json!({"node":to.visible(new_id),"bytes":size}))
         });
         Ok(())
@@ -159,8 +159,11 @@ impl Worker {
             total: Rc::new(Cell::new(stamp.len)),
             transfer: self.session()?.transfer(),
         };
+        let net = self.network.clone();
         self.transfer(id, job, async move {
-            let dir = get_node(target.space.clone(), target.node).await?;
+            let dir = net
+                .resumable(async || get_node(&target.space, target.node).await)
+                .await?;
             let file = dir.create_file_streaming(&name, source, opts).await?;
             Ok(json!({"node":target.visible(file.id()), "bytes":stamp.len}))
         });
@@ -203,30 +206,41 @@ impl Worker {
             transfer: self.session()?.transfer(),
             total: total.clone(),
         };
+        let net = self.network.clone();
         self.transfer(id, job, async move {
-            let n = get_node(target.space, target.node).await?;
             if document {
                 if version.is_some() {
                     return Err(fsync_client::Error::VersionGone);
                 }
-                let content = n.document().await?.read().await?;
+                let content = net
+                    .resumable(async || {
+                        let n = get_node(&target.space, target.node).await?;
+                        n.document().await?.read().await
+                    })
+                    .await?;
                 let bytes =
                     fsync_client_native::save_document(&content, destination, FileMode::CreateNew)
                         .await?;
                 return Ok(json!({"bytes":bytes}));
             }
-            let stream = if let Some(v) = version {
-                let view = n.at(v).await?;
-                if let VersionKind::Content { size, .. } = &view.info.kind {
-                    total.set(*size);
-                }
-                view.read(None)
-            } else {
-                let (metadata, stream) = n.read_snapshot().await?;
-                total.set(metadata.size.unwrap_or(0));
-                stream
-            };
-            let bytes = save_file(stream, destination, FileMode::CreateNew).await?;
+            let stream = net
+                .resumable(async || {
+                    let n = get_node(&target.space, target.node).await?;
+                    if let Some(v) = version {
+                        let view = n.at(v).await?;
+                        if let VersionKind::Content { size, .. } = &view.info.kind {
+                            total.set(*size);
+                        }
+                        return Ok(view.read(None));
+                    }
+                    let (metadata, stream) = n.read_snapshot().await?;
+                    total.set(metadata.size.unwrap_or(0));
+                    Ok(stream)
+                })
+                .await?;
+            // Keep what has arrived. The rest follows when sync resumes.
+            let saved = save_file(stream, destination, FileMode::CreateNew);
+            let bytes = client::patient(saved).await?;
             Ok(json!({"bytes":bytes}))
         });
         Ok(())
@@ -234,7 +248,7 @@ impl Worker {
 }
 
 async fn get_node(
-    space: Space,
+    space: &Space,
     id: NodeId,
 ) -> std::result::Result<fsync_client::Node, fsync_client::Error> {
     space

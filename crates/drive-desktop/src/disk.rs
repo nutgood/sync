@@ -770,7 +770,7 @@ impl Root {
     ) -> Result<Download> {
         let (mut f, mut tmp) = self.partial()?;
         let mut digest = blake3::Hasher::new();
-        while let Some(part) = stream.next().await {
+        while let Some(part) = crate::client::patient(stream.next()).await {
             let bytes = part?;
             digest.update(&bytes);
             f.write_all(&bytes).await?;

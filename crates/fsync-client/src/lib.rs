@@ -584,6 +584,14 @@ impl Sync {
         account::onboard::cancel_enrollment(&self.inner).await
     }
 
+    /// Forget this device's pending request without the network and return
+    /// its ID, or `None` if nothing is pending. The remote request remains
+    /// until declined or expired. A device that already signed in can pass
+    /// the ID to [`Devices::decline`] later.
+    pub async fn withdraw_enrollment(&self) -> Result<Option<String>, Error> {
+        account::onboard::withdraw_enrollment(&self.inner).await
+    }
+
     /// Enrolls with a key of its own and no approval (C-18.3). After an error or a
     /// restart, call it again to continue with the same device.
     pub async fn self_enroll(&self, account_id: AccountId) -> Result<(), Error> {

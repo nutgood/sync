@@ -13,8 +13,11 @@ use fsync_client_native::{
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use std::{
     cell::{Cell, RefCell},
+    future::poll_fn,
     path::Path,
+    pin::pin,
     rc::Rc,
+    task::Poll,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -209,22 +212,84 @@ struct Stats {
     sent: Cell<u64>,
     received: Cell<u64>,
     paused: Cell<bool>,
+    pauses: Cell<u64>,
     wake: tokio::sync::Notify,
 }
+
+thread_local! {
+    static PATIENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Let the content reads of this future wait for sync to resume instead of
+/// failing. Use it only to stream file bytes. The SDK holds no lock there.
+pub async fn patient<T>(work: impl Future<Output = T>) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATIENT.set(self.0);
+        }
+    }
+    let mut work = pin!(work);
+    poll_fn(|cx| {
+        let _restore = Restore(PATIENT.replace(true));
+        work.as_mut().poll(cx)
+    })
+    .await
+}
+
 impl Network {
     pub fn totals(&self) -> (u64, u64) {
         (self.0.sent.get(), self.0.received.get())
     }
     pub fn pause(&self, on: bool) {
+        if on && !self.0.paused.get() {
+            self.0.pauses.set(self.0.pauses.get() + 1);
+        }
         self.0.paused.set(on);
         if !on {
             self.0.wake.notify_waiters()
         }
     }
-    async fn allowed(&self) {
+    /// Counts pauses, to tell whether one interrupted some work.
+    pub fn pauses(&self) -> u64 {
+        self.0.pauses.get()
+    }
+    pub async fn resumed(&self) {
         while self.0.paused.get() {
             self.0.wake.notified().await;
         }
+    }
+    /// Run again after a pause cut the work off. A failed copy source hides
+    /// the offline error, so any failure counts. Never use this for a change
+    /// that could have reached the outbox before it failed.
+    pub async fn resumable<T>(
+        &self,
+        work: impl AsyncFn() -> std::result::Result<T, fsync_client::Error>,
+    ) -> std::result::Result<T, fsync_client::Error> {
+        loop {
+            self.resumed().await;
+            let pauses = self.pauses();
+            match work().await {
+                Err(_) if self.pauses() != pauses => {}
+                result => return result,
+            }
+        }
+    }
+    // The SDK holds a space's lock across most requests. One that waits for
+    // the user to resume would block every later command, including Resume.
+    async fn admit(&self, content: bool) -> std::result::Result<(), TransportError> {
+        while self.0.paused.get() {
+            let mut wake = pin!(self.0.wake.notified());
+            poll_fn(|cx| {
+                if content && PATIENT.get() {
+                    wake.as_mut().poll(cx).map(Ok)
+                } else {
+                    Poll::Ready(Err(TransportError::Unavailable("Sync is paused".into())))
+                }
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 struct Metered {
@@ -234,7 +299,8 @@ struct Metered {
 impl Transport for Metered {
     type Realtime = WsConnection;
     async fn http(&self, req: HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
-        self.net.allowed().await;
+        let content = req.url.contains("/chunks/read");
+        self.net.admit(content).await?;
         let size = req.body.len() as u64;
         let resp = self.transport.http(req).await?;
         let n = &*self.net.0;
@@ -247,7 +313,7 @@ impl Transport for Metered {
         &self,
         url: &str,
     ) -> std::result::Result<WsConnection, TransportError> {
-        self.net.allowed().await;
+        self.net.admit(false).await?;
         self.transport.connect_realtime(url).await
     }
 }
