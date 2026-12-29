@@ -2,7 +2,9 @@
 use super::*;
 use crate::ratelimit::{Budget, Charge, Rate};
 use crate::store::{DatabaseActivity, ReadFn, WriteFn};
-use crate::{Config, MetaStore, Server, ServerDeps, StoreError, Worker};
+use crate::{
+    Config, Effect, Email, MemoryMailer, MetaStore, Server, ServerDeps, StoreError, Table, Worker,
+};
 use axum::{Router, body::Body, routing::get};
 use std::sync::atomic::AtomicU32;
 use tokio::sync::Notify;
@@ -86,6 +88,7 @@ struct Setup {
 
 struct Node {
     _data: tempfile::TempDir,
+    mailer: Arc<MemoryMailer>,
     state: AppState,
     /// None for a plain SQLite server.
     script: Option<Arc<Scripted>>,
@@ -120,6 +123,8 @@ impl Node {
         };
         cfg.workers.enabled = setup.workers;
         let mut deps = ServerDeps::from_config(&cfg).await.unwrap();
+        let mailer = Arc::new(MemoryMailer::new());
+        deps.mailer = mailer.clone();
         let script = setup.coordinated.then(|| {
             Arc::new(Scripted {
                 db: deps.meta.clone(),
@@ -144,8 +149,31 @@ impl Node {
                 "done"
             }
         };
+        // A transaction that is still running when its client disconnects.
+        let (writer, started, go) = (state.clone(), entered.clone(), release.clone());
+        let commit = move || {
+            let (writer, started, go) = (writer.clone(), started.clone(), go.clone());
+            async move {
+                let runtime = tokio::runtime::Handle::current();
+                let mail = Email {
+                    to: "a@example.org".into(),
+                    subject: "committed".into(),
+                    text: String::new(),
+                };
+                let result = writer.write_effects(move |tx| {
+                    started.notify_one();
+                    // Bounded, or a failed test could not end.
+                    let go = tokio::time::timeout(Duration::from_secs(20), go.notified());
+                    runtime.block_on(go).expect("released");
+                    tx.put(Table::Host, b"drain-test", b"stored")?;
+                    Ok::<_, StoreError>(((), vec![Effect::Mail(mail.clone())]))
+                });
+                result.await.map_err(|e| e.to_string())
+            }
+        };
         let app = Router::new()
             .route("/held", get(held))
+            .route("/commit", get(commit))
             .route("/healthz", get(|| async { "live" }));
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(server.serve_router(app, listener, async {
@@ -153,6 +181,7 @@ impl Node {
         }));
         Node {
             _data: data,
+            mailer,
             state,
             script,
             url,
@@ -230,6 +259,33 @@ async fn shutdown_finishes_running_requests_before_releasing_admission() {
         let script = node.script.clone();
         node.ended().await;
         assert!(script.is_none_or(|s| s.released.load(Ordering::SeqCst)));
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_commit_whose_client_disconnected() {
+    use tokio::io::AsyncWriteExt;
+    for coordinated in [true, false] {
+        let mut node = Node::start(coordinated, 30).await;
+        let addr = node.url.strip_prefix("http://").unwrap();
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /commit HTTP/1.1\r\nhost: a\r\n\r\n")
+            .await
+            .unwrap();
+        node.entered.notified().await;
+        drop(client);
+        node.signal().await;
+        sleep(Duration::from_millis(300)).await;
+        assert!(!node.task.is_finished() && !node.released());
+        node.release.notify_one();
+        let (state, mailer) = (node.state.clone(), node.mailer.clone());
+        node.ended().await;
+        assert_eq!(mailer.take().len(), 1, "its effects follow it");
+        let stored = crate::run_read::<_, StoreError, _>(state.meta.clone(), |tx| {
+            tx.get(Table::Host, b"drain-test")
+        });
+        assert_eq!(stored.await.unwrap().as_deref(), Some(&b"stored"[..]));
     }
 }
 

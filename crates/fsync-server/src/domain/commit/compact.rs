@@ -452,6 +452,8 @@ pub(crate) async fn submit(
     space: [u8; 16],
     input: Input,
 ) -> ApiResult<CommitResponse> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let tasks = st.clone();
     let task = async move {
         let input = Arc::new(input);
         if input.objects.is_empty() {
@@ -468,7 +470,8 @@ pub(crate) async fn submit(
     // A disconnect must not interrupt traffic accounting after a rollback
     // or the cleanup journal between a durable write and its publication.
     #[cfg(not(target_arch = "wasm32"))]
-    crate::runtime::spawn(task)
+    tasks
+        .detach(task)
         .await
         .map_err(|e| ApiError::internal(format!("small file commit: {e}")))?
 }

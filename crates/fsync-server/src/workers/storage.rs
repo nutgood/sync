@@ -283,8 +283,9 @@ async fn delete_files(
     // A filesystem operation may already be running on a blocking
     // thread. Keep the stripe guards alive until all unlinks complete,
     // even if the worker is dropped and a new upload arrives.
-    let state = state.clone();
-    crate::runtime::spawn(async move { delete_locked(&state, ids).await })
+    let owner = state.clone();
+    state
+        .detach(async move { delete_locked(&owner, ids).await })
         .await
         .map_err(|_| ApiError::unavailable())?
 }

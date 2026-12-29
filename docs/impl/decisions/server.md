@@ -217,6 +217,8 @@ worker scheduling ticks) use `tokio::time`. `DAY = 86_400_000 ms`.
   deletes, connection kills, worker kicks) run after commit, in order. The transaction and
   its effects run in one task that also owns the sequencer guard
   (`AppState::write_effects_locked`), so a client that disconnects cannot separate them.
+  Work that must outlive its request starts with `AppState::detach`. A shutdown waits for
+  such tasks within the drain deadline, before it releases admission.
   Because closures may
   be retried (S-3.3), they MUST be free of side effects outside `tx`.
 - **Chunk stripe locks.** File stores allocate 16,384 `tokio::sync::Mutex<()>` locks on

@@ -152,7 +152,7 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         return commit.await;
         #[cfg(not(target_arch = "wasm32"))]
-        crate::runtime::spawn(commit).await.unwrap_or_else(|e| {
+        self.detach(commit).await.unwrap_or_else(|e| {
             Err(E::from(crate::StoreError::Backend(format!(
                 "commit task: {e}"
             ))))

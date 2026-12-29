@@ -283,7 +283,7 @@ async fn upload(
     // 5. Store and stage each verified chunk in order, then
     // release what is left of the reservation. Detached, so that a client disconnect
     // cannot interrupt it between a blob write and its staging transaction.
-    let task = crate::runtime::spawn(store_and_stage(
+    let task = st.detach(store_and_stage(
         st.clone(),
         spool,
         out.verified,

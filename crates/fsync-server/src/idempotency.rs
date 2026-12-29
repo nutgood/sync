@@ -244,6 +244,8 @@ async fn keyed(state: AppState, key: String, req: Request, next: Next) -> ApiRes
     };
     let rh = req_hash(parts.method.as_str(), &request_target(&parts), &body);
     let guard = state.idem.lock(&scope, &key).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    let tasks = state.clone();
     let run = async move {
         let _guard = guard;
         let claim = match receipt::start(&state, scope, key, rh).await? {
@@ -262,7 +264,8 @@ async fn keyed(state: AppState, key: String, req: Request, next: Next) -> ApiRes
     #[cfg(target_arch = "wasm32")]
     return run.await;
     #[cfg(not(target_arch = "wasm32"))]
-    crate::runtime::spawn(run)
+    tasks
+        .detach(run)
         .await
         .map_err(|e| ApiError::internal(format!("keyed request: {e}")))?
 }

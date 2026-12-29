@@ -59,6 +59,8 @@ pub(crate) struct Coordination {
     restart: watch::Sender<u64>,
     pid: std::sync::atomic::AtomicI32,
     live: live::Channel,
+    /// One more reference per running task of [`AppState::detach`].
+    detached: Arc<()>,
 }
 
 impl Coordination {
@@ -79,6 +81,7 @@ impl Coordination {
             restart: watch::channel(0).0,
             pid: std::sync::atomic::AtomicI32::new(0),
             live: live::Channel::default(),
+            detached: Arc::default(),
         }
     }
 
@@ -144,6 +147,19 @@ impl AppState {
 
     pub fn worker_leader(&self) -> bool {
         self.coordination.leader.load(Ordering::Acquire) && self.serving()
+    }
+
+    /// Runs work which must outlive the request that started it. A shutdown waits for it
+    /// as it does for a request, even if the client has already disconnected.
+    pub(crate) fn detach<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> crate::runtime::JoinHandle<T> {
+        let running = self.coordination.detached.clone();
+        crate::runtime::spawn(async move {
+            let _running = running;
+            work.await
+        })
     }
 }
 
@@ -234,7 +250,8 @@ fn passes_idle(_: &AppState) -> bool {
 }
 
 /// Drive the HTTP server through a bounded shutdown. `http` ends after the shutdown
-/// signal, once no connection is left. The caller releases admission afterwards.
+/// signal, once no connection is left. Detached work can outlast it. The caller releases
+/// admission afterwards.
 pub(crate) async fn serve(
     state: &AppState,
     limit: Duration,
@@ -256,6 +273,11 @@ pub(crate) async fn serve(
             tracing::warn!(
                 "native storage did not respond during shutdown; its spaces resume within two minutes"
             );
+        }
+        // A disconnected client's commit still needs admission until its
+        // effects are complete.
+        while Arc::strong_count(&coordination.detached) > 1 {
+            sleep(Duration::from_millis(20)).await;
         }
     };
     let expired = async {

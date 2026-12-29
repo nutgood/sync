@@ -394,11 +394,12 @@ impl Mount {
         if started.elapsed() >= std::time::Duration::from_millis(100) {
             crate::auth::session::lookup_session(state, session.token_hash).await?;
         }
+        let tasks = state;
         let state = state.clone();
         let session = session.clone();
         let mount = self.clone();
         let permits = self.copies.clone();
-        tokio::spawn(async move {
+        let work = async move {
             let _gate = gate;
             // Another application may keep changing the folder.
             for attempts in (0..3).rev() {
@@ -422,9 +423,8 @@ impl Mount {
                 }
             }
             Err(Fault::Busy.into())
-        })
-        .await
-        .map_err(ApiError::internal)?
+        };
+        tasks.detach(work).await.map_err(ApiError::internal)?
     }
 }
 
