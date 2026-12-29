@@ -123,7 +123,7 @@ async fn open(bucket: Arc<Bucket>) -> (tempfile::TempDir, Keys) {
         .await
         .unwrap();
     let scratch = tempfile::tempdir_in(dir.path()).unwrap();
-    let keys = Keys::open(store.for_space(&[7; 16]), None, None, scratch)
+    let keys = Keys::open(store.for_space(&[7; 16]), Known::First(0), None, scratch)
         .await
         .unwrap();
     (dir, keys)

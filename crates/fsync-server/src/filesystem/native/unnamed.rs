@@ -64,7 +64,7 @@ mod tests {
         let files = Files::open(
             Disk::disposable(temp.path().to_owned()),
             [9; 16],
-            None,
+            Known::First(0),
             None,
             tempfile::tempdir().unwrap(),
         )
@@ -125,7 +125,7 @@ mod tests {
         let files = Files::open(
             Disk::disposable(temp.path().to_owned()),
             [9; 16],
-            None,
+            Known::First(0),
             None,
             tempfile::tempdir().unwrap(),
         )

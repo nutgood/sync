@@ -11,7 +11,7 @@ use super::{
 };
 use crate::pools::Mount;
 use crate::pools::native::tree::{
-    self, Checked, Digest, Disk, Failure, Listing, Revision, Staged, Watch,
+    self, Checked, Digest, Disk, Failure, Known, Listing, Place, Revision, Staged, Watch,
 };
 use fsync_proto::filesystem::Kind;
 pub use mount::prepare_native_source;
@@ -146,15 +146,40 @@ struct Intent {
 /// A restore check must not initialize a missing directory or replay a
 /// publication journal against a different directory.
 enum Open<'a> {
-    First,
+    First(u64),
     Attached(&'a str),
-    VerifyRestore,
+    VerifyRestore(&'a str),
+}
+
+/// The private directory of one placement of a space.
+fn private(disk: &Disk, space: &[u8; 16], place: Place, create: bool) -> Checked<File> {
+    let dir = disk
+        .native_root(space, create)
+        .map_err(|_| Failure::Identity)?;
+    match place.directory() {
+        Some(name) => subdir(&dir, &name, create),
+        None => Ok(dir),
+    }
+}
+
+/// Outside programs may still use the files of an earlier placement. Leave
+/// them alone, along with any rename it did not finish.
+fn vacant(dir: &File, names: &[&str]) -> Checked<bool> {
+    for name in names {
+        match paths::dir(dir, name) {
+            Ok(dir) if paths::list(&dir)? != (Vec::new(), 0) => return Ok(false),
+            Ok(_) | Err(Fault::Missing) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) struct Files {
     pub scratch: tempfile::TempDir,
     disk: Disk,
     space: [u8; 16],
+    place: Place,
     root: File,
     source: Option<PathBuf>,
     work: File,
@@ -172,26 +197,25 @@ impl Files {
     pub fn open(
         disk: Disk,
         space: [u8; 16],
-        known: Option<&str>,
+        known: Known<'_>,
         source: Option<(&str, Option<Mount>)>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
-        Self::open_mode(
-            disk,
-            space,
-            known.map_or(Open::First, Open::Attached),
-            source,
-            scratch,
-        )
+        let mode = match known {
+            Known::First(placement) => Open::First(placement),
+            Known::Root(identity) => Open::Attached(identity),
+        };
+        Self::open_mode(disk, space, mode, source, scratch)
     }
 
     pub(crate) fn verify_restore(
         disk: Disk,
         space: [u8; 16],
+        known: &str,
         source: Option<(&str, Option<Mount>)>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
-        Self::open_mode(disk, space, Open::VerifyRestore, source, scratch)
+        Self::open_mode(disk, space, Open::VerifyRestore(known), source, scratch)
     }
 
     fn open_mode(
@@ -201,10 +225,23 @@ impl Files {
         source: Option<(&str, Option<Mount>)>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
-        let initialize = matches!(mode, Open::First);
-        let dir = disk
-            .native_root(&space, initialize)
-            .map_err(|_| Failure::Identity)?;
+        let initialize = matches!(mode, Open::First(_));
+        let place = match mode {
+            Open::Attached(known) | Open::VerifyRestore(known) => Place::of(known)?,
+            Open::First(placement) => {
+                let dir = private(&disk, &space, Place::ORIGINAL, true)?;
+                let used: &[&str] = match source {
+                    Some(_) => &["publication"],
+                    None => &["publication", "files"],
+                };
+                if vacant(&dir, used)? {
+                    Place::ORIGINAL
+                } else {
+                    Place::returned(placement)
+                }
+            }
+        };
+        let dir = private(&disk, &space, place, initialize)?;
         let guard: File = fs::openat(
             &dir,
             "publisher.lock",
@@ -229,6 +266,7 @@ impl Files {
             Some(m) => mount::attached(&root, m)?,
             None => (work.try_clone()?, Stamp::require(&root)?.identity),
         };
+        let identity = place.identify(identity);
         if matches!(mode, Open::Attached(s) if s != identity) {
             return Err(Failure::Identity);
         }
@@ -258,6 +296,7 @@ impl Files {
             scratch,
             disk,
             space,
+            place,
             root,
             source,
             work,
@@ -275,10 +314,7 @@ impl Files {
     }
 
     fn mounted(&self) -> Checked<()> {
-        let dir = self
-            .disk
-            .native_root(&self.space, false)
-            .map_err(|_| Failure::Identity)?;
+        let dir = private(&self.disk, &self.space, self.place, false)?;
         let actual = public_root(&dir, self.source.as_deref(), self.medium, false)?;
         let work = subdir(&dir, "publication", false)?;
         let identity = if let Some(m) = self.medium {
@@ -287,7 +323,7 @@ impl Files {
         } else {
             Stamp::require(&actual)?.identity
         };
-        if identity != self.identity
+        if self.place.identify(identity) != self.identity
             || !Stamp::require(&work)?.matches_identity(&Stamp::require(&self.work)?)
         {
             return Err(Failure::Identity);
@@ -875,7 +911,7 @@ mod tests {
         let files = Files::open(
             disk.clone(),
             [9; 16],
-            None,
+            Known::First(0),
             None,
             tempfile::tempdir().unwrap(),
         )
@@ -888,7 +924,7 @@ mod tests {
         drop(files);
         loop {
             let scratch = tempfile::tempdir().unwrap();
-            match Files::open(disk.clone(), [9; 16], Some(&known), None, scratch) {
+            match Files::open(disk.clone(), [9; 16], Known::Root(&known), None, scratch) {
                 // A process started by another test can hold a copy of the
                 // released lock until it executes its program.
                 Err(Failure::Lease) => std::thread::yield_now(),
@@ -923,7 +959,7 @@ mod tests {
             Files::open(
                 disk.clone(),
                 [9; 16],
-                Some(&f.identity),
+                Known::Root(&f.identity),
                 None,
                 tempfile::tempdir().unwrap()
             ),
@@ -965,7 +1001,7 @@ mod tests {
             Files::open(
                 disk,
                 [9; 16],
-                Some(&known),
+                Known::Root(&known),
                 None,
                 tempfile::tempdir().unwrap()
             ),
@@ -1033,6 +1069,46 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_space_leaves_its_earlier_files_alone() {
+        let (tmp, disk, f) = fixture();
+        let open = |known| {
+            let scratch = tempfile::tempdir().unwrap();
+            Files::open(disk.clone(), [9; 16], known, None, scratch)
+        };
+        let (old, new) = (data("old"), data("new"));
+        f.change("Report", None, Some(&old)).unwrap();
+        let original = f.identity.clone();
+        drop(f);
+        // A first placement never adopts files it did not write.
+        assert!(matches!(open(Known::First(0)), Err(Failure::Identity)));
+        let f = open(Known::First(2)).unwrap();
+        assert!(f.scan().unwrap().is_empty());
+        f.change("Report", None, Some(&new)).unwrap();
+        let returned = f.identity.clone();
+        assert!(returned.starts_with("placement-2:"));
+        drop(f);
+        let space = tmp.path().join("spaces").join(hex::encode([9; 16]));
+        let read = |path| std::fs::read(space.join(path)).unwrap();
+        assert_eq!(read("files/Report"), b"old");
+        assert_eq!(read("placement-2/files/Report"), b"new");
+        for (known, bytes) in [(&original, old.digest), (&returned, new.digest)] {
+            let f = open(Known::Root(known)).unwrap();
+            let scan = f.scan().unwrap();
+            assert_eq!(f.read("Report", &scan["Report"]).unwrap().digest, bytes);
+        }
+        // An older server compares the full text and finds the original root.
+        assert_ne!(original, returned);
+        assert!(matches!(
+            open(Known::Root("placement-3:1:2:3")),
+            Err(Failure::Identity)
+        ));
+        assert!(!space.join("placement-3").exists());
+        // The usual path is preferred while nothing else has used it.
+        std::fs::remove_file(space.join("files/Report")).unwrap();
+        assert_eq!(open(Known::First(4)).unwrap().identity, original);
+    }
+
+    #[test]
     fn restart_mid_replacement_preserves_competing_writes() {
         for concurrent in [true, false] {
             let (_tmp, disk, f) = fixture();
@@ -1059,7 +1135,7 @@ mod tests {
             let f = Files::open(
                 disk,
                 [9; 16],
-                Some(&known),
+                Known::Root(&known),
                 None,
                 tempfile::tempdir().unwrap(),
             )

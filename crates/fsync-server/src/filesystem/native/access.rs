@@ -186,7 +186,7 @@ mod tests {
         Files::open(
             disk.clone(),
             [5; 16],
-            None,
+            Known::First(0),
             Some((root.to_str().unwrap(), Some(Mount::Local))),
             tempfile::tempdir().unwrap(),
         )

@@ -113,7 +113,7 @@ mod tests {
         Files::open(
             disk.clone(),
             [1; 16],
-            known,
+            Known::new(known, 0),
             Some((root.to_str().unwrap(), Some(Mount::Local))),
             tempfile::tempdir().unwrap(),
         )
@@ -156,7 +156,7 @@ mod tests {
         let files = Files::open(
             disk,
             [3; 16],
-            None,
+            Known::First(0),
             Some((tree.path().to_str().unwrap(), None)),
             tempfile::tempdir().unwrap(),
         )

@@ -432,6 +432,57 @@ pub(crate) fn child(parent: &str, name: &str) -> Checked<String> {
     Ok(path)
 }
 
+/// Where a pool keeps the private part of a native space, and its files unless
+/// they are imported. A space that comes back leaves the earlier copy alone
+/// and starts beside it. The place is part of the recorded root identity, so a
+/// later open cannot mix up the two. An older server refuses the identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Place(Option<u64>);
+
+impl Place {
+    pub const ORIGINAL: Self = Self(None);
+    const PREFIX: &str = "placement-";
+
+    pub fn returned(placement: u64) -> Self {
+        Self((placement > 0).then_some(placement))
+    }
+
+    pub fn of(identity: &str) -> Checked<Self> {
+        let Some(rest) = identity.strip_prefix(Self::PREFIX) else {
+            return Ok(Self::ORIGINAL);
+        };
+        rest.split_once(':')
+            .and_then(|(n, _)| n.parse().ok())
+            .filter(|n| *n > 0)
+            .map(|n| Self(Some(n)))
+            .ok_or(Failure::Identity)
+    }
+
+    pub fn directory(self) -> Option<String> {
+        self.0.map(|n| format!("{}{n}", Self::PREFIX))
+    }
+
+    pub fn identify(self, root: String) -> String {
+        match self.directory() {
+            Some(dir) => format!("{dir}:{root}"),
+            None => root,
+        }
+    }
+}
+
+/// The recorded root, or the number of the placement about to start.
+#[derive(Clone, Copy)]
+pub(crate) enum Known<'a> {
+    Root(&'a str),
+    First(u64),
+}
+
+impl<'a> Known<'a> {
+    pub fn new(root: Option<&'a str>, placement: u64) -> Self {
+        root.map_or(Self::First(placement), Self::Root)
+    }
+}
+
 pub(super) enum Tree {
     S3(Box<crate::blob::s3::native::Keys>),
     #[cfg(target_os = "linux")]
@@ -449,7 +500,8 @@ impl Tree {
 
     pub async fn open(lease: &work::Lease) -> Checked<Self> {
         let source = lease.import.as_ref();
-        let tree = Self::open_at(&lease.st, lease.target, lease.root.as_deref(), source).await?;
+        let known = Known::new(lease.root.as_deref(), lease.placement);
+        let tree = Self::open_at(&lease.st, lease.target, known, source).await?;
         if lease.pending.is_none() {
             lease.bind(tree.identity().to_owned()).await?;
         }
@@ -467,7 +519,7 @@ impl Tree {
     pub async fn open_at(
         st: &AppState,
         target: Target,
-        known: Option<&str>,
+        known: Known<'_>,
         source: Option<&config::Import>,
     ) -> Checked<Self> {
         let scratch = tempfile::Builder::new()

@@ -50,6 +50,10 @@ impl Slot {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn is_bucket(&self) -> bool {
+        matches!(self.driver, Driver::S3 { .. })
+    }
+
     pub fn available(&self) -> bool {
         self.current().available
     }

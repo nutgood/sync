@@ -110,6 +110,11 @@ async fn open(
     if driver.fingerprint()? != base.record.location {
         return Err(invalid("the configured pool location changed").into());
     }
+    let known = base
+        .state
+        .root
+        .as_deref()
+        .ok_or_else(|| invalid("a completed native publication is required"))?;
     let scratch = tempfile::Builder::new()
         .prefix("verify-native-")
         .tempdir_in(cfg.tmp_dir())?;
@@ -123,6 +128,7 @@ async fn open(
             let files = crate::filesystem::native::Files::verify_restore(
                 disk,
                 space,
+                known,
                 source.map(|s| (s.root.as_str(), s.mount)),
                 scratch,
             )
@@ -140,7 +146,7 @@ async fn open(
                 S3BlobStore::named(&config, db, attach::volume_key(&target.pool), true).await?;
             let keys = crate::blob::s3::native::Keys::open(
                 store.for_space(&space),
-                base.state.root.as_deref(),
+                tree::Known::Root(known),
                 source.map(|s| s.root.as_str()),
                 scratch,
             )

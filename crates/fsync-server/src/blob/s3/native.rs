@@ -2,7 +2,7 @@
 //! check is mandatory: some compatible providers silently ignore If-Match.
 use super::*;
 use crate::pools::native::tree::{
-    self, Checked, Digest, Failure, Listing, Revision, Staged, Watch,
+    self, Checked, Digest, Failure, Known, Listing, Place, Revision, Staged, Watch,
 };
 use object_store::{
     ObjectMeta,
@@ -301,25 +301,55 @@ fn insert(
     Ok(())
 }
 
+async fn vacant(store: &S3BlobStore, names: &[&str]) -> Checked<bool> {
+    let _slot = store.permit().await.map_err(|_| Failure::Unavailable)?;
+    for name in names {
+        let prefix = store.prefix.clone().join(*name);
+        if let Some(found) = store.objects.list(Some(&prefix)).next().await {
+            found.map_err(|_| Failure::Incomplete)?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Keys {
     pub async fn open(
         store: S3BlobStore,
-        known: Option<&str>,
+        known: Known<'_>,
         source: Option<&str>,
         scratch: tempfile::TempDir,
     ) -> Checked<Self> {
         let wire = store.native.clone().ok_or(Failure::Unsupported)?;
         store.check().await.map_err(|_| Failure::Identity)?;
         wire.qualify(&store.prefix, scratch.path()).await?;
-        let identity = blake3::hash(&store.identity).to_hex().to_string();
-        if known.is_some_and(|k| k != identity) {
+        let place = match known {
+            Known::Root(identity) => Place::of(identity)?,
+            Known::First(placement) => {
+                let used: &[&str] = match source {
+                    Some(_) => &["directories"],
+                    None => &["directories", "files"],
+                };
+                if vacant(&store, used).await? {
+                    Place::ORIGINAL
+                } else {
+                    Place::returned(placement)
+                }
+            }
+        };
+        let identity = place.identify(blake3::hash(&store.identity).to_hex().to_string());
+        if matches!(known, Known::Root(k) if k != identity) {
             return Err(Failure::Identity);
         }
+        let private = match place.directory() {
+            Some(name) => store.prefix.clone().join(name),
+            None => store.prefix.clone(),
+        };
         let files = match source {
             Some(prefix) => Path::parse(prefix).map_err(|_| Failure::Unsupported)?,
-            None => store.prefix.clone().join("files"),
+            None => private.clone().join("files"),
         };
-        let dirs = store.prefix.clone().join("directories");
+        let dirs = private.join("directories");
         let keys = Self {
             scratch,
             store,
@@ -328,7 +358,10 @@ impl Keys {
             dirs,
             identity,
         };
-        if source.is_none() && known.is_none() && !keys.list(None).await?.complete()?.is_empty() {
+        if source.is_none()
+            && matches!(known, Known::First(_))
+            && !keys.list(None).await?.complete()?.is_empty()
+        {
             return Err(Failure::Identity);
         }
         Ok(keys)

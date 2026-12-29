@@ -2009,14 +2009,17 @@ mod native_peer {
             }
         }
         pub async fn read(&self, id: SpaceId, path: &str) -> Option<Vec<u8>> {
+            self.read_in(id, "files", path).await
+        }
+        pub async fn read_in(&self, id: SpaceId, tree: &str, path: &str) -> Option<Vec<u8>> {
             match self {
-                Self::Disk(root) => match fs::read(root.join(format!("{id}/files/{path}"))) {
+                Self::Disk(root) => match fs::read(root.join(format!("{id}/{tree}/{path}"))) {
                     Ok(bytes) => Some(bytes),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => panic!("read independent file: {e}"),
                 },
                 Self::Bucket(s, prefix) => {
-                    let path = Path::parse(format!("{prefix}/spaces/{id}/files/{path}")).unwrap();
+                    let path = Path::parse(format!("{prefix}/spaces/{id}/{tree}/{path}")).unwrap();
                     match s.get(&path).await {
                         Ok(response) => Some(response.bytes().await.unwrap().to_vec()),
                         Err(object_store::Error::NotFound { .. }) => None,
@@ -2211,6 +2214,22 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     assert!(detached.writer.is_none());
     assert_eq!(std::fs::read(&archive).unwrap(), check);
     assert_eq!(fresh.read_all().await.unwrap(), check);
+    // Back to the first pool, where another program kept using the old files.
+    relocate(st, s, "library", Layout::Native).await;
+    a.enable_native().await.unwrap();
+    published(&env, &b).await;
+    let tree = "placement-2/files";
+    assert_eq!(external.read_in(s, tree, "Keep.txt").await.unwrap(), check);
+    assert_eq!(external.read(s, "Keep.txt").await.unwrap(), b"detached");
+    put(&b, "/Later.txt", b"after the return").await;
+    peer.flush().await;
+    published(&env, &b).await;
+    assert_eq!(
+        external.read_in(s, tree, "Later.txt").await.unwrap(),
+        b"after the return"
+    );
+    assert!(external.read(s, "Later.txt").await.is_none());
+    relocate(st, s, "archive", Layout::Managed).await;
     drop((fresh, a, b));
     drop(peer.stop().await);
     native_import(env, desktop, opts, external).await;

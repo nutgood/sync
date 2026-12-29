@@ -425,7 +425,11 @@ async fn survey(
         pool: pool_id(&source.pool),
         space,
     };
-    let bucket = matches!(st.pools.backends.get(&target.pool), Some(Backend::S3(_)));
+    let bucket = st
+        .pools
+        .backends
+        .get(&target.pool)
+        .is_some_and(|pool| pool.is_bucket());
     let mut failed = None;
     let mut pause = Duration::from_secs(1);
     loop {
@@ -433,7 +437,8 @@ async fn survey(
         // Each attempt opens the source again, so it also checks that this
         // is the same tree and holds the lock only while it lists.
         let attempt = async {
-            let tree = Tree::open_at(st, target, None, Some(source)).await?;
+            let tree =
+                Tree::open_at(st, target, tree::Known::First(placement), Some(source)).await?;
             let snapshot = tree.survey(&attempts.watch).await?;
             adoption::plan(space, source, placement, tree.identity(), &snapshot)
         };

@@ -173,7 +173,8 @@ e2ee = { pool = "nas", layout = "managed" }
 ```
 
 For a new tree, expose only the `spaces/<space-id>/files/` subtree to other
-applications. Keep everything else private, including the object store,
+applications. The path differs for a space that [returns to the
+pool](#moving-a-space). Keep everything else private, including the object store,
 publication journal, volume markers, directory records and API scratch
 directory. The API has to be able to list and read the full space prefix.
 Do not grant anonymous access. A bucket or mount writer can change files
@@ -610,7 +611,10 @@ Moving from native storage requires **Disconnect and move**. Check both
 revisions and all outside edits first. The old externally visible files and
 their permissions remain in place. Archive them separately. The destination
 has a fresh publication history and a server-readable destination needs
-owner approval. Revoke the old service account if retiring it.
+owner approval. A space that returns to a pool where it still has native
+files gets a new directory, `spaces/<space-id>/placement-<number>/files/`.
+The number identifies the move. Sync neither reads nor changes the earlier
+`files/` directory. Point other applications at the new one. Revoke the old service account if retiring it.
 
 The operation requires enabled workers. A copied generation is retained at
 its original location for seven days before automatic cleanup. Preserve the
