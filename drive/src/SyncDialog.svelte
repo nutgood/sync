@@ -138,6 +138,12 @@
     </div>
   {:else}
     <SyncActivity {summary} {traffic} {status} {paused}/>
+    {#if status?.storageFull}
+      <div class="notice" role="alert">
+        Browser storage is full, so sync is paused. Remove offline copies you don’t need, or free space on this device.
+        Don’t clear this site’s data: your unsynced changes are only here. Sync will retry on its own.
+      </div>
+    {/if}
     {#if status?.documentErrors?.length}
       <div class="notice" role="alert">
         Sync could not read a document in {status.documentErrors.includes(space.id) ? "this space" : "another space"} on this device.

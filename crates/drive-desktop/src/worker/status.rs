@@ -104,6 +104,7 @@ impl Worker {
             .is_some_and(|s| status.update_required.contains(&s.id()));
         let memory = !status.waiting_for_memory.is_empty();
         let engine = !status.document_errors.is_empty();
+        let full = status.storage_full;
         let paused = p.is_some_and(|p| p.paused);
         let progress = self
             .transfer
@@ -129,7 +130,7 @@ impl Worker {
             "blocked"
         } else if paused {
             "paused"
-        } else if memory || engine || self.detail.is_some() && status.online {
+        } else if memory || engine || full || self.detail.is_some() && status.online {
             "attention"
         } else if self.review.is_some() {
             "review"
@@ -171,7 +172,9 @@ impl Worker {
         let privacy = self.home.as_ref().and_then(|s| s.confidentiality().ok());
         let policy = self.conn.as_ref().and_then(|sync| sync.space_policy().ok());
         let detail = self.detail.as_deref().or_else(|| {
-            if engine {
+            if full {
+                Some("This device is out of storage. Free some space and sync will continue.")
+            } else if engine {
                 Some("Sync could not read a document on this device. It will retry in a minute.")
             } else {
                 memory.then_some(

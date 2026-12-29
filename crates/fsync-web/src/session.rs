@@ -7,7 +7,7 @@ pub(crate) fn status(s: &Status) -> Value {
     json!({"online":s.online, "realtime":s.realtime, "pending":s.pending_batches,
            "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len(),
            "updateRequired":s.update_required, "waitingForMemory":s.waiting_for_memory,
-           "documentErrors":s.document_errors})
+           "documentErrors":s.document_errors, "storageFull":s.storage_full})
 }
 
 pub(crate) async fn phase(s: &Sync) -> Result<Value, Error> {

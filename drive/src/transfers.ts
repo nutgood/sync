@@ -3,7 +3,7 @@ import type { Transfers } from "../../crates/fsync-web/browser/meter";
 export { emptyTransfers, transferTime, type Transfers } from "../../crates/fsync-web/browser/meter";
 
 export function needsAttention(status: SyncStatus | null) {
-  return !!(status && (status.faults || status.blocked || status.updateRequired.length || status.waitingForMemory?.length || status.documentErrors?.length));
+  return !!(status && (status.faults || status.blocked || status.updateRequired.length || status.waitingForMemory?.length || status.documentErrors?.length || status.storageFull));
 }
 
 export function syncSummary(status: SyncStatus | null, paused: boolean, t: Transfers) {
@@ -11,6 +11,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
   if (!status) return "Connecting…";
   if (status.faults || status.blocked) return "Needs attention";
   if (status.updateRequired.length) return "Update Drive";
+  if (status.storageFull) return "Storage full";
   if (status.documentErrors?.length) return "Document error";
   if (status.waitingForMemory?.length) return "Low memory";
   if (!status.online) return "Offline";
@@ -31,6 +32,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
 export function writeStage(p: Pending, previous: Pending | undefined,
   status: SyncStatus | null, paused: boolean, t: Transfers, encrypted = true) {
   if (status?.updateRequired.includes(p.space)) return "Saved on this device · update Drive to resume sync";
+  if (status?.storageFull) return "Saved on this device · waiting for free storage";
   if (status?.documentErrors?.includes(p.space)) return "Saved on this device · waiting for a document to sync";
   if (status?.waitingForMemory?.includes(p.space)) return "Saved on this device · waiting for memory";
   if (paused) return "Paused until you sign in";

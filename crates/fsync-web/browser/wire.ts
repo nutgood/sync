@@ -21,6 +21,8 @@ export type Status = {
   waitingForMemory?: string[];
   /** Space IDs where the document engine failed. The worker will retry. */
   documentErrors?: string[];
+  /** Local storage has no room left. Sync is paused and the worker will retry. */
+  storageFull?: boolean;
 };
 export type WriteId = { space: string; intent: string };
 export type Receipt = WriteId & { bytes: number; pendingBytes: number };
