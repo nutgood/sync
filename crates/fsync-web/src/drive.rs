@@ -583,11 +583,13 @@ enum Command {
         name: String,
         confidentiality: fsync_client::Confidentiality,
     },
+    // Send only what the user changed. A dialog can outlive a move or a
+    // rename made on another device.
     Relocate {
         space: SpaceId,
         node: NodeId,
-        parent: NodeId,
-        name: String,
+        parent: Option<NodeId>,
+        name: Option<String>,
     },
     Star {
         space: SpaceId,
@@ -1247,7 +1249,7 @@ impl Drive {
             } => {
                 self.node(space, node)
                     .await?
-                    .relocate(parent, &name)
+                    .relocate_with(parent, name.as_deref())
                     .await?
             }
             Star { space, node, on } => self.star(space, node, on).await?,

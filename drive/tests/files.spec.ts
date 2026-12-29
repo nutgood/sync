@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { unzipSync } from "fflate";
 import { diagnose, expect, register, test } from "./fixtures";
-import { action, add, button, bytes, choose, dialog, edit, field, heading, newFolder, open, screenshot, signOut, sync } from "./actions";
+import { action, add, button, bytes, choose, dialog, edit, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import { fromDrop } from "../src/model";
 
 test("empty drive, real sample files, grid, list, mobile and folder download",async ({drive,page}) => {
@@ -129,6 +129,44 @@ test("empty and multi-chunk files, duplicate protection, selection and replaceme
   const contents = unzipSync(zip.data);
   expect(Buffer.from(contents[name]).equals(replaced)).toBe(true);
   expect(contents["zero.txt"].length).toBe(0);
+});
+
+test("renaming or moving an item keeps a change another device made while the dialog was open",async ({drive,page,browser}) => {
+  await register(page,drive.setup);
+  await newFolder(page,"Archive");
+  await add(page,"Itinerary.txt","Ferry at nine");
+  await sync(page);
+  const peer = await browser.newPage();
+  try {
+    await pair(page,peer,drive.origin);
+    await action(page,"Itinerary.txt","Rename");
+    await field(page,"Name").fill("Route.txt");
+    await action(peer,"Itinerary.txt","Move");
+    await button(peer,"Archive").click();
+    await button(peer,"Move here").click();
+    await sync(peer);
+    // The listing behind the dialog follows the move.
+    await expect(page.getByText("Itinerary.txt",{exact:true})).toHaveCount(0);
+    await button(page,"Rename").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(open(page,"Route.txt")).toHaveCount(0);
+    await open(page,"Archive").click();
+    await expect(open(page,"Route.txt")).toBeVisible();
+    await sync(page);
+
+    await open(peer,"Archive").click();
+    await expect(open(peer,"Route.txt")).toBeVisible();
+    await action(page,"Route.txt","Move");
+    await action(peer,"Route.txt","Rename");
+    await field(peer,"Name").fill("Ferry route.txt");
+    await button(peer,"Rename").click();
+    await sync(peer);
+    await expect(page.getByText("Route.txt",{exact:true})).toHaveCount(0);
+    await button(page,"Move here").click();
+    await expect(dialog(page)).toHaveCount(0);
+    await page.getByRole("navigation").getByRole("button",{name:"My drive"}).click();
+    await expect(open(page,"Ferry route.txt")).toBeVisible();
+  } finally { await peer.close(); }
 });
 
 const entry = (name:string, children?:unknown[]) => ({

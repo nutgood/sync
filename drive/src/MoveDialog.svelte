@@ -54,7 +54,7 @@
         return;
       }
       for (const f of files) {
-        if (f.parent !== parent) await bridge.call("relocate", {...reference(f), parent, name:f.name});
+        if (f.parent !== parent) await bridge.call("relocate", {...reference(f), parent});
       }
       close();
       success(files.length > 1 ? "Items moved" : "Moved to " + destination.name);

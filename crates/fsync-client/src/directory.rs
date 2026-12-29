@@ -510,6 +510,19 @@ impl Node {
     /// Move and/or rename by ID in this space. Reject a local collision or
     /// cycle before queueing. Concurrent moves still follow spec 7.1.
     pub async fn relocate(&self, parent: NodeId, name: &str) -> Result<(), Error> {
+        self.relocate_checked(Some(parent), Some(name), None)
+            .await
+            .map(|_| ())
+    }
+
+    /// As in [`Self::relocate`], but an omitted folder or name stays as it is
+    /// when the change is staged. A rename based on an older listing keeps a
+    /// move received since then, and a move keeps a newer name.
+    pub async fn relocate_with(
+        &self,
+        parent: Option<NodeId>,
+        name: Option<&str>,
+    ) -> Result<(), Error> {
         self.relocate_checked(parent, name, None).await.map(|_| ())
     }
 
@@ -521,21 +534,23 @@ impl Node {
         name: &str,
         listing: &Directory,
     ) -> Result<bool, Error> {
-        self.relocate_checked(parent, name, Some(listing)).await
+        self.relocate_checked(Some(parent), Some(name), Some(listing))
+            .await
     }
 
     async fn relocate_checked(
         &self,
-        parent: NodeId,
-        name: &str,
+        parent: Option<NodeId>,
+        name: Option<&str>,
         listing: Option<&Directory>,
     ) -> Result<bool, Error> {
         let node = self.id;
         if node == ROOT {
             return Err(Error::InvalidArgument("cannot move the root".into()));
         }
+        let label = name.map_or_else(|| "move item".into(), |name| format!("move to {name}"));
         self.space
-            .staged(format!("move to {name}"), async |_, _, st| {
+            .staged(label, async |_, _, st| {
                 if let Some(dir) = listing
                     && (dir.1 != self.space.id()
                         || dir.0.state.state_hash().await.map_err(terr)?
@@ -543,11 +558,13 @@ impl Node {
                 {
                     return Ok(false);
                 }
-                check_target(st, parent, name, Some(node)).await?;
                 let r = st.record(node).await?.ok_or(Error::NotFound)?;
                 if !r.listed(node) {
                     return Err(Error::NotFound);
                 }
+                let parent = parent.or(r.parent).ok_or(Error::NotFound)?;
+                let name = name.or(r.name.as_deref()).ok_or(Error::NotFound)?;
+                check_target(st, parent, name, Some(node)).await?;
                 if node == parent
                     || st
                         .state

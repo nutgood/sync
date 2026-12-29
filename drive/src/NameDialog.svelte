@@ -26,7 +26,7 @@
       }
       let result = file ? "Renamed" : "Folder created";
       if (file?.deleted) result = await restoreItem(bridge,file,safeName(name));
-      else if (file) await bridge.call("relocate", {...reference(file), parent:file.parent!, name:safeName(name)});
+      else if (file) await bridge.call("relocate", {...reference(file), name:safeName(name)});
       else await bridge.call("mkdir", {space:folder.space, parent:folder.node, name:safeName(name)});
       changed();
       close();

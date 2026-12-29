@@ -1843,6 +1843,37 @@ fn directory_by_id() {
     });
 }
 
+/// A rename or move started from an older listing changes only what it names.
+#[test]
+fn relocation_keeps_changes_from_another_device() {
+    let email = "mover@example.org";
+    let (srv, sync, s) = setup(email);
+    let other = crate::testing::flows::second_device(&srv, &sync, email);
+    let file = put(&s, "/A/draft", b"text".to_vec());
+    block_on(async {
+        let b = s.node("/").await.unwrap().unwrap();
+        let b = b.create_folder("B").await.unwrap();
+        sync.flush().await.unwrap();
+        other.flush().await.unwrap();
+        let remote = other.space_by_id(s.id()).await.unwrap();
+        let remote = remote.node_by_id(file.id()).await.unwrap().unwrap();
+        remote.relocate(b.id(), "draft").await.unwrap();
+        other.flush().await.unwrap();
+        sync.flush().await.unwrap();
+        file.relocate_with(None, Some("final")).await.unwrap();
+        assert_eq!(file.path().await.unwrap().as_deref(), Some("/B/final"));
+        sync.flush().await.unwrap();
+        other.flush().await.unwrap();
+        let root = fsync_tree::ROOT;
+        remote.relocate_with(Some(root), None).await.unwrap();
+        assert_eq!(remote.path().await.unwrap().as_deref(), Some("/final"));
+        // Validation still applies to the location the item has now.
+        put(&s, "/B/taken", b"other".to_vec());
+        assert!(file.relocate_with(None, Some("taken")).await.is_err());
+        assert!(b.relocate_with(Some(b.id()), None).await.is_err());
+    });
+}
+
 #[test]
 fn editor_cannot_adopt_a_new_winner_as_its_parent() {
     let (_, sync, s) = setup("writer@example.org");

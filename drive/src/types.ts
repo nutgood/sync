@@ -279,7 +279,7 @@ export type CallMap = {
   read: [Target & { version?: Id; downloadSize?: number; range?: [number, number] }, Blob];
   readZip: [{items: (Target & {size:number})[]}, ArrayBuffer[]];
   copyEntry: [Target & {revision:Id; destination:Id; parent:Id; name:string; confidentiality:Confidentiality}, Id];
-  relocate: [Target & { parent: Id; name: string }, void];
+  relocate: [Target & { parent?: Id; name?: string }, void];
   star: [Target & { on: boolean }, void];
   pin: [Target & { on: boolean }, PinInfo | null];
   offline: [None, Offline];
