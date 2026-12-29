@@ -162,6 +162,12 @@ database:
       limits:
         memory: 2Gi
     parameters: {}
+    # Create the cluster from a backup in place of an empty database. Accepts
+    # the operator's recovery settings. Only read when the Cluster is created.
+    # See "Recover a database backup" in the chart README.
+    recovery: {}
+    # Where the source backup lives, referenced by recovery.source.
+    externalClusters: []
     # Pass operator-native backup or plugin settings here, e.g. Barman Cloud.
     plugins: []
     backup: {}

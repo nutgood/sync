@@ -291,6 +291,15 @@
             "retain": { "type": "boolean" },
             "resources": { "type": "object" },
             "parameters": { "$ref": "#/definitions/stringMap" },
+            "recovery": { "type": "object" },
+            "externalClusters": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["name"],
+                "properties": { "name": { "type": "string", "minLength": 1 } }
+              }
+            },
             "plugins": { "$ref": "#/definitions/objectList" },
             "backup": { "type": "object" },
             "scheduledBackup": { "type": "object" },

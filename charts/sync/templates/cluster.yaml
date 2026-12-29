@@ -38,10 +38,19 @@ spec:
     enablePodAntiAffinity: true
     podAntiAffinityType: preferred
   bootstrap:
+    {{- with $db.recovery }}
+    recovery:
+      {{- /* Naming both makes the operator create the usual application Secret. */}}
+      {{- merge (dict "database" "sync" "owner" "sync") . | toYaml | nindent 6 }}
+    {{- else }}
     initdb:
       database: sync
       owner: sync
       dataChecksums: true
+    {{- end }}
+  {{- with $db.externalClusters }}
+  externalClusters: {{ toYaml . | nindent 4 }}
+  {{- end }}
   postgresql:
     {{- if and (ge (int $db.instances) 3) (ne $db.synchronous "off") }}
     synchronous:

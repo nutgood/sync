@@ -297,7 +297,35 @@ The backup directory itself must be new. Maintenance replaces Drive with an idle
 
 The archive contains `metadata.dump`, `objects.tar` and `SHA256SUMS`. It includes account and session data, the volume marker and encrypted objects. It excludes the operator key. Keep an encrypted copy off-cluster. Checksums detect corruption. Restore only trusted backups. Keep each user's recovery key separate from server backups.
 
-For large installations, configure operator-native `database.cnpg.plugins`, `backup`, `scheduledBackup` and `monitoring` values as needed. The chart supplies the cluster reference. The [CloudNativePG backup guide](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/docs/src/backup.md) covers six-field schedules, the Barman Cloud plugin and volume snapshots. Install snapshot CRDs, a controller and a compatible CSI driver before relying on snapshots. The operator must detect snapshot support on startup. Coordinate the database recovery point with a snapshot of the Drive PVC while writers are stopped. A ScheduledBackup alone omits the files.
+For large installations, configure operator-native `database.cnpg.plugins`, `backup`, `scheduledBackup` and `monitoring` values as needed. The chart supplies the cluster reference. The [CloudNativePG backup guide](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/docs/src/backup.md) covers six-field schedules, the Barman Cloud plugin and volume snapshots. Install snapshot CRDs, a controller and a compatible CSI driver before relying on snapshots. The operator must detect snapshot support on startup. Coordinate the database recovery point with a snapshot of the Drive PVC while writers are stopped. A ScheduledBackup alone omits the files. [Rehearse the recovery](#recover-a-database-backup) before relying on it.
+
+### Recover a database backup
+
+Use this for backups taken by CloudNativePG, including every S3 deployment. The chart passes `database.cnpg.recovery` to the operator's `bootstrap.recovery` and `database.cnpg.externalClusters` to its field of the same name. The [recovery guide](https://github.com/cloudnative-pg/cloudnative-pg/blob/v1.31.0/docs/src/recovery.md) lists all settings. Start from the [example values](../../deploy/helm/recovery.yaml).
+
+The operator reads these settings only when it creates a Cluster. They never change or rewind an existing one. The default chart also **keeps** the old Cluster after an uninstall. Recover under a new release name, which gives the database a new name as well.
+
+1. **Fence the old installation.** Stop its API pods, routes and any automation that could restart them. Two installations must never use the same bucket prefix or file volume. The recovered server also deletes objects, so for a rehearsal use a **copy** of the objects under a separate prefix or volume.
+2. **Choose matching objects.** They must include everything the database referenced at the recovery point. Deleted S3 objects stay for only seven days by default, so an older point needs retained object versions. Keep the installation marker. After losing just the database, the original prefix or data volume can be reused.
+3. **Prepare the namespace.** Create the ObjectStore or VolumeSnapshot and its credentials, the S3, OIDC and operator Secrets, and the certificates that the values refer to. For file storage, set `persistence.existingClaim` to a volume that holds the matching files. The operator generates a new database password and CA for the recovered Cluster.
+4. **Set the source.** Point `externalClusters` at the old archive. Its `serverName` is the old Cluster, `<fullname>-db`. Give the new Cluster's own archive a different `serverName`. The operator refuses to archive into a location that already has data. Keep the PostgreSQL major version, and keep `max_connections`, `max_locks_per_transaction` and similar limits at least as high as before.
+5. **Create the database offline.** Keep the public origin and use the full private values. Pin the image release that wrote the backup.
+
+```sh
+helm install recovered charts/sync -n recovery --kube-context "$context" \
+  --create-namespace -f recovery-values.yaml -f deploy/helm/recovery.yaml \
+  --set maintenance=true --set ingress.enabled=false --set httpRoute.enabled=false \
+  --wait --timeout 10m
+kubectl --context "$context" -n recovery wait --for=condition=Ready \
+  cluster.postgresql.cnpg.io/recovered-sync-db --timeout=2h
+```
+
+With maintenance on, no API connects during the recovery. Check the recovered point before starting one.
+
+6. **Start one API without routes.** Upgrade with the same files, `maintenance=false` and, in cluster mode, `cluster.replicas=1`. A missing or different installation marker stops the server. Then run `helm test`, recover an account in a fresh browser, download a known file and check access revocations made after the recovery point.
+7. **Open traffic.** Enable the routes and remaining replicas and take a new base backup right away. Leave the recovery values in place for this release.
+
+For an existing external cluster or a recovery that you run outside the chart, connect the result with [`database.mode: external`](#use-an-existing-database) instead.
 
 ### Restore to a new release
 

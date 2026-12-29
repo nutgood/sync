@@ -1,0 +1,27 @@
+# Extra values that create the database from a CloudNativePG backup in object
+# storage. Follow "Recover a database backup" in charts/sync/README.md. Use a new
+# release name, or remove the lost Cluster first, since only creation reads these.
+database:
+  mode: cnpg
+  cnpg:
+    recovery:
+      source: origin
+      # Omit to replay the entire archive. Match the retained object versions.
+      recoveryTarget:
+        targetTime: "2026-12-01T03:00:00Z"
+    externalClusters:
+      - name: origin
+        plugin:
+          name: barman-cloud.cloudnative-pg.io
+          parameters:
+            # An ObjectStore in this namespace with read access to the old archive.
+            barmanObjectName: sync-backups
+            # The lost Cluster, named <fullname>-db by the chart.
+            serverName: team-sync-db
+    # Archive the new history separately. Never write into the source archive.
+    plugins:
+      - name: barman-cloud.cloudnative-pg.io
+        isWALArchiver: true
+        parameters:
+          barmanObjectName: sync-backups
+          serverName: recovered-sync-db

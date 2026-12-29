@@ -129,6 +129,38 @@ render --set-string 'database.cnpg.scheduledBackup.schedule=0 0 2 * * *' --set d
 accept 'kind: ScheduledBackup'
 accept 'name: team-sync-db'
 
+# Recovery replaces the empty database and nothing else.
+render
+accept 'initdb:'
+reject 'recovery:'
+reject 'externalClusters:'
+recovery=deploy/helm/recovery.yaml
+render -f "$recovery" --set maintenance=true
+reject 'initdb:'
+accept 'recovery:'
+accept 'database: sync'
+accept 'owner: sync'
+accept 'source: origin'
+accept 'targetTime: "2026-12-01T03:00:00Z"'
+accept 'externalClusters:'
+accept 'serverName: team-sync-db'
+accept 'serverName: recovered-sync-db'
+accept 'name: maintenance'
+render -f "$recovery" -f deploy/helm/cluster.yaml --set maintenance=true
+reject 'initdb:'
+accept 'replicas: 0'
+render --set 'database.cnpg.recovery.volumeSnapshots.storage.name=db-1'
+reject 'initdb:'
+accept 'name: db-1'
+render --set database.cnpg.recovery.backup.name=nightly
+accept 'name: nightly'
+invalid --set database.cnpg.recovery.source=origin
+invalid --set database.cnpg.recovery.recoveryTarget.targetTime=now
+invalid -f "$recovery" --set database.cnpg.recovery.backup.name=nightly
+invalid -f "$recovery" --set database.cnpg.recovery.owner=other
+invalid -f "$recovery" --set database.cnpg.recovery.secret.name=other
+invalid -f "$recovery" -f deploy/helm/external.yaml
+
 # The drain always ends before Kubernetes kills the pod.
 drain() {
     want=$1
