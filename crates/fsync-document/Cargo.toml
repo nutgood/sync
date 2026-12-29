@@ -10,6 +10,10 @@ description = "Bounded, deterministic Loro document updates for Sync"
 [lints]
 workspace = true
 
+[features]
+# Local resource limits for the integration test harness only.
+test-hooks = []
+
 [dependencies]
 fsync-crypto.workspace = true
 fsync-proto.workspace = true

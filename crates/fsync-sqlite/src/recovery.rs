@@ -59,8 +59,16 @@ pub struct RejectedChange {
     pub reason: Rejection,
 }
 impl RejectedChange {
-    pub(crate) fn new(entry: &Entry, err: &Error) -> Self {
-        Self {
+    /// Only a verdict about the event itself is a rejection. If this device
+    /// failed to read or merge the event, abort the scratch replay and keep
+    /// the previous projection and cursor so the same event can be retried.
+    pub(crate) fn from_error(entry: &Entry, err: Error) -> Result<Self> {
+        if matches!(&err, Error::Sync(_) | Error::Sql(_))
+            || matches!(&err, Error::Document(e) if e.is_local())
+        {
+            return Err(err);
+        }
+        Ok(Self {
             seq: entry.seq,
             id: entry.id,
             device: entry.device,
@@ -73,7 +81,7 @@ impl RejectedChange {
                 Error::Document(_) => Rejection::Document,
                 _ => Rejection::Invalid,
             },
-        }
+        })
     }
 }
 

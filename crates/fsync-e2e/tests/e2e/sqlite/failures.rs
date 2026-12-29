@@ -133,7 +133,7 @@ async fn repair_across_devices(case: Merged, phone_first: bool) {
 fn merged_rows_sqlite_cannot_store_are_repaired_on_every_device() {
     run_local(async {
         for case in unstorable() {
-            repair_across_devices(case, false).await;
+            Box::pin(repair_across_devices(case, false)).await;
         }
     });
 }
@@ -142,7 +142,7 @@ fn merged_rows_sqlite_cannot_store_are_repaired_on_every_device() {
 fn unstorable_rows_do_not_depend_on_the_log_order() {
     run_local(async {
         for case in unstorable() {
-            repair_across_devices(case, true).await;
+            Box::pin(repair_across_devices(case, true)).await;
         }
     });
 }
@@ -418,5 +418,60 @@ fn a_statement_has_the_same_effect_at_every_database_size() {
                 assert_eq!(cold.query(all, []).unwrap(), db.query(all, []).unwrap());
             }
         }
+    });
+}
+
+/// Running out of memory here cannot decide which transactions are valid.
+#[test]
+fn replay_retries_a_text_column_after_local_memory_pressure() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let user = env
+            .account(
+                &env.person("memory@example.org"),
+                "Desk",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = user.sync.space("notes").await.unwrap();
+        let schema = Schema::new("CREATE TABLE n(id INTEGER PRIMARY KEY, body TEXT)").column(
+            "n",
+            "body",
+            Merge::Text,
+        );
+        let mut writer = Database::open(&space, "notes", schema.clone())
+            .await
+            .unwrap();
+        writer
+            .execute("INSERT INTO n VALUES(1,'before')", [])
+            .await
+            .unwrap();
+        user.flush().await;
+        let mut reader = Database::open(&space, "notes", schema).await.unwrap();
+        let before = reader.status().through;
+        writer
+            .execute("UPDATE n SET body='after' WHERE id=1", [])
+            .await
+            .unwrap();
+        user.flush().await;
+        let limited = fsync_document::test_memory_budget(64);
+        let result = reader.refresh().await;
+        drop(limited);
+        assert!(
+            matches!(result, Err(Error::Document(fsync_document::Error::Memory))),
+            "{result:?}"
+        );
+        assert_eq!(reader.status().through, before);
+        assert!(reader.rejected().is_empty());
+        assert_eq!(
+            reader.query("SELECT body FROM n", []).unwrap().rows,
+            [[text("before")]]
+        );
+        reader.refresh().await.unwrap();
+        assert!(reader.rejected().is_empty());
+        assert_eq!(
+            reader.query("SELECT body FROM n", []).unwrap().rows,
+            [[text("after")]]
+        );
     });
 }

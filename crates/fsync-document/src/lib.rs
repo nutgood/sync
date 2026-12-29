@@ -319,16 +319,29 @@ fn failure(error: &LoroError, otherwise: Error) -> Error {
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-hooks")))]
 fn memory_budget() -> usize {
     MEMORY_BUDGET
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     static TEST_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(MEMORY_BUDGET) };
 }
-#[cfg(test)]
+/// Limit this test thread's document budget until the guard is dropped.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn test_memory_budget(bytes: usize) -> impl Drop {
+    struct Restore(usize, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_BUDGET.set(self.0);
+        }
+    }
+    Restore(TEST_BUDGET.replace(bytes), std::marker::PhantomData)
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
 fn memory_budget() -> usize {
     TEST_BUDGET.get()
 }

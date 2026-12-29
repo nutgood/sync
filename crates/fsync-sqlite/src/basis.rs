@@ -153,7 +153,9 @@ impl Basis {
                 reader.blocked_entry(draft).await?
             };
             if let Err(err) = state.apply(layout, generation, &e) {
-                state.rejected.push(crate::RejectedChange::new(&e, &err));
+                state
+                    .rejected
+                    .push(crate::RejectedChange::from_error(&e, err)?);
             }
         }
         state.apply(layout, generation, target)?;

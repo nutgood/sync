@@ -27,7 +27,7 @@ hex.workspace = true
 object_store = { version = "=0.14.2", default-features = false, features = ["aws"] }
 toml.workspace = true
 fsync-chunk.workspace = true
-fsync-document.workspace = true
+fsync-document = { workspace = true, features = ["test-hooks"] }
 fsync-sqlite.workspace = true
 blake3.workspace = true
 reqwest.workspace = true

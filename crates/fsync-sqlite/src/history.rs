@@ -198,7 +198,7 @@ impl Replay {
                     {
                         return Ok(false);
                     }
-                    self.rejected.push(RejectedChange::new(&e, &err));
+                    self.rejected.push(RejectedChange::from_error(&e, err)?);
                 }
                 let current = if generation == self.generation {
                     Some(&mut self.model)
