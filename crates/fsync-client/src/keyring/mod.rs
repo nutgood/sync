@@ -8,6 +8,7 @@ pub(crate) mod keys;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use fsync_proto::ErrorCode;
 use fsync_proto::chain::state::AccountState;
 use fsync_proto::codec::{DecodeError, Encode, from_slice, split_seq};
 use fsync_proto::ids::{self, AccountId, EntryHash, HEAD_0, Head, MemberId, SpaceId};
@@ -485,7 +486,9 @@ async fn check_one_ref(
 }
 
 /// The parent's keyring view, refreshed once from the server into a scratch state when
-/// `refresh` (C-8.2: "refetch P's keyring once").
+/// `refresh` (C-8.2: "refetch P's keyring once"). `None` when this account cannot read the
+/// parent, including one it was removed from: the known view then stops at the removal and
+/// says nothing about later entries.
 async fn parent_view(
     inner: &Inner,
     p: &SpaceId,
@@ -504,6 +507,10 @@ async fn parent_view(
     let after = v.state.len().checked_sub(2);
     let body = match inner.api.keyring_get(p, after, cell.base()).await {
         Ok(b) => b,
+        Err(Error::NotFound) => return Ok(None),
+        Err(e) if matches!(e.code(), Some(ErrorCode::NotMember | ErrorCode::NotFound)) => {
+            return Ok(None);
+        }
         Err(_) => return Ok(Some((*v).clone())),
     };
     let Ok(raw) = split_seq(&body) else {
@@ -603,9 +610,12 @@ async fn check_parent_rules(
                     .mount_keys()
                     .position(|(_, pk, _)| pk.as_bytes() == k)
             };
-            if named.iter().any(|k| index_of(&pv, k).is_none())
-                && let Some(fresh) = parent_view(inner, &p, true).await?
-            {
+            if named.iter().any(|k| index_of(&pv, k).is_none()) {
+                // A member of S' alone cannot check these keys (spec 7.5). The entry's
+                // signature and its signer's role in S' were checked like any other.
+                let Some(fresh) = parent_view(inner, &p, true).await? else {
+                    return Ok(());
+                };
                 pv = fresh;
             }
             // Previous ParentWrap of S (entries before this one).

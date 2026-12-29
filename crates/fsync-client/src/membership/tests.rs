@@ -732,6 +732,54 @@ fn inherited_access_follows_the_nearest_direct_grant() {
     assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (None, None));
 }
 
+/// A member removed from R keeps an old copy of its keyring. New mount keys and members of
+/// R that the copy lacks are not tampering in the spaces they can still read.
+#[test]
+fn a_former_parent_member_trusts_later_child_entries() {
+    let (_srv, a, b, who, [r, c, d]) = overlapping("former");
+    block_on(b.flush()).unwrap();
+    assert!(
+        b.inner
+            .space_cell(&r.id())
+            .is_some_and(|c| c.view().is_some())
+    );
+    block_on(r.remove_member(who)).unwrap();
+    for _ in 0..2 {
+        block_on(crate::membership::rotate(
+            &a.inner,
+            r.id(),
+            Vec::new(),
+            true,
+        ))
+        .unwrap();
+    }
+    block_on(r.put(
+        "/later/y",
+        PutSource::Bytes(b"Y".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let later = block_on(a.space_by_id(promote_path(&a, r.id(), "/later"))).unwrap();
+    let record = held(&a, &c, who).unwrap();
+    block_on(crate::membership::add_member(
+        &a.inner,
+        later.id(),
+        record,
+        true,
+        None,
+    ))
+    .unwrap();
+    block_on(b.flush()).unwrap();
+    for (space, path, bytes) in [(&d, "/x", b"X"), (&later, "/y", b"Y")] {
+        assert!(!b.inner.space_cell(&space.id()).unwrap().is_faulted());
+        let copy = block_on(b.space_by_id(space.id())).unwrap();
+        let node = block_on(copy.node(path)).unwrap().unwrap();
+        assert_eq!(block_on(node.read_all()).unwrap(), bytes);
+    }
+    assert!(!b.inner.space_cell(&c.id()).unwrap().is_faulted());
+}
+
 /// Older clients copied the higher grant's role past the nearer grant. The next change to
 /// either grant, here a removal, takes back what the nearer one does not allow.
 #[test]
