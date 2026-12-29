@@ -5,9 +5,13 @@ import Foundation
 /// The domain has a narrow request interface. Only Drive owns the SDK and
 /// a path inside a private temporary directory. Never expose the worker pipe.
 package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
+    private struct Job {
+        let task: Task<Void, Never>
+        let saves: Bool
+    }
     private weak var worker: Worker?
     private let lock = NSLock()
-    private var jobs: [String: Task<Void, Never>] = [:]
+    private var jobs: [String: Job] = [:]
     private var active = true
     private let progress: @Sendable (String, Int64, Int64) -> Void
 
@@ -31,24 +35,42 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
     package func invalidate() {
         let tasks = lock.withLock {
             active = false
-            return Array(jobs.values)
+            return jobs.values.map(\.task)
         }
         tasks.forEach { $0.cancel() }
     }
 
+    package var saving: Bool { lock.withLock { jobs.values.contains(where: \.saves) } }
+
+    /// Accept nothing new, but let running saves answer first. The system
+    /// repeats a save without an answer, possibly after both sides changed.
+    package func finish(within limit: Duration) async {
+        let others = lock.withLock {
+            active = false
+            return jobs.values.filter { !$0.saves }.map(\.task)
+        }
+        others.forEach { $0.cancel() }
+        let deadline = ContinuousClock.now + limit
+        while saving, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        invalidate()
+    }
+
     package func cancel(_ ticket: String) {
-        lock.withLock { jobs[ticket] }?.cancel()
+        lock.withLock { jobs[ticket]?.task }?.cancel()
     }
 
     package func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void) {
         let failed = Data(#"{"fault":"unavailable"}"#.utf8)
+        let query = request.count < 512 * 1024
+            ? (try? JSONDecoder().decode(FinderQuery.self, from: request)) : nil
         let accepted = lock.withLock {
             guard active, jobs[ticket] == nil, jobs.count < 48, UUID(uuidString: ticket) != nil,
-                  request.count < 512 * 1024, let worker else { return false }
-            jobs[ticket] = Task.detached(priority: .userInitiated) { [self] in
+                  let query, let worker else { return false }
+            let task = Task.detached(priority: .userInitiated) { [self] in
                 defer { lock.withLock { jobs[ticket] = nil } }
                 do {
-                    let query = try JSONDecoder().decode(FinderQuery.self, from: request)
                     let answer = try await withTaskCancellationHandler {
                         try await process(worker, ticket, query, file)
                     } onCancel: {
@@ -64,6 +86,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                     refused()
                 }
             }
+            jobs[ticket] = Job(task: task, saves: query.changesTree)
             return true
         }
         if !accepted {

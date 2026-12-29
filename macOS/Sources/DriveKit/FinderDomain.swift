@@ -42,6 +42,7 @@ package final class FinderDomain {
     private var connection: NSXPCConnection?
     private var host: FinderHost?
     private var binding: Task<Void, Never>?
+    private var closing: Task<Void, Never>?
     private var signals: Task<Void, Never>?
     private var requestID = UUID()
     private var changedParents: Set<String> = []
@@ -108,6 +109,10 @@ package final class FinderDomain {
                 }
             }
             do {
+                // The extension drops the old channel for a new one, with
+                // any answer that is still on its way.
+                await closing?.value
+                try Task.checkCancellation()
                 let existing = try await system.registration(identifier)
                 try Task.checkCancellation()
                 let target: FinderSystem.Registration
@@ -265,6 +270,25 @@ package final class FinderDomain {
         signals = nil
     }
 
+    /// Stop, and wait until running saves have answered.
+    package func close() async {
+        stop()
+        await closing?.value
+    }
+
+    /// Hand the channel over to the saves that still need it. Everything else
+    /// about this session ends right away.
+    private func finishSaves() {
+        guard let host, let connection, host.saving else { return }
+        self.host = nil
+        self.connection = nil
+        closing = Task {
+            await host.finish(within: .seconds(5))
+            // Answers are sent in order. Close the channel after the last one.
+            connection.scheduleSendBarrierBlock { connection.invalidate() }
+        }
+    }
+
     package func stop() {
         suspended = true
         changes = []
@@ -275,6 +299,7 @@ package final class FinderDomain {
         requestID = UUID()
         binding?.cancel()
         binding = nil
+        finishSaves()
         closeChannel()
         state.busy = false
     }
@@ -282,9 +307,10 @@ package final class FinderDomain {
     package func remove() async throws -> URL? {
         let pending = binding
         stop()
-        await pending?.value
         state.busy = true
         defer { state.busy = false }
+        await pending?.value
+        await closing?.value
         let saved = try await Self.remove(identifier, system)
         state = State()
         return saved

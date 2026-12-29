@@ -1,6 +1,8 @@
 import DriveKit
+@testable import DriveProvider
 @testable import DriveUI
 import FileProvider
+import FinderKit
 import Foundation
 import XCTest
 
@@ -12,6 +14,7 @@ final class DisconnectTests: XCTestCase {
     private var folder = URL(fileURLWithPath: "/")
     private var registered = true
     private var opened = 0
+    private var link: ProviderLink?
     private var removals = 0
     private var failRemoval = false
     private var unsent = false
@@ -26,6 +29,13 @@ final class DisconnectTests: XCTestCase {
         id=${id%%[!0-9]*}
         case "$line" in
             *'"action":"crash"'*) exit 3 ;;
+            *'"action":"finder"'*)
+                (
+                    touch saving
+                    while [ ! -e release ]; do sleep 0.05; done
+                    printf '{"id":%s,"result":{"finder":%s}}\n' "$id" "$(cat answer)"
+                ) &
+                continue ;;
             *'"action":"disconnect"'*)
                 if [ -e refuse ]; then
                     printf '{"id":%s,"error":"Wait for pending changes to finish before disconnecting."}\n' "$id"
@@ -85,7 +95,9 @@ final class DisconnectTests: XCTestCase {
             },
             open: { _ in
                 self.opened += 1
-                throw NSFileProviderError(.serverUnreachable)
+                guard let link = self.link else { throw NSFileProviderError(.serverUnreachable) }
+                let connection = NSXPCConnection(listenerEndpoint: try link.makeListenerEndpoint())
+                return FinderSystem.Channel(manager: nil, connection: connection)
             },
             unsent: { _ in self.unsent },
             pause: { _ in try await Task.sleep(for: .seconds(3600)) }
@@ -105,6 +117,88 @@ final class DisconnectTests: XCTestCase {
             guard ContinuousClock.now < deadline else { throw DriveError.message("Timed out: " + label) }
             try await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    /// Connect the extension's side and leave one save waiting for the helper.
+    private func beginSave(_ model: DriveModel) async throws -> Task<ProviderItem, Error> {
+        let link = ProviderLink(id)
+        self.link = link
+        try await connect(model)
+        try await wait("Finder") { model.finder.connected }
+        let node = String(repeating: "a", count: 32)
+        let answer = #"{"item":{"id":"\#(node)","parent":"\#(FinderWire.root)","name":"Plan.md","folder":false,"size":4,"#
+            + #""version":"v2","metadata":"m","pinned":false,"readOnly":false},"refetch":false}"#
+        try Data(answer.utf8).write(to: folder.appendingPathComponent("answer"))
+        let edited = folder.appendingPathComponent("edited")
+        try Data("Plan".utf8).write(to: edited)
+        var query = FinderQuery("write", node: node)
+        query.version = "v1"
+        let save = Task { [query] in
+            try await ProviderFiles.save(query, from: edited, link: link, progress: Progress(totalUnitCount: 1))
+        }
+        try await wait("save") { FileManager.default.fileExists(atPath: self.folder.appendingPathComponent("saving").path) }
+        return save
+    }
+
+    private func release() throws { try Data().write(to: folder.appendingPathComponent("release")) }
+
+    func testARunningSaveAnswersAfterTheSessionEnds() async throws {
+        let model = makeModel()
+        let save = try await beginSave(model)
+        let link = try XCTUnwrap(link)
+        defer { link.invalidate() }
+        try writeStatus("login")
+        model.send("refresh")
+        try await wait("login") { model.status?.phase == "login" }
+        XCTAssertFalse(model.finder.connected)
+        do {
+            _ = try await link.request(FinderQuery("anchor"))
+            XCTFail("A request was accepted without a session")
+        } catch { XCTAssertEqual((error as? NSFileProviderError)?.code, .serverUnreachable) }
+        // Signing in again must not cut off the old channel either.
+        try writeStatus("ready")
+        model.send("refresh")
+        try await wait("ready") { model.status?.ready == true }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(opened, 1)
+        try release()
+        let saved = try await save.value
+        XCTAssertEqual(saved.record.version, "v2")
+        try await wait("second channel") { model.finder.connected }
+        XCTAssertEqual(opened, 2)
+        await model.stop()
+    }
+
+    func testARunningSaveAnswersBeforeDriveQuits() async throws {
+        let model = makeModel()
+        let save = try await beginSave(model)
+        defer { link?.invalidate() }
+        let quit = Task { await model.stop() }
+        try await wait("closed session") { !model.finder.connected }
+        XCTAssertNotNil(model.worker)
+        try release()
+        let saved = try await save.value
+        XCTAssertEqual(saved.record.version, "v2")
+        await quit.value
+        XCTAssertNil(model.worker)
+    }
+
+    func testASaveThatNeverAnswersCannotHoldUpQuitting() async throws {
+        let worker = try Worker(executable: folder.appendingPathComponent("helper"), directory: folder)
+        let host = FinderHost(worker)
+        let answered = expectation(description: "The save got an answer")
+        var query = FinderQuery("move", node: String(repeating: "a", count: 32))
+        query.name = "Plan.md"
+        host.perform(UUID().uuidString, request: try JSONEncoder().encode(query), file: nil) { _ in answered.fulfill() }
+        XCTAssertTrue(host.saving)
+        let start = ContinuousClock.now
+        await host.finish(within: .milliseconds(200))
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(3))
+        try Data(#"{"fault":"cancelled"}"#.utf8).write(to: folder.appendingPathComponent("answer"))
+        try release()
+        await fulfillment(of: [answered], timeout: 5)
+        try await wait("finished save") { !host.saving }
+        await worker.waitForExit()
     }
 
     func testRefusedDisconnectLeavesFinderAlone() async throws {

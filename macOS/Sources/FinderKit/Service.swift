@@ -72,6 +72,7 @@ package struct FinderQuery: Codable, Sendable {
     }
     package var writesBytes: Bool { op == "write" || (op == "create" && folder == false) }
     package var downloads: Bool { op == "fetch" }
+    package var changesTree: Bool { ["create", "write", "move", "delete"].contains(op) }
 }
 
 package struct FinderReply: Codable, Sendable {

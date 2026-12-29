@@ -14,9 +14,10 @@ package struct FinderSystem {
         }
     }
     package struct Channel {
-        package let manager: NSFileProviderManager
+        /// Only a registered domain has one. Tests answer without it.
+        package let manager: NSFileProviderManager?
         package let connection: NSXPCConnection
-        package init(manager: NSFileProviderManager, connection: NSXPCConnection) {
+        package init(manager: NSFileProviderManager?, connection: NSXPCConnection) {
             self.manager = manager
             self.connection = connection
         }

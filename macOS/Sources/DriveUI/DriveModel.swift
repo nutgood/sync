@@ -656,12 +656,12 @@ package final class DriveModel: ObservableObject {
 
     package func stop() async {
         closing = true
-        domain?.stop()
         stopRetryingWatches()
         cancelLogin()
         watcher = nil
         locationWatches = [:]
         watched = nil
+        await domain?.close()
         await worker?.waitForExit()
         worker = nil
         forgetWorkerState()
