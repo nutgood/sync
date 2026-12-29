@@ -2358,7 +2358,8 @@ C-22 SI-12), the `HistoryWrap` of `SEK_e`, `wraps` to exactly the remaining non-
 members and links (current `key_id`/`key_gen`), and, for descendants, `parent_wrap`
 `{wrapped, mount_public, mount_key_id}` to the parent's **new** mount public (the parent's
 epoch entry is earlier in the same request). Inherited removals are applied to descendants
-only by the space where the membership is direct. Removing a **link** from a space still
+only by the space where the membership is direct, and not beneath another direct grant of
+the member (client-27). Removing a **link** from a space still
 rotates that space's mount key and re-keys every descendant as above, but the descendants
 get no removal entry (links are never inherited, C-14.6): each gets only its epoch entry
 (new SEK, new DK, new mount pair, `HistoryWrap`, `parent_wrap` to the parent's new mount
@@ -4601,3 +4602,42 @@ refused before the removal began leaves no replacement.
   the request changed. The device list shows the actual result.
 - If the account was reset, its chain is `unauthorized` for the identity.
   `await_enrollment` returns that error until `cancel_enrollment` is called.
+
+## Implementation note client-27 (overlapping grants and early service renewal, C-14.1, C-14.3, C-14.5)
+
+- **Nearest direct grant.** Role, limit and expiry changes and removals update a mounted
+  descendant's inherited record only when no space in between holds a direct record of the
+  member. Beneath such a nearer grant the record keeps, or is set back to, that grant's
+  role, expiry, byte limit and checkpoint permission. A removal still rotates every
+  descendant's epoch. See server.md note server-spaces-3 for the server's rules, existing
+  data and the case that is not covered.
+- **Former members of the parent.** Someone removed from R but still in C holds an old copy
+  of R's keyring. If the server refuses to refresh it, the C-8.2 checks of a mounted
+  genesis and of parent mount keys do not apply, as for anyone who was never in R (spec
+  7.5). They used to report tampering and stop C after R's next rotation. Signatures,
+  signer roles and the order of the mount keys still known are checked as before. A server
+  could refuse falsely, which only hides a wrong parent key that an admin of C signed.
+- **Older servers** require the inherited removal everywhere. Only after such a refusal,
+  `remove_member` repeats the request the older way. The member is then removed as asked
+  but also loses the descendants of the nearer grant, as before. Role, limit and expiry
+  changes are not repeated, since that could raise access. They fail without effect until
+  the server is upgraded. Upgrade servers before clients.
+- **Early renewal.** `delegate_namespace` with a later expiry extends current direct
+  service grants with one `member` change and its inherited copies. The other rights and
+  the key reference stay the same. `Maintenance::renewed` lists them.
+- A grant is extended only if the new policy includes all of its rights: role, checkpoint
+  permission, byte limit and retained history. A broader grant keeps its expiry, and the
+  policy replaces it once this replica has removed it as expired. Access can pause in
+  between.
+- The call stores the keyring index of each grant it saw, under `machine-renewal-v1` in
+  `secrets`, together with the policy. Any later change of that grant makes the index
+  stale, so a policy never overrides a newer decision by an admin. A lost response or
+  restart resumes from the same rows. Older versions of the app ignore them.
+- Tests: `membership::tests::inherited_access_follows_the_nearest_direct_grant`,
+  `a_former_parent_member_trusts_later_child_entries`,
+  `removal_takes_back_rights_an_older_client_copied_too_far`,
+  `overlapping_removal_works_on_an_older_server`, and the e2e tests
+  `membership::overlapping_grants_keep_the_narrower_access`,
+  `machines::active_namespace_policy_can_be_renewed_early`,
+  `early_renewal_grants_only_the_requested_rights` and
+  `an_interrupted_early_renewal_resumes`.

@@ -811,7 +811,7 @@ choice or negotiate an alternative. D-21 records a resolved milestone gap.
   Tag descriptors stay out of the child. Add this distinction to the
   promotion and snapshot formats.
 
-**7.5-4 Overlapping direct grants.** [server-spaces-3, client-26]
+**7.5-4 Overlapping direct grants.** [server-spaces-3, client-27]
 - Spec 7.4 step 5: "The same change, marked inherited, is applied to every space mounted
   beneath this one". It does not cover a member who also has a direct grant in between.
   Applied literally, removing the higher grant also ends access that the lower one gives.

@@ -82,7 +82,7 @@ fn admin_check(inner: &Inner, d: &Draft, id: &Identity) -> Result<(), Error> {
 
 /// The direct grant that `d`, mounted beneath `s`, inherits `member`'s access from: the
 /// nearest direct record above `d`, no higher than `s`. `at_s` is the record this request
-/// leaves in `s` (`None` after a removal). Implementation note client-26.
+/// leaves in `s` (`None` after a removal). Implementation note client-27.
 fn nearest_grant(
     inner: &Inner,
     s: &SpaceId,
@@ -512,6 +512,26 @@ pub(crate) async fn set_writer_limit(
             ));
         }
         r.byte_limit = limit;
+        Ok(())
+    })
+    .await
+}
+
+/// Extends a service's current direct grant and its inherited copies to `expires` (Unix
+/// seconds) without changing its other rights. `check` runs like in [`add_member_checked`].
+pub(crate) async fn extend_machine(
+    inner: &Inner,
+    s: SpaceId,
+    member: MemberId,
+    expires: u64,
+    check: impl Fn(&SpaceCell) -> Result<(), Error>,
+) -> Result<(), Error> {
+    change_member(inner, s, member, |cell, r| {
+        check(cell)?;
+        if r.kind != MemberKind::Machine || r.expires.is_none_or(|t| t >= expires) {
+            return Err(Error::InvalidArgument("nothing to extend".into()));
+        }
+        r.expires = Some(expires);
         Ok(())
     })
     .await

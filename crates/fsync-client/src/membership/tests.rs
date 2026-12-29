@@ -701,7 +701,7 @@ fn rights(a: &Sync, s: &crate::Space, who: crate::AccountId) -> Option<(Role, bo
     held(a, s, who).map(|r| (r.role, r.inherited))
 }
 
-/// Implementation note client-26: a space mounted beneath a direct grant follows that
+/// Implementation note client-27: a space mounted beneath a direct grant follows that
 /// grant, whatever happens to a second direct grant higher up.
 #[test]
 fn inherited_access_follows_the_nearest_direct_grant() {

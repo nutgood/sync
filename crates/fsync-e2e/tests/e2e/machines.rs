@@ -637,6 +637,167 @@ fn expired_namespace_policy_can_be_renewed_explicitly() {
     })
 }
 
+/// An early renewal extends the current grant, once, and only as far as the owner asked.
+#[test]
+fn active_namespace_policy_can_be_renewed_early() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let s = owner.sync.space("Drive").await.unwrap();
+        let folder = s.mkdir("/Folder").await.unwrap();
+        put(&s, "/Folder/hello", b"Hello").await;
+        owner.flush().await;
+        let (service, account) = service(&env, &owner).await;
+        let after = |secs: u64| env.clock(0).now_ms() + secs * 1000;
+        let reader = |secs| MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(after(secs))
+        };
+        let registry = owner.sync.machines();
+        registry
+            .delegate_namespace(account, reader(60))
+            .await
+            .unwrap();
+        // The copy in a mounted folder has to be extended too.
+        let child = folder
+            .share(crate::sharing::opts(
+                "friend@drive.invalid",
+                Role::Reader,
+                true,
+                fsync_client::Delivery::SelfDelivered,
+            ))
+            .await
+            .unwrap()
+            .space_id;
+        let inner = owner.sync.space_by_id(child).await.unwrap();
+        env.advance(Duration::from_secs(30));
+
+        let renewed = reader(600);
+        let done = registry.delegate_namespace(account, renewed).await.unwrap();
+        assert_eq!(done.renewed, [(s.id(), account)]);
+        assert!(done.granted.is_empty() && done.removed.is_empty());
+        let until = renewed.expires_at_ms / 1000 * 1000;
+        for space in [&s, &inner] {
+            assert_eq!(space.machine_members().unwrap()[0].expires_at_ms, until);
+        }
+        let n = s.info().await.unwrap().keyring_n;
+        assert_eq!(registry.maintain().await.unwrap(), Default::default());
+        assert_eq!(s.info().await.unwrap().keyring_n, n, "one entry is enough");
+
+        env.advance(Duration::from_secs(60));
+        owner.flush().await;
+        service.flush().await.unwrap();
+        let copy = service.space_by_id(child).await.unwrap();
+        assert_eq!(read(&copy, "/hello").await.unwrap(), b"Hello");
+        assert!(copy.checkpoints().await.is_ok());
+
+        // The renewed grant still ends, and its removal is still honored.
+        env.advance(Duration::from_secs(600));
+        assert!(copy.checkpoints().await.is_err());
+        owner.flush().await;
+        assert!(s.machine_members().unwrap().is_empty());
+        assert!(inner.machine_members().unwrap().is_empty());
+    })
+}
+
+/// A renewal never lengthens rights the new policy does not include, and never overrides
+/// a grant the owner changed after it.
+#[test]
+fn early_renewal_grants_only_the_requested_rights() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let s = owner.sync.space("Drive").await.unwrap();
+        put(&s, "/hello", b"Hello").await;
+        owner.flush().await;
+        let (_service, account) = service(&env, &owner).await;
+        let now = || env.clock(0).now_ms();
+        let with_history = |grant| MachineGrant {
+            with_history: true,
+            ..grant
+        };
+        let registry = owner.sync.machines();
+        let writer = with_history(MachineGrant::writer(now() + 60_000));
+        s.delegate_machine(account, writer).await.unwrap();
+
+        // Writer now, reader for longer: write access ends when it was going to.
+        let reader = with_history(MachineGrant::reader(now() + 600_000));
+        let done = registry.delegate_namespace(account, reader).await.unwrap();
+        assert_eq!(done, Default::default());
+        let held = s.machine_members().unwrap()[0];
+        assert_eq!(held.role, Role::Writer);
+        assert_eq!(held.expires_at_ms, writer.expires_at_ms / 1000 * 1000);
+        env.advance(Duration::from_secs(70));
+        let done = registry.maintain().await.unwrap();
+        assert_eq!(done.removed, [(s.id(), account)]);
+        assert_eq!(done.granted, [(s.id(), account)]);
+        let held = s.machine_members().unwrap()[0];
+        assert_eq!(held.role, Role::Reader);
+        assert_eq!(held.expires_at_ms, reader.expires_at_ms / 1000 * 1000);
+
+        // A narrower grant is extended with its own rights.
+        let wider = with_history(MachineGrant::writer(now() + 900_000));
+        let done = registry.delegate_namespace(account, wider).await.unwrap();
+        assert_eq!(done.renewed, [(s.id(), account)]);
+        assert_eq!(s.machine_members().unwrap()[0].role, Role::Reader);
+
+        // The owner then replaces it with a shorter grant. The policy leaves it alone,
+        // both while it lasts and after it expires.
+        s.remove_member(account).await.unwrap();
+        let short = with_history(MachineGrant::reader(now() + 60_000));
+        s.delegate_machine(account, short).await.unwrap();
+        assert_eq!(registry.maintain().await.unwrap(), Default::default());
+        let held = s.machine_members().unwrap()[0];
+        assert_eq!(held.expires_at_ms, short.expires_at_ms / 1000 * 1000);
+        env.advance(Duration::from_secs(70));
+        let done = registry.maintain().await.unwrap();
+        assert_eq!(done.removed, [(s.id(), account)]);
+        assert!(done.granted.is_empty() && done.renewed.is_empty());
+    })
+}
+
+/// A renewal survives an interruption between recording the policy and signing it.
+#[test]
+fn an_interrupted_early_renewal_resumes() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let s = owner.sync.space("Drive").await.unwrap();
+        put(&s, "/hello", b"Hello").await;
+        owner.flush().await;
+        let (_service, account) = service(&env, &owner).await;
+        let grant = |secs: u64| MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(env.clock(0).now_ms() + secs * 1000)
+        };
+        let registry = owner.sync.machines();
+        registry
+            .delegate_namespace(account, grant(60))
+            .await
+            .unwrap();
+        env.advance(Duration::from_secs(20));
+        owner
+            .net
+            .on_request(Matcher::call(calls::KEYRING_APPEND), |_| {
+                Some(fsync_e2e::Pre::Fail(fsync_client::TransportError::Broken(
+                    "connection lost".into(),
+                )))
+            });
+        let renewed = grant(600);
+        assert!(registry.delegate_namespace(account, renewed).await.is_err());
+        owner.net.clear_rules();
+        let sid = s.id();
+        drop((s, registry));
+        let owner = owner.restart(&env).await;
+        owner.flush().await;
+        let s = owner.sync.space_by_id(sid).await.unwrap();
+        assert_eq!(
+            s.machine_members().unwrap()[0].expires_at_ms,
+            renewed.expires_at_ms / 1000 * 1000
+        );
+    })
+}
+
 /// The server stops an expired service by itself. Its record must not stop the owner from
 /// sharing another folder before the next cleanup.
 #[test]
