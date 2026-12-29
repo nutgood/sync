@@ -1674,6 +1674,7 @@ dependencies = [
  "tower",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

@@ -5,7 +5,7 @@ use fsync_client::{
     Error, MetaValue, PutOptions, PutSource, Space, SpaceId, Sync,
     blobs::BlobRef,
     metadata::{MetaSchema, MetaType},
-    streams::Entry,
+    streams::{Entry, EntryId, StreamReader},
     views::{View, ViewDef, ViewField, ViewQuery, ViewRead, ViewValue},
 };
 use serde_json::{Value, json};
@@ -50,6 +50,32 @@ fn reduce(total: &mut u64, entry: &Entry) -> std::result::Result<(), Error> {
     };
     Ok(())
 }
+
+/// Replace the stream's verified prefix with its total. The total and the
+/// position it covers must come from the same reader. A second reader could
+/// already see a later play, which would then be counted in the total and
+/// again after it. The guard rejects the write if a grant without history
+/// arrives in between, since the older total would reveal earlier plays.
+async fn compact(reader: &StreamReader) -> std::result::Result<(EntryId, u64), Error> {
+    let mut total = 0;
+    reader
+        .replay(|entry| {
+            // A queued play has no position in the log yet, so the prefix
+            // cannot cover it. A queued replacement only covers verified plays
+            // and already hides them from this reader. Start from its total.
+            if entry.pending && entry.through == 0 {
+                return Ok(());
+            }
+            reduce(&mut total, entry)
+        })
+        .await?;
+    let id = reader
+        .guarded()
+        .compact(reader.verified(), &total.to_be_bytes())
+        .await?;
+    Ok((id, total))
+}
+
 async fn item(
     space: &Space,
     name: &str,
@@ -209,13 +235,9 @@ impl Playground {
             }
             "app-compact" => {
                 space.flush().await?;
-                let through = stream.stream().reader().await?.verified();
-                let total = stream.state().await?;
-                let entry = stream
-                    .stream()
-                    .compact(through, &total.to_be_bytes())
-                    .await?;
-                Ok(json!({"id":hex::encode(entry),"through":through,"count":total}))
+                let reader = stream.stream().reader().await?;
+                let (entry, total) = compact(&reader).await?;
+                Ok(json!({"id":hex::encode(entry),"through":reader.verified(),"count":total}))
             }
             "app-add" => {
                 item(
@@ -262,5 +284,62 @@ impl Playground {
             }
             _ => Err("Unknown application operation".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn play(space: &Space, n: u64) {
+        let log = space.stream(STREAM, 1).unwrap();
+        log.append(&n.to_be_bytes()).await.unwrap();
+    }
+
+    async fn total(space: &Space) -> u64 {
+        let stream = space.register_type(STREAM, 1, reduce).unwrap();
+        stream.state().await.unwrap()
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn saved_total_counts_each_play_once() {
+        let lab = Playground::open(false).await.unwrap();
+        for op in ["seed", "app-open"] {
+            lab.execute(&json!({"op":op,"device":0})).await.unwrap();
+        }
+        let sync = &lab.devices[0].sync;
+        let space = sync
+            .space_by_id(lab.recordings.get().unwrap())
+            .await
+            .unwrap();
+        space.flush().await.unwrap();
+        let log = space.stream(STREAM, 1).unwrap();
+        let reader = log.reader().await.unwrap();
+        // One play is confirmed after the reader, another is still queued.
+        play(&space, 10).await;
+        space.flush().await.unwrap();
+        play(&space, 100).await;
+        assert_eq!(compact(&reader).await.unwrap().1, 1);
+        assert_eq!(total(&space).await, 111);
+        space.flush().await.unwrap();
+        assert_eq!(total(&space).await, 111);
+        // A reader with a queued play and a queued replacement.
+        play(&space, 1000).await;
+        let queued = log.reader().await.unwrap();
+        assert_eq!(compact(&queued).await.unwrap().1, 111);
+        assert_eq!(total(&space).await, 1111);
+        let again = log.reader().await.unwrap();
+        assert_eq!(compact(&again).await.unwrap().1, 111);
+        assert_eq!(total(&space).await, 1111);
+        space.flush().await.unwrap();
+        assert_eq!(total(&space).await, 1111);
+        // The command itself uses the same path.
+        let saved = lab
+            .execute(&json!({"op":"app-compact","device":0}))
+            .await
+            .unwrap();
+        assert_eq!(saved["count"], 1111);
+        space.flush().await.unwrap();
+        assert_eq!(total(&space).await, 1111);
     }
 }

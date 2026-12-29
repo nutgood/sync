@@ -79,6 +79,24 @@ contains only the verified portion.
 `state()` replays the stream each time. A reducer that understands complete
 replacement states can use `stream.compact(through, &state)` to replace a
 verified prefix. Handle an entry with nonzero `through` as an initialization.
+Take the state and `through` from the same reader, as `state()` opens another
+one and includes queued events. Otherwise an event that arrives in between is
+counted in the state and again after it.
+
+```rust
+let reader = counter.stream().reader().await?;
+let mut total = 0;
+// `reduce` is the reducer registered for this stream.
+reader.replay(|entry| {
+    // Queued events are not part of the verified prefix.
+    if entry.pending && entry.through == 0 { return Ok(()); }
+    reduce(&mut total, entry)
+}).await?;
+reader.guarded().compact(reader.verified(), &total.to_be_bytes()).await?;
+```
+
+`guarded()` rejects the replacement if a grant without history arrives after
+the reader was opened.
 The mosaic does not compact its stream. Each event fits in up to 64 parts of
 15 KiB, subject to the instance batch limit.
 
