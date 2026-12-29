@@ -84,6 +84,8 @@ Drive merges the edited text with changes made since the file was opened. The sa
 
 Open **Activity** (Command–2) to see current transfers and the last 100 local events. Finder fetches, saves, pins and exports appear alongside changes in the offline folder. Online additions and updates are listed separately from downloads. A saved edit is marked uploaded once the queue is confirmed. Clearing this list has no effect on files or their versions.
 
+If the account is full, the upload that doesn’t fit holds up later changes. Free up space, or choose **Cancel upload** next to it. An edited or new file in the offline folder then moves to **Recovered Files**, and an edited file returns to its last version in Drive. Deleting a new file before it was uploaded also cancels its upload.
+
 ### Folders and Finder downloads
 
 Open a folder from the table or expand it under **Folders**. Use Command–Down Arrow to open a selection, Command–Up Arrow to go up a level, or click a folder in the path above the table. **On This Mac** shows the paths to files in the offline mirror, linked locations and the Finder cache. **Some offline** means only part of a folder is available. macOS can reclaim cached file contents unless you choose **Keep Downloaded** in Finder.

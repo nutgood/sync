@@ -144,6 +144,15 @@ package struct PendingChange: Decodable, Identifiable {
     package let name, state: String
     package let blocked: String?
     package let bytes, time: UInt64
+    package let cancellable: Bool?
+
+    package var explanation: String {
+        switch blocked {
+        case nil: return state
+        case "quota_exceeded": return "Drive is full"
+        case let code?: return code.replacingOccurrences(of: "_", with: " ")
+        }
+    }
 }
 
 package struct Activity: Decodable, Identifiable {

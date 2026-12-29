@@ -543,3 +543,156 @@ fn a_finder_save_finished_during_sign_out_is_reported_and_kept_once() {
         assert_eq!(doc.read().await.unwrap().text(), "Monday. Tuesday.");
     });
 }
+
+/// Leave this many bytes free in the account.
+async fn leave_free(env: &TestEnv, web: &TestDevice, bytes: u64) {
+    let used = web.sync.usage().await.unwrap().account.used;
+    env.server
+        .set_account_quota(web.account().0, used + bytes)
+        .await;
+}
+
+impl Desk {
+    /// The blocked change, once the server refused it.
+    async fn blocked(&mut self) -> Value {
+        let blocked = |w: &Worker| {
+            let rows = w.pending.as_array()?;
+            rows.iter().find(|r| r["cancellable"] == true).cloned()
+        };
+        self.until("blocked upload", |w| blocked(w).is_some()).await;
+        blocked(&self.worker).unwrap()
+    }
+
+    async fn drained(&mut self) {
+        self.until("empty queue", |w| {
+            w.session().unwrap().status().pending_batches == 0 && !w.scanning && !w.waiting
+        })
+        .await;
+    }
+
+    /// The content of every file kept outside the visible folder.
+    fn recovered(&self) -> Vec<Vec<u8>> {
+        let mut out = vec![];
+        for entry in fs::read_dir(self.folder()).unwrap() {
+            let removed = entry.unwrap().path().join("Recovered");
+            for file in fs::read_dir(removed).into_iter().flatten() {
+                out.push(fs::read(file.unwrap().path()).unwrap());
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn deleting_a_file_that_does_not_fit_frees_the_queue() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/one.txt", b"one").await;
+        let mut desk = Desk::pair(env.clone(), &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        leave_free(&env, &web, 1 << 20).await;
+        let video = desk.folder().join("video.bin");
+        fs::write(&video, vec![7; 4 << 20]).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        desk.blocked().await;
+        fs::write(desk.folder().join("note.txt"), b"small").unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        desk.until("queued note", |w| {
+            w.items.iter().any(|i| i.path == "note.txt")
+        })
+        .await;
+        assert!(desk.sync().status().pending_batches >= 2);
+        fs::remove_file(&video).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        desk.drained().await;
+        web.flush().await;
+        let note = home.node("/note.txt").await.unwrap().expect("note");
+        assert_eq!(note.read_all().await.unwrap(), b"small");
+        assert!(home.node("/video.bin").await.unwrap().is_none());
+        assert_eq!(fs::read(desk.folder().join("note.txt")).unwrap(), b"small");
+        assert_eq!(fs::read(desk.folder().join("one.txt")).unwrap(), b"one");
+        assert!(desk.id("video.bin").is_none());
+    });
+}
+
+#[test]
+fn files_queued_behind_a_deleted_one_still_upload() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/one.txt", b"one").await;
+        let mut desk = Desk::pair(env.clone(), &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        leave_free(&env, &web, 0).await;
+        fs::write(desk.folder().join("a.txt"), b"first").unwrap();
+        fs::write(desk.folder().join("b.txt"), b"second").unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        desk.blocked().await;
+        desk.until("listing", |w| {
+            let known = |path| w.items.iter().any(|i| i.path == path);
+            known("a.txt") && known("b.txt")
+        })
+        .await;
+        fs::remove_file(desk.folder().join("a.txt")).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        desk.until("cancelled upload", |w| {
+            !w.items.iter().any(|i| i.path == "a.txt") && !w.scanning
+        })
+        .await;
+        assert_eq!(fs::read(desk.folder().join("b.txt")).unwrap(), b"second");
+        env.server.set_account_quota(web.account().0, 1 << 30).await;
+        desk.ok(json!({"action":"retry"})).await;
+        desk.drained().await;
+        web.flush().await;
+        let kept = home.node("/b.txt").await.unwrap().expect("b.txt");
+        assert_eq!(kept.read_all().await.unwrap(), b"second");
+        assert!(home.node("/a.txt").await.unwrap().is_none());
+        assert_eq!(fs::read(desk.folder().join("b.txt")).unwrap(), b"second");
+        assert!(desk.recovered().is_empty());
+    });
+}
+
+#[test]
+fn cancelling_a_blocked_upload_keeps_the_local_content() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/report.txt", b"in Drive").await;
+        let mut desk = Desk::pair(env.clone(), &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        leave_free(&env, &web, 1 << 20).await;
+        let report = desk.folder().join("report.txt");
+        let edit = vec![b'e'; 4 << 20];
+        fs::write(&report, &edit).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        let row = desk.blocked().await;
+        assert_eq!(row["blocked"], "quota_exceeded");
+        let cancel = json!({"action":"cancelUpload","intent":row["id"]});
+        desk.ok(cancel.clone()).await;
+        assert!(desk.call(cancel).await.is_err());
+        desk.drained().await;
+        desk.until("previous version", |_| {
+            fs::read(&report).is_ok_and(|b| b == b"in Drive")
+        })
+        .await;
+        assert!(desk.recovered() == [edit]);
+
+        // A new file goes to Recovered as well, and later uploads continue.
+        let video = desk.folder().join("video.bin");
+        fs::write(&video, vec![7; 4 << 20]).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        let row = desk.blocked().await;
+        desk.ok(json!({"action":"cancelUpload","intent":row["id"]}))
+            .await;
+        fs::write(desk.folder().join("note.txt"), b"small").unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        desk.until("recovered file", |_| !video.exists()).await;
+        assert!(desk.recovered().contains(&vec![7; 4 << 20]));
+        for _ in 0..100 {
+            desk.run_for(Duration::from_millis(100)).await;
+            web.flush().await;
+            if home.node("/note.txt").await.unwrap().is_some() {
+                return;
+            }
+        }
+        panic!("the next upload did not continue");
+    });
+}

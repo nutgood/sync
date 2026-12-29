@@ -34,6 +34,7 @@ mod editor;
 #[cfg(test)]
 mod finder_tests;
 pub(crate) mod locations;
+mod queue;
 mod quota;
 mod ranges;
 mod spaces;
@@ -206,6 +207,9 @@ enum Command {
         version: Option<fsync_client::VersionId>,
     },
     CancelTransfer,
+    CancelUpload {
+        intent: u64,
+    },
     History {
         node: NodeId,
     },
@@ -315,6 +319,8 @@ struct Worker {
     location_issues: BTreeMap<NodeId, String>,
     issues: Vec<Issue>,
     waiting: bool,
+    cancels: Vec<(u64, u64)>,
+    vanished: Option<(Vec<u64>, Instant)>,
     control: Rc<Control>,
     scanning: bool,
     refreshing: bool,
@@ -372,6 +378,8 @@ impl Worker {
             location_issues: BTreeMap::new(),
             issues: vec![],
             waiting: false,
+            cancels: vec![],
+            vanished: None,
             control: Rc::default(),
             scanning: false,
             refreshing: false,
@@ -937,6 +945,10 @@ impl Worker {
             Notice::Scanned(result) => {
                 self.scanning = false;
                 self.control.stop.set(false);
+                for (id, intent) in std::mem::take(&mut self.cancels) {
+                    let reply = self.cancel_upload(intent).await;
+                    self.respond(id, reply.map(|()| json!({})))?;
+                }
                 if !matches!(self.phase, "ready" | "folder") {
                     return Ok(());
                 }
@@ -954,6 +966,12 @@ impl Worker {
                 self.waiting = out.waiting;
                 self.review = out.review;
                 self.detail = None;
+                if out.waiting && !out.more && self.review.is_none() {
+                    // Try again on the next pass. The listing is still valid.
+                    if let Err(e) = self.drop_removed_uploads().await {
+                        self.detail = Some(e.public());
+                    }
+                }
                 if out.more {
                     self.schedule(Duration::from_millis(120));
                 } else if out.waiting {

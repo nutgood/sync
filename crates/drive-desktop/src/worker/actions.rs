@@ -96,6 +96,7 @@ impl Worker {
                     // are independent jobs and must not wait for it.
                     | Finder { .. }
                     | CancelFinder { .. }
+                    | CancelUpload { .. }
                     | Activity
                     | Library
                     | Changed
@@ -531,6 +532,19 @@ impl Worker {
                 return Ok(None);
             }
             CancelTransfer => self.cancel_transfer(),
+            CancelUpload { intent } => {
+                if self.scanning && self.suspended() {
+                    // A paused download keeps the current pass open.
+                    return Err(message("Resume sync before cancelling this upload."));
+                }
+                if self.scanning {
+                    // The mirror reads the same files. Stop it first.
+                    self.cancels.push((id, intent));
+                    self.control.stop.set(true);
+                    return Ok(None);
+                }
+                self.cancel_upload(intent).await?;
+            }
             History { node } => {
                 let target = self.target(node, false)?;
                 let n = cloud::node(&target.space, target.node).await?;

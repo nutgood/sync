@@ -37,6 +37,7 @@ struct ActivityView: View {
     @Environment(DriveStore.self) private var drive
     @State private var confirming = false
     @State private var review: Review?
+    @State private var cancelling: PendingChange?
     var body: some View {
         List {
             if let status = drive.status {
@@ -70,7 +71,11 @@ struct ActivityView: View {
                     ForEach(status.queue) { file in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(file.name)
-                            Text(file.blocked ?? file.state).font(.caption).foregroundStyle(.secondary)
+                            Text(file.explanation).font(.caption).foregroundStyle(.secondary)
+                            if file.cancellable == true {
+                                Button("Cancel upload", role: .destructive) { cancelling = file }
+                                    .buttonStyle(.borderless)
+                            }
                         }
                     }
                     if let removal = status.review {
@@ -106,6 +111,14 @@ struct ActivityView: View {
         }
         .confirmationDialog("Clear activity on this device?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Clear history", role: .destructive) { drive.send("clearActivity") }
+        }
+        .alert("Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
+               presenting: cancelling) { file in
+            Button("Keep waiting", role: .cancel) {}
+            Button("Cancel upload", role: .destructive) { drive.send("cancelUpload", ["intent": file.id]) }
+        } message: { file in
+            Text("“\(file.name)” and later changes that depend on it won’t reach Drive. "
+                 + "An offline copy on this device moves to Recovered Files.")
         }
         .sheet(item: $review) { ticket in
             NavigationStack {
@@ -146,6 +159,7 @@ private struct ActivityRow: View {
         case "download": ("Downloaded", "arrow.down.circle.fill")
         case "trashed": ("Moved to Trash", "trash.fill")
         case "created": ("Created", "plus.circle.fill")
+        case "cancelled": ("Upload cancelled", "xmark.circle")
         case "moved": ("Moved", "folder.fill")
         case "conflict": ("Conflict", "exclamationmark.triangle.fill")
         default: ("Synced", "arrow.triangle.2.circlepath")

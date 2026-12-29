@@ -48,6 +48,8 @@ enum Error {
     Native(#[from] fsync_client_native::NativeError),
 }
 
+const FULL: &str = "Your Drive is full. Free up space or cancel the blocked upload.";
+
 impl Error {
     // SDK errors can include a URL, a server response or a local path. Only
     // send the UI text intended for the person operating this computer.
@@ -58,6 +60,8 @@ impl Error {
             Self::Sync(E::InvalidArgument(reason)) => reason.clone(),
             Self::Sync(E::UnsupportedEngine) => "Update Drive to resume syncing this space.".into(),
             Self::Sync(E::Tamper(_) | E::SpaceFaulted(_)) => "Verification failed. Sync has stopped. Keep your files and contact your administrator.".into(),
+            Self::Sync(E::QuotaExceeded) => FULL.into(),
+            Self::Sync(E::Server {code, ..}) if *code == fsync_client::ProtoErrorCode::QuotaExceeded => FULL.into(),
             Self::Sync(E::Server {code, ..}) => format!("Sync server returned {}.", code.as_str()),
             Self::Sync(E::KeyUnavailable) => "This device doesn’t have the key for My drive. Approve it with full access.".into(),
             Self::Sync(E::NotFound) => "This item is no longer available.".into(),

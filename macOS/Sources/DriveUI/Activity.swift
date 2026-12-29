@@ -23,6 +23,7 @@ private extension Activity {
         case "conflict": return "Kept a conflict copy"
         case "trashed": return "Moved to Drive Trash"
         case "created": return "Created folder"
+        case "cancelled": return "Upload cancelled"
         default: return "Synced"
         }
     }
@@ -44,6 +45,7 @@ private extension Activity {
         case "conflict": return "exclamationmark.triangle"
         case "trashed": return "trash"
         case "created": return "folder.badge.plus"
+        case "cancelled": return "xmark.circle"
         default: return "checkmark"
         }
     }
@@ -95,6 +97,7 @@ struct StatusActions: View {
 
 struct ActivityView: View {
     @EnvironmentObject private var model: DriveModel
+    @State private var cancelling: PendingChange?
     let status: Status
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -139,8 +142,11 @@ struct ActivityView: View {
                                     .foregroundStyle(change.blocked == nil ? Color.secondary : .orange)
                                 Text(change.name).truncationMode(.middle).lineLimit(1)
                                 Spacer()
-                                Text(change.blocked ?? change.state).foregroundStyle(.secondary)
+                                Text(change.explanation).foregroundStyle(.secondary)
                                 Text(Format.bytes(change.bytes)).monospacedDigit()
+                                if change.cancellable == true {
+                                    Button("Cancel upload…") { cancelling = change }
+                                }
                             }
                         }
                     }
@@ -166,6 +172,14 @@ struct ActivityView: View {
             }.padding(14)
         }
         .onAppear { if model.worker != nil && status.ready { model.send("activity") } }
+        .alert("Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
+               presenting: cancelling) { change in
+            Button("Keep waiting", role: .cancel) {}
+            Button("Cancel upload", role: .destructive) { model.send("cancelUpload", ["intent": change.id]) }
+        } message: { change in
+            Text("“\(change.name)” and later changes that depend on it won’t reach Drive. "
+                 + "A copy synced to this Mac moves to Recovered Files.")
+        }
     }
 }
 

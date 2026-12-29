@@ -92,7 +92,7 @@ pub use host::{
 pub use inner::SpaceStatus;
 pub use live::{LiveOp, LiveOps, LiveUpdate, Presence};
 pub use meta::MetaValue;
-pub use outbox::{FileWriteGroup, PendingWrite};
+pub use outbox::{FileWriteGroup, PendingItems, PendingWrite};
 pub use pins::{PinInfo, PinState, PinStatus, StreamPin};
 pub use store::memory::MemoryStore;
 pub use transfer::{Transfer, TransferPhase, TransferProgress};

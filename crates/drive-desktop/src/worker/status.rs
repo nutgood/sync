@@ -76,12 +76,14 @@ impl Worker {
         }
         self.start_scan()?;
         self.watch_usage()?;
-        if let (Some(s), Some(home)) = (&self.conn, &self.home) {
+        if let Some(s) = &self.conn {
             let status = s.status();
             if status.pending_batches > 0 || !status.blocked.is_empty() {
-                let writes = home.pending().await?;
-                self.pending=Value::Array(writes.iter().take(60).map(|w|json!({"id":w.intent,"name":w.label,"bytes":w.pending_bytes,
-                    "state":w.state,"blocked":w.blocked.as_ref().map(|e|e.as_str()),"time":w.created_ms})).collect())
+                // A full account blocks writes in other spaces as well.
+                let writes = s.pending_writes().await?;
+                self.pending=Value::Array(writes.iter().take(60).map(|(_, w)|json!({"id":w.intent,"name":w.label,"bytes":w.pending_bytes,
+                    "state":w.state,"blocked":w.blocked.as_ref().map(|e|e.as_str()),"time":w.created_ms,
+                    "cancellable":queue::cancellable(w)})).collect())
             } else {
                 self.pending = json!([])
             }

@@ -5,7 +5,7 @@ pub(crate) mod compact;
 
 use fsync_proto::ErrorCode;
 use fsync_proto::codec::Bytes;
-use fsync_proto::ids::{ManifestId, SpaceId};
+use fsync_proto::ids::{ManifestId, NodeId, SpaceId};
 
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::events::Event;
@@ -100,7 +100,67 @@ impl From<&Intent> for PendingWrite {
     }
 }
 
+/// The items one local write changes. A host that keeps its own copies uses
+/// this to protect them before it cancels the write.
+#[derive(Clone, Debug)]
+pub struct PendingItems {
+    /// The write.
+    pub write: PendingWrite,
+    /// Nodes it creates, with their parents.
+    pub created: Vec<(NodeId, NodeId)>,
+    /// Nodes that get new file or document content.
+    pub content: Vec<NodeId>,
+    /// Every node it changes, including those above.
+    pub nodes: Vec<NodeId>,
+    /// It also does something else, such as sharing or an event log write.
+    pub other: bool,
+}
+
+impl PendingItems {
+    fn read(intent: &Intent) -> Self {
+        use fsync_tree::{Input, TreeOp};
+        let mut items = PendingItems {
+            write: PendingWrite::from(intent),
+            created: Vec::new(),
+            content: Vec::new(),
+            nodes: Vec::new(),
+            other: false,
+        };
+        for op in &intent.ops {
+            let node = match crate::tree::plain_input(op) {
+                Some(Input::Tree(tree)) => {
+                    if let TreeOp::Create { node, parent, .. } = &tree {
+                        items.created.push((*node, *parent));
+                    }
+                    tree.node()
+                }
+                Some(Input::Meta(meta)) => meta.node,
+                Some(Input::Version(version)) => {
+                    items.content.push(version.node);
+                    version.node
+                }
+                Some(Input::Doc(doc)) => {
+                    items.content.push(doc.node);
+                    doc.node
+                }
+                _ => {
+                    items.other = true;
+                    continue;
+                }
+            };
+            items.nodes.push(node);
+        }
+        items
+    }
+}
+
 impl crate::Sync {
+    /// The items each local write of a space changes, in the order they were made.
+    pub async fn pending_items(&self, space: SpaceId) -> Result<Vec<PendingItems>, Error> {
+        let intents = intents(&self.inner, &space).await?;
+        Ok(intents.iter().map(PendingItems::read).collect())
+    }
+
     /// All local writes in space and intent order, including unfollowed spaces.
     pub async fn pending_writes(&self) -> Result<Vec<(SpaceId, PendingWrite)>, Error> {
         let mut writes = Vec::new();
