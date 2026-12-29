@@ -309,15 +309,15 @@ before writing documents close to the limits.
 
 | Earlier build | Difference |
 |---|---|
-| 96 MiB engine budget, where reaching it was an invalid update | Everything it could load stays valid on every platform, because the cost is never more than the 32-bit estimate it used. That includes the last update it accepted before a document closed. Native builds reached the budget at 55–100% of the cost at which browsers did, and new builds follow the browsers. |
+| 96 MiB engine budget, where reaching it was an invalid update | Everything it could load fits the new cost budget. That includes the last update it accepted before a document closed. Encoded size is a separate limit. Native builds reached the budget at 55–100% of the cost at which browsers did, and new builds follow the browsers. |
 | 512 MiB engine budget without a cost limit | It accepts updates over the cost limit, which are now rejected. Ordinary editing does not produce them. |
 | Cost limit with a margin for the order of dependencies | It added up to 16 bytes for each dependency of a change that follows several authors. With ten authors who edit at the same time, it rejected every change from about 25,000 on, far below the real size limit. It also added the cost of an update to that of its history. New builds accept both. |
-| Any | A snapshot within a few bytes of 4,000,000 can be judged differently if changes follow several authors. Earlier builds disagreed with each other there as well. |
+| Any | For changes that follow several authors, the order of dependencies affects how well their counters compress. With a long history the difference can reach many kilobytes. A snapshot can cross the 4,000,000-byte limit in either direction. Earlier builds could also disagree on size. |
 
 - An update that every earlier build rejected can now be valid. The 96 MiB budget
   applied to the sum of update and history until the history alone took 85% of
   it, and to the update almost alone from there on. New builds always use the
-  second rule. It keeps all accepted updates, but not all rejections. This needs
+  second rule. The cost rule alone preserves earlier approvals but can reverse rejections. This needs
   a history and an update that cost more than 100 million units together.
 - Earlier native builds recorded an update as invalid when the engine panicked
   on it, while browsers stopped. Both now stop, so an update that triggers an

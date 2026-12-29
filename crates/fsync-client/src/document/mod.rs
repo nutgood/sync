@@ -171,7 +171,7 @@ fn engine(err: fsync_document::Error) -> Error {
         E::History => Error::InvalidArgument(
             "This document revision is unavailable. Reopen the document.".into(),
         ),
-        E::Limit => Error::InvalidArgument("This edit exceeds the document limits.".into()),
+        E::Limit => Error::InvalidArgument("This document or edit has reached a size or history limit. Copy the content into a new document to keep editing.".into()),
         E::Memory => Error::DocumentMemory,
         E::Engine => Error::DocumentEngine,
         _ => Error::InvalidArgument(err.to_string()),

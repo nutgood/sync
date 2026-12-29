@@ -186,9 +186,9 @@ fn alone(doc: &LoroDoc, changes: usize) -> Vec<u8> {
 }
 
 /// Let each change of an update follow an operation of each of the `others`.
-/// `target` has its counter for the number of the change. To write a long
+/// `target` has its counter for the change and author index. To write a long
 /// history in this way takes a fraction of the time that the engine needs.
-fn follow(update: Vec<u8>, others: &[u64], target: fn(i64) -> i64) -> Vec<u8> {
+fn follow(update: Vec<u8>, others: &[u64], target: fn(i64, usize) -> i64) -> Vec<u8> {
     let mut changes = 0..;
     let update = rewrite(update, |bytes| {
         let block = Block::read(bytes)?;
@@ -209,12 +209,15 @@ fn follow(update: Vec<u8>, others: &[u64], target: fn(i64) -> i64) -> Vec<u8> {
         let mut counters = DeltaOfDeltaEncoder::new();
         for change in changes.by_ref().take(block.changes as usize) {
             own.append(change > 0).unwrap();
-            let target = target(change);
-            let followed = if target < 0 { 0 } else { others.len() };
+            let followed = if target(change, 0) < 0 {
+                0
+            } else {
+                others.len()
+            };
             counts.append(followed as u64).unwrap();
             for index in 1..=followed {
                 indices.append(index as u32).unwrap();
-                counters.append(target).unwrap();
+                counters.append(target(change, index - 1)).unwrap();
             }
         }
         let mut header = vec![];
@@ -233,6 +236,39 @@ fn follow(update: Vec<u8>, others: &[u64], target: fn(i64) -> i64) -> Vec<u8> {
     update.unwrap()
 }
 
+/// Different counters make the byte count depend on the order of authors
+/// in an engine export. All readers store the same portable history.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn uneven_counters_have_one_portable_encoding() {
+    let ids = [303, 100, 606, 201, 504, 402];
+    let doc = writer();
+    for &id in &ids {
+        let author = writer();
+        author.set_peer_id(id).unwrap();
+        doc.import(&alone(&author, 720)).unwrap();
+    }
+    let reader = writer();
+    let update = follow(alone(&reader, 128), &ids, |change, author| {
+        change + 96 * author as i64
+    });
+    assert!(doc.import(&update).unwrap().pending.is_none());
+    assert_eq!(doc.len_changes(), ids.len() * 720 + 128);
+    let history = export(&doc);
+    let stored = sorted(&history);
+    assert_eq!(
+        (stored.len(), xxh32(&stored, 0)),
+        (30_367, 905_077_328),
+        "engine bytes: {}",
+        history.len()
+    );
+    assert_eq!(stored, sorted(&stored));
+    let opened = writer();
+    assert!(opened.import(&stored).unwrap().pending.is_none());
+    assert_eq!(opened.oplog_vv(), doc.oplog_vv());
+    assert_eq!(opened.get_deep_value(), doc.get_deep_value());
+}
+
 /// Rounds of concurrent changes by ten authors who then see each other's work.
 /// An earlier build charged such a history for an encoding that does not exist
 /// and rejected it at a quarter of the real limit.
@@ -246,7 +282,7 @@ fn many_authors_can_use_the_whole_size_limit() {
             let doc = writer();
             doc.set_peer_id(id).unwrap();
             let others: Vec<_> = ids.iter().copied().filter(|&x| x != id).collect();
-            follow(alone(&doc, 3000), &others, |change| change - 1)
+            follow(alone(&doc, 3000), &others, |change, _| change - 1)
         })
         .collect();
     let doc = writer();
@@ -290,7 +326,7 @@ fn dependencies_are_charged_for_the_causal_graph() {
         text.delete(0, 1000).unwrap();
         doc.import(&export(&other)).unwrap();
     }
-    let update = follow(alone(&doc.fork(), 1000), &ids, |change| change);
+    let update = follow(alone(&doc.fork(), 1000), &ids, |change, _| change);
     let cost = measure(&update, u64::MAX).unwrap();
     assert!(update.len() < 130_000 && cost > 12_000_000);
     let before = doc.memory_stats().total_bytes;
