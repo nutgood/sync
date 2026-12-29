@@ -122,27 +122,31 @@ impl Catalog {
         if size > MAX_SIZE {
             return Err(Fault::Bad("File exceeds the maximum supported size."));
         }
-        let prior = if let Some(target) = replace {
-            let (item, _) = self.live(target)?;
+        let (dir, old, prior) = if let Some(target) = replace {
+            let (item, dir) = self.live(target)?;
             if item.entry.name != name
                 || item.entry.parent != parent
                 || item.entry.kind != fsync_proto::filesystem::Kind::File
             {
                 return Err(Fault::Conflict);
             }
-            if item.entry.recoverable {
+            let old = paths::regular(&dir, &name, &item.stamp)?;
+            let prior = if item.entry.recoverable {
                 0
             } else {
                 item.entry.size
-            }
+            };
+            (dir, Some(old), prior)
         } else {
-            self.destination(parent, &name)?;
-            0
+            (self.destination(parent, &name)?, None, 0)
         };
         self.expire()?;
         self.reserve_upload(user, size, prior)?;
         let key = self.allocate("work")?;
         let file = paths::exclusive(&self.dirs.work, &key)?;
+        if super::attributes::restricted(&self.info, &file, &dir, old.as_ref())? {
+            self.rehearse(&dir, old.as_ref())?;
+        }
         file.sync_all()?;
         self.dirs.work.sync_all()?;
         self.atomic(||{
@@ -164,6 +168,20 @@ impl Catalog {
         self.remember(&reply)?;
         Ok(reply)
         })
+    }
+
+    /// Apply the final owner, group and ACL to an empty private file. A
+    /// refusal must not wait until all of a large upload has arrived. The
+    /// real stage has to stay writable, so it cannot be used for this.
+    fn rehearse(&self, dir: &std::fs::File, old: Option<&std::fs::File>) -> Result<()> {
+        let key = self.allocate("work")?;
+        let trial = paths::exclusive(&self.dirs.work, &key)?;
+        let result = super::attributes::inherit(&self.info, &trial, dir, old);
+        drop(trial);
+        paths::unlink(&self.dirs.work, &key)?;
+        self.db
+            .execute("DELETE FROM reclaim WHERE kind='work' AND key=?", [key])?;
+        result
     }
 
     pub fn uploads(&self, user: &Principal) -> Result<Reply> {

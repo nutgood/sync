@@ -11,6 +11,18 @@ export const target = ({node,revision}:Target):Target=>({node,revision});
 export function conflict(e:unknown) {
   return message(e).includes("head_conflict");
 }
+// The listing may no longer be shown after one of these.
+export function gone(e:unknown) {
+  return /not_found|not_member|unauthorized/.test(message(e));
+}
+// Why the server refused an otherwise valid request.
+const refusals:Record<string,string>={
+  file_owner:"The server isn’t allowed to keep this file’s owner. Ask the library’s operator to check its permissions.",
+  file_permissions:"The server can’t keep this file’s permissions. Ask the library’s operator to check them.",
+  host_permissions:"The server doesn’t have permission to change this item. Ask the library’s operator to check its folder.",
+  ignored_name:"This library’s settings exclude that name. Choose another one.",
+  unsupported_entries:"This folder contains links, excluded files or other items the library can’t manage. Remove them on the server first.",
+};
 export function reason(e:unknown) {
   if (conflict(e)) return "The item changed or that name is taken. Refresh the folder before trying again.";
   const text=message(e);
@@ -18,6 +30,8 @@ export function reason(e:unknown) {
   if (text.includes("not_admin")) return "Only the library owner can permanently delete files.";
   if (text.includes("not_writer")) return "This library is read-only for your account.";
   if (text.includes("quota_exceeded")) return "The library has reached a storage limit. Check free space, version history and unfinished uploads.";
+  const refusal=refusals[/invalid_request\/(\w+)/.exec(text)?.[1]??""];
+  if (refusal) return refusal;
   if (text.includes("invalid_request")) return "Check the name and destination. Folders with unsupported items can’t be moved to Trash.";
   if (text.includes("unavailable") || e instanceof OfflineError) return "Can’t reach this library. Check your connection and try again.";
   return text;

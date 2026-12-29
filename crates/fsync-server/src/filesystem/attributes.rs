@@ -8,12 +8,11 @@ use rustix::fs::{self, Gid, Mode, Uid, XattrFlags};
 use rustix::io::Errno;
 
 use super::config::Mapping;
-use super::error::{Fault, Result};
+use super::error::{ATTRIBUTES, Fault, INHERITED, OWNER, PRIVILEGED, Result};
 
 const ACCESS: &[u8] = b"system.posix_acl_access";
 const DEFAULT: &[u8] = b"system.posix_acl_default";
 const NFS4: &[u8] = b"system.nfs4_acl";
-const ATTR_ERROR: &str = "The server could not preserve the file’s sharing settings. Save a copy or ask the host to check folder permissions.";
 
 fn attr(f: &File, key: &[u8]) -> Result<Option<Vec<u8>>> {
     let len = match fs::fgetxattr_query(f, key) {
@@ -22,7 +21,7 @@ fn attr(f: &File, key: &[u8]) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
     };
     if len > 65536 {
-        return Err(Fault::Bad(ATTR_ERROR));
+        return Err(Fault::Bad(ATTRIBUTES));
     }
     let mut bytes = vec![0; len.max(1)];
     let actual = fs::fgetxattr(f, key, bytes.as_mut_slice())?;
@@ -45,9 +44,9 @@ fn keys(f: &File) -> Result<Vec<Vec<u8>>> {
 
 fn set(f: &File, key: &[u8], value: Option<&[u8]>) -> Result<()> {
     if let Some(bytes) = value {
-        fs::fsetxattr(f, key, bytes, XattrFlags::empty()).map_err(|_| Fault::Bad(ATTR_ERROR))?;
+        fs::fsetxattr(f, key, bytes, XattrFlags::empty()).map_err(|_| Fault::Bad(ATTRIBUTES))?;
     } else if attr(f, key)?.is_some() {
-        fs::fremovexattr(f, key).map_err(|_| Fault::Bad(ATTR_ERROR))?;
+        fs::fremovexattr(f, key).map_err(|_| Fault::Bad(ATTRIBUTES))?;
     }
     Ok(())
 }
@@ -60,7 +59,7 @@ pub(super) fn nfs_inherits(mut acl: &[u8], folder: bool) -> Result<bool> {
     fn word(input: &mut &[u8]) -> Result<u32> {
         let (bytes, rest) = input
             .split_first_chunk::<4>()
-            .ok_or(Fault::Bad(ATTR_ERROR))?;
+            .ok_or(Fault::Bad(ATTRIBUTES))?;
         *input = rest;
         Ok(u32::from_be_bytes(*bytes))
     }
@@ -71,13 +70,13 @@ pub(super) fn nfs_inherits(mut acl: &[u8], folder: bool) -> Result<bool> {
         let flags = word(&mut acl)?;
         let _mask = word(&mut acl)?;
         let len = word(&mut acl)? as usize;
-        let padded = len.checked_add(3).ok_or(Fault::Bad(ATTR_ERROR))? & !3;
-        acl = acl.get(padded..).ok_or(Fault::Bad(ATTR_ERROR))?;
+        let padded = len.checked_add(3).ok_or(Fault::Bad(ATTRIBUTES))? & !3;
+        acl = acl.get(padded..).ok_or(Fault::Bad(ATTRIBUTES))?;
         // A directory can inherit file-only rules for its future children.
         inherits |= flags & if folder { 3 } else { 1 } != 0;
     }
     if !acl.is_empty() {
-        return Err(Fault::Bad(ATTR_ERROR));
+        return Err(Fault::Bad(ATTRIBUTES));
     }
     Ok(inherits)
 }
@@ -88,10 +87,10 @@ fn apply_owner(file: &File, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
     let group = gid.filter(|v| *v != current.gid());
     if user.is_some() || group.is_some() {
         if user == Some(u32::MAX) || group == Some(u32::MAX) {
-            return Err(Fault::Bad(ATTR_ERROR));
+            return Err(Fault::Bad(OWNER));
         }
         fs::fchown(file, user.map(Uid::from_raw), group.map(Gid::from_raw))
-            .map_err(|_| Fault::Bad(ATTR_ERROR))?;
+            .map_err(|_| Fault::Bad(OWNER))?;
     }
     Ok(())
 }
@@ -108,6 +107,32 @@ pub(super) fn inherit(
     inherit_from(Some(mapping), file, parent, old)
 }
 
+/// Whether publishing here may fail for a reason other than the file's
+/// contents. The common case of files owned by the API itself needs no
+/// trial, which would cost an extra flush on the mount.
+pub(super) fn restricted(
+    mapping: &Mapping,
+    staged: &File,
+    parent: &File,
+    old: Option<&File>,
+) -> Result<bool> {
+    let own = staged.metadata()?;
+    let Some(old) = old else {
+        let md = parent.metadata()?;
+        let gid = mapping
+            .gid
+            .or_else(|| (md.mode() & 0o2000 != 0).then_some(md.gid()));
+        return Ok(gid.is_some_and(|gid| gid != own.gid()) || attr(parent, NFS4)?.is_some());
+    };
+    let md = old.metadata()?;
+    Ok(md.uid() != own.uid()
+        || md.gid() != own.gid()
+        || md.mode() & 0o6000 != 0
+        || attr(old, ACCESS)?.is_some()
+        || attr(old, NFS4)?.is_some()
+        || attr(old, b"security.capability")?.is_some())
+}
+
 pub(super) fn inherit_from(
     mapping: Option<&Mapping>,
     file: &File,
@@ -122,9 +147,7 @@ pub(super) fn inherit_from(
     if let Some(previous) = old {
         let md = previous.metadata()?;
         if md.mode() & 0o6000 != 0 || attr(previous, b"security.capability")?.is_some() {
-            return Err(Fault::Bad(
-                "A privileged file cannot be replaced through Sync.",
-            ));
+            return Err(Fault::Bad(PRIVILEGED));
         }
         apply_owner(file, preserve_owner.then_some(md.uid()), Some(md.gid()))?;
         for name in keys(previous)? {
@@ -148,15 +171,13 @@ pub(super) fn inherit_from(
             || attr(file, ACCESS)? != access
             || attr(file, NFS4)? != network
         {
-            return Err(Fault::Bad(ATTR_ERROR));
+            return Err(Fault::Bad(ATTRIBUTES));
         }
     } else {
         if let Some(acl) = attr(parent, NFS4)?
             && nfs_inherits(&acl, folder)?
         {
-            return Err(Fault::Bad(
-                "Cannot create an item here without bypassing inherited NFS permissions.",
-            ));
+            return Err(Fault::Bad(INHERITED));
         }
         let parent_md = parent.metadata()?;
         let setgid = parent_md.mode() & 0o2000 != 0;
@@ -187,7 +208,7 @@ pub(super) fn inherit_from(
         let mode = mode | if folder && setgid { 0o2000 } else { 0 };
         fs::fchmod(file, Mode::from_bits_retain(mode))?;
         if file.metadata()?.mode() & 0o2777 != mode {
-            return Err(Fault::Bad(ATTR_ERROR));
+            return Err(Fault::Bad(ATTRIBUTES));
         }
     }
     file.sync_all()?;

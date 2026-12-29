@@ -2783,3 +2783,55 @@ fn pages_name_their_own_snapshot_and_trash_ignores_unrelated_changes() {
     assert!(page(0, true, 0).0.is_empty());
     assert!(page(0, true, 0).2 > scope);
 }
+
+#[test]
+fn refusals_have_a_stable_type_and_replacements_fail_before_the_upload() {
+    use super::error;
+    use crate::error::ApiError;
+    let kind = |fault: Fault| {
+        let error = ApiError::from(fault);
+        assert_eq!(*error.code(), fsync_proto::ErrorCode::InvalidRequest);
+        error.problem().kind().map(str::to_owned)
+    };
+    for (detail, expected) in [
+        (error::OWNER, Some("file_owner")),
+        (error::RESTORE_OWNER, Some("file_owner")),
+        (error::ATTRIBUTES, Some("file_permissions")),
+        (error::INHERITED, Some("file_permissions")),
+        (error::PRIVILEGED, Some("file_permissions")),
+        (error::IGNORED, Some("ignored_name")),
+        (error::UNSUPPORTED, Some("unsupported_entries")),
+        ("Invalid folder or cursor.", None),
+    ] {
+        assert_eq!(kind(Fault::Bad(detail)).as_deref(), expected);
+    }
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(kind(denied.into()).as_deref(), Some("host_permissions"));
+
+    use std::os::unix::fs::PermissionsExt;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let db = open(d, &cfg, ManualClock::new(10)).unwrap();
+    let path = d.join("photos/tool");
+    fs::write(&path, "program").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o4755)).unwrap();
+    db.scan(0).unwrap();
+    let begin = |replace: bool| {
+        let item = db.named(0, "tool").unwrap().unwrap().entry;
+        db.begin(
+            &[1; 48],
+            0,
+            if replace { "tool" } else { "other" }.into(),
+            1 << 20,
+            replace.then(|| item.target()),
+            None,
+        )
+    };
+    let Err(e) = begin(true) else { panic!() };
+    assert_eq!(kind(e).as_deref(), Some("file_permissions"));
+    assert_eq!(db.usage().unwrap().staged_bytes, 0);
+    db.clean(16).unwrap();
+    assert_eq!(fs::read_dir(d.join("state/work")).unwrap().count(), 0);
+    let name = db.destination(0, ".DS_Store").unwrap_err();
+    assert_eq!(kind(name).as_deref(), Some("ignored_name"));
+}

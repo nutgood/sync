@@ -3,7 +3,7 @@ use std::fs::File;
 use fsync_proto::filesystem::{Entry, History, Kind, MAX_SIZE, PART, Read, Target};
 
 use super::catalog::{Catalog, Item};
-use super::error::{Fault, Result, token};
+use super::error::{self, Fault, Result, token};
 use super::journal::{Intent, Place, ProtectedTrash};
 use super::paths::{self, Stamp};
 
@@ -95,9 +95,7 @@ impl Catalog {
     pub fn destination(&self, parent: u64, name: &str) -> Result<File> {
         paths::name(name)?;
         if self.info.ignored(name) {
-            return Err(Fault::Bad(
-                "This name is excluded by the library's ignore rules.",
-            ));
+            return Err(Fault::Bad(error::IGNORED));
         }
         let dir = self.directory(parent)?;
         paths::absent(&dir, name)?;
@@ -139,10 +137,8 @@ impl Catalog {
             return Err(Fault::Bad("Directory nesting exceeds 256 levels."));
         }
         let node = item.entry.node;
-        if self.scan(node)? != 0 {
-            return Err(Fault::Bad(
-                "This folder contains unsupported entries. Move those entries outside it first.",
-            ));
+        if self.reconcile(node)?.0 != 0 {
+            return Err(Fault::Bad(error::UNSUPPORTED));
         }
         let dir = self.directory(node)?;
         let before = Stamp::require(&dir)?;
@@ -164,9 +160,7 @@ impl Catalog {
             && self.info.preserve_owner
             && !paths::may_link(dir, &item.entry.name, uid)?
         {
-            return Err(Fault::Bad(
-                "This file cannot be moved to Trash because the server cannot restore it with its current owner.",
-            ));
+            return Err(Fault::Bad(error::RESTORE_OWNER));
         }
         Ok(())
     }

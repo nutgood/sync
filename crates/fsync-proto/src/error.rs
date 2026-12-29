@@ -242,6 +242,13 @@ impl Problem {
         self
     }
 
+    /// The specific problem below `code`, taken from the end of `type`.
+    pub fn kind(&self) -> Option<&str> {
+        self.r#type
+            .strip_prefix(&self.code.type_uri())?
+            .strip_prefix(':')
+    }
+
     /// Canonical CBOR key order of the `REJECT` body (E-13.2, plus the extensions).
     pub const KEYS: &'static [&'static str] = &[
         "api",
@@ -401,6 +408,14 @@ mod tests {
         let out = serde_json::to_value(&p).unwrap();
         assert_eq!(out["keyring_n"], 42);
         assert!(out.get("detail").is_none());
+        assert_eq!(p.kind(), None);
+        let mut p = Problem::new(ErrorCode::InvalidRequest, "Invalid request");
+        assert_eq!(p.kind(), None);
+        p.r#type.push_str(":file_owner");
+        assert_eq!(p.kind(), Some("file_owner"));
+        assert_eq!(from_slice::<Problem>(&p.to_cbor()).unwrap(), p);
+        p.r#type = "about:blank".into();
+        assert_eq!(p.kind(), None);
     }
 
     /// encoding E-13.2 Reject: canonical key order, lenient decoding, extensions.

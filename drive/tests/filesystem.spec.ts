@@ -3,7 +3,7 @@ import { blank } from "../src/office/new";
 import { randomBytes } from "node:crypto";
 import { observe, play } from "./preview-reads";
 import { writeDocument } from "./pdf-fixture";
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
@@ -841,5 +841,38 @@ test("a large folder opens while other folders change",async({page,drive,context
     expect(lists).toBe(7);
     await writeFile(join(root,"Itineraries","Extra.txt"),"Sail");
     await expect(page.getByText("601 items",{exact:true})).toBeVisible({timeout:20_000});
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("a refused library change says what to fix",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    await symlink(base,join(root,"Itineraries","Shortcut"));
+    await action(page,"Itineraries","Move to trash");
+    await button(page,"Move to trash").click();
+    const alert=dialog(page).getByRole("alert");
+    await expect(alert).toContainText("contains links");
+    expect((await stat(join(root,"Itineraries"))).isDirectory()).toBe(true);
+    await button(page,"Cancel").click();
+    await button(page,"New folder").click();
+    await field(page,"Folder name").fill(".DS_Store");
+    await button(page,"Create folder").click();
+    await expect(alert).toContainText("settings exclude that name");
+    await button(page,"Cancel").click();
+    // Another owner needs a second system account. Use the server's reply.
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(route.request().postDataJSON()?.op!=="begin")return route.continue();
+      return route.fulfill({status:400,contentType:"application/problem+json",json:{
+        type:"urn:fsync:error:invalid_request:file_owner",code:"invalid_request",status:400,title:"Invalid request",
+      }});
+    });
+    await open(page,"Sailing notes.md").click();
+    await button(page,"Edit").click();
+    await field(page,"File contents").fill("Changed");
+    await button(page,"Save").click();
+    await expect(alert).toContainText("keep this file’s owner");
+    await expect(field(page,"File contents")).toHaveValue("Changed");
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });

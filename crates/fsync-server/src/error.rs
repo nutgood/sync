@@ -155,6 +155,13 @@ impl ApiError {
         self
     }
 
+    /// A more specific problem type below the one of the code. Clients which
+    /// only know `code` treat the failure as before.
+    pub fn kind(mut self, name: &str) -> Self {
+        self.problem.r#type = format!("{}:{name}", self.problem.code.type_uri());
+        self
+    }
+
     /// `stale_keyring`: the current keyring length (SI-5).
     pub fn keyring_n(mut self, n: u32) -> Self {
         self.problem.keyring_n = Some(n);

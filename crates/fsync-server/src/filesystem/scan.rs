@@ -535,6 +535,7 @@ impl Catalog {
         Ok((skipped, notices))
     }
 
+    #[cfg(test)]
     pub fn scan(&self, parent: u64) -> Result<u64> {
         let (skipped, _) = self.reconcile(parent)?;
         self.capture_small(parent)?;

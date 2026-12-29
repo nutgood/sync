@@ -1,6 +1,39 @@
 use crate::error::ApiError;
 use fsync_proto::ErrorCode;
 
+// Refusals with a remedy of their own. Each has a stable name at the end of
+// the problem type, so a client can explain it without parsing the text.
+pub(super) const OWNER: &str = "The server could not preserve the file’s owner or group. Save a copy or ask the host to check the library’s ownership settings.";
+pub(super) const RESTORE_OWNER: &str = "This file cannot be moved to Trash because the server cannot restore it with its current owner.";
+pub(super) const ATTRIBUTES: &str = "The server could not preserve the file’s sharing settings. Save a copy or ask the host to check folder permissions.";
+pub(super) const INHERITED: &str =
+    "Cannot create an item here without bypassing inherited NFS permissions.";
+pub(super) const PRIVILEGED: &str = "A privileged file cannot be replaced through Sync.";
+pub(super) const IGNORED: &str = "This name is excluded by the library's ignore rules.";
+pub(super) const UNSUPPORTED: &str =
+    "This folder contains unsupported entries. Move those entries outside it first.";
+const DENIED: &str =
+    "The host could not change this file or folder. Check the server's filesystem permissions.";
+
+fn refusal(detail: &str) -> Option<&'static str> {
+    Some(match detail {
+        OWNER | RESTORE_OWNER => "file_owner",
+        ATTRIBUTES | INHERITED | PRIVILEGED => "file_permissions",
+        IGNORED => "ignored_name",
+        UNSUPPORTED => "unsupported_entries",
+        DENIED => "host_permissions",
+        _ => return None,
+    })
+}
+
+fn invalid(detail: &'static str) -> ApiError {
+    let error = ApiError::invalid(detail);
+    match refusal(detail) {
+        Some(kind) => error.kind(kind),
+        None => error,
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Fault {
     #[error("{0}")]
@@ -26,6 +59,12 @@ pub(super) enum Fault {
 impl Fault {
     pub(super) fn cannot_link(&self) -> bool {
         matches!(self,Self::Io(e) if matches!(e.kind(),std::io::ErrorKind::PermissionDenied|std::io::ErrorKind::Unsupported))
+    }
+    /// Out of physical space, quota or history budget.
+    pub(super) fn full(&self) -> bool {
+        use std::io::ErrorKind;
+        matches!(self, Self::Full)
+            || matches!(self,Self::Io(e) if matches!(e.kind(),ErrorKind::StorageFull|ErrorKind::QuotaExceeded))
     }
     pub(super) fn permission(&self) -> bool {
         use std::io::ErrorKind;
@@ -53,21 +92,14 @@ impl From<rustix::io::Errno> for Fault {
 impl From<Fault> for ApiError {
     fn from(e: Fault) -> Self {
         match e {
-            Fault::Bad(s) => Self::invalid(s),
+            Fault::Bad(s) => invalid(s),
             Fault::Missing => Self::not_found(),
             Fault::Conflict => Self::with_detail(
                 ErrorCode::HeadConflict,
                 "This item changed or the name is already taken. Refresh before trying again.",
             ),
             Fault::Full => Self::new(ErrorCode::QuotaExceeded),
-            Fault::Io(ref io)
-                if matches!(
-                    io.kind(),
-                    std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
-                ) =>
-            {
-                Self::new(ErrorCode::QuotaExceeded)
-            }
+            Fault::Io(_) if e.full() => Self::new(ErrorCode::QuotaExceeded),
             Fault::Busy => Self::unavailable().retry_after(1),
             Fault::Offline => Self::new(ErrorCode::Unavailable),
             Fault::Db(_) | Fault::State(_) => Self::internal(e),
@@ -77,9 +109,7 @@ impl From<Fault> for ApiError {
                     std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
                 ) =>
             {
-                Self::invalid(
-                    "The host could not change this file or folder. Check the server's filesystem permissions.",
-                )
+                invalid(DENIED)
             }
             Fault::Io(io) => {
                 tracing::warn!(reason=?io.kind(),"native filesystem request failed");
