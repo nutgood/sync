@@ -129,7 +129,7 @@
   </section>
 
   {#if person&&!locked}
-    {#key id}<Storage {api} {id} {inform}/>{/key}
+    {#key id}<Storage {api} {id} {summary} {inform}/>{/key}
   {/if}
 
   {#if data.libraries?.length}

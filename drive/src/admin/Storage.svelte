@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { ArrowRight, Check, ChevronLeft, ChevronRight, Database, FolderTree, HardDrive, House, LockKeyhole, Server, Settings2 } from "@lucide/svelte";
   import { binarySize, short } from "../common";
-  import { count, errorText, timestamp, type AdminApi } from "./api";
+  import { count, errorText, timestamp, type AdminApi, type Summary } from "./api";
   import Button from "../ui/Button.svelte";
   import ImportSettings, { type ImportChange, type Source, type Selected } from "./ImportSettings.svelte";
   import { audienceLabel } from "../serverAccess";
@@ -33,7 +33,7 @@
     spaces:Space[];next:string|null;
   };
   type Command="review"|"dismiss"|"start"|"pause"|"resume";
-  let {api,id,inform}:{api:AdminApi;id:string;inform:(text:string)=>void}=$props();
+  let {api,id,summary,inform}:{api:AdminApi;id:string;summary:Summary;inform:(text:string)=>void}=$props();
   let page=$state.raw<Page>();
   let cursors=$state<string[]>([""]);
   let problem=$state("");
@@ -90,10 +90,13 @@
       if (!disposed&&request===generation) problem=errorText(e);
     }
   }
-  onMount(()=>{
-    void load();
-    return ()=>{disposed=true; clearTimeout(timer);};
+  // Follow a refresh of the account. Open dialogs keep their own drafts, and
+  // a change in progress reloads this page when it finishes.
+  $effect(()=>{
+    void summary.at;
+    untrack(()=>{ if (!busy) void load(); });
   });
+  onMount(()=>()=>{disposed=true; clearTimeout(timer);});
   function close() { configuring=false;selected="";destination="";issue=""; }
   function configure() {
     if(!page) return;

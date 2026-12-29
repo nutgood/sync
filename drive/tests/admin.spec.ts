@@ -230,6 +230,49 @@ test("progress updates of a running move do not keep an unattended console signe
   }
 });
 
+test("refreshing an account updates its spaces without closing the storage settings",async({page,browser})=>{
+  test.skip(process.platform!=="linux","Named disk stores require Linux");
+  const {drive,key}=instance();
+  const owner=await browser.newPage();
+  const root=mkdtempSync(join(tmpdir(),"space-list-"));
+  try {
+    const file=join(root,"private.toml");
+    const pool=join(root,"studio");
+    mkdirSync(pool);
+    writeFileSync(file,"[pools.studio]\ndriver = \"filesystem\"\nmount = \"local\"\nroot = "+JSON.stringify(pool)+"\n");
+    drive.environment.FSYNC_STORAGE_FILE=file;
+    await drive.start();
+    await register(owner,drive.setup,"robin");
+    await sync(owner);
+    await admin(page,drive,key);
+    await page.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
+    await page.getByRole("link",{name:"Details for robin"}).click();
+    const spaces=page.getByRole("region",{name:"Space storage"}).getByRole("button",{name:/Manage storage for/});
+    await expect(spaces).toHaveCount(1);
+    await newFolder(owner,"Finance");
+    await action(owner,"Finance","Service access");
+    await field(owner,"Service name").fill("Exporter");
+    await button(owner,"Grant access").click();
+    await button(owner,"Done").click();
+    await sync(owner);
+    await button(page,"Refresh data").click();
+    await expect(spaces).toHaveCount(2);
+    await button(page,"Storage defaults").click();
+    const pick=page.getByRole("combobox",{name:"End-to-end encrypted spaces"});
+    await pick.selectOption("studio");
+    const reloaded=page.waitForResponse(r=>/\/users\/[0-9a-f]{64}\/storage$/.test(r.url()));
+    // The dialog covers the toolbar. Refresh as another part of the page would.
+    await button(page,"Refresh data").dispatchEvent("click");
+    await reloaded;
+    await expect(button(page,"Refresh data")).toBeEnabled();
+    await expect(pick).toHaveValue("studio");
+  } finally {
+    await owner.close();
+    await drive.cleanup();
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test("admin manages per-user namespaces, quotas, invitations, services and device holds",async ({browser,page,request})=>{
   test.setTimeout(150_000);
   const {drive,key}=instance();
