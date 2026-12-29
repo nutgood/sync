@@ -274,10 +274,11 @@
   // local writes ordered, but let the user navigate, download or add another
   // selection without waiting for this one to finish.
   let batches = Promise.resolve();
-  function transfer(batch: () => Promise<UploadFile[]>, update?: Item) {
+  function transfer(batch: (skipped: string[]) => Promise<UploadFile[]>, update?: Item) {
     if (!canWrite && !update) return;
     const destination = here;
-    const selection = batch().then(files => ({files}), error => ({error}));
+    const unread: string[] = [];
+    const selection = batch(unread).then(files => ({files}), error => ({error}));
     if (!queued) {
       skipped = [];
       drive.error = "";
@@ -296,7 +297,11 @@
       try {
         if ("error" in result) throw result.error;
         const batchFiles = result.files;
-        if (!batchFiles.length) throw new Error("Choose at least one file. Empty folders are skipped.");
+        if (unread.length) skipped = [...skipped,...unread];
+        if (!batchFiles.length) {
+          if (unread.length) return;
+          throw new Error("Choose at least one file. Empty folders are skipped.");
+        }
         const {errors,office:targets} = await bridge.call("uploadBatch",{
           destination,files:batchFiles,replace:update,
         });
@@ -365,22 +370,25 @@
     });
   }
   function itemMenu(e: MouseEvent, file: Item) { menu = {at:anchor(e),kind:"file",file}; }
+  // Dragged text and links are not uploads.
+  const carriesFiles = (e: DragEvent) => !library && !!e.dataTransfer?.types.includes("Files");
+  const canDrop = $derived(canWrite && !job && !dialog);
   function dragEnter(e: DragEvent) {
-    if (library || !e.dataTransfer?.types.includes("Files")) return;
+    if (!carriesFiles(e)) return;
     e.preventDefault(); drag++;
-    if (canWrite && !job && !dialog) dropping = true;
+    if (canDrop) dropping = true;
   }
   function drop(e: DragEvent) {
     e.preventDefault();
     dropping = false; drag = 0;
     const data = e.dataTransfer;
-    if (data && !library && canWrite && !job && !dialog) transfer(() => fromDrop(data));
+    if (data && canDrop && carriesFiles(e)) transfer(skipped => fromDrop(data,skipped));
   }
 </script>
 
 <svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || ($tabs===1 && (queued || status?.pending))) { e.preventDefault(); e.returnValue = true; }}}
   ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
-  ondragover={e => {e.preventDefault(); if (!library && e.dataTransfer) e.dataTransfer.dropEffect = canWrite && !job && !dialog ? "copy" : "none";}}
+  ondragover={e => {e.preventDefault(); if (!library && e.dataTransfer) e.dataTransfer.dropEffect = canDrop && carriesFiles(e) ? "copy" : "none";}}
   ondrop={drop}/>
 
 {#snippet fileOptions(f:Item)}

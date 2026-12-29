@@ -129,21 +129,30 @@ export function fromPicker(files: FileList | null): UploadFile[] {
   return Array.from(files ?? [], file => ({ file, path: file.webkitRelativePath?.split("/").slice(0, -1) ?? [] }));
 }
 
-export async function fromDrop(data: DataTransfer): Promise<UploadFile[]> {
+// With a skipped list, one unreadable item doesn't discard the rest.
+export async function fromDrop(data: DataTransfer, skipped?: string[]): Promise<UploadFile[]> {
   const entries = Array.from(data.items).map(i => i.webkitGetAsEntry?.()).filter(e => !!e);
   if (!entries.length) return fromPicker(data.files);
   const files: UploadFile[] = [];
+  async function read<T>(name: string[], run: (done: (value: T) => void, fail: (err: DOMException) => void) => void) {
+    try { return await new Promise<T>(run); }
+    catch (err) {
+      if (!skipped) throw err;
+      skipped.push(name.join("/") + " — Could not read this item");
+    }
+  }
   async function collect(entry: FileSystemEntry, path: string[]) {
+    const name = [...path, entry.name];
     if (entry.isDirectory) {
       const reader = (entry as FileSystemDirectoryEntry).createReader();
       for (;;) {
-        const children = await new Promise<FileSystemEntry[]>((done, fail) => reader.readEntries(done, fail));
-        if (!children.length) break;
-        for (const child of children) await collect(child, [...path, entry.name]);
+        const children = await read<FileSystemEntry[]>(name, (done, fail) => reader.readEntries(done, fail));
+        if (!children?.length) break;
+        for (const child of children) await collect(child, name);
       }
     } else {
-      const file = await new Promise<File>((done, fail) => (entry as FileSystemFileEntry).file(done, fail));
-      files.push({ file, path });
+      const file = await read<File>(name, (done, fail) => (entry as FileSystemFileEntry).file(done, fail));
+      if (file) files.push({ file, path });
     }
   }
   for (const entry of entries) await collect(entry, []);

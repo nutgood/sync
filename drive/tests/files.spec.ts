@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { unzipSync } from "fflate";
 import { diagnose, expect, register, test } from "./fixtures";
 import { action, add, button, bytes, choose, dialog, edit, field, heading, newFolder, open, screenshot, signOut, sync } from "./actions";
+import { fromDrop } from "../src/model";
 
 test("empty drive, real sample files, grid, list, mobile and folder download",async ({drive,page}) => {
   diagnose(page);
@@ -128,4 +129,49 @@ test("empty and multi-chunk files, duplicate protection, selection and replaceme
   const contents = unzipSync(zip.data);
   expect(Buffer.from(contents[name]).equals(replaced)).toBe(true);
   expect(contents["zero.txt"].length).toBe(0);
+});
+
+const entry = (name:string, children?:unknown[]) => ({
+  name, isDirectory:!!children,
+  file:(done:(file:File)=>void, fail:(err:Error)=>void) =>
+    name.startsWith("Lost") ? fail(new Error("NotFoundError")) : done(new File([name],name)),
+  createReader:() => {
+    const pages = [children!,[]];
+    return {readEntries:(done:(page:unknown[])=>void, fail:(err:Error)=>void) =>
+      name.startsWith("Locked") ? fail(new Error("NotReadableError")) : done(pages.shift()!)};
+  },
+});
+
+test("one unreadable entry is reported without discarding a dropped folder",async () => {
+  const folder = entry("Trip",[entry("One.txt"),entry("Lost.txt"),entry("Locked",[]),entry("Notes",[entry("Two.txt")])]);
+  const data = {items:[{webkitGetAsEntry:() => folder}]} as unknown as DataTransfer;
+  const skipped:string[] = [];
+  const files = await fromDrop(data,skipped);
+  expect(files.map(f => [...f.path,f.file.name].join("/"))).toEqual(["Trip/One.txt","Trip/Notes/Two.txt"]);
+  expect(skipped.map(line => line.split(" — ")[0])).toEqual(["Trip/Lost.txt","Trip/Locked"]);
+  // Callers without a list still hear about the failure.
+  await expect(fromDrop(data)).rejects.toThrow("NotFoundError");
+});
+
+test("a drop uploads readable files, lists the rest and ignores dragged text",async ({drive,page}) => {
+  await register(page,drive.setup);
+  const drop = (files:boolean) => page.evaluate(files => {
+    const data = new DataTransfer();
+    if (files) {
+      for (const name of ["Coast.txt","Lost.txt"]) data.items.add(new File([name],name));
+      Object.defineProperty(DataTransferItem.prototype,"webkitGetAsEntry",{configurable:true,value(this:DataTransferItem) {
+        const file = this.getAsFile()!;
+        return {name:file.name,isDirectory:false,file:(done:(file:File)=>void, fail:(err:Error)=>void) =>
+          file.name==="Lost.txt" ? fail(new DOMException("Missing","NotFoundError")) : done(file)};
+      }});
+    } else data.setData("text/plain","A paragraph from another window");
+    window.dispatchEvent(new DragEvent("drop",{dataTransfer:data,bubbles:true,cancelable:true}));
+  },files);
+  await drop(false);
+  await newFolder(page,"After text");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await drop(true);
+  await expect(open(page,"Coast.txt")).toBeVisible();
+  await page.getByText("1 file was skipped").click();
+  await expect(page.locator(".skipped")).toContainText("Lost.txt — Could not read this item");
 });
