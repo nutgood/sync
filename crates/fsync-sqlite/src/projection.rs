@@ -77,8 +77,9 @@ pub enum Conflict {
         /// Revision and typed key values in declared key order.
         alternatives: Vec<(Revision, Vec<Value>)>,
     },
-    /// A merged row failed a constraint or an integer sum overflowed.
-    /// It remains in the CRDT and can be repaired or explicitly discarded.
+    /// SQLite cannot store a merged row. It failed a constraint, an expression
+    /// in the schema cannot evaluate it, it is too large or an integer sum
+    /// overflowed. It remains in the CRDT and can be repaired or discarded.
     Constraint {
         /// Row address.
         row: RowId,
@@ -114,6 +115,7 @@ fn export(row: &model::Row) -> Result<Vec<Value>> {
 /// Defer references until both sides of a possible cycle have been loaded.
 fn scratch(layout: &Layout) -> Result<Engine> {
     let db = Engine::new(&layout.schema.ddl)?;
+    db.allow_growth()?;
     db.conn
         .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     db.conn
@@ -123,6 +125,7 @@ fn scratch(layout: &Layout) -> Result<Engine> {
 
 fn finish(db: &Engine, layout: &Layout, visible: &Rows) -> Result<()> {
     db.validate_foreign_keys()?;
+    db.restrict_growth()?;
     db.conn
         .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, true)?;
     db.conn
@@ -236,6 +239,23 @@ impl Projection {
     }
 }
 
+/// Whether a failed INSERT depends only on the values in that row and the
+/// local schema. Merging valid edits can produce text that a JSON expression
+/// rejects, an integer it cannot negate or a row above the length limit. Every
+/// replica reaches the same verdict. Memory, storage and corruption errors
+/// say nothing about the row and stay fatal.
+fn row_failure(e: &rusqlite::Error) -> bool {
+    use rusqlite::{ErrorCode, ffi};
+    e.sqlite_error().is_some_and(|e| {
+        matches!(
+            e.code,
+            ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch | ErrorCode::TooBig
+        )
+            // SQL functions report a bad argument with the plain error code.
+            || e.extended_code.get() == ffi::SQLITE_ERROR
+    })
+}
+
 struct Waiting {
     key: Key,
     values: Vec<Atom>,
@@ -291,19 +311,33 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
-    fn insert(&self, table: usize, values: &[Atom]) -> Result<Vec<Atom>> {
+    /// The stored row, or why SQLite cannot store this particular one.
+    fn insert(
+        &self,
+        table: usize,
+        values: &[Atom],
+    ) -> Result<std::result::Result<Vec<Atom>, rusqlite::Error>> {
+        // Failing to compile the statement is never the fault of a row.
         let mut stmt = self.db.conn.prepare_cached(&self.inserts[table])?;
-        let mut rows = stmt.query(params_from_iter(values))?;
-        let stored = read_row(rows.next()?.ok_or(Error::InvalidChange)?, values.len())?;
-        if rows.next()?.is_some() {
-            return Err(Error::InvalidChange);
+        let mut run = || -> Result<Vec<Atom>> {
+            let mut rows = stmt.query(params_from_iter(values))?;
+            let stored = read_row(rows.next()?.ok_or(Error::InvalidChange)?, values.len())?;
+            if rows.next()?.is_some() {
+                return Err(Error::InvalidChange);
+            }
+            Ok(stored)
+        };
+        match run() {
+            Ok(stored) => Ok(Ok(stored)),
+            // OR ABORT undid the statement, even if only RETURNING failed.
+            Err(Error::Sql(e)) if row_failure(&e) => Ok(Err(e)),
+            Err(e) => Err(e),
         }
-        Ok(stored)
     }
 
     fn add(&mut self, key: Key, values: Vec<Atom>) -> Result<()> {
-        use rusqlite::{ErrorCode, ffi};
-        match self.insert(key.table, &values) {
+        use rusqlite::ffi;
+        match self.insert(key.table, &values)? {
             Ok(stored) if stored == values => {
                 self.visible.insert(key, values);
             }
@@ -318,7 +352,7 @@ impl<'a> Loader<'a> {
                     "SQLite affinity changed a replicated value".into(),
                 );
             }
-            Err(Error::Sql(e))
+            Err(e)
                 if matches!(
                     e.sqlite_extended_error_code(),
                     Some(
@@ -334,15 +368,7 @@ impl<'a> Loader<'a> {
                     reason: e.to_string(),
                 });
             }
-            Err(Error::Sql(e))
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch)
-                ) =>
-            {
-                self.conflict(&key, &values, e.to_string())
-            }
-            Err(e) => return Err(e),
+            Err(e) => self.conflict(&key, &values, e.to_string()),
         }
         Ok(())
     }

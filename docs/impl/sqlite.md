@@ -330,7 +330,7 @@ lose information.
 | `Cell` | A register has different concurrent values. SQL shows the last in stable revision order, independent of wall-clock time. | Pass one typed value or a new value to `db.resolve(&row, &column, value).await?`. This acknowledges all observed alternatives even when the chosen value is already on screen. |
 | `Insert` | Independent inserts used the same declared primary key. Each alternative carries a revision and all writable values in schema order. SQL shows the last. | Choose one record, move the displayed one to a free key, or combine their contributions. |
 | `Key` | Two devices moved one row to different keys. Each alternative includes every key column, in primary-key order. | Use `db.resolve_key(&row, revision).await?` or **Use this key**. |
-| `Constraint` | The row would violate a constraint or a counter exceeded SQLite's signed integer range. | Read `reason` and `values`, including decimal text for a counter too large to display. The row stays in the merged state, invisible to normal SQL. |
+| `Constraint` | SQLite cannot store the merged row. It would violate a constraint, a `CHECK`, index or generated column cannot evaluate it, it exceeds a size limit, or a counter exceeded SQLite's signed integer range. | Read `reason` and `values`, including decimal text for a counter too large to display. The row stays in the merged state, invisible to normal SQL. |
 
 ### Resolve competing moves
 
@@ -419,6 +419,13 @@ async fn cap_quantity(db: &mut Database, row: &RowId) -> Result<()> {
     Ok(())
 }
 ```
+
+The same applies to a row that SQLite fails to evaluate. Suppose an index
+uses `json_extract(body, '$.kind')` on a `Merge::Text` column. Two valid
+JSON edits can merge into text that is not JSON. Likewise two devices can
+each write 2.5 MB to different columns of one row, above the 4 MiB limit
+together. Only that row is hidden, and `values` holds its exact content.
+Prefer separate columns or a register for JSON that the schema evaluates.
 
 Supply the non-key columns that need fixing together. Each retains its
 configured merge rule. The repair must make the row visible. For a
@@ -674,7 +681,7 @@ before committing to an import or schema change.
 | Standalone SQLite import | 32 MiB |
 | Serialized logical event, including a seed, migration or publication | 64 MiB before encryption. Large entries use an encrypted chunked object. |
 | Schema | 256 KiB DDL, 1–256 base tables, up to 4,096 rules |
-| SQLite | 32,768 main database pages, 4 MiB length limit for a value or encoded row, 512 columns |
+| SQLite | 32,768 main database pages (128 MiB) for local SQL, 4 MiB length limit for a value or encoded row, 512 columns |
 | Statement | 512 KiB SQL, up to 4,096 parameter positions |
 | Query result | 10,000 rows and an 8 MiB result budget. Page with a stable order and `LIMIT`. Drive displays up to 250 rows and previews up to 256 bytes of a BLOB. |
 | Collaborative text cell | 512 KiB visible text, 512 KiB update, 4,000,000-byte document snapshot |
@@ -683,6 +690,10 @@ Use schema definitions for DDL. Application SQL runs with an authorizer
 and execution budget. Transaction control, arbitrary `ATTACH`, extensions,
 virtual tables, most pragmas and schema changes during edits are restricted.
 Test the actual queries, views and triggers your app uses.
+
+Bulk inserts on several devices can each fit the page limit and exceed it
+together. The merged database still opens, if the device has the memory.
+Its rows remain editable, but SQL cannot grow it until enough is deleted.
 
 Size for the in-memory projection, merge state and temporary copies as
 well as the database file. Eligible writes on larger simple tables track

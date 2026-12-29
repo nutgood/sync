@@ -29,6 +29,10 @@ const WRITE: u8 = 3;
 const STEP_BUDGET: usize = 20_000;
 const MAX_RESULT_ROWS: usize = 10_000;
 const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+/// Local SQL can grow the main database to 128 MiB.
+const MAX_PAGES: u32 = 32_768;
+/// The most SQLite supports.
+const ANY_PAGES: u32 = 0xffff_fffe;
 
 fn authorize(mode: u8, ctx: AuthContext<'_>) -> Authorization {
     use AuthAction::*;
@@ -143,7 +147,7 @@ impl Engine {
             // Local bindings also capture the implicit DELETE performed by REPLACE.
             conn.execute_batch("PRAGMA recursive_triggers=ON;")?;
         } else {
-            conn.pragma_update_and_check(None, "max_page_count", 32768, |r| r.get::<_, i64>(0))?;
+            limit_pages(&conn, MAX_PAGES)?;
         }
         for (limit, value) in [
             (Limit::SQLITE_LIMIT_LENGTH, 4 * 1024 * 1024),
@@ -195,6 +199,19 @@ impl Engine {
         self.mode.store(mode, Relaxed);
         let _guard = Reset(&self.mode);
         job()
+    }
+
+    /// Apply the size budget for local SQL. SQLite never truncates. A larger
+    /// database keeps its current size as the limit, so rows can still be
+    /// edited in place or deleted.
+    pub(crate) fn restrict_growth(&self) -> Result<()> {
+        limit_pages(&self.conn, MAX_PAGES)
+    }
+
+    /// Concurrent edits can each fit the budget of their own device and
+    /// exceed it together. They are already saved, so always load them.
+    pub(crate) fn allow_growth(&self) -> Result<()> {
+        limit_pages(&self.conn, ANY_PAGES)
     }
 
     pub(crate) fn image(bytes: &[u8]) -> Result<Self> {
@@ -294,6 +311,11 @@ impl Engine {
             result.ok_or_else(|| Error::Query("Enter a SQL statement".into()))
         })
     }
+}
+
+fn limit_pages(conn: &Connection, pages: u32) -> Result<()> {
+    conn.pragma_update_and_check(None, "max_page_count", pages, |r| r.get::<_, i64>(0))?;
+    Ok(())
 }
 
 pub(crate) fn read_row(row: &rusqlite::Row<'_>, width: usize) -> Result<Vec<Atom>> {

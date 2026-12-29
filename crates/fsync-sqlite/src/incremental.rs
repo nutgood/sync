@@ -37,8 +37,7 @@ fn fork(source: &mut Engine) -> Result<Engine> {
     let mut db = Engine::new("")?;
     db.conn
         .deserialize_read_exact("main", &*image, image.len(), false)?;
-    db.conn
-        .pragma_update_and_check(None, "max_page_count", 32768, |r| r.get::<_, i64>(0))?;
+    db.restrict_growth()?;
     Ok(db)
 }
 
