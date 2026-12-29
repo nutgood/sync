@@ -2173,6 +2173,44 @@ fn a_filtered_subscription_is_not_limited_by_another_albums_expiry() {
     });
 }
 
+/// Journal maintenance and cursor renewal can be due on the same poll.
+#[test]
+fn renewal_precedes_compaction_of_a_readers_journal() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let audience = space(&owner, "Family", &[&guest]).await;
+        let mut lib = create(&owner).await;
+        let photo = lib.create(b"First").await.unwrap();
+        lib.grant(&photo, audience).await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut sub = reader.subscribe(None, [audience]).await.unwrap();
+        let budget = 65536;
+        assert_eq!(follow(&reader, &mut sub, budget).await, (1, 1, 1));
+        env.advance(Duration::from_secs(11 * 3600));
+        assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
+        for n in 0..64 {
+            lib.update(&photo, format!("Change {n}").as_bytes())
+                .await
+                .unwrap();
+            assert!(reader.follow(&mut sub, budget).await.unwrap().complete);
+        }
+        assert_eq!(sub.stored_pages(), 65);
+        // At hour 22 the old bound is still valid. Renew before replacing
+        // the journal. Only the following poll should compact it.
+        env.advance(Duration::from_secs(11 * 3600));
+        assert!(reader.follow(&mut sub, budget).await.unwrap().complete);
+        assert_eq!(sub.stored_pages(), 66);
+        env.advance(Duration::from_secs(11 * 3600));
+        assert!(reader.follow(&mut sub, budget).await.unwrap().complete);
+        assert_eq!(sub.stored_pages(), 1);
+        assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+        assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
+    });
+}
+
 #[test]
 fn a_large_library_finishes_renewal_before_reporting_idle() {
     run_local(async {
@@ -2222,20 +2260,37 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         let budget = 65536;
         follow(&reader, &mut sub, budget).await;
         assert_eq!(sub.catalog().unwrap().objects.len(), 1);
-        env.advance(Duration::from_secs(11 * 3600));
-        assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
-        env.advance(Duration::from_secs(11 * 3600));
+        env.advance(Duration::from_secs(12 * 3600));
         let first = reader.follow(&mut sub, budget).await.unwrap();
         assert!(
             !first.complete && !first.idle,
             "an authorization page is still due"
         );
         assert!(sub.retained().is_some());
+        // Sleep between authorization pages, then reopen the durable journal.
+        drop(sub);
+        env.advance(Duration::from_secs(3 * 3600));
+        let mut sub = reader.subscribe(None, [visible]).await.unwrap();
+        assert!(sub.retained().is_some());
         lib.update(&photo, b"Later").await.unwrap();
+        follow(&reader, &mut sub, budget).await;
+        // Hours 26 and 37. The first pass expires at 36, not 39.
+        env.advance(Duration::from_secs(11 * 3600));
+        assert!(!reader.follow(&mut sub, budget).await.unwrap().complete);
         follow(&reader, &mut sub, budget).await;
         env.advance(Duration::from_secs(11 * 3600));
         assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
         assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+        // Start another pass at hour 38, then let the grant expire at
+        // hour 48 while a continuation page is still due.
+        env.advance(Duration::from_secs(3600));
+        assert!(!reader.follow(&mut sub, budget).await.unwrap().complete);
+        assert!(sub.retained().is_some());
+        env.advance(Duration::from_secs(11 * 3600));
+        reader.follow(&mut sub, budget).await.unwrap();
+        assert!(sub.retained().is_none());
+        follow(&reader, &mut sub, budget).await;
+        assert!(sub.catalog().unwrap().objects.is_empty());
     });
 }
 

@@ -330,6 +330,10 @@ struct Cursor {
 #[derive(Serialize, Deserialize, Clone)]
 struct Renewal {
     after: Vec<u8>,
+    // The deadline is relative to the first page, even after a long pause.
+    // An older unfinished pass has no start time. Renew it again early.
+    #[serde(default)]
+    started: Ms,
     expires: Ms,
 }
 
@@ -802,12 +806,14 @@ fn follow_inner(
             || old.published > lib.published
             || old.sequence != lib.sequence
             || old.digest != lib.digest
+            // A replacement snapshot must keep the previous expiry. Let
+            // the ordinary feed renew it first, using the same cursor.
+            || old.renewal_due(req.now)
         {
             return Err(expired());
         }
         expires = old.expires;
         renewed = old.renewed;
-        renewal = old.renewal;
     }
     if let Some(c) = &mut prior {
         if c.filter != q.filter || c.cut > lib.cut || c.published > lib.published {
@@ -1003,17 +1009,22 @@ impl Cursor {
         Ok(true)
     }
 
+    fn renewal_due(&self, now: Ms) -> bool {
+        self.renewal.is_some() || now.saturating_sub(self.renewed) >= TTL / 2
+    }
+
     // A connected reader keeps its place. Once half the lifetime has passed,
     // authorize every audience again in bounded steps, then extend the bound
     // to the earliest membership expiry. The caller has already established
     // that no access change separates these steps. The old bound applies until
     // the last one, so it still covers any membership that ends in between.
     fn renew(&mut self, tx: &mut dyn WriteTx, req: &Request<'_>, lib: &Library) -> ApiResult<bool> {
-        if self.renewal.is_none() && req.now.saturating_sub(self.renewed) < TTL / 2 {
+        if !self.renewal_due(req.now) {
             return Ok(false);
         }
         let pass = self.renewal.take().unwrap_or(Renewal {
             after: Vec::new(),
+            started: req.now,
             expires: req.now.saturating_add(TTL),
         });
         let mut scan = Scan {
@@ -1054,6 +1065,7 @@ impl Cursor {
             if let Some(after) = last {
                 self.renewal = Some(Renewal {
                     after,
+                    started: pass.started,
                     expires: scan.expires,
                 });
                 return Ok(false);
@@ -1061,7 +1073,7 @@ impl Cursor {
         }
         // A membership can be what bounds this cursor. Checking again on every
         // poll would not extend it.
-        self.renewed = req.now;
+        self.renewed = pass.started;
         let extended = scan.expires > self.expires;
         self.expires = scan.expires;
         Ok(extended)
