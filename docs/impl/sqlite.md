@@ -113,6 +113,13 @@ compiles it locally and returns the base tables, writable columns, key
 order and effective policies. Generated columns are recomputed by SQLite.
 Views remain queryable. Keep seed rows out of the DDL.
 
+Write strings in single quotes. Some SQLite builds accept `"done"` as a
+string if no column has that name. The adapter treats it as a name.
+`inspect` also compiles an insert, update and delete for each table, so it
+reports a trigger in an imported schema that could not run. It does not
+compile views. `Database::open` skips these statements to keep an existing
+database available. Correcting its trigger requires a new schema version.
+
 The [schema fingerprint](../../crates/fsync-sqlite/src/schema.rs) covers
 the version, trimmed DDL and rules sorted by table and column. Even a change
 to whitespace **inside** the SQL can change it. Use exact table and column

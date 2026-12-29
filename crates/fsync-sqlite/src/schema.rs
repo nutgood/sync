@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{
     Connection,
+    config::DbConfig,
     types::{Value, ValueRef},
 };
 use serde::{Deserialize, Serialize};
@@ -91,8 +92,39 @@ impl Schema {
     }
     /// Compile in a private in-memory SQLite database, validate merge policies
     /// and enumerate the replicated tables. This never opens a remote schema.
+    ///
+    /// Also compile an INSERT, UPDATE and DELETE for each table, including
+    /// its triggers. [crate::Database::open] skips this, so that a database
+    /// with a broken trigger remains available for reading and migration.
     pub fn inspect(&self) -> Result<Vec<Table>> {
-        Ok(Layout::compile(self)?.tables)
+        let tables = Layout::compile(self)?.tables;
+        let db = Engine::new(&self.ddl)?;
+        // Attribute a trigger to its own table rather than to a parent.
+        db.conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, false)?;
+        for table in &tables {
+            let name = ident(&table.name);
+            let columns = table
+                .columns
+                .iter()
+                .map(|c| format!("{}=?", ident(&c.name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            for (action, sql) in [
+                ("INSERT", table.insert_sql()),
+                // Setting every column compiles each UPDATE OF trigger.
+                ("UPDATE", format!("UPDATE {name} SET {columns}")),
+                ("DELETE", format!("DELETE FROM {name}")),
+            ] {
+                db.compile(&sql).map_err(|e| {
+                    Error::Schema(format!(
+                        "Every {action} on {} would fail. Check its triggers. {e}",
+                        table.name
+                    ))
+                })?;
+            }
+        }
+        Ok(tables)
     }
 }
 
@@ -555,6 +587,62 @@ mod tests {
             );
             assert_eq!(integral, stored, "{ty} {options}");
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn inspection_reports_a_trigger_that_cannot_run_and_open_does_not() {
+        let tables = "CREATE TABLE a(id INTEGER PRIMARY KEY, v, s TEXT);
+             CREATE TABLE child(id INTEGER PRIMARY KEY, a REFERENCES a
+                 ON DELETE CASCADE ON UPDATE CASCADE, s TEXT, n AS (id+1));";
+        for (trigger, table, action, detail) in [
+            // Older schemas can use double quotes for a string.
+            (
+                r#"AFTER UPDATE OF v ON a BEGIN UPDATE a SET s="done"; END"#,
+                "a",
+                "UPDATE",
+                "done",
+            ),
+            (
+                r#"AFTER DELETE ON child BEGIN UPDATE a SET s="gone"; END"#,
+                "child",
+                "DELETE",
+                "gone",
+            ),
+            (
+                r#"BEFORE UPDATE OF a ON child WHEN NEW.s="x" BEGIN SELECT 1; END"#,
+                "child",
+                "UPDATE",
+                "x",
+            ),
+            (
+                "AFTER DELETE ON a BEGIN SELECT load_extension('x'); END",
+                "a",
+                "DELETE",
+                "load_extension",
+            ),
+            (
+                "AFTER UPDATE ON a BEGIN INSERT INTO missing VALUES(1); END",
+                "a",
+                "UPDATE",
+                "missing",
+            ),
+        ] {
+            let schema = Schema::new(format!("{tables} CREATE TRIGGER t {trigger};"));
+            let error = schema.inspect().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("Every {action} on {table} would fail"))
+                    && error.contains(detail),
+                "{trigger}: {error}"
+            );
+            Layout::compile(&schema).unwrap();
+        }
+        let valid = "CREATE TRIGGER t AFTER UPDATE OF v ON a BEGIN UPDATE a SET s='done'; END;
+             CREATE TRIGGER u AFTER DELETE ON child BEGIN DELETE FROM a WHERE id=OLD.a; END;
+             CREATE TABLE log(\"it's\", s TEXT);
+             CREATE TABLE plain(k TEXT, v, PRIMARY KEY(k,v)) WITHOUT ROWID;";
+        let tables = Schema::new(format!("{tables}{valid}")).inspect().unwrap();
+        assert_eq!(tables.len(), 4);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

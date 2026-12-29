@@ -299,6 +299,14 @@ impl Engine {
         })
     }
 
+    /// Whether local SQL could run this statement, including its triggers.
+    pub fn compile(&self, sql: &str) -> Result<()> {
+        self.confined(WRITE, || {
+            self.conn.prepare(sql)?;
+            Ok(())
+        })
+    }
+
     pub fn batch(&self, sql: &str) -> Result<Query> {
         self.confined(WRITE, || {
             let mut batch = Batch::new(&self.conn, sql);
