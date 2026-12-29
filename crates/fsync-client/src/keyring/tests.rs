@@ -136,6 +136,36 @@ fn a_future_engine_pauses_cached_directories_but_other_spaces_still_sync() {
 }
 
 #[test]
+fn manual_retry_preserves_the_pins_and_wakes_the_sync_loop() {
+    let (_server, client, space) = crate::objects::tests::setup("owner@example.org");
+    block_on(async {
+        let id = space.id();
+        let cell = space.cell().unwrap();
+        let pinned = cell.rec();
+        let mut rx = client.inner.wake_rx.borrow_mut().take().unwrap();
+        while rx.try_recv().is_ok() {}
+        // This finding could be saved by a previous release after losing
+        // contact with the parent. Only the host can request a retry.
+        let report = crate::TamperReport::space(
+            id,
+            TamperCheck::KeyringRule,
+            "parent wrap names no mount key of the parent",
+        );
+        crate::log::fault_space(&client.inner, &cell, report)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(client.status().faulted, [id]);
+        client.clear_fault(id).await.unwrap();
+        assert_eq!(cell.rec(), pinned);
+        assert_eq!(rx.try_recv().unwrap(), crate::inner::Wake::Refresh);
+        // A repeated button press cannot queue another full refresh.
+        client.clear_fault(id).await.unwrap();
+        assert!(rx.try_recv().is_err());
+    });
+}
+
+#[test]
 fn a_verification_fault_takes_precedence_over_a_required_update() {
     let (_server, client, space) = crate::objects::tests::setup("owner@example.org");
     block_on(async {

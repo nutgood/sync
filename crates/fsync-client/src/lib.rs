@@ -1046,12 +1046,16 @@ impl Sync {
         self.inner.api.sessions.sign_out(&self.inner.api).await
     }
 
-    /// Clears a space's fault and re-verifies from the pinned state (C-9.4).
+    /// Clear a fault after manual review and request a fresh sync (C-9.4).
+    /// Success means the retry was scheduled. Verification continues from the
+    /// last pinned state when connected and can report the same fault again.
     pub async fn clear_fault(&self, space: SpaceId) -> Result<(), Error> {
         let cell = self.inner.space_cell(&space).ok_or(Error::NotFound)?;
         let _g = cell.state.lock().await;
         let mut rec = cell.rec();
-        rec.fault = None;
+        if rec.fault.take().is_none() {
+            return Ok(());
+        }
         let mut b = WriteBatch::default();
         put_rec(&mut b, table::SPACE, space.0.to_vec(), &rec);
         self.inner.db.commit(b).await?;
@@ -1063,6 +1067,7 @@ impl Sync {
                 s.update_required.insert(space);
             }
         });
+        self.inner.wake(crate::inner::Wake::Refresh);
         Ok(())
     }
 

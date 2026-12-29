@@ -1721,8 +1721,9 @@ checked as part of the batch (C-9.2 step 1); a failure there is tamper, never `F
 - On any tamper finding for space `S`: write `SpaceRecord.fault`, stop verifying and
   flushing `S`, emit `Event::Tamper`, keep serving local reads of the last verified state
   (marked faulted in `SpaceInfo`). Clearing a fault is a manual host action
-  (`Sync::clear_fault(space)` re-verifies from the pinned state); there is no automatic
-  recovery.
+  (`Sync::clear_fault(space)`). It wakes the sync loop. The next sync verifies
+  from the same pinned state and reports any repeated finding. There is no
+  automatic recovery.
 - Tamper findings in an account chain fault every space whose verification needed it.
 
 ### C-9.5 Building and signing a batch
@@ -4719,6 +4720,11 @@ refused before the removal began leaves no replacement.
   is not accepted, and the next sync verifies it again. The parent is read to its end, as
   in C-8.1, since one response can stop early. A key still missing after a complete read
   is `KeyringRule` as before.
+- **Older reports.** A failed request and a real mismatch could leave the
+  same report in an older client. An upgrade keeps it. If the host confirms
+  the interruption and can reach the parent again, request a manual retry
+  with `Sync::clear_fault(child_id)`. See C-9.4. A successful call means
+  the client can retry. It does not certify the entry.
 - `not_member`, `not_found` and `key_not_held` mean that this device cannot read the
   parent. The checks against the parent's keyring do not apply then (spec 7.5, client-27).
 - **Rotating without the parent.** An admin of C who was removed from R keeps an old copy of
