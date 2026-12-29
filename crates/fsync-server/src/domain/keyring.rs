@@ -2048,7 +2048,42 @@ fn ancestors(
     Ok(out)
 }
 
-/// S-9.3.2 membership propagation (spec 7.4 step 5, 7.5).
+/// The direct record of `subject` nearest to `space` in `chain` (its ancestors, parent
+/// first), as left by the whole request. Inherited records in between only copy it.
+fn nearest_grant(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    works: &BTreeMap<[u8; 16], Work>,
+    chain: &[[u8; 16]],
+    subject: &MemberId,
+) -> ApiResult<Option<MemberRecord>> {
+    for s in chain {
+        let record = match works.get(s) {
+            Some(w) => w.state.member_at(w.state.len(), subject).cloned(),
+            None => state
+                .keyrings
+                .load(tx, s)?
+                .and_then(|k| k.member_at(k.len(), subject).cloned()),
+        };
+        if let Some(r) = record.filter(|r| !r.inherited) {
+            return Ok(Some(r));
+        }
+    }
+    Ok(None)
+}
+
+/// Reader below writer below admin below owner.
+fn rank(r: Role) -> u8 {
+    match r {
+        Role::Reader => 0,
+        Role::Writer => 1,
+        Role::Admin => 2,
+        Role::Owner => 3,
+    }
+}
+
+/// S-9.3.2 membership propagation (spec 7.4 step 5, 7.5). Inherited access follows the
+/// nearest direct grant above it (note server-spaces-3).
 fn propagation_rules(
     state: &AppState,
     tx: &mut (impl ReadTx + ?Sized),
@@ -2058,19 +2093,41 @@ fn propagation_rules(
 ) -> ApiResult<()> {
     let same =
         |a: &Change, b: &Change| a.subject == b.subject && a.action == b.action && a.role == b.role;
-    // Every inherited change matches a change in some ancestor (and is never a link).
+    // Every inherited change matches a change in some ancestor (and is never a link), or
+    // sets the role of the nearest grant when an ancestor's change concerns the subject.
     for c in changes.iter().filter(|c| c.inherited) {
         if c.kind == MemberKind::Link {
             return Err(ApiError::invalid("links are never inherited (K11)"));
         }
         let anc = ancestors(tx, &c.space)?;
+        let grant = nearest_grant(state, tx, works, &anc, &c.subject)?;
+        let follows_grant = c.action != Action::Remove
+            && grant.as_ref().is_some_and(|g| Some(g.role) == c.role)
+            && changes.iter().any(|a| {
+                !a.inherited
+                    && a.subject == c.subject
+                    && anc.contains(&a.space)
+                    && (c.action != Action::Add || a.action == Action::Add)
+            });
+        if follows_grant {
+            continue;
+        }
         if !changes.iter().any(|a| anc.contains(&a.space) && same(a, c)) {
             return Err(ApiError::invalid(
                 "an inherited membership change has no matching change in an ancestor (S-9.3.2)",
             ));
         }
+        // Clients from before note server-spaces-3 copy a change past a nearer grant.
+        // Losing access that way is safe to accept. Gaining it is not.
+        if let (Some(role), Some(g)) = (c.role, &grant)
+            && rank(role) > rank(g.role)
+        {
+            return Err(ApiError::invalid(
+                "an inherited role exceeds the member's nearest direct grant (S-9.3.2)",
+            ));
+        }
     }
-    // Every direct person/machine change reaches every descendant.
+    // Every direct person/machine change reaches every descendant that follows it.
     for c in changes
         .iter()
         .filter(|c| !c.inherited && c.kind.is_account())
@@ -2092,16 +2149,31 @@ fn propagation_rules(
                     .load(tx, &d)?
                     .and_then(|k| k.member_at(k.len(), &c.subject).cloned()),
             };
-            let required = match c.action {
+            let applies = match c.action {
                 Action::Add => start_record.is_none(),
                 Action::Remove | Action::Change => start_record.is_some_and(|r| r.inherited),
             };
-            if !required {
+            if !applies {
+                continue;
+            }
+            // A direct grant between T and D keeps its own subtree.
+            let mut between = ancestors(tx, &d)?;
+            if let Some(i) = between.iter().position(|a| *a == c.space) {
+                between.truncate(i);
+            }
+            let nearer = nearest_grant(state, tx, works, &between, &c.subject)?.is_some();
+            if nearer && c.action != Action::Add {
                 continue;
             }
             let found = changes
                 .iter()
-                .find(|x| x.space == d && x.inherited && same(x, c))
+                .find(|x| {
+                    x.space == d
+                        && x.inherited
+                        && x.subject == c.subject
+                        && x.action == c.action
+                        && (nearer || x.role == c.role)
+                })
                 .cloned();
             let Some(found) = found else {
                 return Err(ApiError::invalid(format!(

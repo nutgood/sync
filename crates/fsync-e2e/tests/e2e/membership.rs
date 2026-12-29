@@ -827,3 +827,58 @@ fn a_reset_member_does_not_block_sharing() {
         }
     });
 }
+
+/// S-9.3.2 with real servers and clients: Bob is a writer of C, then also a member of R
+/// above it. D beneath C follows C while R's grant is raised and removed.
+#[test]
+fn overlapping_grants_keep_the_narrower_access() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let person = async |name: &str| {
+            let who = env.person(&format!("{name}@example.org"));
+            env.account(&who, name, DeviceOpts::default()).await
+        };
+        let alice = person("alice").await;
+        let bob = person("bob").await;
+        env.advance(31 * DAY);
+        let r = alice.sync.space("team").await.unwrap();
+        put(&r, "/c/d/x.txt", b"1").await;
+        put(&r, "/c/y.txt", b"1").await;
+        put(&r, "/z.txt", b"1").await;
+        alice.flush().await;
+        let c = invite_and_join(&alice, &r, "/c", &bob, Role::Writer, "/y.txt").await;
+        let c = alice.sync.space_by_id(c).await.unwrap();
+        let share = opts(
+            "carol@example.org",
+            Role::Reader,
+            true,
+            Delivery::SelfDelivered,
+        );
+        let d = c.share("/d", share).await.unwrap().space_id;
+        let d = alice.sync.space_by_id(d).await.unwrap();
+        invite_and_join(&alice, &r, "/", &bob, Role::Reader, "/z.txt").await;
+        let who = bob.account();
+        let role = async |s: &fsync_client::Space| {
+            let members = s.members().await.unwrap();
+            let m = members.into_iter().find(|m| m.member.0 == who.0);
+            m.map(|m| (m.role, m.inherited))
+        };
+        let narrow = (Some((Role::Writer, false)), Some((Role::Writer, true)));
+        assert_eq!((role(&c).await, role(&d).await), narrow);
+        r.set_role(who, Role::Admin).await.unwrap();
+        assert_eq!(role(&r).await, Some((Role::Admin, false)));
+        assert_eq!((role(&c).await, role(&d).await), narrow);
+        r.remove_member(who).await.unwrap();
+        assert_eq!(role(&r).await, None);
+        assert_eq!((role(&c).await, role(&d).await), narrow);
+
+        // Content written after the rotation, so with the new keys.
+        put(&d, "/new.txt", b"2").await;
+        alice.flush().await;
+        assert_eq!(wait_read(&bob, d.id(), "/new.txt").await, b"2");
+        let own = bob.sync.space_by_id(d.id()).await.unwrap();
+        put(&own, "/bob.txt", b"3").await;
+        bob.flush().await;
+        assert_eq!(wait_read(&alice, d.id(), "/bob.txt").await, b"3");
+    });
+}

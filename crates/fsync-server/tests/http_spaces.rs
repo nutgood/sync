@@ -957,6 +957,106 @@ async fn mounted_spaces_and_propagation() {
         .expect(404, "not_found");
 }
 
+/// server.md S-9.3.2 (note server-spaces-3): inherited access follows the nearest direct
+/// grant. Removals from clients that copy them everywhere still commit. Copied roles
+/// commit only when they do not exceed that grant.
+#[tokio::test]
+async fn overlapping_grants_follow_the_nearest() {
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let (b, bs) = person(&h, "bob@example.org").await;
+    let who = MemberId(b.id);
+    let mut r = create(&h, &a, &s, &[]).await;
+    let mut spaces = Vec::new();
+    let mut parent = r.clone();
+    for _ in 0..2 {
+        let (mut child, g) = parent.child_genesis(&a, &a);
+        let e0 = child.epoch(&a, false);
+        keyring(&h, &s, keyring_append(vec![g, e0], vec![], vec![], None))
+            .await
+            .ok();
+        spaces.push(child.clone());
+        parent = child;
+    }
+    let mut d = spaces.pop().unwrap();
+    let mut c = spaces.pop().unwrap();
+    let send = |entries| keyring(&h, &s, keyring_append(entries, vec![], vec![], None));
+    let add_c = c.add_member(record(&b, Role::Writer, false), &a, None);
+    let add_d = d.add_member(record(&b, Role::Writer, true), &a, None);
+    send(vec![add_c, add_d]).await.ok();
+    let add_r = r.add_member(record(&b, Role::Reader, false), &a, None);
+    send(vec![add_r]).await.ok();
+
+    // An older client copies the role into D. More than C grants is refused.
+    let (mut r2, mut d2) = (r.clone(), d.clone());
+    let up_r = r2.change_member(record(&b, Role::Admin, false), &a);
+    let up_d = d2.change_member(record(&b, Role::Admin, true), &a);
+    send(vec![up_r.clone(), up_d])
+        .await
+        .expect(400, "invalid_request");
+    // Without the copy it commits, and D keeps the role C grants.
+    send(vec![up_r]).await.ok();
+    r = r2;
+    let role = async |sp: &Sp| {
+        let v = h.sget(&bs, &format!("/v1/spaces/{}", sp.hex())).await.ok();
+        v["role"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(role(&r).await, "admin");
+    assert_eq!(role(&d).await, "writer");
+    // A lower role copied by an older client takes nothing extra, and a change higher up
+    // may set D back to what C grants. Alone, neither is a valid change of D.
+    let down_r = r.change_member(record(&b, Role::Reader, false), &a);
+    let down_d = d.change_member(record(&b, Role::Reader, true), &a);
+    send(vec![down_r, down_d]).await.ok();
+    assert_eq!(role(&d).await, "reader");
+    let mut d3 = d.clone();
+    let fix = d3.change_member(record(&b, Role::Writer, true), &a);
+    send(vec![fix.clone()]).await.expect(400, "invalid_request");
+    let again = r.change_member(record(&b, Role::Reader, false), &a);
+    send(vec![again, fix]).await.ok();
+    d = d3;
+    assert_eq!(role(&d).await, "writer");
+
+    // Removing the higher grant leaves C and D. An older client's removal from D commits.
+    let rm = vec![r.remove_member(who, &a), r.epoch(&a, true)];
+    send(rm).await.ok();
+    h.sget(&bs, &format!("/v1/spaces/{}", r.hex()))
+        .await
+        .expect(403, "not_member");
+    assert_eq!(role(&d).await, "writer");
+    let add_r = r.add_member(record(&b, Role::Reader, false), &a, None);
+    send(vec![add_r]).await.ok();
+    let rm = vec![
+        r.remove_member(who, &a),
+        r.epoch(&a, true),
+        d.remove_member(who, &a),
+        d.epoch(&a, true),
+    ];
+    send(rm).await.ok();
+    assert_eq!(role(&c).await, "writer");
+    h.sget(&bs, &format!("/v1/spaces/{}", d.hex()))
+        .await
+        .expect(403, "not_member");
+    // With the copy missing, adding a higher grant restores what C grants, never more.
+    let add_r = r.add_member(record(&b, Role::Admin, false), &a, None);
+    let mut d4 = d.clone();
+    let wide = d4.add_member(record(&b, Role::Admin, true), &a, None);
+    send(vec![add_r.clone(), wide])
+        .await
+        .expect(400, "invalid_request");
+    send(vec![add_r.clone()])
+        .await
+        .expect(400, "invalid_request");
+    let copy = d.add_member(record(&b, Role::Writer, true), &a, None);
+    send(vec![add_r, copy]).await.ok();
+    assert_eq!(role(&d).await, "writer");
+    // Removing the nearest grant still requires the inherited removal.
+    let rm_c = vec![c.remove_member(who, &a), c.epoch(&a, true)];
+    send(rm_c.clone()).await.expect(400, "invalid_request");
+    let rm_d = vec![d.remove_member(who, &a), d.epoch(&a, true)];
+    send([rm_c, rm_d].concat()).await.ok();
+}
+
 /// server.md S-10.5.10 / SI-37: only the owner deletes; admins get `not_admin`.
 #[tokio::test]
 async fn delete_space_owner_only() {

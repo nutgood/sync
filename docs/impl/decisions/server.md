@@ -1203,6 +1203,8 @@ rules that need server tables.
   the members of S′, so
   `authorize_space` answers their reads, and epoch 0 of a mounted space has `wraps = []`
   (K5).
+  The copies are not checked for account status or machine expiry, since they grant
+  nothing the parent does not already hold (note server-spaces-3).
 - Every genesis member record passes K10 (account-key references) and K11 (no inherited
   link; with or without parent); a genesis link's `bearer_hash` must be absent from
   `link_token` (as for a link add).
@@ -1305,10 +1307,15 @@ unchanged from before. The server neither requires nor rejects those descendant 
   genesis is in this request at a position > i (its genesis member list already reflects
   the change). For a remove or change-role this applies only where the subject's record
   in D is inherited (a subject that is a direct member of D keeps its direct record and is
-  not touched by propagation). Missing → `invalid_request` (spec 7.4 step 5: "MUST reject a
-  membership change that omits a mounted descendant").
+  not touched by propagation) and no space between T and D holds a direct record of the
+  subject. Such a nearer grant governs D instead (note server-spaces-3). Missing →
+  `invalid_request` (spec 7.4 step 5: "MUST reject a membership change that omits a mounted
+  descendant").
 - Every inherited change in D MUST match a change (same subject, action, role) in some
-  ancestor of D in this request, else `invalid_request`.
+  ancestor of D in this request, else `invalid_request`. An inherited add or change may
+  instead set the role of the subject's nearest direct grant when the request changes a
+  direct record of the subject in an ancestor. No inherited role may exceed that grant's
+  (note server-spaces-3).
 - A direct remove or change-role of a member whose current record in that space has
   `inherited = true` → `invalid_request` (spec 7.5 inherited admins "cannot be removed
   there"). With the derivation above, a remove of an inherited member is always an
@@ -3408,8 +3415,8 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
 - **Genesis members (S-9.3.1).** A root genesis may not contain `inherited = true`
   records; its person members must be active person accounts, its machine members follow
   the `member` add machine rules (registered in the signer's chain, future expiry). The
-  inherited copies of a mounted genesis are checked for account kind/status and K10 only
-  (machine registration was checked where they were added to the parent).
+  inherited copies of a mounted genesis are checked for an exact match with the parent and
+  K10 only (everything else was checked where they were added to the parent).
 - **S-9.3.2 evaluation point.** "The subject's record in D" is D's record at the start of
   the request (for a D created earlier in the request: its genesis copy). An inherited
   add is required in D unless D already had a record for the subject. Ancestors for the
@@ -3570,6 +3577,36 @@ Supersedes the parts of server-storage-1 it contradicts.
   scans each table once, at most 1,000 rows per transaction, with a cursor kept between
   transactions (a restart scans again). No new tables, so the on-disk catalogue
   (`testvectors/server-store.json`) is unchanged.
+
+## Implementation note server-spaces-3 (stale members and overlapping grants, S-9.3.1, S-9.3.2)
+
+- **Stale members in a mounted genesis.** The parent keeps the record of a reset or
+  suspended account, or of an expired service, until an admin removes it. The genesis has
+  to copy that record exactly, so refusing it left no valid way to share another folder.
+  The copy now needs only the exact match and K10. It gives no access: sessions of an
+  inactive account are refused and `authorize_space` checks the copied expiry. A direct
+  add, a root genesis and a `member` change keep all their checks.
+- **Nearest direct grant.** A person or service can hold direct records in two nested
+  spaces, R above C. D beneath C is reached through C, so its inherited record follows C:
+  the nearest space above D where the subject's record is direct. A change of R's record
+  requires nothing in D. Removing R's record leaves the access through C. A change or
+  removal of C's record propagates as before.
+- **Existing data.** Older clients and servers copied R's changes past C, so D can hold a
+  role above C's, or no record at all. A request that changes the subject's direct record
+  in an ancestor may set D to the role C grants (an add for a missing record). No stored
+  entry is rewritten and log verification is unchanged.
+- **Older clients.** The wire format is unchanged. Their inherited removals and lower
+  roles still commit, with the old effect of narrowing access in D. A role in D above C's
+  grant is `invalid_request`, so an older client cannot raise R's role above C's for such a
+  member until it is upgraded. Clients do not check propagation across spaces, so
+  older readers accept the new entries.
+- **Not covered.** Removing C's record while R still has one leaves the member in R only.
+  C and D stay closed to them on the server, although R's mount key opens the new epochs.
+  Falling back to R's grant would need an inherited add next to a direct removal, or a
+  change of directness, which existing keyring rules and older servers refuse.
+- Tests: `http_spaces::overlapping_grants_follow_the_nearest`,
+  `membership::a_reset_member_does_not_block_sharing` and
+  `machines::an_expired_service_does_not_block_sharing_a_folder`.
 
 ## Implementation note server-review-2: batch signers hold the membership key (S-9.2 step 6)
 

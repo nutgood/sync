@@ -771,7 +771,8 @@ CheckpointBody = {
   applied, as after a removal run (E-21.2).
 - (L2, cross-space; server.md S-9.3.2) **Propagation applies only to members of kind person
   and machine; links are never inherited** (E-17 issue 42). In the same `KeyringAppend`,
-  for every direct person or machine add, every mounted descendant D receives an inherited
+  for every direct person or machine add, every mounted descendant D without a record of
+  the subject (server.md note server-spaces-3) receives an inherited
   `MemberAdd` for the same subject (`inherited = true`, `first_epoch = 0`, `wraps = []`,
   `invite_id = null`), and when the ancestor's add is without history that inherited add is
   immediately followed by a history-break `epoch` entry of D: new SEK, DK carried forward,

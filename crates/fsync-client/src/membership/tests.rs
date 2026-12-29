@@ -2,6 +2,8 @@
 
 use pollster::block_on;
 
+use fsync_proto::keyring::{KeyringBody, MemberBody, MemberRecord};
+
 use crate::account::{AccountStatus, EnrollmentOutcome, KeyChoice};
 use crate::error::Error;
 use crate::invites::tests::{events, invitee, join, opts};
@@ -648,6 +650,149 @@ fn demoted_admin_loses_checkpointer() {
     block_on(s.set_role(account_of(&b), Role::Admin)).unwrap();
     block_on(s.set_role(account_of(&b), Role::Reader)).unwrap();
     assert!(!ck(&pc) && !ck(&cc), "a reader is never a checkpointer");
+}
+
+/// R, C and D nested, with the second account a direct writer of C and then a direct
+/// reader of R. Returns the owner, that account, its member ID and the three spaces.
+fn overlapping(
+    name: &str,
+) -> (
+    crate::testing::fake::FakeServer,
+    Sync,
+    Sync,
+    crate::AccountId,
+    [crate::Space; 3],
+) {
+    let mail = |who: &str| format!("{name}-{who}@example.org");
+    let (srv, a, r) = setup(&mail("a"));
+    block_on(r.put(
+        "/c/d/x",
+        PutSource::Bytes(b"X".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(a.flush()).unwrap();
+    let c = block_on(a.space_by_id(promote_path(&a, r.id(), "/c"))).unwrap();
+    let d = block_on(a.space_by_id(promote_path(&a, c.id(), "/d"))).unwrap();
+    let (b, _) = join(&srv, &a, &c, &mail("b"));
+    let who = account_of(&b);
+    block_on(c.set_role(who, Role::Writer)).unwrap();
+    let mut rec = held(&a, &c, who).unwrap();
+    rec.role = Role::Reader;
+    block_on(crate::membership::add_member(
+        &a.inner,
+        r.id(),
+        rec,
+        true,
+        None,
+    ))
+    .unwrap();
+    (srv, a, b, who, [r, c, d])
+}
+
+fn held(a: &Sync, s: &crate::Space, who: crate::AccountId) -> Option<MemberRecord> {
+    let v = a.inner.space_cell(&s.id()).unwrap().view().unwrap();
+    v.state
+        .member_at(v.state.len(), &MemberId::from(who))
+        .cloned()
+}
+
+fn rights(a: &Sync, s: &crate::Space, who: crate::AccountId) -> Option<(Role, bool)> {
+    held(a, s, who).map(|r| (r.role, r.inherited))
+}
+
+/// Implementation note client-26: a space mounted beneath a direct grant follows that
+/// grant, whatever happens to a second direct grant higher up.
+#[test]
+fn inherited_access_follows_the_nearest_direct_grant() {
+    let (_srv, a, b, who, [r, c, d]) = overlapping("near");
+    let direct = Some((Role::Writer, false));
+    let copy = Some((Role::Writer, true));
+    assert_eq!(rights(&a, &r, who), Some((Role::Reader, false)));
+    assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (direct, copy));
+    for role in [Role::Admin, Role::Reader] {
+        block_on(r.set_role(who, role)).unwrap();
+        assert_eq!(rights(&a, &r, who), Some((role, false)));
+        assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (direct, copy));
+    }
+    block_on(b.flush()).unwrap();
+    block_on(r.remove_member(who)).unwrap();
+    assert_eq!(rights(&a, &r, who), None);
+    assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (direct, copy));
+    // Every key above and below was rotated. The remaining grant still opens both.
+    block_on(b.flush()).unwrap();
+    assert!(!b.inner.space_cell(&r.id()).unwrap().rec().followed);
+    let copy = block_on(b.space_by_id(d.id())).unwrap();
+    let x = block_on(copy.node("/x")).unwrap().unwrap();
+    assert_eq!(block_on(x.read_all()).unwrap(), b"X");
+    // The narrower grant still propagates, and removing it ends the inherited access.
+    block_on(c.set_role(who, Role::Reader)).unwrap();
+    assert_eq!(rights(&a, &d, who), Some((Role::Reader, true)));
+    block_on(c.remove_member(who)).unwrap();
+    assert_eq!((rights(&a, &c, who), rights(&a, &d, who)), (None, None));
+}
+
+/// Older clients copied the higher grant's role past the nearer grant. The next change to
+/// either grant, here a removal, takes back what the nearer one does not allow.
+#[test]
+fn removal_takes_back_rights_an_older_client_copied_too_far() {
+    let (_srv, a, _b, who, [r, c, d]) = overlapping("undo");
+    let id = a.inner.ready_identity().unwrap();
+    let raise = async |inner: &crate::inner::Inner, _: &[crate::SpaceId]| {
+        let mut drafts = Vec::new();
+        for s in [&r, &d] {
+            let cell = inner.space_cell(&s.id()).unwrap();
+            let mut draft = crate::keyring::change::Draft::of(&cell)?;
+            let mut record = held(&a, s, who).unwrap();
+            record.role = Role::Admin;
+            record.checkpointer = true;
+            draft.push(
+                inner,
+                KeyringBody::Member(MemberBody::Change { record }),
+                &id,
+            )?;
+            drafts.push(draft);
+        }
+        Ok(crate::keyring::change::Built {
+            drafts,
+            batches: Vec::new(),
+        })
+    };
+    block_on(crate::keyring::change::run(&a.inner, r.id(), true, raise)).unwrap();
+    assert_eq!(rights(&a, &d, who), Some((Role::Admin, true)));
+    block_on(r.remove_member(who)).unwrap();
+    assert_eq!(rights(&a, &c, who), Some((Role::Writer, false)));
+    let left = held(&a, &d, who).unwrap();
+    assert_eq!((left.role, left.inherited), (Role::Writer, true));
+    assert!(!left.checkpointer);
+}
+
+/// A server that has not been upgraded still accepts a removal. Changing the higher role
+/// is refused there instead of raising the narrower access.
+#[test]
+fn overlapping_removal_works_on_an_older_server() {
+    let (srv, a, _b, who, [r, c, d]) = overlapping("old");
+    srv.state.borrow_mut().old_propagation = true;
+    assert!(block_on(r.set_role(who, Role::Admin)).is_err());
+    assert_eq!(rights(&a, &r, who), Some((Role::Reader, false)));
+    assert_eq!(rights(&a, &d, who), Some((Role::Writer, true)));
+    block_on(r.remove_member(who)).unwrap();
+    assert_eq!(rights(&a, &r, who), None);
+    assert_eq!(rights(&a, &c, who), Some((Role::Writer, false)));
+    assert_eq!(rights(&a, &d, who), None);
+    // An upgraded server can restore the access by adding the higher grant again.
+    srv.state.borrow_mut().old_propagation = false;
+    let mut rec = held(&a, &c, who).unwrap();
+    rec.role = Role::Reader;
+    block_on(crate::membership::add_member(
+        &a.inner,
+        r.id(),
+        rec,
+        true,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(rights(&a, &d, who), Some((Role::Writer, true)));
 }
 
 /// Pending C-14.4 step 5 rotations (durable `meta` rows, Implementation note client-21).

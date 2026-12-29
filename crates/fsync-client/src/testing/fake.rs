@@ -198,6 +198,9 @@ pub(crate) struct State {
     pub(crate) page_max: usize,
     /// Largest `limit` of a cursor-paged list (server: 1,000).
     pub(crate) list_max: usize,
+    /// A server from before note server-spaces-3: an ancestor's change is required in
+    /// every inherited copy, also beneath a nearer direct grant.
+    pub(crate) old_propagation: bool,
 }
 
 /// The fake server; clones share state.
@@ -1197,35 +1200,46 @@ impl FakeServer {
             }
         }
         // Spec 7.4 step 5 / S-9.3.2: a direct person/machine change reaches every mounted
-        // descendant that existed before the request.
+        // descendant that existed before the request, except beneath a nearer direct
+        // grant (note server-spaces-3).
         for (p, m, act, inh, link) in &changes {
             if *inh || *link {
                 continue;
             }
-            let mut frontier = vec![*p];
-            while let Some(x) = frontier.pop() {
+            let mut frontier = vec![(*p, false)];
+            while let Some((x, nearer)) = frontier.pop() {
                 for (d, ds) in &spaces {
                     if ds.keyring.parent() != Some(x) {
                         continue;
                     }
-                    frontier.push(*d);
+                    let direct = ds
+                        .keyring
+                        .member_at(ds.keyring.len(), m)
+                        .is_some_and(|r| !r.inherited);
+                    frontier.push((*d, nearer || direct));
                     let Some(before) = st.spaces.get(d) else {
                         continue;
                     };
                     let start = before.keyring.member_at(before.keyring.len(), m);
                     let required = match act {
                         0 => start.is_none(),
-                        _ => start.is_some_and(|r| r.inherited),
+                        _ => start.is_some_and(|r| r.inherited) && (!nearer || st.old_propagation),
                     };
                     if required
                         && !changes
                             .iter()
                             .any(|c| c.0 == *d && c.1 == *m && c.2 == *act && c.3)
                     {
-                        return Err(problem(
-                            ErrorCode::InvalidRequest,
-                            "a membership change omits a mounted space",
-                        ));
+                        let mut p = Problem::new(ErrorCode::InvalidRequest, "invalid request");
+                        p.detail = Some("a membership change omits the mounted space".into());
+                        return Err(HttpResponse {
+                            status: p.status,
+                            headers: vec![(
+                                "content-type".into(),
+                                "application/problem+json".into(),
+                            )],
+                            body: serde_json::to_vec(&p).unwrap(),
+                        });
                     }
                 }
             }

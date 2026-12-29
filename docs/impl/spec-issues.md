@@ -811,6 +811,16 @@ choice or negotiate an alternative. D-21 records a resolved milestone gap.
   Tag descriptors stay out of the child. Add this distinction to the
   promotion and snapshot formats.
 
+**7.5-4 Overlapping direct grants.** [server-spaces-3, client-26]
+- Spec 7.4 step 5: "The same change, marked inherited, is applied to every space mounted
+  beneath this one". It does not cover a member who also has a direct grant in between.
+  Applied literally, removing the higher grant also ends access that the lower one gives.
+- Implementation: inherited access follows the nearest direct grant above the space.
+- Open: whether removing the lower grant should fall back to the higher one. Today the
+  member keeps only the higher space. A fallback needs a new keyring rule.
+- Proposed (7.4 step 5): "…to every space mounted beneath this one, except beneath a space
+  where the member has another direct grant."
+
 ### 7.6 Share links
 
 **7.6-1 Write links and inherited links.** (D-12) [srv SI-8, SI-58, cli SI-16, SI-35, enc #42]

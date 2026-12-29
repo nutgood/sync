@@ -78,6 +78,110 @@ fn admin_check(inner: &Inner, d: &Draft, id: &Identity) -> Result<(), Error> {
     }
 }
 
+// ------------------------------------------------------------- C-14.5 inherited access
+
+/// The direct grant that `d`, mounted beneath `s`, inherits `member`'s access from: the
+/// nearest direct record above `d`, no higher than `s`. `at_s` is the record this request
+/// leaves in `s` (`None` after a removal). Implementation note client-26.
+fn nearest_grant(
+    inner: &Inner,
+    s: &SpaceId,
+    d: &SpaceId,
+    member: &MemberId,
+    at_s: Option<&MemberRecord>,
+) -> Option<MemberRecord> {
+    let mut cur = *d;
+    // Mounts are at most 16 deep. The bound only stops a corrupt parent cycle.
+    for _ in 0..=64 {
+        cur = inner.space_cell(&cur)?.rec.borrow().parent?;
+        if cur == *s {
+            return at_s.cloned();
+        }
+        let view = inner.space_cell(&cur)?.view()?;
+        let r = view.state.member_at(view.state.len(), member);
+        if let Some(r) = r.filter(|r| !r.inherited) {
+            return Some(r.clone());
+        }
+    }
+    None
+}
+
+/// `held` with the rights of `grant`, keeping the key reference of `held`.
+fn with_rights_of(held: &MemberRecord, grant: &MemberRecord) -> MemberRecord {
+    MemberRecord {
+        role: grant.role,
+        expires: grant.expires,
+        byte_limit: grant.byte_limit,
+        checkpointer: grant.checkpointer,
+        ..held.clone()
+    }
+}
+
+/// The server refuses to write a service record whose expiry has passed.
+fn lapsed(inner: &Inner, r: &MemberRecord) -> bool {
+    r.expires.is_some_and(|t| t <= inner.now_ms() / 1000)
+}
+
+/// Changes a direct record of `s` and the copies that inherit from it (C-14.5). `edit`
+/// checks and updates the current record on every attempt, under the space locks.
+/// Descendants beneath a nearer direct grant keep that grant's rights.
+async fn change_member(
+    inner: &Inner,
+    s: SpaceId,
+    member: MemberId,
+    edit: impl Fn(&SpaceCell, &mut MemberRecord) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let id = inner.ready_identity()?;
+    prepare(inner, &s).await?;
+    crate::keyring::change::run(inner, s, true, async |inner, descs| {
+        let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
+        let mut d0 = Draft::of(&cell)?;
+        admin_check(inner, &d0, &id)?;
+        let mut r = direct_member(&d0, &member).ok_or(Error::NotFound)?;
+        edit(&cell, &mut r)?;
+        let change = |record| KeyringBody::Member(MemberBody::Change { record });
+        d0.push(inner, change(r.clone()), &id)?;
+        let mut drafts = vec![d0];
+        for d in descs {
+            let Some(c) = inner.space_cell(d) else {
+                continue;
+            };
+            let mut dd = Draft::of(&c)?;
+            let Some(held) = dd.state.member_at(dd.state.len(), &member).cloned() else {
+                continue;
+            };
+            let Some(grant) = nearest_grant(inner, &s, d, &member, Some(&r)) else {
+                continue;
+            };
+            let next = with_rights_of(&held, &grant);
+            // The server expects an entry in every space that follows `s`. One beneath a
+            // nearer grant needs it only to undo rights an older client copied there.
+            let undo = next != held && !lapsed(inner, &next);
+            if held.inherited && (grant == r || undo) {
+                dd.push(inner, change(next), &id)?;
+                drafts.push(dd);
+            }
+        }
+        Ok(Built {
+            drafts,
+            batches: Vec::new(),
+        })
+    })
+    .await
+}
+
+/// A server from before note server-spaces-3 wants every inherited record removed with the
+/// ancestor's, also beneath a nearer direct grant.
+fn wants_every_copy(e: &Error) -> bool {
+    e.code() == Some(&ErrorCode::InvalidRequest)
+        && e.problem()
+            .and_then(|p| p.detail.as_deref())
+            .is_some_and(|d| {
+                d.contains("omits the mounted space")
+                    || d.contains("no matching change in an ancestor")
+            })
+}
+
 // ------------------------------------------------------------------ C-14.1 adding members
 
 /// Adds `record` (a person, machine or link; direct) to `s` (C-14.1): with history, a
@@ -195,11 +299,15 @@ pub(crate) async fn add_member_checked(
                 if dd.state.member_at(dd.state.len(), &rec.member).is_some() {
                     continue;
                 }
+                // Usually `rec`. A nearer direct grant applies where an older client
+                // removed the copy beneath it.
+                let grant = nearest_grant(inner, &s, d, &rec.member, Some(&rec))
+                    .unwrap_or_else(|| rec.clone());
                 let inherited = MemberRecord {
                     inherited: true,
                     first_epoch: 0,
                     link: None,
-                    ..rec.clone()
+                    ..grant
                 };
                 dd.push(
                     inner,
@@ -240,6 +348,7 @@ pub(crate) async fn add_member_checked(
 /// Removes a direct member or link of `s` (C-14.3): a removal entry and one epoch with a new
 /// SEK, DK and mount pair and a `HistoryWrap`; every mounted descendant gets the inherited
 /// removal (persons and machines) and its own new epoch wrapped to the parent's new mount.
+/// A descendant beneath another direct grant of the member keeps the access of that grant.
 pub(crate) async fn remove_member(
     inner: &Inner,
     s: SpaceId,
@@ -255,6 +364,21 @@ pub(crate) async fn remove_member_checked(
     s: SpaceId,
     member: MemberId,
     check: impl Fn(&MemberRecord) -> Result<(), Error>,
+) -> Result<(), Error> {
+    match remove_copies(inner, s, member, &check, false).await {
+        // Revocation must not wait for a server upgrade. Repeat it the older way, which
+        // also ends the narrower grant's access to spaces mounted beneath it.
+        Err(e) if wants_every_copy(&e) => remove_copies(inner, s, member, &check, true).await,
+        r => r,
+    }
+}
+
+async fn remove_copies(
+    inner: &Inner,
+    s: SpaceId,
+    member: MemberId,
+    check: &impl Fn(&MemberRecord) -> Result<(), Error>,
+    every: bool,
 ) -> Result<(), Error> {
     let id = inner.ready_identity()?;
     prepare(inner, &s).await?;
@@ -286,17 +410,20 @@ pub(crate) async fn remove_member_checked(
                 continue;
             };
             let mut dd = Draft::of(&c)?;
-            if r.kind.is_account()
-                && dd
-                    .state
-                    .member_at(dd.state.len(), &member)
-                    .is_some_and(|x| x.inherited)
-            {
-                dd.push(
-                    inner,
-                    KeyringBody::Member(MemberBody::Remove { member }),
-                    &id,
-                )?;
+            let held = dd.state.member_at(dd.state.len(), &member).cloned();
+            if let Some(held) = held.filter(|x| r.kind.is_account() && x.inherited) {
+                let grant = nearest_grant(inner, &s, d, &member, None).filter(|_| !every);
+                let next = grant.map(|g| with_rights_of(&held, &g));
+                let body = match next {
+                    Some(next) if next == held => None,
+                    Some(next) if !lapsed(inner, &next) => {
+                        Some(MemberBody::Change { record: next })
+                    }
+                    _ => Some(MemberBody::Remove { member }),
+                };
+                if let Some(body) = body {
+                    dd.push(inner, KeyringBody::Member(body), &id)?;
+                }
             }
             let pm = parent_mount(&drafts, inner, d);
             push_epoch(inner, &id, &mut dd, ROTATE, pm).await?;
@@ -372,13 +499,7 @@ pub(crate) async fn set_writer_limit(
     member: MemberId,
     limit: Option<u64>,
 ) -> Result<(), Error> {
-    let id = inner.ready_identity()?;
-    prepare(inner, &s).await?;
-    crate::keyring::change::run(inner, s, true, async |inner, descs| {
-        let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
-        let mut d0 = Draft::of(&cell)?;
-        admin_check(inner, &d0, &id)?;
-        let mut r = direct_member(&d0, &member).ok_or(Error::NotFound)?;
+    change_member(inner, s, member, |_, r| {
         if r.role == Role::Owner {
             return Err(Error::InvalidArgument(
                 "the owner's writes are limited by the quota, not a writer limit".into(),
@@ -391,36 +512,7 @@ pub(crate) async fn set_writer_limit(
             ));
         }
         r.byte_limit = limit;
-        d0.push(
-            inner,
-            KeyringBody::Member(MemberBody::Change { record: r.clone() }),
-            &id,
-        )?;
-        let mut drafts = vec![d0];
-        for d in descs {
-            let Some(c) = inner.space_cell(d) else {
-                continue;
-            };
-            let mut dd = Draft::of(&c)?;
-            if let Some(x) = dd.state.member_at(dd.state.len(), &member).cloned()
-                && x.inherited
-            {
-                let rr = MemberRecord {
-                    byte_limit: limit,
-                    ..x
-                };
-                dd.push(
-                    inner,
-                    KeyringBody::Member(MemberBody::Change { record: rr }),
-                    &id,
-                )?;
-                drafts.push(dd);
-            }
-        }
-        Ok(Built {
-            drafts,
-            batches: Vec::new(),
-        })
+        Ok(())
     })
     .await
 }
@@ -438,13 +530,7 @@ pub(crate) async fn set_role(
             "ownership cannot be transferred".into(),
         ));
     }
-    let id = inner.ready_identity()?;
-    prepare(inner, &s).await?;
-    crate::keyring::change::run(inner, s, true, async |inner, descs| {
-        let cell = inner.space_cell(&s).ok_or(Error::NotFound)?;
-        let mut d0 = Draft::of(&cell)?;
-        admin_check(inner, &d0, &id)?;
-        let mut r = direct_member(&d0, &member).ok_or(Error::NotFound)?;
+    change_member(inner, s, member, |_, r| {
         if r.role == Role::Owner {
             return Err(Error::InvalidArgument(
                 "the owner's role cannot change".into(),
@@ -463,37 +549,7 @@ pub(crate) async fn set_role(
             _ => r.checkpointer,
         };
         r.role = role;
-        d0.push(
-            inner,
-            KeyringBody::Member(MemberBody::Change { record: r.clone() }),
-            &id,
-        )?;
-        let mut drafts = vec![d0];
-        for d in descs {
-            let Some(c) = inner.space_cell(d) else {
-                continue;
-            };
-            let mut dd = Draft::of(&c)?;
-            if let Some(x) = dd.state.member_at(dd.state.len(), &member).cloned()
-                && x.inherited
-            {
-                let rr = MemberRecord {
-                    role,
-                    checkpointer: r.checkpointer,
-                    ..x
-                };
-                dd.push(
-                    inner,
-                    KeyringBody::Member(MemberBody::Change { record: rr }),
-                    &id,
-                )?;
-                drafts.push(dd);
-            }
-        }
-        Ok(Built {
-            drafts,
-            batches: Vec::new(),
-        })
+        Ok(())
     })
     .await
 }
