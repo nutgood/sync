@@ -36,7 +36,7 @@ test("a device removed on the server asks for a sign-in before it reports the re
       return window.example.open(username, login ? await login.json() : null, "SDK device", startedAt)
         .then(state => state.phase, error => error.name as string);
     }, {origin, username, credential, signedIn});
-    const enroll = async () => {
+    const enroll = async (access = "primary") => {
       expect(await open(true)).toBe("newDevice");
       const shown = await peer.evaluate(async () => {
         const state = await window.example.sync.requestEnrollment();
@@ -48,12 +48,19 @@ test("a device removed on the server asks for a sign-in before it reports the re
       await expect(received).toHaveCount(2);
       const values = (await received.allInnerTexts()).map(text => text.replace(/\s/g, ""));
       expect(values.join() === shown.map(text => text.replace(/\s/g, "")).join()).toBe(true);
-      // Drive offers another app its own key first. The SDK needs the primary key.
-      await dialog(owner).getByRole("combobox", {name: "App access"}).selectOption("primary");
-      await field(owner, "Give this app my primary key").check();
+      // Drive offers another app its own key first.
+      const choice = dialog(owner).getByRole("combobox", {name: "App access"});
+      await expect(choice).toHaveValue("own");
+      if (access === "primary") {
+        await choice.selectOption("primary");
+        await field(owner, "Give this app my primary key").check();
+      }
       await field(owner, "Both values match my other device").check();
       await button(owner, "Approve device").click();
-      expect(await peer.evaluate(async () => (await window.example.sync.awaitEnrollment()).phase)).toBe("ready");
+      expect(await peer.evaluate(async () => {
+        const state = await window.example.sync.awaitEnrollment();
+        return [state.phase, state.phase === "ready" && state.access];
+      })).toEqual(["ready", access]);
       await button(owner, "Close").click();
       await peer.evaluate(async () => {
         await window.example.select();
@@ -113,5 +120,15 @@ test("a device removed on the server asks for a sign-in before it reports the re
     await remove();
     await expect.poll(() => peer.evaluate(() => window.example.error?.name), {timeout: 30_000}).toBe("DeviceRemovedError");
     expect(await open(true)).toBe("removed");
+    await peer.evaluate(() => window.example.sync.forgetRemoved());
+
+    // Accepting Drive's preselection limits the app to its own data. The
+    // person starts over by removing it, and can then allow full access.
+    await enroll("own");
+    await remove();
+    await expect.poll(() => peer.evaluate(() => window.example.error?.name), {timeout: 30_000}).toBe("DeviceRemovedError");
+    expect(await open(true)).toBe("removed");
+    await peer.evaluate(() => window.example.sync.forgetRemoved());
+    await enroll();
   } finally { await host.cleanup(); }
 });

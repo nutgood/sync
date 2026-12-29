@@ -690,7 +690,16 @@ fn late_approval_with_own_key_resumes() {
             .await
             .unwrap();
         cut_append(&n.net, 0);
-        assert!(n.sync.await_enrollment().await.is_err());
+        // The wait itself continues through an outage. The app closes during it.
+        let cut = async {
+            while !n.net.is_offline() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = n.sync.await_enrollment() => panic!("finished offline: {result:?}"),
+            () = cut => {}
+        }
         env.advance(std::time::Duration::from_secs(16 * 60));
         let n = n.restart(&env).await;
         n.net.set_offline(false);

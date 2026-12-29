@@ -6,7 +6,7 @@ import { expect } from "../fixtures";
 
 // Disposable local identity. The recovery text, code comparisons and login
 // tokens stay in the test pages and are never included in assertion output.
-export async function openDevices(page: Page, peer: Page, storage?: StorageTarget) {
+export async function openAccount(page: Page, storage?: StorageTarget) {
   const host = await transferHost(storage, "transfer-example");
   const credential = randomBytes(32).toString("hex");
   async function open(tab: Page, invite?: string) {
@@ -38,20 +38,38 @@ export async function openDevices(page: Page, peer: Page, storage?: StorageTarge
       await window.example.sync.flush();
       return id;
     });
+    return {...host, open, space};
+  } catch (error) {
+    await host.cleanup();
+    throw error;
+  }
+}
+
+/** Answer the request on `page` whose values match those shown on the new device. */
+export function answer(page: Page, pair: {code: string; fingerprint: string}, key?: "primary" | "own" | "decline") {
+  return page.evaluate(async ({pair, key}) => {
+    const sync = window.example.sync;
+    const list = await sync.enrollments();
+    const request = list.find(r => r.code === pair.code && r.fingerprint === pair.fingerprint);
+    if (!request || request.clientId !== "transfer-example" || request.namespace !== "org.example.transfer")
+      throw new Error("No matching request from the example");
+    if (key === "decline") await sync.decline(request);
+    else await sync.approve(request, key);
+    return {requested: request.requestedKey, preselect: request.preselect, open: list.length};
+  }, {pair, key});
+}
+
+export async function openDevices(page: Page, peer: Page, storage?: StorageTarget) {
+  const {space, ...host} = await openAccount(page, storage);
+  const {open} = host;
+  try {
     expect(await open(peer)).toBe("newDevice");
     const pair = await peer.evaluate(async () => {
       const phase = await window.example.sync.requestEnrollment();
       if (phase.phase !== "pairing") throw new Error("Expected device approval");
       return phase;
     });
-    await page.evaluate(async pair => {
-      const sync = window.example.sync;
-      const list = await sync.enrollments();
-      const request = list.find(r => r.code === pair.code && r.fingerprint === pair.fingerprint);
-      if (!request || request.clientId !== "transfer-example" || request.namespace !== "org.example.transfer")
-        throw new Error("No matching request from the example");
-      await sync.approve(request);
-    }, pair);
+    await answer(page, pair);
     const same = await peer.evaluate(async () => {
       const {example} = window;
       if ((await example.sync.awaitEnrollment()).phase !== "ready") throw new Error("Approval failed");
@@ -64,7 +82,7 @@ export async function openDevices(page: Page, peer: Page, storage?: StorageTarge
       expect(await open(tab)).toBe("ready");
       expect(await tab.evaluate(() => window.example.select()) === space).toBe(true);
     };
-    return {...host, open, reopen};
+    return {...host, reopen};
   } catch (error) {
     await host.cleanup();
     throw error;

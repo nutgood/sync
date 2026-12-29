@@ -72,7 +72,13 @@ export type Phase =
   // Display numbers are one-based, including the prefix as group one.
   | { phase: "backup"; text: string; groups: [number, number] }
   | { phase: "pairing"; code: string; fingerprint: string }
-  | { phase: "ready"; account: string; device: string };
+  | { phase: "ready"; account: string; device: string; access: Access };
+/** What this device was given. The approving person decides, whatever was requested.
+ * - `primary`: full account access. Opens every space of the account.
+ * - `own`: a separate key. Opens only spaces created with it. To change this,
+ *   remove the device in Drive, then clear it here and request approval again.
+ * - `plaintext`: only server-readable spaces. Call requestEnrollment for the rest. */
+export type Access = "primary" | "own" | "plaintext";
 
 export type Enrollment = {
   enrollmentId: string;
@@ -392,12 +398,22 @@ export async function openSync(options: Options) {
     grantPlaintext: () => call<null>("grantPlaintext"),
     confirm: (answers: readonly (readonly [number, string])[]) =>
       phase("confirm", {answers: answers.map(([i, answer]) => [i - 1, answer])}),
+    /** Ask for full account access. Returns the request that is already open, if any. */
     requestEnrollment: () => phase("requestEnrollment"),
+    /** Ends the request here and every awaitEnrollment call for it. */
     cancelEnrollment: () => phase("cancelEnrollment"),
+    /** Resolves in every tab once another device approves. Check `access`: the person
+     * may allow this app only its own data. Rejects if the request was declined or
+     * expired. The wait continues through short network failures. If it rejects with an
+     * OfflineError, call it again. */
     awaitEnrollment: () => phase("awaitEnrollment"),
     enrollments: () => call<Enrollment[]>("enrollments"),
-    /** Show the requesting device's code and fingerprint for comparison first. */
-    approve: (request: Enrollment) => call<null>("approve", {request}),
+    /** Show the requesting device's code and fingerprint for comparison first. Let the
+     * person choose the key and preselect `request.preselect`. "primary" gives the app
+     * full account access, including to other apps' data and devices. "own" gives it a
+     * separate key for its own data. Without `key` this grants what was requested. */
+    approve: (request: Enrollment, key?: Enrollment["requestedKey"]) => call<null>("approve", {request, key}),
+    decline: ({enrollmentId}: Pick<Enrollment, "enrollmentId">) => call<null>("decline", {request: enrollmentId}),
     recover: (key: string) => phase("recover", {key}),
     status: () => call<Status>("status"),
     /** Drive the outbox to completion or a blocked write. Check the returned status. */

@@ -4602,8 +4602,8 @@ device in the account's list, without any data and without its private keys.
 **Approval (C-18.2 steps 4 and 8 to 10).** The server's answer ends a request,
 never the local clock. Before reporting `Declined` or `Expired` the device
 reads the account chain with its ID token. If it is enrolled, it finishes as
-approved. If the chain cannot be read, `await_enrollment` returns the error and
-keeps the keys. The same rule applies to a plaintext device that waits for the
+approved. If the chain cannot be read, `await_enrollment` tries again (note
+client-29) and finally returns the error and keeps the keys. The same rule applies to a plaintext device that waits for the
 primary key. The enrollment row and `pending-enrollment` stay until the granted
 key is unwrapped, or the device's own key is in the chain. An own key whose
 `add-key` reply was lost comes back from its grant in the chain.
@@ -4735,3 +4735,42 @@ refused before the removal began leaves no replacement.
   `an_admin_below_admin_rights_in_a_nested_space_leaves_rotations_to_others`, and the e2e
   tests `membership::a_former_parent_member_administers_the_child` and
   `overlapping_grants_keep_the_narrower_access`.
+
+## Implementation note client-29 (waiting for approval and temporary server errors)
+
+- **Temporary errors.** `Error::is_temporary` is true for `Offline`, `internal`,
+  `unavailable` and `rate_limited`. They say nothing about the device or its rights. For
+  an established device they do not block the local replica: the browser SDK's `begin`
+  skips the removal check, and `Sync::open` keeps a discovery document older than 24
+  hours. The background loop repeats the check. `unauthorized`, every other refusal,
+  failed verification and an unusable discovery document still stop both.
+- **The wait survives failures.** `await_enrollment` repeats a poll and the steps after an
+  approval while they fail temporarily. Each of these steps can already resume (note
+  client-26). It waits 2 s, or as long as `Retry-After` asks up to 60 s. After 15 minutes
+  of failures, the lifetime of a request, it returns the last error and keeps the
+  request. The limit counts the time since the last `pending` answer, by the clock or by
+  the waits, whichever is longer. A clock set back cannot extend it. The account lock is
+  free between attempts, so `cancel_enrollment` ends the wait during an outage.
+- **Several waiters.** If the request is gone, a waiter reports `Approved` with the actual
+  key when the device is `Ready`, and `Declined` otherwise.
+- **One open request.** `request_enrollment` returns the stored request if the server says
+  that it is pending or approved and the requested key is the same. A second tab used to
+  replace it, which made the first code useless. A request that was declined, has expired
+  or asked for another key is replaced.
+- **Actual access in the browser SDK.** `ready` now has `access`: `primary`, `own` or
+  `plaintext`. An approval for the app's own data used to be reported as declined,
+  although the device was enrolled and `ready` after a reload. The value comes from the
+  verified chain and the unwrapped key (`holds_primary_key`). A server-readable browser
+  is `plaintext` even if it created the account and may remove devices, because it cannot
+  open encrypted spaces or approve devices before its recovery ceremony.
+- **No change of an approved key in place.** The server and the approver refuse a second
+  request of an enrolled device, except from a plaintext one. An `own` device is removed
+  and enrolled again. Its pending writes can be exported first, and primary holders can
+  still read its recoverable data.
+- **Approver's choice in the SDK.** `approve(request, key)` takes the person's choice.
+  Without it, the call grants the requested key as before, so existing apps keep working.
+  Like Drive, it refuses the primary key if the request was for an own key. `decline` is
+  new.
+- Tests: `testing::flows::approval_wait_*`, `concurrent_approval_waits_share_the_outcome`,
+  `stale_discovery_survives_only_temporary_errors`, the e2e test
+  `accounts::late_approval_with_own_key_resumes` and `drive/tests/sdk-enrollment.spec.ts`.

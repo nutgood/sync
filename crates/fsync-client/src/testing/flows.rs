@@ -1755,10 +1755,22 @@ fn approval_with_own_key_resumes_after_any_interruption() {
         let b = open(&srv, &store, email, "tablet");
         let pe = block_on(b.request_enrollment(KeyChoice::Own)).unwrap();
         block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Own)).unwrap();
-        cut_after(&srv, last);
-        let result = block_on(b.await_enrollment());
+        let count = cut_after(&srv, last);
+        // The app closes once a request fails.
+        let cut = async {
+            while count.get() <= last {
+                yield_now().await;
+            }
+        };
+        let done = match block_on(select(
+            std::pin::pin!(b.await_enrollment()),
+            std::pin::pin!(cut),
+        )) {
+            Either::Left((result, _)) => result.is_ok(),
+            Either::Right(_) => false,
+        };
         reconnect(&srv);
-        if result.is_ok() {
+        if done {
             assert!(last > 6, "{last}");
             break;
         }
@@ -1780,6 +1792,271 @@ fn approval_with_own_key_resumes_after_any_interruption() {
         );
         usable_with_one_own_key(&a, &b);
     }
+}
+
+/// C-18.2 steps 4 and 8 to 10: the wait survives any single failure, of the poll or after
+/// the approval, whether the request was refused or its reply was lost.
+fn wait_through_each_failure(key: KeyChoice, lost_reply: bool) {
+    for nth in 1.. {
+        let srv = server();
+        let email = "blip@example.org";
+        let a = open(&srv, &MemoryStore::new(), email, "laptop");
+        signed_up(&a);
+        let b = open(&srv, &MemoryStore::new(), email, "phone");
+        let pe = block_on(b.request_enrollment(key)).unwrap();
+        let approve = || async {
+            let approved = a.devices().approve(&pe.enrollment_id, key).await;
+            approved.unwrap();
+        };
+        // The first poll fails before the approval, all others after it.
+        if nth > 1 {
+            block_on(approve());
+        }
+        let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (before, after) = (seen.clone(), seen.clone());
+        srv.set_intercept(move |_| {
+            before.set(before.get() + 1);
+            (!lost_reply && before.get() == nth).then(unavailable)
+        });
+        srv.set_break_after(move |_| lost_reply && after.get() == nth);
+        let wait = async {
+            let outcome = b.await_enrollment().await;
+            (outcome, seen.get())
+        };
+        let (outcome, used) = if nth > 1 {
+            block_on(wait)
+        } else {
+            let late = async {
+                while seen.get() < 2 {
+                    yield_now().await;
+                }
+                approve().await;
+            };
+            block_on(futures::future::join(wait, late)).0
+        };
+        reconnect(&srv);
+        assert_eq!(outcome.unwrap(), EnrollmentOutcome::Approved { key });
+        if key == KeyChoice::Own {
+            usable_with_one_own_key(&a, &b);
+        }
+        assert_eq!(
+            block_on(b.holds_primary_key()).unwrap(),
+            key == KeyChoice::Primary
+        );
+        if used < nth {
+            assert!(nth > 4, "{nth}");
+            break;
+        }
+    }
+}
+
+#[test]
+fn approval_wait_survives_a_refused_request_with_own_key() {
+    wait_through_each_failure(KeyChoice::Own, false);
+}
+
+#[test]
+fn approval_wait_survives_a_refused_request_with_primary_key() {
+    wait_through_each_failure(KeyChoice::Primary, false);
+}
+
+#[test]
+fn approval_wait_survives_a_lost_reply_with_own_key() {
+    wait_through_each_failure(KeyChoice::Own, true);
+}
+
+#[test]
+fn approval_wait_survives_a_lost_reply_with_primary_key() {
+    wait_through_each_failure(KeyChoice::Primary, true);
+}
+
+/// An outage that outlasts the request ends the wait with its error. The request is kept,
+/// so calling again finds the approval. A refusal ends it at once.
+#[test]
+fn approval_wait_is_bounded_and_strict() {
+    let srv = server();
+    let email = "outage@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    let b = open(&srv, &MemoryStore::new(), email, "phone");
+    let pe = block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    block_on(a.devices().approve(&pe.enrollment_id, KeyChoice::Primary)).unwrap();
+    let polls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let fail = |code: fsync_proto::ErrorCode, retry_after| {
+        let (polls, code) = (polls.clone(), code.clone());
+        polls.set(0);
+        srv.set_intercept(move |_| {
+            polls.set(polls.get() + 1);
+            let mut p = fsync_proto::error::Problem::new(code.clone(), "no");
+            p.retry_after = retry_after;
+            Some(crate::host::HttpResponse {
+                status: p.status,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&p).unwrap(),
+            })
+        });
+    };
+    use fsync_proto::ErrorCode;
+    for (code, retry_after, most) in [
+        (ErrorCode::Unavailable, None, 451),
+        (ErrorCode::Internal, None, 451),
+        // Asks for less load, but never stalls the wait for long.
+        (ErrorCode::RateLimited, Some(10), 91),
+        (ErrorCode::RateLimited, Some(86_400), 16),
+    ] {
+        let start = srv.clock.now.get();
+        fail(code.clone(), retry_after);
+        let e = block_on(b.await_enrollment()).unwrap_err();
+        assert_eq!(e.code(), Some(&code));
+        assert_eq!(srv.clock.now.get() - start, 15 * 60_000);
+        assert_eq!(polls.get(), most);
+    }
+    fail(ErrorCode::Unauthorized, None);
+    let e = block_on(b.await_enrollment()).unwrap_err();
+    assert_eq!(e.code(), Some(&ErrorCode::Unauthorized));
+    assert_eq!(polls.get(), 1);
+    assert!(matches!(
+        b.account_status(),
+        AccountStatus::PendingEnrollment { .. }
+    ));
+    reconnect(&srv);
+    assert_eq!(
+        block_on(b.await_enrollment()).unwrap(),
+        EnrollmentOutcome::Approved {
+            key: KeyChoice::Primary
+        }
+    );
+}
+
+/// Two tabs of one app share the engine: both show the same request and both learn the
+/// actual outcome. A cancelled request ends every wait, also during an outage.
+#[test]
+fn concurrent_approval_waits_share_the_outcome() {
+    for key in [KeyChoice::Own, KeyChoice::Primary] {
+        let srv = server();
+        let email = "tabs@example.org";
+        let a = open(&srv, &MemoryStore::new(), email, "laptop");
+        signed_up(&a);
+        let b = open(&srv, &MemoryStore::new(), email, "browser");
+        let (first, second) = block_on(futures::future::join(
+            b.request_enrollment(KeyChoice::Primary),
+            b.request_enrollment(KeyChoice::Primary),
+        ));
+        let pe = first.unwrap();
+        assert_eq!(pe, second.unwrap());
+        assert_eq!(block_on(a.devices().pending()).unwrap().len(), 1);
+        let approve = async {
+            for _ in 0..8 {
+                yield_now().await;
+            }
+            a.devices().approve(&pe.enrollment_id, key).await.unwrap();
+        };
+        let (first, second, ()) = block_on(futures::future::join3(
+            b.await_enrollment(),
+            b.await_enrollment(),
+            approve,
+        ));
+        assert_eq!(first.unwrap(), EnrollmentOutcome::Approved { key });
+        assert_eq!(second.unwrap(), EnrollmentOutcome::Approved { key });
+        assert_eq!(block_on(a.devices().list()).unwrap().len(), 2);
+    }
+
+    let srv = server();
+    let email = "tabs-end@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    let b = open(&srv, &MemoryStore::new(), email, "browser");
+    let old = block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    srv.set_intercept(|_| Some(unavailable()));
+    let cancel = async {
+        for _ in 0..8 {
+            yield_now().await;
+        }
+        b.cancel_enrollment().await.unwrap();
+    };
+    let (first, second, ()) = block_on(futures::future::join3(
+        b.await_enrollment(),
+        b.await_enrollment(),
+        cancel,
+    ));
+    assert_eq!(first.unwrap(), EnrollmentOutcome::Declined);
+    assert_eq!(second.unwrap(), EnrollmentOutcome::Declined);
+    reconnect(&srv);
+    assert_eq!(b.account_status(), AccountStatus::NoAccount);
+
+    // Only an open request for the same key is reused.
+    let new = block_on(b.request_enrollment(KeyChoice::Primary)).unwrap();
+    assert_ne!(new.enrollment_id, old.enrollment_id);
+    let own = block_on(b.request_enrollment(KeyChoice::Own)).unwrap();
+    assert_ne!(own.enrollment_id, new.enrollment_id);
+    block_on(a.devices().decline(&own.enrollment_id)).unwrap();
+    let next = block_on(b.request_enrollment(KeyChoice::Own)).unwrap();
+    assert_ne!(next.enrollment_id, own.enrollment_id);
+    srv.clock.advance(16 * 60_000);
+    let last = block_on(b.request_enrollment(KeyChoice::Own)).unwrap();
+    assert_ne!(last.enrollment_id, next.enrollment_id);
+}
+
+/// C-3.1: a cached discovery document outlives a failing server, but not one that no
+/// longer speaks this protocol. The removal check stays separate and strict.
+#[test]
+fn stale_discovery_survives_only_temporary_errors() {
+    let srv = server();
+    let email = "stale@example.org";
+    let store = MemoryStore::new();
+    let a = open(&srv, &store, email, "laptop");
+    signed_up(&a);
+    let s = block_on(a.space("files")).unwrap();
+    let mut tx = s.tx();
+    tx.meta_set(NodeId([0; 16]), "by", MetaValue::Text("me".into()));
+    block_on(tx.commit()).unwrap();
+    let account = a.account_status();
+    drop((a, s));
+    srv.clock.advance(25 * 3_600_000);
+    let reopen = || {
+        let host = Host::new(srv.clone(), store.clone(), srv.clock.clone())
+            .with_id_tokens(TestIdTokens::new(email));
+        block_on(Sync::open(config("laptop"), host))
+    };
+    use fsync_proto::ErrorCode;
+    for (code, temporary) in [
+        (ErrorCode::Internal, true),
+        (ErrorCode::Unavailable, true),
+        (ErrorCode::RateLimited, true),
+        (ErrorCode::Unauthorized, false),
+        (ErrorCode::NotFound, false),
+    ] {
+        let served = code.clone();
+        srv.set_intercept(move |_| {
+            let p = fsync_proto::error::Problem::new(served.clone(), "no");
+            Some(crate::host::HttpResponse {
+                status: p.status,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&p).unwrap(),
+            })
+        });
+        let opened = reopen();
+        assert_eq!(opened.is_ok(), temporary, "{code:?}");
+        let Ok(a) = opened else { continue };
+        assert_eq!(a.account_status(), account);
+        let e = block_on(a.devices().removed()).unwrap_err();
+        assert!(e.is_temporary(), "{e:?}");
+        // Local content and the unsent change stay available.
+        let s = block_on(a.space("files")).unwrap();
+        assert!(!block_on(s.pending()).unwrap().is_empty());
+    }
+    srv.set_intercept(|_| {
+        Some(crate::host::HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: b"<html>".to_vec(),
+        })
+    });
+    assert!(matches!(reopen(), Err(Error::Protocol(_))));
+    reconnect(&srv);
+    let a = reopen().unwrap();
+    assert!(!block_on(a.devices().removed()).unwrap());
+    block_on(a.flush()).unwrap();
 }
 
 /// An approval counts even if the device returns after the request expired. Only the

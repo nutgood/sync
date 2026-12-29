@@ -104,7 +104,7 @@ trails_sync enroll --own-key
 
 Open the printed URL in your browser within five minutes. Return to the terminal for the code and fingerprint. In Drive, open **Devices**, check the client ID and namespace and compare both values. Approve only when they match. `--own-key` gives the client a new, recoverable key for its own data. It cannot use that key to open existing Drive files. A holder of the primary key can recover the app key.
 
-If a client requests the primary key, choose **App’s own data** to keep access separate. Selecting **Full account access** and confirming the primary key grants access across apps, including device management. A namespace identifies the application. The account keys determine which encrypted data the device can read. Decline requests you did not start.
+If a client requests the primary key, choose **App’s own data** to keep access separate. Selecting **Full account access** and confirming the primary key grants access across apps, including device management. A namespace identifies the application. The account keys determine which encrypted data the device can read. Decline requests you did not start. An app built with the [browser SDK](impl/transfers.md) always requests the primary key and learns which one you chose. If it needs full account access, remove it under **Devices** and pair it again to change your choice.
 
 After approval, use the same shell and replica directory to transfer a file.
 

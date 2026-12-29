@@ -26,7 +26,7 @@ const sync = await openSync({
 });
 
 const state = await sync.begin();
-if (state.phase === "ready") {
+if (state.phase === "ready" && state.access === "primary") {
   const space = await sync.space("Library");
   await space.put("/music/live.flac", file);
   await space.flush();
@@ -48,7 +48,13 @@ error and an enrolled device can still open its local data or renew its
 session by itself.
 
 On first use, handle recovery setup or approve this device from another
-client before opening a space. Never log recovery or sign-in material.
+client before opening a space. The SDK requests full account access, but
+the user can allow only the app's own data. Check `state.access` once the
+device is `ready`: `primary` opens every space of the account and `own` only
+those created with this device's separate key. If your app needs `primary`,
+say so before you show the pairing code. To change an `own` device, the user
+removes it in Drive. Then handle `removed` below and request approval again.
+Never log recovery or sign-in material.
 Keep the account, namespace, client ID and origin stable across reloads.
 If a worker closes or crashes before it confirms a write, the caller gets
 `UnknownOutcomeError`. Reopen the device and check its data and pending

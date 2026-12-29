@@ -3,9 +3,9 @@
 use std::cell::RefCell;
 
 use fsync_client::{
-    AccountId, AccountStatus, AutoComplete, DeviceId, Directory, EnrollmentOutcome,
-    EnrollmentRequest, Error, Event, Host, InviteId, KeyChoice, LinkSpace, MemberId, MemoryStore,
-    Node, NodeId, Role, Space, SpaceId, Sync, SyncConfig, VersionId,
+    AccountId, AccountStatus, AutoComplete, DeviceId, Directory, EnrollmentRequest, Error, Event,
+    Host, InviteId, KeyChoice, LinkSpace, MemberId, MemoryStore, Node, NodeId, Role, Space,
+    SpaceId, Sync, SyncConfig, VersionId,
 };
 use fsync_tree::ROOT;
 use futures::future::{Either, select};
@@ -884,15 +884,9 @@ impl Drive {
                 return Ok(json!({"phase":"newDevice"}));
             }
             Wait => {
-                let result = self.device()?.await_enrollment().await?;
-                if !matches!(
-                    result,
-                    EnrollmentOutcome::Approved {
-                        key: KeyChoice::Primary
-                    }
-                ) {
+                if session::approval(self.device()?).await? != KeyChoice::Primary {
                     return Err(Error::InvalidArgument(
-                        "Device approval expired or was declined.".into(),
+                        "This browser was approved for its own data only. Drive needs full account access. Remove this browser under Devices on your other device, then pair it again.".into(),
                     ));
                 }
                 return self.phase().await;
@@ -930,17 +924,7 @@ impl Drive {
                     "revoking":devices.revocation_pending().await?}),
                 );
             }
-            Approve { request, key } => {
-                if request.requested_key == KeyChoice::Own && key != KeyChoice::Own {
-                    return Err(Error::InvalidArgument(
-                        "This app only requested a key of its own.".into(),
-                    ));
-                }
-                self.device()?
-                    .devices()
-                    .approve_request(&request, key)
-                    .await?
-            }
+            Approve { request, key } => session::approve(self.device()?, &request, key).await?,
             Decline { request } => self.device()?.devices().decline(&request).await?,
             Revoke { device } => {
                 let result = self.device()?.devices().revoke(device).await?;

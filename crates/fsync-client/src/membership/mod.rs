@@ -1052,19 +1052,11 @@ pub(crate) async fn complete_recovery(
 /// Errors after which an owed keyring change is retried later rather than dropped
 /// (C-17.4: transport, `internal`/`unavailable`, `rate_limited`, conflicts and leases).
 pub(crate) fn transient(e: &Error) -> bool {
-    match e {
-        Error::Offline => true,
-        Error::Server { code, .. } => matches!(
-            code,
-            ErrorCode::Internal
-                | ErrorCode::Unavailable
-                | ErrorCode::RateLimited
-                | ErrorCode::HeadConflict
-                | ErrorCode::StaleKeyring
-                | ErrorCode::LeaseHeld
-        ),
-        _ => false,
-    }
+    e.is_temporary()
+        || matches!(
+            e.code(),
+            Some(ErrorCode::HeadConflict | ErrorCode::StaleKeyring | ErrorCode::LeaseHeld)
+        )
 }
 
 async fn load_revoke_duty(inner: &Inner) -> Result<Option<RevokeDuty>, Error> {

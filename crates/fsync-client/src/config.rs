@@ -22,6 +22,9 @@ pub const BACKOFF_CAP_MS: u64 = 60_000;
 pub const SESSION_REFRESH_MARGIN_MS: u64 = 5 * 60_000;
 /// Enrollment poll interval (C-18.2).
 pub const ENROLLMENT_POLL_MS: u64 = 2_000;
+/// How long an approval wait continues through temporary failures (C-18.2). A request
+/// lives this long on the server, so a longer outage has outlasted it.
+pub const ENROLLMENT_OUTAGE_MS: u64 = 15 * 60_000;
 /// Maximum chunk IDs per `chunks/have` (C-10.2, C-22 SI-28).
 pub const HAVE_SLICE_MAX: usize = 5_000;
 /// Maximum ciphertext bytes per chunk upload request (C-10.2).

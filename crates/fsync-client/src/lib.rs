@@ -542,7 +542,8 @@ impl Sync {
         account::onboard::confirm_master_key(&self.inner, answers).await
     }
 
-    /// Asks an existing device to enroll this one (C-18.2).
+    /// Asks an existing device to enroll this one (C-18.2). Returns the open request for
+    /// the same key if there is one, so two tabs show the same code.
     pub async fn request_enrollment(&self, want: KeyChoice) -> Result<PendingEnrollment, Error> {
         account::onboard::request_enrollment(&self.inner, want).await
     }
@@ -570,9 +571,10 @@ impl Sync {
         })
     }
 
-    /// Polls until the enrollment is approved, declined or expired (C-18.2). After an
-    /// error or a restart, call it again: an approval is found even when the request has
-    /// expired since.
+    /// Polls until the enrollment is approved, declined or expired (C-18.2). A short loss
+    /// of connection or a failing server does not end the wait. After an error or a
+    /// restart, call it again: an approval is found even when the request has expired
+    /// since. Several callers may wait for one request. All of them get its outcome.
     pub async fn await_enrollment(&self) -> Result<EnrollmentOutcome, Error> {
         account::onboard::await_enrollment(&self.inner).await
     }

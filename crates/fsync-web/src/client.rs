@@ -4,9 +4,8 @@
 use std::{cell::RefCell, collections::HashMap};
 
 use fsync_client::{
-    AccountStatus, EnrollmentOutcome, EnrollmentRequest, Error, Event, HostError, KeyChoice,
-    ManifestId, Node, NodeId, NodeKind, PendingWrite, PutOptions, SpaceId, Sync, Transfer,
-    VersionId,
+    AccountStatus, EnrollmentRequest, Error, Event, HostError, KeyChoice, ManifestId, Node, NodeId,
+    NodeKind, PendingWrite, PutOptions, SpaceId, Sync, Transfer, VersionId,
 };
 use futures::future::{Either, select};
 use serde::Deserialize;
@@ -15,7 +14,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::{
     host,
-    session::{offline, phase, pin_state, pin_summary, status},
+    session::{approval, approve, offline, phase, pin_state, pin_summary, status},
 };
 
 /// Held by the scanner queue until the last adjacent small write finishes.
@@ -68,6 +67,23 @@ fn error(e: Error) -> JsValue {
         _ => e.to_string(),
     };
     named(name, &message)
+}
+
+/// The phase, and for a ready device the account key it was given. An approver decides
+/// this, so an app can end up with less than it requested.
+async fn state(s: &Sync) -> Result<Value, Error> {
+    let mut value = phase(s).await?;
+    if value["phase"] == "ready" {
+        value["access"] = json!(if s.plaintext_only() {
+            "plaintext"
+        // Never block local data because this could not be read.
+        } else if s.holds_primary_key().await.unwrap_or(false) {
+            "primary"
+        } else {
+            "own"
+        });
+    }
+    Ok(value)
 }
 
 fn pending(space: SpaceId, write: &PendingWrite) -> Value {
@@ -132,6 +148,10 @@ enum Command {
     Enrollments,
     Approve {
         request: EnrollmentRequest,
+        key: Option<KeyChoice>,
+    },
+    Decline {
+        request: String,
     },
     Recover {
         key: String,
@@ -397,9 +417,11 @@ impl BrowserClient {
                     match s.devices().removed().await {
                         Ok(true) => return Ok(json!({"phase":"removed"})),
                         // A trusted device may keep editing its local replica
-                        // through a network outage. Never ignore a rejection,
-                        // an enrollment failure or a failed verification.
-                        Err(Error::Offline) if established => {}
+                        // through a network outage or while the server fails.
+                        // The background loop repeats this check. Never ignore
+                        // a rejection, an enrollment failure or a failed
+                        // verification.
+                        Err(e) if established && e.is_temporary() => {}
                         // The server refused this device, but only a current
                         // sign-in can show whether it was removed. Report
                         // the same condition as the background loop.
@@ -416,11 +438,11 @@ impl BrowserClient {
                         }
                     }
                 }
-                phase(s).await
+                state(s).await
             }
             Confirm { answers } => {
                 s.confirm_master_key(&answers).await?;
-                phase(s).await
+                state(s).await
             }
             RequestEnrollment => {
                 let req = match s.pending_upgrade() {
@@ -432,29 +454,22 @@ impl BrowserClient {
             CancelEnrollment => {
                 s.cancel_enrollment().await?;
                 if s.plaintext_only() {
-                    phase(s).await
+                    state(s).await
                 } else {
                     Ok(json!({"phase":"newDevice"}))
                 }
             }
             AwaitEnrollment => {
-                if !matches!(
-                    s.await_enrollment().await?,
-                    EnrollmentOutcome::Approved {
-                        key: KeyChoice::Primary
-                    }
-                ) {
-                    return Err(Error::InvalidArgument(
-                        "Device approval expired or was declined.".into(),
-                    ));
-                }
-                phase(s).await
+                approval(s).await?;
+                state(s).await
             }
             Enrollments => Ok(json!(s.devices().pending().await?)),
-            Approve { request } => {
-                s.devices()
-                    .approve_request(&request, request.requested_key)
-                    .await?;
+            Approve { request, key } => {
+                approve(s, &request, key.unwrap_or(request.requested_key)).await?;
+                Ok(Value::Null)
+            }
+            Decline { request } => {
+                s.devices().decline(&request).await?;
                 Ok(Value::Null)
             }
             Recover { key } => {
@@ -464,7 +479,7 @@ impl BrowserClient {
                     ));
                 }
                 s.recover(key.trim()).await?;
-                phase(s).await
+                state(s).await
             }
             Status => Ok(status(&s.status())),
             Flush { space: Some(id) } => {
@@ -497,7 +512,7 @@ impl BrowserClient {
             EnableNative { space } => Ok(json!(s.space_by_id(space).await?.enable_native().await?)),
             SignInPlaintext => {
                 s.sign_in_plaintext().await?;
-                phase(s).await
+                state(s).await
             }
             GrantPlaintext => {
                 s.request_plaintext_access().await?;

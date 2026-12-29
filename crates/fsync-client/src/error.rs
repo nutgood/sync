@@ -134,6 +134,13 @@ impl Error {
         }
     }
 
+    /// Whether the server could not be reached or could not serve the request for now.
+    /// Says nothing about this device or its rights, so local data stays usable and the
+    /// same request can be sent again. A refusal or a failed verification is never temporary.
+    pub fn is_temporary(&self) -> bool {
+        self.outcome_unknown() || self.code() == Some(&ErrorCode::RateLimited)
+    }
+
     pub(crate) fn server(problem: Problem) -> Error {
         Error::Server {
             code: problem.code.clone(),

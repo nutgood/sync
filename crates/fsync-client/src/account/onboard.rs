@@ -32,7 +32,10 @@ use super::{
     put_identity, refresh_holdings, wipe_identity,
 };
 use crate::api::Auth;
-use crate::config::{CHAIN_CONFLICT_RETRIES, DISCOVERY_MAX_AGE_MS, ENROLLMENT_POLL_MS};
+use crate::config::{
+    BACKOFF_CAP_MS, CHAIN_CONFLICT_RETRIES, DISCOVERY_MAX_AGE_MS, ENROLLMENT_OUTAGE_MS,
+    ENROLLMENT_POLL_MS,
+};
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::host::WriteBatch;
 use crate::inner::{Identity, Inner, Wake};
@@ -57,11 +60,12 @@ pub(crate) async fn ensure_discovery(inner: &Inner) -> Result<(), Error> {
         if now.saturating_sub(c.fetched_ms) < DISCOVERY_MAX_AGE_MS {
             return Ok(());
         }
-        // Stale: refresh opportunistically; offline keeps the cached document.
-        match fetch_discovery(inner).await {
-            Ok(()) | Err(Error::Offline) => return Ok(()),
-            Err(e) => return Err(e),
-        }
+        // Stale: refresh opportunistically. A server that is unreachable or failing keeps
+        // the cached document. One that answers with an unusable document does not.
+        return match fetch_discovery(inner).await {
+            Err(e) if !e.is_temporary() => Err(e),
+            _ => Ok(()),
+        };
     }
     fetch_discovery(inner).await
 }
@@ -335,7 +339,8 @@ async fn stored_device(inner: &Inner) -> Result<Option<DeviceKeys>, Error> {
     Ok(Some(device_from_seeds(&seeds)))
 }
 
-/// C-18.2 steps 1–3 on the new device.
+/// C-18.2 steps 1–3 on the new device. A request for the same key that is still open is
+/// returned instead of replaced: another tab may be showing its code.
 pub(crate) async fn request_enrollment(
     inner: &Inner,
     want: KeyChoice,
@@ -348,33 +353,13 @@ pub(crate) async fn request_enrollment(
                 "Complete the recovery setup on this device first.".into(),
             ));
         }
-        if inner
-            .enrollment
-            .borrow()
-            .as_ref()
-            .is_some_and(|e| e.expires_ms > inner.now_ms())
-        {
-            return Err(Error::InvalidArgument(
-                "A request for approval is already pending.".into(),
-            ));
-        }
         // The last request may have been approved while this device was away. Return it
         // so that `await_enrollment` finishes it: the server refuses another one.
         let en = inner.enrollment.borrow().clone();
         if let Some(en) = en {
             let id = inner.ready_identity()?;
             if own_chain(inner).await?.is_primary_holder(&id.device_id()) {
-                return Ok(PendingEnrollment {
-                    fingerprint: pairing_fingerprint(
-                        &id.device_id(),
-                        id.creds.keys.kem.public_key().as_bytes(),
-                        id.creds.keys.sig.public_key().as_bytes(),
-                    )
-                    .1,
-                    enrollment_id: en.enrollment_id,
-                    code: en.code,
-                    expires_at_ms: en.expires_ms,
-                });
+                return Ok(open_request(&id, en));
             }
         }
     } else if inner
@@ -386,6 +371,23 @@ pub(crate) async fn request_enrollment(
         return Err(Error::InvalidArgument(
             "this device already has an account".into(),
         ));
+    }
+    let stored = inner.enrollment.borrow().clone();
+    if let Some(en) = stored.filter(|en| en.want == wanted(want)) {
+        let tok = inner.api.id_token(false).await?;
+        match inner.api.enrollment_get(&en.enrollment_id, tok).await {
+            Ok(e) if e.status != EnrollmentStatus::Declined => {
+                let id = inner.identity()?;
+                return Ok(open_request(&id, en));
+            }
+            // Declined, expired, or made with another sign-in.
+            Ok(_)
+            | Err(Error::Server {
+                code: ErrorCode::NotFound,
+                ..
+            }) => {}
+            Err(e) => return Err(e),
+        }
     }
     let id_token = inner.api.id_token(false).await?;
     let mut b = WriteBatch::default();
@@ -420,10 +422,7 @@ pub(crate) async fn request_enrollment(
     let (_, fingerprint) = pairing_fingerprint(&device_id, &dkem, &dsig);
     let en = EnrollmentRecord {
         code: r.code.clone(),
-        want: match want {
-            KeyChoice::Own => "own".into(),
-            KeyChoice::Primary => "primary".into(),
-        },
+        want: wanted(want).into(),
         account_id: r.account_id,
         expires_ms: r.expires_at.0 * 1000,
         enrollment_id: r.enrollment_id.clone(),
@@ -459,36 +458,108 @@ pub(crate) async fn request_enrollment(
     })
 }
 
+/// The stored form of the requested key.
+fn wanted(want: KeyChoice) -> &'static str {
+    match want {
+        KeyChoice::Own => "own",
+        KeyChoice::Primary => "primary",
+    }
+}
+
+/// A stored request of this device, as shown for comparison.
+fn open_request(id: &Identity, en: EnrollmentRecord) -> PendingEnrollment {
+    PendingEnrollment {
+        fingerprint: pairing_fingerprint(
+            &id.device_id(),
+            id.creds.keys.kem.public_key().as_bytes(),
+            id.creds.keys.sig.public_key().as_bytes(),
+        )
+        .1,
+        enrollment_id: en.enrollment_id,
+        code: en.code,
+        expires_at_ms: en.expires_ms,
+    }
+}
+
 /// C-18.2 steps 4, 8–10 on the new device. The request is kept until every step is done,
 /// so a failure or a restart at any point continues here. The server's answer decides when
 /// a request is over, never the local clock, and the signed chain decides whether this
 /// device was enrolled: an approval can outlive the request.
+///
+/// Temporary failures do not end the wait until they have lasted for
+/// [`ENROLLMENT_OUTAGE_MS`]. The account lock is free between two attempts, so the request
+/// can be cancelled at any time.
 pub(crate) async fn await_enrollment(inner: &Inner) -> Result<EnrollmentOutcome, Error> {
     let en = inner
         .enrollment
         .borrow()
         .clone()
         .ok_or_else(|| Error::InvalidArgument("no enrollment pending".into()))?;
-    let answer = loop {
+    // When the current outage began, and how long this call slept since. The clock may be
+    // set back, while the sleeps alone would not count requests that time out.
+    let mut outage: Option<(u64, u64)> = None;
+    loop {
         if !is_pending(inner, &en.enrollment_id) {
-            return Ok(EnrollmentOutcome::Declined);
+            return ended_elsewhere(inner).await;
         }
-        let tok = inner.api.id_token(false).await?;
-        match inner.api.enrollment_get(&en.enrollment_id, tok).await {
-            Ok(e) if e.status == EnrollmentStatus::Pending => {
-                inner.host.clock.sleep_ms(ENROLLMENT_POLL_MS).await;
+        let delay = match check_enrollment(inner, &en).await {
+            Ok(Some(outcome)) => return Ok(outcome),
+            Ok(None) => {
+                outage = None;
+                ENROLLMENT_POLL_MS
             }
-            Ok(e) => break Some(e),
-            Err(Error::Server {
-                code: ErrorCode::NotFound,
-                ..
-            }) => break None,
+            Err(e) if e.is_temporary() => {
+                let now = inner.now_ms();
+                let (since, slept) = outage.get_or_insert((now, 0));
+                if now.saturating_sub(*since).max(*slept) >= ENROLLMENT_OUTAGE_MS {
+                    return Err(e);
+                }
+                let asked = e.problem().and_then(|p| p.retry_after).unwrap_or(0);
+                let delay = asked
+                    .saturating_mul(1000)
+                    .clamp(ENROLLMENT_POLL_MS, BACKOFF_CAP_MS);
+                *slept += delay;
+                delay
+            }
             Err(e) => return Err(e),
-        }
+        };
+        inner.host.clock.sleep_ms(delay).await;
+    }
+}
+
+/// The request was completed by another call, such as another tab that waits for the same
+/// approval, or it was given up. Report what this device is now.
+async fn ended_elsewhere(inner: &Inner) -> Result<EnrollmentOutcome, Error> {
+    let state = inner.identity_rec.borrow().as_ref().map(|rec| rec.state);
+    Ok(match state {
+        Some(IdentityState::Ready) => EnrollmentOutcome::Approved {
+            key: match holds_primary(inner).await? {
+                true => KeyChoice::Primary,
+                false => KeyChoice::Own,
+            },
+        },
+        _ => EnrollmentOutcome::Declined,
+    })
+}
+
+/// One attempt to finish a request. `None` while the server still has it pending.
+async fn check_enrollment(
+    inner: &Inner,
+    en: &EnrollmentRecord,
+) -> Result<Option<EnrollmentOutcome>, Error> {
+    let tok = inner.api.id_token(false).await?;
+    let answer = match inner.api.enrollment_get(&en.enrollment_id, tok).await {
+        Ok(e) if e.status == EnrollmentStatus::Pending => return Ok(None),
+        Ok(e) => Some(e),
+        Err(Error::Server {
+            code: ErrorCode::NotFound,
+            ..
+        }) => None,
+        Err(e) => return Err(e),
     };
     let _g = inner.account_lock.lock().await;
     if !is_pending(inner, &en.enrollment_id) {
-        return Ok(EnrollmentOutcome::Declined);
+        return ended_elsewhere(inner).await.map(Some);
     }
     let ended = match answer.as_ref().map(|e| e.status) {
         Some(EnrollmentStatus::Declined) => Some(EnrollmentOutcome::Declined),
@@ -507,7 +578,7 @@ pub(crate) async fn await_enrollment(inner: &Inner) -> Result<EnrollmentOutcome,
         let ended = ended
             .ok_or_else(|| Error::Protocol("approved enrollment without account_id".into()))?;
         clear_enrollment(inner).await?;
-        return Ok(ended);
+        return Ok(Some(ended));
     };
     // Step 8: chain from entry 0 with the ID token (C-23.5 item 5).
     let tok = inner.api.id_token(false).await?;
@@ -535,7 +606,7 @@ pub(crate) async fn await_enrollment(inner: &Inner) -> Result<EnrollmentOutcome,
             })
         })?;
         clear_enrollment(inner).await?;
-        return Ok(ended);
+        return Ok(Some(ended));
     };
     let key = if upgrade {
         refresh_holdings(inner, &id, &chain).await?;
@@ -571,7 +642,7 @@ pub(crate) async fn await_enrollment(inner: &Inner) -> Result<EnrollmentOutcome,
         key
     };
     finish_enrollment(inner, IdentityState::Ready).await?;
-    Ok(EnrollmentOutcome::Approved { key })
+    Ok(Some(EnrollmentOutcome::Approved { key }))
 }
 
 /// The last commit of an enrollment, once the device holds its key: only now does the

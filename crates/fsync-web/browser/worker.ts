@@ -111,8 +111,9 @@ async function initialize(config: DeviceConfig, wasm: string) {
 }
 
 function start(result: Result<unknown>) {
-  if (running || closing) return;
-  ready = result;
+  if (closing) return;
+  ready = result; // An approval can raise the access of a running device.
+  if (running) return;
   running = engine.run((raw: string) => broadcast({event: JSON.parse(raw)}))
     .catch(error => {
       if (closing) return;

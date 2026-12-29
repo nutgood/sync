@@ -115,11 +115,42 @@ for a tab that is reloading or closing, then rejects with a
 
 | `state.phase` | Next step |
 | --- | --- |
-| `ready` | Open a space. Sync starts the background loop. |
+| `ready` | Check `state.access`, then open a space. Sync starts the background loop. |
 | `backup` | Show `state.text` privately. Ask the user for the two `state.groups` and call `sync.confirm([[number, answer], …])`. Number from one, including the prefix. |
 | `newDevice` | Call `sync.requestEnrollment()` or restore with `sync.recover(key)`. |
-| `pairing` | Show the code and fingerprint. On an existing device, compare both and check the requesting app before using `sync.approve(request)` from `sync.enrollments()`. On the new device call `sync.awaitEnrollment()`. |
+| `pairing` | Show the code and fingerprint. On an existing device, compare both and check the requesting app. Let the user choose the key, then use `sync.approve(request, key)` or `sync.decline(request)` with an entry of `sync.enrollments()`. On the new device call `sync.awaitEnrollment()`. |
 | `removed` | This browser was removed from the account. Offer the user a copy of each change in `sync.pending()` that has `files` with `sync.exportPending(write)`. After explicit confirmation, `sync.forgetRemoved()` deletes the old replica and closes it in every tab. Call `openSync` again to enroll a new device. |
+
+The SDK always requests full account access. The user decides on the
+approving device, and Drive preselects **App's own data** for most apps.
+Tell your user which choice your app needs before you show the code.
+
+| `state.access` | Meaning |
+| --- | --- |
+| `primary` | The device holds the primary key and can open every space of the account. |
+| `own` | The device has a separate key and opens only spaces created with it. Two browsers approved this way do not share data. A space with the same name in the account can exist without this device being able to open it. |
+| `plaintext` | The device signed in for server-readable spaces only. Call `sync.requestEnrollment()` to ask for the encrypted ones. |
+
+If your app needs `primary` but got `own`, do not open or create a space.
+Explain the choice and let the user start over: they remove the device in
+Drive under **Devices**, you handle the `removed` phase as described above,
+and then request approval again. An approved key cannot be changed in place.
+
+If your app approves other devices, show both keys, preselect
+`request.preselect` and pass the user's choice. `"primary"` gives an app
+full account access, including to other apps' data and device settings.
+Without a key, `approve` grants what was requested. It never grants more.
+
+A request stays open for 15 minutes. All tabs show the same code, and
+`awaitEnrollment` resolves in each of them after one approval. It keeps
+waiting through short network and server failures. After 15 minutes of
+failures it rejects with the last error. Call it again to continue: an
+approval still counts then. `sync.cancelEnrollment()` ends the wait in
+every tab. These calls then reject, as for a declined request.
+
+`begin` returns `ready` with the local data while the server is offline or
+fails with a temporary error. It still refuses a device that the server
+rejects, and Sync repeats the check once the server responds.
 
 Check `error.name` to decide what to do about a failure.
 
