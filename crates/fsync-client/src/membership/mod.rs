@@ -839,20 +839,30 @@ pub(crate) async fn share_link(
 /// `devices().revoke(d)` (C-14.4).
 pub(crate) async fn revoke_device(inner: &Inner, device: DeviceId) -> Result<RevokeOutcome, Error> {
     let _g = inner.account_lock.lock().await;
-    revoke_devices(inner, &[device], true).await
+    revoke_devices(inner, &[device]).await
 }
 
-/// `Recovery::complete` (C-18.4 step 7): C-14.4 for every removed device (the master blob
-/// follows the new master key), then a new master key; returns its ceremony.
+/// `Recovery::complete` (C-18.4 step 7): C-14.4 for every removed device, then a new master
+/// key; returns its ceremony. The new key is saved before the first removal, so both parts
+/// finish after an interruption. The current key keeps recovering the account until then:
+/// the revocation uploads a blob for it like any other.
 pub(crate) async fn complete_recovery(
     inner: &Inner,
     remove: Vec<DeviceId>,
 ) -> Result<MasterKeyCeremony, Error> {
-    {
-        let _g = inner.account_lock.lock().await;
-        revoke_devices(inner, &remove, false).await?;
+    use crate::account::onboard;
+    let _g = inner.account_lock.lock().await;
+    let id = inner.ready_identity()?;
+    let owed = onboard::load_replacement(inner).await?.is_some();
+    let task = onboard::prepare_master_key(inner, &id).await?;
+    if let Err(e) = revoke_devices(inner, &remove).await {
+        // Refused before anything was removed: no new key is owed either.
+        if !owed && !revocation_pending(inner).await? {
+            onboard::drop_replacement(inner).await?;
+        }
+        return Err(e);
     }
-    crate::account::onboard::replace_master_key(inner).await
+    onboard::issue_master_key(inner, &id, &task).await
 }
 
 /// Errors after which an owed keyring change is retried later rather than dropped
@@ -877,6 +887,11 @@ async fn load_revoke_duty(inner: &Inner) -> Result<Option<RevokeDuty>, Error> {
     Ok(inner.db.get_rec(table::META, meta_key::REVOKE_DUTY).await?)
 }
 
+/// Whether a revocation is not finished yet.
+pub(crate) async fn revocation_pending(inner: &Inner) -> Result<bool, Error> {
+    Ok(load_revoke_duty(inner).await?.is_some())
+}
+
 async fn save_revoke_duty(inner: &Inner, d: Option<&RevokeDuty>) -> Result<(), Error> {
     let mut b = WriteBatch::default();
     match d {
@@ -889,11 +904,7 @@ async fn save_revoke_duty(inner: &Inner, d: Option<&RevokeDuty>) -> Result<(), E
 
 /// C-14.4 for `devices`: the duty is made durable first (merged with one still pending),
 /// then run; see [`run_revoke`].
-async fn revoke_devices(
-    inner: &Inner,
-    devices: &[DeviceId],
-    put_blob: bool,
-) -> Result<RevokeOutcome, Error> {
+async fn revoke_devices(inner: &Inner, devices: &[DeviceId]) -> Result<RevokeOutcome, Error> {
     let id = inner.ready_identity()?;
     if devices.contains(&id.device_id()) {
         return Err(Error::InvalidArgument(
@@ -912,7 +923,7 @@ async fn revoke_devices(
         .ok_or_else(|| Error::Protocol("no primary key".into()))?;
     let mut duty = load_revoke_duty(inner).await?.unwrap_or(RevokeDuty {
         devices: Vec::new(),
-        put_blob: false,
+        put_blob: true,
         primary_gen,
     });
     for d in devices {
@@ -921,7 +932,7 @@ async fn revoke_devices(
         }
     }
     duty.devices.sort();
-    duty.put_blob |= put_blob;
+    duty.put_blob = true;
     save_revoke_duty(inner, Some(&duty)).await?;
     run_revoke(inner, &id, duty).await
 }

@@ -406,6 +406,8 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
     keep(crate::membership::run_rotations(inner).await)?;
     keep(crate::machine::maintain(inner).await.map(|_| ()))?;
     keep(crate::invites::complete_pending(inner).await)?;
+    // Last: once a new master key is issued, spaces wait for its ceremony.
+    keep(crate::account::onboard::resume_master_key(inner).await)?;
     inner.pins.wake();
     keep(crate::objects::cache::evict(inner).await)
 }
@@ -750,6 +752,7 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
             // A failed download is reflected by PinState. It cannot undo a
             // successful write or turn a settled outbox into a sync failure.
             let _ = crate::pins::refresh(inner, false).await;
+            crate::account::onboard::resume_master_key(inner).await?;
             return pass.stopped.map_or(Ok(()), Err);
         }
         if let Some(ms) = pass.retry {

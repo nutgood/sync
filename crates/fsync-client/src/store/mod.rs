@@ -172,6 +172,8 @@ pub mod secret_key {
     pub const DEVICE: &[u8] = b"device";
     /// FSMK1 text until confirmed.
     pub const MASTER_PENDING: &[u8] = b"master-pending";
+    /// A master key replacement that is not finished (`MasterReplacement`).
+    pub const MASTER_REPLACEMENT: &[u8] = b"master-replacement";
     /// Session token and key.
     pub const SESSION: &[u8] = b"session";
     /// Sign-up in progress (C-18.1 step 6).
@@ -414,7 +416,8 @@ cbor_record!(EnrollmentRecord {
 pub struct SecretRecord {
     /// Serialized secret.
     pub data: Bytes,
-    /// `"device"`, `"account-key"`, `"master-pending"`, `"session"`, `"pending-signup"`.
+    /// `"device"`, `"account-key"`, `"master-pending"`, `"master-replacement"`,
+    /// `"session"`, `"pending-signup"`.
     pub kind: String,
 }
 cbor_record!(SecretRecord {
@@ -512,6 +515,26 @@ impl Drop for PendingSignup {
     fn drop(&mut self) {
         zeroize::Zeroize::zeroize(&mut self.master);
         zeroize::Zeroize::zeroize(&mut self.primary);
+    }
+}
+
+/// Secret `"master-replacement"`: a new master key, stored before its `master-key` entry
+/// is sent and kept until the matching master blob is uploaded.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MasterReplacement {
+    /// FSMK1 text of the new key.
+    pub master: String,
+    /// `master_public` of the key it replaces.
+    pub replaces: Bytes,
+}
+cbor_record!(MasterReplacement {
+    master: "master",
+    replaces: "replaces",
+});
+
+impl Drop for MasterReplacement {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.master);
     }
 }
 
@@ -851,8 +874,7 @@ cbor_record!(BreakDuty {
 pub struct RevokeDuty {
     /// Devices being removed.
     pub devices: Vec<DeviceId>,
-    /// A new master blob is owed once the primary generation is above `primary_gen`
-    /// (false while completing a recovery, which replaces the master key instead).
+    /// A new master blob is owed once the primary generation is above `primary_gen`.
     pub put_blob: bool,
     /// The primary generation when the duty was written.
     pub primary_gen: u32,
@@ -1395,6 +1417,7 @@ mod tests {
             DeviceSeeds::KEYS,
             SessionSecret::KEYS,
             PendingSignup::KEYS,
+            MasterReplacement::KEYS,
             ChainPinRecord::KEYS,
             TreeBase::KEYS,
             LastCheckpoint::KEYS,

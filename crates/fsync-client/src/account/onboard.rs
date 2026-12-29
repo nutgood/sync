@@ -32,14 +32,14 @@ use super::{
     put_identity, refresh_holdings, wipe_identity,
 };
 use crate::api::Auth;
-use crate::config::{DISCOVERY_MAX_AGE_MS, ENROLLMENT_POLL_MS};
+use crate::config::{CHAIN_CONFLICT_RETRIES, DISCOVERY_MAX_AGE_MS, ENROLLMENT_POLL_MS};
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::host::WriteBatch;
 use crate::inner::{Identity, Inner, Wake};
 use crate::retry::idempotency_key;
 use crate::store::{
-    ChainPinRecord, EnrollmentRecord, IdentityRecord, IdentityState, InstanceRecord, PendingSignup,
-    chain_key, meta_key, put_rec, put_secret, secret_key, table,
+    ChainPinRecord, EnrollmentRecord, IdentityRecord, IdentityState, InstanceRecord,
+    MasterReplacement, PendingSignup, chain_key, meta_key, put_rec, put_secret, secret_key, table,
 };
 
 // ------------------------------------------------------------------ discovery
@@ -287,6 +287,12 @@ pub(crate) async fn confirm_master_key(
     inner: &Inner,
     answers: &[(u8, String)],
 ) -> Result<(), Error> {
+    let _g = inner.account_lock.lock().await;
+    if load_replacement(inner).await?.is_some() {
+        return Err(Error::InvalidArgument(
+            "a new master key is being issued, sync and save that one".into(),
+        ));
+    }
     let text = inner
         .master_pending
         .borrow()
@@ -1086,47 +1092,128 @@ pub(crate) async fn recover(inner: &Inner, master_text: &str) -> Result<Recovery
 pub(crate) async fn replace_master_key(inner: &Inner) -> Result<MasterKeyCeremony, Error> {
     let _g = inner.account_lock.lock().await;
     let id = inner.ready_identity()?;
+    let task = prepare_master_key(inner, &id).await?;
+    issue_master_key(inner, &id, &task).await
+}
+
+/// How far the chain is with a saved replacement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Issued {
+    /// The key it replaces is still current.
+    No,
+    /// The new key is current.
+    Yes,
+    /// Another master key was issued since. This one is void.
+    Superseded,
+}
+
+fn issued(chain: &AccountState, task: &MasterReplacement) -> Result<Issued, Error> {
+    let master = MasterKey::parse(&task.master)?;
+    Ok(match chain.master_public() {
+        Some(p) if p == master.signing_key_pair().public_key() => Issued::Yes,
+        Some(p) if p.as_bytes() == task.replaces.as_slice() => Issued::No,
+        _ => Issued::Superseded,
+    })
+}
+
+pub(crate) async fn load_replacement(inner: &Inner) -> Result<Option<MasterReplacement>, Error> {
+    let Some(r) = inner.db.secret(secret_key::MASTER_REPLACEMENT).await? else {
+        return Ok(None);
+    };
+    Ok(Some(from_slice(&r.data).map_err(|e| {
+        Error::Store(crate::host::StoreError::Corrupt(format!(
+            "master-replacement: {e}"
+        )))
+    })?))
+}
+
+pub(crate) async fn drop_replacement(inner: &Inner) -> Result<(), Error> {
+    let mut b = WriteBatch::default();
+    b.delete(table::SECRETS, secret_key::MASTER_REPLACEMENT);
+    inner.db.commit(b).await?;
+    Ok(())
+}
+
+/// Saves the new master key before anything is sent, under the account lock. An earlier
+/// replacement that did not finish is continued with the same key.
+pub(crate) async fn prepare_master_key(
+    inner: &Inner,
+    id: &Identity,
+) -> Result<MasterReplacement, Error> {
+    let chain = fetch_chain(inner, &id.account_id(), Auth::Session).await?;
+    if let Some(task) = load_replacement(inner).await?
+        && issued(&chain, &task)? != Issued::Superseded
+    {
+        return Ok(task);
+    }
+    if !chain.is_primary_holder(&id.device_id()) {
+        return Err(Error::InvalidArgument(
+            "only a primary key holder can replace the master key".into(),
+        ));
+    }
+    let replaces = chain
+        .master_public()
+        .ok_or_else(|| Error::Protocol("account without a master key".into()))?;
+    let task = MasterReplacement {
+        master: MasterKey::generate()?.to_display_string().to_string(),
+        replaces: Bytes(replaces.as_bytes().to_vec()),
+    };
+    let mut b = WriteBatch::default();
+    put_secret(
+        &mut b,
+        secret_key::MASTER_REPLACEMENT,
+        "master-replacement",
+        task.to_cbor(),
+    );
+    inner.db.commit(b).await?;
+    Ok(task)
+}
+
+/// The entry, the blob and the ceremony of a saved replacement. Each step is derived from
+/// the chain, so running it again finishes what is left. The key is shown only once the
+/// server has confirmed both the entry and a blob that it opens.
+pub(crate) async fn issue_master_key(
+    inner: &Inner,
+    id: &Identity,
+    task: &MasterReplacement,
+) -> Result<MasterKeyCeremony, Error> {
     let account = id.account_id();
-    let master = MasterKey::generate()?;
+    let master = MasterKey::parse(&task.master)?;
     let msig = master.signing_key_pair();
     let mkem = master.kem_key_pair();
-    let chain = append_entry(
-        inner,
-        &account,
-        Auth::Session,
-        &EntrySigner::Device(id.device_id(), &id.creds.keys.sig),
-        |c| {
-            if !c.is_primary_holder(&id.device_id()) {
-                return Err(Error::InvalidArgument(
-                    "only a primary key holder can replace the master key".into(),
-                ));
-            }
-            Ok(master_key_body(
-                msig.public_key().as_bytes(),
-                mkem.public_key().as_bytes(),
-            ))
-        },
-    )
-    .await?;
-    let pk = chain.primary_key_id();
-    let g = chain
-        .current_generation(&pk)
-        .ok_or_else(|| Error::Protocol("no primary key".into()))?
-        .generation;
-    let kp = id.akey(&pk, g).ok_or_else(|| {
-        Error::InvalidArgument("this device does not hold the primary key".into())
-    })?;
-    let blob = seal_blob(
-        mkem.public_key(),
-        &MasterBlobHeader {
-            account_id: account.0,
-            key_id: pk.0,
-            generation: g,
-        },
-        kp.seed(),
-    )?;
-    inner.api.master_blob_put(blob).await?;
-    let text = master.to_display_string().to_string();
+    let superseded =
+        || Error::InvalidArgument("the master key was replaced on another device".into());
+    let mut chain = fetch_chain(inner, &account, Auth::Session).await?;
+    if issued(&chain, task)? != Issued::Yes {
+        chain = append_entry(
+            inner,
+            &account,
+            Auth::Session,
+            &EntrySigner::Device(id.device_id(), &id.creds.keys.sig),
+            |c| {
+                if !c.is_primary_holder(&id.device_id()) {
+                    return Err(Error::InvalidArgument(
+                        "only a primary key holder can replace the master key".into(),
+                    ));
+                }
+                if issued(c, task)? != Issued::No {
+                    return Err(superseded());
+                }
+                Ok(master_key_body(
+                    msig.public_key().as_bytes(),
+                    mkem.public_key().as_bytes(),
+                ))
+            },
+        )
+        .await?;
+    }
+    put_current_blob(inner, id, chain).await?;
+    // Uploading the blob reads the chain once more.
+    let chain = load_chain(inner, &account).await?.ok_or(Error::Offline)?;
+    if issued(&chain, task)? != Issued::Yes {
+        drop_replacement(inner).await?;
+        return Err(superseded());
+    }
     let mut rec = inner
         .identity_rec
         .borrow()
@@ -1138,15 +1225,91 @@ pub(crate) async fn replace_master_key(inner: &Inner) -> Result<MasterKeyCeremon
         &mut b,
         secret_key::MASTER_PENDING,
         "master-pending",
-        text.as_bytes().to_vec(),
+        task.master.as_bytes().to_vec(),
     );
+    b.delete(table::SECRETS, secret_key::MASTER_REPLACEMENT);
     put_identity(&mut b, &rec);
     inner.db.commit(b).await?;
     *inner.identity_rec.borrow_mut() = Some(rec);
-    *inner.master_pending.borrow_mut() = Some(Zeroizing::new(text.clone()));
+    *inner.master_pending.borrow_mut() = Some(Zeroizing::new(task.master.clone()));
     inner.ceremony_groups.set(None);
     master_key_ceremony(inner)
         .ok_or_else(|| Error::Protocol("master key ceremony unavailable".into()))
+}
+
+/// Seals the current primary key to the current master key. The server cannot check the
+/// blob, so if either key changed during the upload it is sealed again.
+async fn put_current_blob(
+    inner: &Inner,
+    id: &Identity,
+    mut chain: std::sync::Arc<AccountState>,
+) -> Result<(), Error> {
+    let account = id.account_id();
+    let pk = chain.primary_key_id();
+    for _ in 0..=CHAIN_CONFLICT_RETRIES {
+        let g = chain
+            .current_generation(&pk)
+            .ok_or_else(|| Error::Protocol("no primary key".into()))?
+            .generation;
+        let kp = id.akey(&pk, g).ok_or_else(|| {
+            Error::InvalidArgument("this device does not hold the primary key".into())
+        })?;
+        let mkem = chain
+            .master_kem_public()
+            .ok_or_else(|| Error::Protocol("account without a master KEM key".into()))?;
+        let blob = seal_blob(
+            mkem,
+            &MasterBlobHeader {
+                account_id: account.0,
+                key_id: pk.0,
+                generation: g,
+            },
+            kp.seed(),
+        )?;
+        inner.api.master_blob_put(blob).await?;
+        let now = fetch_chain(inner, &account, Auth::Session).await?;
+        if now.master_kem_public() == chain.master_kem_public()
+            && now.current_generation(&pk).map(|x| x.generation) == Some(g)
+        {
+            return Ok(());
+        }
+        chain = now;
+    }
+    Err(Error::Protocol(
+        "the account keys keep changing, try again".into(),
+    ))
+}
+
+/// Resumes a master key replacement left unfinished, from `periodic()` and `flush()`. Only
+/// store errors are returned. Entering the ceremony stops all space operations, so an
+/// entry that is not in the chain yet waits for an unfinished revocation.
+pub(crate) async fn resume_master_key(inner: &Inner) -> Result<(), Error> {
+    if inner.ready_identity().is_err() || load_replacement(inner).await?.is_none() {
+        return Ok(());
+    }
+    let _g = inner.account_lock.lock().await;
+    let Ok(id) = inner.ready_identity() else {
+        return Ok(());
+    };
+    let Some(task) = load_replacement(inner).await? else {
+        return Ok(());
+    };
+    let run = async {
+        let chain = fetch_chain(inner, &id.account_id(), Auth::Session).await?;
+        match issued(&chain, &task)? {
+            Issued::Superseded => return drop_replacement(inner).await,
+            Issued::No if crate::membership::revocation_pending(inner).await? => return Ok(()),
+            _ => {}
+        }
+        issue_master_key(inner, &id, &task).await?;
+        let status = inner.status.borrow().clone();
+        inner.emit(crate::Event::StatusChanged(status));
+        Ok(())
+    };
+    match run.await {
+        Err(Error::Store(e)) => Err(Error::Store(e)),
+        _ => Ok(()),
+    }
 }
 
 /// `POST /v1/me/reset` (C-18.11).

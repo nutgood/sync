@@ -705,3 +705,38 @@ fn late_approval_with_own_key_resumes() {
         assert_eq!(e.sync.devices().list().await.unwrap().len(), 2);
     });
 }
+
+/// Regression: a new master key whose blob was not uploaded is offered after a restart,
+/// and recovers the account.
+#[test]
+fn interrupted_master_key_replacement_resumes() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let e = env.account(&alice, "E", DeviceOpts::http_only()).await;
+        let link = e.net.clone();
+        e.net
+            .on_request(Matcher::call(calls::MASTER_BLOB_PUT), move |_| {
+                link.set_offline(true);
+                Some(fsync_e2e::Pre::Fail(
+                    fsync_client::TransportError::Unavailable("cut".into()),
+                ))
+            });
+        assert!(e.sync.recovery().replace_master_key().await.is_err());
+        assert!(matches!(
+            e.sync.account_status(),
+            AccountStatus::Ready { .. }
+        ));
+        let e = e.restart(&env).await;
+        e.net.set_offline(false);
+        e.sync.flush().await.unwrap();
+        assert!(matches!(
+            e.sync.account_status(),
+            AccountStatus::MasterKeyUnconfirmed { .. }
+        ));
+        let key = e.sync.master_key_ceremony().unwrap().text.clone();
+        fsync_e2e::env::confirm_ceremony(&e.sync).await;
+        let r = env.device(&alice, "R", DeviceOpts::http_only()).await;
+        r.sync.recover(&key).await.expect("the new key recovers");
+    });
+}

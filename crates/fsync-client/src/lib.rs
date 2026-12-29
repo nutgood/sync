@@ -1418,6 +1418,7 @@ impl Recovery {
         } else {
             remove
         };
+        // Both parts resume with the next sync if this fails.
         membership::complete_recovery(&sync.inner, remove).await
     }
 }
@@ -1435,7 +1436,10 @@ impl core::fmt::Debug for RecoveryApi {
 }
 
 impl RecoveryApi {
-    /// Issues a new master key (`master-key` entry + `PUT master-blob`).
+    /// Issues a new master key (`master-key` entry + `PUT master-blob`). After an error
+    /// the replacement may still finish with the next sync, or when this is called again:
+    /// the account status then asks for the ceremony of the new key. Until that ceremony
+    /// appears, keep the old key.
     pub async fn replace_master_key(&self) -> Result<MasterKeyCeremony, Error> {
         account::onboard::replace_master_key(&self.inner).await
     }

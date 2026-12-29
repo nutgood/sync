@@ -1804,3 +1804,164 @@ fn fast_clock_does_not_expire_a_request() {
         }
     );
 }
+
+fn confirm(sync: &Sync) -> String {
+    let c = sync.master_key_ceremony().unwrap();
+    let groups = master_groups(&c.text);
+    let answers: Vec<_> = c
+        .ask_groups
+        .iter()
+        .map(|i| (*i, groups[usize::from(*i) - 1].to_string()))
+        .collect();
+    block_on(sync.confirm_master_key(&answers)).unwrap();
+    c.text.clone()
+}
+
+fn recovers(srv: &FakeServer, email: &str, key: &str) -> bool {
+    block_on(open(srv, &MemoryStore::new(), email, "rescue").recover(key)).is_ok()
+}
+
+/// C-3.4: a replacement cut at any request leaves a key that recovers the account. Either
+/// the old one still does, or the next sync shows the ceremony of the new one.
+#[test]
+fn master_key_replacement_resumes_after_any_interruption() {
+    let (mut kept, mut resumed) = (0, 0);
+    for last in 0.. {
+        let srv = server();
+        let email = "replace-cut@example.org";
+        let store = MemoryStore::new();
+        let a = open(&srv, &store, email, "laptop");
+        let old = signed_up(&a);
+        cut_after(&srv, last);
+        let result = block_on(a.recovery().replace_master_key());
+        reconnect(&srv);
+        if result.is_ok() {
+            break;
+        }
+        assert!(matches!(a.account_status(), AccountStatus::Ready { .. }));
+        assert!(a.master_key_ceremony().is_none());
+        drop(a);
+        let a = open(&srv, &store, email, "laptop");
+        block_on(a.flush()).unwrap();
+        if matches!(a.account_status(), AccountStatus::Ready { .. }) {
+            kept += 1;
+            assert!(recovers(&srv, email, &old));
+            continue;
+        }
+        resumed += 1;
+        drop(a);
+        let a = open(&srv, &store, email, "laptop");
+        let new = confirm(&a);
+        assert_ne!(new, old);
+        assert!(matches!(a.account_status(), AccountStatus::Ready { .. }));
+        assert!(!recovers(&srv, email, &old));
+        assert!(recovers(&srv, email, &new));
+        // Nothing is left to resume.
+        block_on(a.flush()).unwrap();
+        assert!(matches!(a.account_status(), AccountStatus::Ready { .. }));
+    }
+    assert!(kept > 0 && resumed > 3, "{kept} {resumed}");
+}
+
+/// Calling it again after a failure continues with the same key.
+#[test]
+fn master_key_replacement_retry_uses_the_same_key() {
+    let srv = server();
+    let email = "replace-retry@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    signed_up(&a);
+    srv.set_intercept(|req| req.url.ends_with("/master-blob").then(unavailable));
+    assert!(block_on(a.recovery().replace_master_key()).is_err());
+    reconnect(&srv);
+    let entries = block_on(crate::account::onboard::own_chain(&a.inner))
+        .unwrap()
+        .len();
+    let c = block_on(a.recovery().replace_master_key()).unwrap();
+    let chain = block_on(crate::account::onboard::own_chain(&a.inner)).unwrap();
+    assert_eq!(chain.len(), entries);
+    assert!(recovers(&srv, email, &c.text));
+}
+
+/// A replacement that was overtaken by one on another device is dropped. The key the
+/// person saved there stays valid.
+#[test]
+fn superseded_master_key_replacement_is_dropped() {
+    let srv = server();
+    let email = "superseded@example.org";
+    let store = MemoryStore::new();
+    let a = open(&srv, &store, email, "laptop");
+    signed_up(&a);
+    let b = second_device(&srv, &a, email);
+    srv.set_intercept(|req| req.url.ends_with("/master-blob").then(unavailable));
+    assert!(block_on(a.recovery().replace_master_key()).is_err());
+    reconnect(&srv);
+    let current = block_on(b.recovery().replace_master_key()).unwrap();
+    for _ in 0..2 {
+        block_on(a.flush()).unwrap();
+        assert!(matches!(a.account_status(), AccountStatus::Ready { .. }));
+        assert!(recovers(&srv, email, &current.text));
+    }
+}
+
+/// C-18.4 step 7: completing a recovery cut at any request finishes after a restart. Once
+/// the removal has begun, the device goes and a new master key is issued. The account is
+/// recoverable in every state.
+#[test]
+fn recovery_completion_resumes_after_any_interruption() {
+    let (mut untouched, mut resumed) = (0, 0);
+    for last in 0.. {
+        let srv = server();
+        let email = "complete-cut@example.org";
+        let a = open(&srv, &MemoryStore::new(), email, "lost");
+        let old = signed_up(&a);
+        block_on(a.create_space("files")).unwrap();
+        block_on(a.flush()).unwrap();
+        let store = MemoryStore::new();
+        let r = open(&srv, &store, email, "new");
+        let rec = block_on(r.recover(&old)).unwrap();
+        block_on(r.flush()).unwrap();
+        cut_after(&srv, last);
+        let result = block_on(rec.complete(&r, Vec::new()));
+        reconnect(&srv);
+        if result.is_ok() {
+            break;
+        }
+        drop(r);
+        let r = open(&srv, &store, email, "new");
+        for _ in 0..2 {
+            block_on(r.flush()).unwrap();
+        }
+        let devices = block_on(r.devices().list()).unwrap().len();
+        if matches!(r.account_status(), AccountStatus::Ready { .. }) {
+            untouched += 1;
+            assert_eq!(devices, 2, "cut {last}");
+            assert!(recovers(&srv, email, &old));
+            continue;
+        }
+        resumed += 1;
+        assert_eq!(devices, 1, "cut {last}");
+        let new = confirm(&r);
+        block_on(r.flush()).unwrap();
+        assert!(!block_on(r.devices().revocation_pending()).unwrap());
+        assert!(!recovers(&srv, email, &old));
+        assert!(recovers(&srv, email, &new), "cut {last}");
+        assert!(block_on(r.space("files")).is_ok());
+    }
+    assert!(untouched > 0 && resumed > 10, "{untouched} {resumed}");
+}
+
+/// A refused completion owes neither a removal nor a new master key.
+#[test]
+fn refused_recovery_completion_keeps_the_master_key() {
+    let srv = server();
+    let email = "complete-refused@example.org";
+    let a = open(&srv, &MemoryStore::new(), email, "laptop");
+    let old = signed_up(&a);
+    let r = open(&srv, &MemoryStore::new(), email, "new");
+    let rec = block_on(r.recover(&old)).unwrap();
+    let me = r.inner.identity().unwrap().device_id();
+    assert!(block_on(rec.complete(&r, vec![me])).is_err());
+    block_on(r.flush()).unwrap();
+    assert!(matches!(r.account_status(), AccountStatus::Ready { .. }));
+    assert!(recovers(&srv, email, &old));
+}

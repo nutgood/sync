@@ -971,9 +971,11 @@ and are rewritten under their real seq when the batch is verified.
 "next_intent" => uint
 
 ; table secrets
-SecretRecord = { kind: "device" / "account-key" / "master-pending" / "session" / "pending-signup",
+SecretRecord = { kind: "device" / "account-key" / "master-pending" / "master-replacement" /
+                       "session" / "pending-signup",
                  data: bstr }             ; data = crypto crate's serialized secret (zeroized after use)
 ; names: "device" (DKem+DSig secret keys), "master-pending" (FSMK1 text until confirmed),
+;        "master-replacement" ({master, replaces}, Implementation note client-26),
 ;        "session" ({token, key, expires_ms}), "pending-signup" (C-18.1 step 7),
 ;        "akey\0" || key_id[32] || u32be(generation)  (account key private halves)
 
@@ -4490,7 +4492,7 @@ verification never depends on the reader's current time.
 An account operation spans several requests. Each one below saves its state
 before the first request and commits its result once, after the last. A
 restart derives the missing steps from the signed chain. This amends C-18.2
-and C-18.3 for the client. The protocol and the server are unchanged.
+to C-18.4 and C-3.4 for the client. The protocol and the server are unchanged.
 
 **Self-enrollment (C-18.3) and plaintext sign-in.** The device stays
 `pending-enrollment` without a `meta."enrollment"` row until it is in the
@@ -4512,6 +4514,33 @@ keeps the keys. The same rule applies to a plaintext device that waits for the
 primary key. The enrollment row and `pending-enrollment` stay until the granted
 key is unwrapped, or the device's own key is in the chain. An own key whose
 `add-key` reply was lost comes back from its grant in the chain.
+
+**Master key replacement (C-3.4, C-18.4 step 7).** Secret
+`"master-replacement"` holds the new FSMK1 text and the `master_public` it
+replaces. It is written before the `master-key` entry is sent. The chain then
+gives the state:
+
+| Current `master_public` | Next step |
+|---|---|
+| `replaces` | Append the entry. The old key is still valid. |
+| The new key | Upload the blob, then start the ceremony. |
+| Any other | Another device replaced it. Drop the saved key. |
+
+One commit moves the text to `"master-pending"`, deletes the replacement and
+sets `unconfirmed`. The new key is never shown before the server confirmed the
+entry and a blob sealed to it. After the upload the client reads the chain
+again, and seals a new blob if the primary or master key changed meanwhile.
+`periodic()`, `flush()` and another `replace_master_key` resume the work. A
+background resume emits `StatusChanged`, and hosts should then read
+`account_status`. Until the first sync after a restart the status is still
+`Ready`. `confirm_master_key` is refused while a replacement is unfinished.
+
+`Recovery::complete` saves the replacement before the first `remove-device`. Its
+revocation duty now sets `put_blob`, so the old master key keeps recovering the
+account until the new entry is committed. This replaces the C-18.4 step 7
+exception. An entry that was not committed waits for an unfinished revocation,
+because an unconfirmed key stops all space operations. A completion that was
+refused before the removal began leaves no replacement.
 
 **Known gaps.**
 
