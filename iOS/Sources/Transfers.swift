@@ -55,6 +55,14 @@ final class PreparedFile: Sendable {
         return copy
     }
 
+    /// Share a copy under the original name. Another app can't change or
+    /// move the only one.
+    static func recoveredCopy(_ file: RecoveredFile) throws -> PreparedFile {
+        let copy = try PreparedFile(name: file.name)
+        try FileManager.default.copyItem(at: file.url, to: copy.url)
+        return copy
+    }
+
     static func localCopy(_ item: Item, root: URL) throws -> PreparedFile {
         let relative = item.path.split(separator: "/", omittingEmptySubsequences: false)
         var file = root

@@ -145,7 +145,7 @@ struct ActivityView: View {
                                 Text(change.explanation).foregroundStyle(.secondary)
                                 Text(Format.bytes(change.bytes)).monospacedDigit()
                                 if change.cancellable == true {
-                                    Button("Cancel upload…") { cancelling = change }
+                                    Button(change.cancelTitle + "…") { cancelling = change }
                                 }
                             }
                         }
@@ -172,13 +172,12 @@ struct ActivityView: View {
             }.padding(14)
         }
         .onAppear { if model.worker != nil && status.ready { model.send("activity") } }
-        .alert("Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
+        .alert(cancelling?.cancelQuestion ?? "Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
                presenting: cancelling) { change in
-            Button("Keep waiting", role: .cancel) {}
-            Button("Cancel upload", role: .destructive) { model.send("cancelUpload", ["intent": change.id]) }
+            Button(change.recovery == true ? "Not now" : "Keep waiting", role: .cancel) {}
+            Button(change.cancelTitle, role: .destructive) { model.send("cancelUpload", ["intent": change.id]) }
         } message: { change in
-            Text("“\(change.name)” and later changes that depend on it won’t reach Drive. "
-                 + "A copy synced to this Mac moves to Recovered Files.")
+            Text(change.cancelMessage)
         }
     }
 }

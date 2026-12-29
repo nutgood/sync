@@ -28,6 +28,8 @@ enum Area: String, CaseIterable, Identifiable {
 enum BrowserRoute: Hashable {
     case folder(String)
     case devices, trash, storage
+    /// Folder names below Recovered Files.
+    case recovered([String])
 }
 
 /// One session for the whole scene. SwiftUI can replace its compact or
@@ -62,6 +64,12 @@ final class DriveStore {
     var privacy: SpacePrivacy? { status?.storage?.confidentiality }
     func privacy(of id: String) -> SpacePrivacy? {
         library.parents(of: id).reversed().compactMap(\.confidentiality).first ?? privacy
+    }
+
+    /// Disconnecting deletes these copies, and nothing else has them.
+    var holdsRecovered: Bool {
+        guard let folder = profile?.recovered else { return false }
+        return (try? RecoveredFile.list(in: folder))?.isEmpty == false
     }
 
     func start() async {

@@ -594,8 +594,20 @@ package final class DriveModel: ObservableObject {
         unsentChanges = await FinderDomain.unsent(id: enrollment.finderID, system: finderSystem)
     }
 
+    /// Drive can't show these copies any more once it is disconnected.
+    private var keepsRecoveredFiles: Bool {
+        let bindings = [status?.binding].compactMap { $0 } + (status?.locations ?? []).map(\.binding)
+        return bindings.contains { binding in
+            guard let folder = try? binding.checkedRoot(recovered: true) else { return false }
+            return (try? RecoveredFile.list(in: folder))?.isEmpty == false
+        }
+    }
+
     var disconnectMessage: String {
-        let message = "Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder."
+        var message = "Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder."
+        if keepsRecoveredFiles {
+            message += "\n\nRecovered Files stay in a hidden folder that Drive can’t open afterwards. Choose Show Recovered Files in Settings and copy what you need first."
+        }
         if status?.ready == true, status?.paused == true {
             return "Drive is paused. Changes made on this Mac since then may not have reached Drive. To send them, resume sync and wait until Drive is up to date.\n\n" + message
         }

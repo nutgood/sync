@@ -70,14 +70,18 @@ existing client or use your recovery file for encrypted spaces.
   See [unsaved text](#unsaved-text) for what is stored.
 - Choose **Keep Offline** on a file or folder at the top of My Drive.
   Open the downloaded files from **Offline**. The mirror is private to
-  the app. A file exported to Files is a separate copy. Keep a copy
-  outside Drive before disconnecting if you need to retain local bytes.
+  the app. A file exported to Files is a separate copy. Disconnecting
+  deletes offline copies and Recovered Files. Keep a copy outside Drive
+  first if you need to retain local bytes.
 - The player requests version-checked ranges for compatible MP4, MOV,
   M4V and audio files. It can seek without creating an offline download.
   Codec support depends on the device. Choose **Download and share** for
   a complete copy. Quick Look and previews of historical revisions use a
   temporary local file.
-- **Activity** shows speed, pending operations and local history.
+- **Activity** shows speed, pending operations and local history. Choose
+  **Cancel upload** next to a change the server refuses. Drive first saves
+  contents that exist only on this device to **Recovered Files**. Open them
+  from Activity or Settings to share a copy or save it to Files.
   **Settings** includes Trash, device approval, storage and publication.
   Resume the app to refresh after suspension. This preview makes no
   guarantee of continuous uploads while iOS suspends the process.

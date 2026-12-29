@@ -72,7 +72,7 @@ Removing a file elsewhere or making it online-only moves the local copy to **Rec
 
 ### Manage devices
 
-Open **Devices** to check connected clients. To approve another Drive installation, start pairing there, then compare both its code and fingerprint with the request on this Mac. Approval grants full Drive access. Use the web app to review requests from other apps. Removing another device stops future access after key updates finish. That device can keep its existing copies. If Drive finds that a device may be the only one able to open some app data, it asks again before removing it. To disconnect this Mac, use Settings. Files stay here, but changes made while Drive was paused or still waiting in Finder never reach the server. Drive warns about both, so resume sync and let it finish first.
+Open **Devices** to check connected clients. To approve another Drive installation, start pairing there, then compare both its code and fingerprint with the request on this Mac. Approval grants full Drive access. Use the web app to review requests from other apps. Removing another device stops future access after key updates finish. That device can keep its existing copies. If Drive finds that a device may be the only one able to open some app data, it asks again before removing it. To disconnect this Mac, use Settings. Files stay here, but changes made while Drive was paused or still waiting in Finder never reach the server. Drive warns about both, so resume sync and let it finish first. Recovered Files stay in a hidden folder, so copy what you need before you disconnect.
 
 ### Collaborative documents
 
@@ -84,7 +84,7 @@ Drive merges the edited text with changes made since the file was opened. The sa
 
 Open **Activity** (Command–2) to see current transfers and the last 100 local events. Finder fetches, saves, pins and exports appear alongside changes in the offline folder. Online additions and updates are listed separately from downloads. A saved edit is marked uploaded once the queue is confirmed. Clearing this list has no effect on files or their versions.
 
-If the account is full, the upload that doesn’t fit holds up later changes. Free up space, or choose **Cancel upload** next to it. An edited or new file in the offline folder then moves to **Recovered Files**, and an edited file returns to its last version in Drive. Deleting a new file before it was uploaded also cancels its upload.
+If the account is full, the upload that doesn’t fit holds up later changes. Free up space, or choose **Cancel upload** next to it. Drive first saves every version that exists only on this Mac to **Recovered Files**, including files saved in Finder’s Locations, shared items and text edits. Collaborative documents are saved as plain text. An edited file then returns to its last version in Drive. If a copy can’t be saved, the upload stays in the queue. Files in a linked location move to that location’s own Recovered Files. For a change that Drive can never apply, for example because its folder was permanently deleted, choose **Recover and remove**. Deleting a new file before it was uploaded also cancels its upload.
 
 ### Folders and Finder downloads
 

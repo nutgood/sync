@@ -7,6 +7,8 @@ package struct Profile {
     #if os(iOS)
     private static let container = "org.fsync.drive.ios"
     package var offline: URL { directory.deletingLastPathComponent().appendingPathComponent("Offline", isDirectory: true) }
+    /// The worker creates this inside the offline folder.
+    package var recovered: URL { offline.appendingPathComponent(".drive-local/Recovered", isDirectory: true) }
     #else
     private static let container = "org.fsync.drive.mac"
     #endif
@@ -146,6 +148,41 @@ package enum UnfinishedFolder {
         }
         try fm.removeItem(at: folder)
         return true
+    }
+}
+
+/// A copy the worker kept because its contents would have left this device.
+package struct RecoveredFile: Identifiable, Hashable, Sendable {
+    package let url: URL
+    package let name: String
+    package let folder: Bool
+    package let size: UInt64
+    package let modified: Date?
+    package var id: URL { url }
+
+    /// Newest first. A folder that doesn't exist yet has no copies. The worker
+    /// puts a random prefix before each name at the top level.
+    package static func list(in folder: URL, top: Bool = true) throws -> [RecoveredFile] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: folder.path) else { return [] }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+        return try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+            .filter { $0.lastPathComponent != ".DS_Store" }
+            .map { url in
+                let values = try url.resourceValues(forKeys: keys)
+                let name = url.lastPathComponent
+                return RecoveredFile(url: url, name: top ? original(name) : name,
+                                     folder: values.isDirectory == true, size: UInt64(values.fileSize ?? 0),
+                                     modified: values.contentModificationDate)
+            }
+            .sorted { ($0.modified ?? .distantPast, $1.name) > ($1.modified ?? .distantPast, $0.name) }
+    }
+
+    private static func original(_ name: String) -> String {
+        let parts = name.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty, parts[0].utf8.count == 12,
+              parts[0].allSatisfy(\.isHexDigit) else { return name }
+        return String(parts[1])
     }
 }
 

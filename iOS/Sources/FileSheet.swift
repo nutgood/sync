@@ -156,27 +156,7 @@ struct DownloadPreview: View {
     var body: some View {
         Group {
             if let copy {
-                if let preview {
-                    if preview.isEmpty {
-                        ContentUnavailableView("Empty file", systemImage: "doc")
-                    } else {
-                        ScrollView {
-                            Text(verbatim: preview)
-                                .textSelection(.enabled)
-                                .font(item.document ? .body : .body.monospaced())
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding()
-                                #if DRIVE_TEST && targetEnvironment(simulator)
-                                .onAppear { Simulation.displayedText = preview }
-                                #endif
-                        }
-                    }
-                } else if QLPreviewController.canPreview(copy.url as NSURL) {
-                    QuickLookFile(file: copy)
-                } else {
-                    ContentUnavailableView("No preview available", systemImage: "doc",
-                        description: Text("Use Share to open the file in another app or save it to Files."))
-                }
+                PreparedPreview(copy: copy, text: preview, document: item.document)
             } else if let failure {
                 ContentUnavailableView {
                     Label("Can’t open file", systemImage: "doc.badge.ellipsis")
@@ -216,6 +196,37 @@ struct DownloadPreview: View {
                 if !Task.isCancelled { dismiss() }
             }
             catch { failure = error.localizedDescription }
+        }
+    }
+}
+
+/// A complete local copy, shown as text when it is short.
+struct PreparedPreview: View {
+    let copy: PreparedFile
+    let text: String?
+    let document: Bool
+
+    var body: some View {
+        if let text {
+            if text.isEmpty {
+                ContentUnavailableView("Empty file", systemImage: "doc")
+            } else {
+                ScrollView {
+                    Text(verbatim: text)
+                        .textSelection(.enabled)
+                        .font(document ? .body : .body.monospaced())
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        #if DRIVE_TEST && targetEnvironment(simulator)
+                        .onAppear { Simulation.displayedText = text }
+                        #endif
+                }
+            }
+        } else if QLPreviewController.canPreview(copy.url as NSURL) {
+            QuickLookFile(file: copy)
+        } else {
+            ContentUnavailableView("No preview available", systemImage: "doc",
+                description: Text("Use Share to open the file in another app or save it to Files."))
         }
     }
 }

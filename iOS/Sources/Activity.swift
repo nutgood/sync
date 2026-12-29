@@ -73,7 +73,7 @@ struct ActivityView: View {
                             Text(file.name)
                             Text(file.explanation).font(.caption).foregroundStyle(.secondary)
                             if file.cancellable == true {
-                                Button("Cancel upload", role: .destructive) { cancelling = file }
+                                Button(file.cancelTitle, role: .destructive) { cancelling = file }
                                     .buttonStyle(.borderless)
                             }
                         }
@@ -95,6 +95,7 @@ struct ActivityView: View {
                     }
                 }
             }
+            Section { RecoveredFilesLink() }
             Section("Recent activity") {
                 if drive.activity.isEmpty { Text("No recent activity").foregroundStyle(.secondary) }
                 ForEach(drive.activity) { event in ActivityRow(event: event) }
@@ -112,13 +113,12 @@ struct ActivityView: View {
         .confirmationDialog("Clear activity on this device?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Clear history", role: .destructive) { drive.send("clearActivity") }
         }
-        .alert("Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
+        .alert(cancelling?.cancelQuestion ?? "Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
                presenting: cancelling) { file in
-            Button("Keep waiting", role: .cancel) {}
-            Button("Cancel upload", role: .destructive) { drive.send("cancelUpload", ["intent": file.id]) }
+            Button(file.recovery == true ? "Not now" : "Keep waiting", role: .cancel) {}
+            Button(file.cancelTitle, role: .destructive) { drive.send("cancelUpload", ["intent": file.id]) }
         } message: { file in
-            Text("“\(file.name)” and later changes that depend on it won’t reach Drive. "
-                 + "An offline copy on this device moves to Recovered Files.")
+            Text(file.cancelMessage + " Open them from Activity or Settings.")
         }
         .sheet(item: $review) { ticket in
             NavigationStack {

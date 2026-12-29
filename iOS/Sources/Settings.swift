@@ -26,6 +26,7 @@ struct SettingsView: View {
                     }
                     NavigationLink(value: BrowserRoute.devices) { Label("Devices", systemImage: "iphone.and.arrow.forward") }
                     NavigationLink(value: BrowserRoute.trash) { Label("Trash", systemImage: "trash") }
+                    RecoveredFilesLink()
                 }
                 if let mode = status.storage?.confidentiality {
                     Section("My Drive") {
@@ -43,7 +44,7 @@ struct SettingsView: View {
                     Button("Disconnect this device", role: .destructive) { disconnect = true }
                         .disabled(drive.transferring)
                 } footer: {
-                    Text("Drive removes downloaded copies from this device when you disconnect. Export any files you want to keep separately first.")
+                    Text("Drive removes downloaded copies from this device when you disconnect. Export any files you want to keep, including Recovered Files, first.")
                 }
             }
         }

@@ -16,6 +16,7 @@ struct SignIn: View {
     @State private var importing = false
     @State private var submitting = false
     @State private var forget = false
+    @State private var recovering = false
 
     private var phase: String { drive.status?.phase ?? "starting" }
     private var title: String {
@@ -65,6 +66,16 @@ struct SignIn: View {
                         Text("Drive kept the text you hadn’t saved. Sign in again to open it.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
+                    // This device can't open Drive again. Disconnecting is
+                    // the only step left, and it deletes these copies.
+                    if (phase == "removed" || phase == "restricted") && drive.holdsRecovered {
+                        VStack(spacing: 10) {
+                            Text("Some changes exist only on this device. Save a copy before you disconnect.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Button("Open Recovered Files", systemImage: "arrow.uturn.backward.circle") { recovering = true }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
@@ -98,6 +109,17 @@ struct SignIn: View {
             }
         }
         .confirmDisconnect($forget)
+        .sheet(isPresented: $recovering) {
+            NavigationStack {
+                RecoveredFilesView(path: [])
+                    .navigationDestination(for: BrowserRoute.self) { route in
+                        if case .recovered(let path) = route { RecoveredFilesView(path: path) }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Close") { recovering = false } }
+                    }
+            }
+        }
         .task(id: phase) {
             if phase == "folder" { await drive.prepareOfflineDirectory() }
         }
@@ -260,7 +282,8 @@ private struct DisconnectDialog: ViewModifier {
             Button("Disconnect", role: .destructive) { Task { await drive.disconnect() } }
         } message: {
             Text("Drive will remove the account, its keys and its offline copies from this device. Your files stay on the server."
-                 + (drive.drafts.unsaved ? " Your unsaved text will be lost." : ""))
+                 + (drive.drafts.unsaved ? " Your unsaved text will be lost." : "")
+                 + (drive.holdsRecovered ? " Recovered Files will be deleted, and only this device has them. Save copies first." : ""))
         }
     }
 }

@@ -116,6 +116,7 @@ struct DriveBrowser: View {
         case .devices: DevicesView()
         case .trash: TrashView()
         case .storage: StorageView(node: Item.root)
+        case .recovered(let path): RecoveredFilesView(path: path)
         }
     }
 }

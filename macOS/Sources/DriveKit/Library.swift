@@ -145,6 +145,17 @@ package struct PendingChange: Decodable, Identifiable {
     package let blocked: String?
     package let bytes, time: UInt64
     package let cancellable: Bool?
+    /// Drive can never apply this change. Only this device has its content.
+    package let recovery: Bool?
+
+    package var cancelTitle: String { recovery == true ? "Recover and remove" : "Cancel upload" }
+    package var cancelQuestion: String { recovery == true ? "Remove this change?" : "Cancel this upload?" }
+    package var cancelMessage: String {
+        let effect = recovery == true
+            ? "“\(name)” can’t be applied in Drive."
+            : "“\(name)” and later changes that depend on it won’t reach Drive."
+        return effect + " Contents that exist only on this device move to Recovered Files first."
+    }
 
     package var explanation: String {
         switch blocked {

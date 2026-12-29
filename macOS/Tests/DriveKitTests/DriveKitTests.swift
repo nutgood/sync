@@ -305,6 +305,38 @@ extension DriveKitTests {
         XCTAssertFalse(try UnfinishedFolder.remove(folder))
     }
 
+    func testRecoveredFilesShowTheirOriginalNamesNewestFirst() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertEqual(try RecoveredFile.list(in: folder), [])
+        try files.createDirectory(at: folder.appendingPathComponent("0123456789ab Photos"), withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        for (name, age) in [("a1b2c3d4e5f6 My notes.txt", 10.0), ("partial-0123", 20), ("Two words", 30), (".DS_Store", 0)] {
+            let url = folder.appendingPathComponent(name)
+            try Data("Keep".utf8).write(to: url)
+            try files.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -age)], ofItemAtPath: url.path)
+        }
+        let rows = try RecoveredFile.list(in: folder)
+        XCTAssertEqual(rows.map(\.name), ["Photos", "My notes.txt", "partial-0123", "Two words"])
+        XCTAssertEqual(rows.map(\.folder), [true, false, false, false])
+        XCTAssertEqual(rows[1].size, 4)
+        XCTAssertEqual(try RecoveredFile.list(in: folder, top: false)[1].name, "a1b2c3d4e5f6 My notes.txt")
+    }
+
+    func testCancellingNamesWhatHappensToTheContents() throws {
+        let decoder = JSONDecoder()
+        let row = #"{"id":4,"name":"Plan.md","state":"blocked","blocked":"quota_exceeded","bytes":9,"time":1,"cancellable":true"#
+        let upload = try decoder.decode(PendingChange.self, from: Data((row + "}").utf8))
+        XCTAssertEqual(upload.cancelTitle, "Cancel upload")
+        XCTAssertTrue(upload.cancelMessage.contains("later changes"))
+        let stuck = try decoder.decode(PendingChange.self, from: Data((row + #","recovery":true}"#).utf8))
+        XCTAssertEqual(stuck.cancelTitle, "Recover and remove")
+        for change in [upload, stuck] {
+            XCTAssertTrue(change.cancelMessage.contains("Plan.md"))
+            XCTAssertTrue(change.cancelMessage.contains("Recovered Files"))
+        }
+    }
+
     func testConfirmedReplacementWaitsForTheWholeDownload() throws {
         let files = FileManager.default
         let base = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
