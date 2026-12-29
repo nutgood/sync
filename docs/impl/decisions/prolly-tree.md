@@ -2158,16 +2158,18 @@ Changes to bench-1 after review; generator bytes are pinned again by `testvector
 ## Implementation note bench-5 (fsync-bench, visible sample sizes)
 
 1. **Smaller reruns (replaces part of bench-4 item 2).** The latest record of a point wins
-   only over records of the same requested size: operations and warm-up for reads, items
-   and warm-up for the reducer, and seconds, prefill and verification cap for commits. Other
-   sizes keep their own row, and the tables show each size. M6 case names include the size
+   only over records of the same requested size. For reads this means operation count
+   and warm-up. For reducer and checkpoint trials it includes the item count, warm-up
+   and sorted list of checkpoint points (K). Each checkpoint uses the caches left by
+   earlier points in that run. For commits the seconds, prefill and verification cap
+   must match. Other sizes keep their own row, and the tables show each size. M6 case names include the size
    of the run. The M5 table uses the largest sample. A build without `--verify` does not
    replace a verified build with the same root.
 2. **Tree parameters (PT-11.8).** The header lists the tree format, page sizes and seed that
    each dataset's build recorded. Datasets without a build record say so. `report` refuses
-   builds of one dataset with different values, because its other records do not say which
+   builds of one dataset with different values or root hashes, because its other records do not say which
    build they measured.
-3. **Older records** without a warm-up, requested size or tree format still load and show
+3. **Older records** without a warm-up, K series, requested size or tree format still load and show
    "not recorded".
 
 ## Implementation note prolly-3 (opt-in compact checkpoint pages)

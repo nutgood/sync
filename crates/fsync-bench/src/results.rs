@@ -172,6 +172,9 @@ pub struct ReducerRec {
     /// Unmeasured opens that filled the cache first. Absent in older results.
     #[serde(default)]
     pub warmup: Option<u64>,
+    /// Sorted checkpoint points measured on this same cache.
+    #[serde(default)]
+    pub ks: Vec<u64>,
     /// Reducer inputs applied.
     pub inputs: u64,
     /// Inputs per second.
@@ -195,6 +198,12 @@ pub struct CheckpointRec {
     pub key: DatasetKey,
     /// Stream items applied since the base.
     pub k: u64,
+    /// Unmeasured reads before the run. Absent in older results.
+    #[serde(default)]
+    pub warmup: Option<u64>,
+    /// Sorted checkpoint points measured on this same cache.
+    #[serde(default)]
+    pub ks: Vec<u64>,
     /// Reducer inputs applied since the base.
     pub inputs: u64,
     /// Overlay keys (mutations).

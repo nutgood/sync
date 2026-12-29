@@ -749,10 +749,10 @@ pub fn ops(ds: &Dataset, o: &OpsOpts) -> Result<(ReducerRec, Vec<CheckpointRec>)
         let mut reads = (0u64, 0u64);
         let mut no_effect: BTreeMap<&'static str, u64> = BTreeMap::new();
         let mut cps = Vec::new();
-        let mut ks = o.ks.clone();
-        ks.sort_unstable();
-        ks.dedup();
-        let mut next_k = ks.iter().copied().peekable();
+        let mut series = o.clone();
+        series.ks.sort_unstable();
+        series.ks.dedup();
+        let mut next_k = series.ks.iter().copied().peekable();
         for (j, item) in stream.into_iter().enumerate() {
             let s0 = ds.store.stats();
             let t = Instant::now();
@@ -769,7 +769,8 @@ pub fn ops(ds: &Dataset, o: &OpsOpts) -> Result<(ReducerRec, Vec<CheckpointRec>)
             if next_k.peek() == Some(&(j as u64 + 1)) {
                 next_k.next();
                 cps.push(
-                    checkpoint_point(ds, &st, &mut chunking, &dk, j as u64 + 1, inputs).await?,
+                    checkpoint_point(ds, &st, &mut chunking, &dk, &series, j as u64 + 1, inputs)
+                        .await?,
                 );
             }
         }
@@ -778,6 +779,7 @@ pub fn ops(ds: &Dataset, o: &OpsOpts) -> Result<(ReducerRec, Vec<CheckpointRec>)
             key: ds.meta.key.clone(),
             items,
             warmup: Some(o.warmup),
+            ks: series.ks,
             inputs,
             inputs_per_sec: inputs as f64 / apply_secs.max(1e-9),
             items_per_sec: items as f64 / apply_secs.max(1e-9),
@@ -800,6 +802,7 @@ async fn checkpoint_point(
     st: &TreeState<Store>,
     chunking: &mut ChunkingCache,
     dk: &fsync_crypto::secret::DedupKey,
+    series: &OpsOpts,
     k: u64,
     inputs: u64,
 ) -> Result<CheckpointRec, BenchError> {
@@ -848,6 +851,8 @@ async fn checkpoint_point(
     Ok(CheckpointRec {
         key: ds.meta.key.clone(),
         k,
+        warmup: Some(series.warmup),
+        ks: series.ks.clone(),
         inputs,
         mutations: st.overlay().0.len() as u64,
         pages_per_level: per_level,
@@ -1162,7 +1167,7 @@ mod tests {
             let (w1, cps) = ops(
                 &ds,
                 &OpsOpts {
-                    ks: vec![10, 100, 1000],
+                    ks: vec![100, 10, 1000, 100],
                     warmup: 100,
                 },
             )
@@ -1170,6 +1175,8 @@ mod tests {
             assert_eq!((w1.items, w1.warmup), (1000, Some(100)));
             assert!(w1.inputs >= 1000);
             assert_eq!(cps.len(), 3);
+            assert_eq!(w1.ks, [10, 100, 1000]);
+            assert!(cps.iter().all(|c| c.warmup == w1.warmup && c.ks == w1.ks));
             assert!(cps[0].bytes < cps[2].bytes);
             assert!(cps.iter().all(|c| c.verify_pages > 0 && c.edges >= 2));
         }

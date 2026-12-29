@@ -76,6 +76,13 @@ fn recorded(n: Option<u64>) -> String {
     n.map_or("not recorded".into(), int)
 }
 
+fn series(ks: &[u64]) -> String {
+    if ks.is_empty() {
+        return "not recorded".into();
+    }
+    ks.iter().copied().map(int).collect::<Vec<_>>().join(" · ")
+}
+
 fn ds_order(k: &DatasetKey) -> (String, u64, u32, String) {
     (k.shape.clone(), k.nodes, k.target, k.variant.clone())
 }
@@ -203,12 +210,13 @@ fn datasets(
             None => ["not recorded"; 3].map(String::from),
             Some(b) => {
                 if all.iter().filter(|o| o.key == *key).any(|o| {
-                    (o.params, o.seed) != (b.params, b.seed)
+                    o.root_hash != b.root_hash
+                        || (o.params, o.seed) != (b.params, b.seed)
                         || o.format.is_some_and(|f| b.format.is_some_and(|g| f != g))
                 }) {
                     return Err(BenchError::Usage(format!(
-                        "build.jsonl has builds of {name} with different parameters, seeds or \
-                         formats. Keep their results in separate directories"
+                        "build.jsonl has builds of {name} with different parameters, seeds, \
+                         formats or root hashes. Keep their results in separate directories"
                     )));
                 }
                 let p = b.params;
@@ -310,7 +318,9 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
             x.warmup,
         )
     });
-    let cps = latest(&r.checkpoint, |c| (ds_order(&c.key), c.k));
+    let cps = latest(&r.checkpoint, |c| {
+        (ds_order(&c.key), c.k, c.warmup, c.ks.clone())
+    });
     // A commit run measures every point once per round (fresh log, then after the
     // prefill). A later run replaces the rounds it repeats.
     let commits = latest(&r.commit, |c| {
@@ -325,7 +335,9 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
             commit_size(c),
         )
     });
-    let red = latest(&r.reducer, |x| (ds_order(&x.key), x.items, x.warmup));
+    let red = latest(&r.reducer, |x| {
+        (ds_order(&x.key), x.items, x.warmup, x.ks.clone())
+    });
     let cases = latest(&r.cases, |c| (ds_order(&c.key), c.case.clone()));
     let used: BTreeSet<&str> = builds
         .iter()
@@ -490,7 +502,7 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
     let _ = writeln!(s, "\n## 3. Checkpoint cost (M3)\n");
     let _ = writeln!(
         s,
-        "| Shape | Nodes | K ops | Overlay keys | Pages written (L0 / L1 / L≥2) | Bytes written | Bytes/op | Edges to register | Hash-only time | Seal time | Verify pages | Verify time |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        "| Shape | Nodes | K ops | Warm-up | K series | Overlay keys | Pages written (L0 / L1 / L≥2) | Bytes written | Bytes/op | Edges to register | Hash-only time | Seal time | Verify pages | Verify time |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
     );
     for c in cps.iter().filter(|c| c.key.target == 4096) {
         let l0 = c.pages_per_level.first().copied().unwrap_or(0);
@@ -498,11 +510,13 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
         let l2: u64 = c.pages_per_level.iter().skip(2).sum();
         let _ = writeln!(
             s,
-            "| {}{} | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}{} | {} | {} | {} | {} | {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
             c.key.shape,
             envs.mark([c.run.as_str()]),
             nodes(c.key.nodes),
             int(c.k),
+            recorded(c.warmup),
+            series(&c.ks),
             int(c.mutations),
             int(l0),
             int(l1),
@@ -559,13 +573,14 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
     for x in red.iter().filter(|x| x.key.target == 4096) {
         let _ = writeln!(
             s,
-            "| reducer warm @ {} {}{} | 1 | 1 | – | {} items in {}, warm-up {} | – | {} ({} items/s) | – | – | {} pages, {} KiB read/input; {} |",
+            "| reducer warm @ {} {}{} | 1 | 1 | – | {} items in {}, warm-up {}, K series {} | – | {} ({} items/s) | – | – | {} pages, {} KiB read/input; {} |",
             x.key.shape,
             nodes(x.key.nodes),
             envs.mark([x.run.as_str()]),
             int(x.items),
             dur(x.secs),
             recorded(x.warmup),
+            series(&x.ks),
             sig3(x.inputs_per_sec),
             sig3(x.items_per_sec),
             sig3(x.pages_per_input),
@@ -834,6 +849,7 @@ mod tests {
                 key: build("a", 4096).rec.key,
                 items,
                 warmup: Some(10_000),
+                ks: Vec::new(),
                 inputs: items,
                 inputs_per_sec,
                 items_per_sec: 1.0,
@@ -864,8 +880,8 @@ mod tests {
             "| cold | 100 (0) | 33.0 ·",
             "| warm | 10,000 (10,000) | 22.0 ·",
             "| warm | 10,000 (5) | 44.0 ·",
-            "| 1,000,000 items in 1.00 s, warm-up 10,000 | – | 555 (",
-            "| 1,000 items in 1.00 s, warm-up 10,000 | – | 666 (",
+            "| 1,000,000 items in 1.00 s, warm-up 10,000, K series not recorded | – | 555 (",
+            "| 1,000 items in 1.00 s, warm-up 10,000, K series not recorded | – | 666 (",
             "| 1 batches in 1.00 s | 111 |",
             "| 1 batches in 1.00 s | 222 |",
             "Builder equal, replay of 5 ops equal",
@@ -875,6 +891,68 @@ mod tests {
             assert!(md.contains(row), "{row}\n{md}");
         }
         assert!(!md.contains("| 21.0 ·"), "{md}");
+    }
+
+    #[test]
+    fn datasets_with_different_roots_must_be_kept_apart() {
+        let first = build("a", 4096);
+        let mut second = first.clone();
+        second.rec.root_hash = "bb".into();
+        let r = Results {
+            env: vec![env("a", "2026-12-17 01:00 UTC", "abc1234")],
+            build: vec![first, second],
+            ..Results::default()
+        };
+        let err = render_results(&r, "").unwrap_err();
+        assert!(matches!(err, BenchError::Usage(reason) if reason.contains("root hashes")));
+    }
+
+    #[test]
+    fn checkpoint_rows_distinguish_warmup_and_earlier_points() {
+        let point = |warmup, ks| {
+            measured(
+                "a",
+                CheckpointRec {
+                    key: build("a", 4096).rec.key,
+                    k: 10_000,
+                    warmup,
+                    ks,
+                    inputs: 10_000,
+                    mutations: 9_000,
+                    pages_per_level: vec![120, 3, 1],
+                    bytes: 32_000,
+                    edges: 24,
+                    manifests: 4,
+                    hash_secs: 0.5,
+                    seal_secs: 0.75,
+                    verify_pages: 12,
+                    verify_bytes: 2000,
+                    verify_secs: 0.25,
+                },
+            )
+        };
+        let full = point(Some(100), vec![100, 10_000]);
+        let r = Results {
+            env: vec![env("a", "2026-12-17 01:00 UTC", "abc1234")],
+            checkpoint: vec![
+                full.clone(),
+                point(Some(0), vec![10_000]),
+                full,
+                point(Some(100), vec![10_000]),
+                point(None, vec![]),
+            ],
+            ..Results::default()
+        };
+        let md = render_results(&r, "").unwrap();
+        for fields in [
+            "100 | 100 · 10,000",
+            "0 | 10,000",
+            "100 | 10,000",
+            "not recorded | not recorded",
+        ] {
+            let row = format!("| 10,000 | {fields} | 9,000 |");
+            assert_eq!(md.matches(&row).count(), 1, "{row}\n{md}");
+        }
     }
 
     /// PT-11.8: the header shows the parameters of the measured builds, not of this one.
@@ -964,6 +1042,7 @@ mod tests {
                 key: key.clone(),
                 items: 900,
                 warmup: Some(10_000),
+                ks: Vec::new(),
                 inputs: 1000,
                 inputs_per_sec: 5000.0,
                 items_per_sec: 4500.0,
@@ -990,7 +1069,7 @@ mod tests {
             md.contains("| drive | 10M | open path | cold | 1 (not recorded) | 3,974 · 3,079 · 14,567 · 16,923 |")
         );
         assert!(
-            md.contains("| 900 items in 200 ms, warm-up 10,000 |"),
+            md.contains("| 900 items in 200 ms, warm-up 10,000, K series not recorded |"),
             "{md}"
         );
         // Nothing here says how the tree was built.
