@@ -2007,16 +2007,34 @@ impl Space {
         self.inner.ready_identity()?;
         let c = self.cell()?;
         self.inner.api.space_delete(&self.id).await?;
-        // Finish any listing that began before the deletion first.
+        // A delete covers every mounted descendant. Finish older listings first,
+        // then use the lock order of list_for_sync and multi-space keyring writes.
         let _listing = self.inner.list_lock.lock().await;
-        let _state = c.state.lock().await;
-        let mut rec = c.rec();
-        rec.followed = false;
+        let mut cells = vec![c];
+        cells.extend(
+            keyring::change::descendants(&self.inner, &self.id)
+                .iter()
+                .filter_map(|id| self.inner.space_cell(id)),
+        );
+        cells.sort_by_key(|cell| cell.id);
+        let mut locks = Vec::with_capacity(cells.len());
         let mut b = WriteBatch::default();
-        put_rec(&mut b, table::SPACE, self.id.0.to_vec(), &rec);
+        for cell in &cells {
+            locks.push(cell.state.lock().await);
+            let mut rec = cell.rec();
+            rec.followed = false;
+            put_rec(&mut b, table::SPACE, cell.id.0.to_vec(), &rec);
+        }
         self.inner.db.commit(b).await?;
-        *c.rec.borrow_mut() = rec;
-        self.inner.refresh_engine_status(&c);
+        for cell in &cells {
+            cell.mount_deleted.set(true);
+            cell.rec.borrow_mut().followed = false;
+            self.inner.refresh_engine_status(cell);
+            self.inner
+                .emit(Event::SpaceAccessChanged { space: cell.id });
+        }
+        drop(locks);
+        self.inner.live.prune(&self.inner);
         self.inner.pins.wake();
         Ok(())
     }

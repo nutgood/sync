@@ -302,22 +302,24 @@ fn parent_target(
 /// omissions), so `run` fails early with `SpaceFaulted` for one instead of sending a
 /// request that is sure to be refused.
 pub(crate) fn descendants(inner: &Inner, s: &SpaceId) -> Vec<SpaceId> {
+    // Each space has one parent. Group once, in SpaceId order, so a wide
+    // sharing tree does not scan every space again for each leaf. Exclude
+    // the root even in a corrupt cycle (callers lock each ID exactly once).
+    let mut children: BTreeMap<SpaceId, Vec<SpaceId>> = BTreeMap::new();
+    for c in inner.spaces.borrow().values() {
+        if c.id != *s
+            && !c.mount_deleted.get()
+            && let Some(parent) = c.rec.borrow().parent
+        {
+            children.entry(parent).or_default().push(c.id);
+        }
+    }
     let mut out = Vec::new();
     let mut frontier = vec![*s];
     while let Some(p) = frontier.pop() {
-        let mut kids: Vec<SpaceId> = inner
-            .spaces
-            .borrow()
-            .values()
-            .filter(|c| c.rec.borrow().parent == Some(p))
-            .map(|c| c.id)
-            .collect();
-        kids.sort();
-        for k in kids {
-            if !out.contains(&k) {
-                out.push(k);
-                frontier.push(k);
-            }
+        if let Some(kids) = children.remove(&p) {
+            frontier.extend_from_slice(&kids);
+            out.extend(kids);
         }
     }
     out

@@ -520,10 +520,12 @@ async fn list_for_sync(inner: &Inner, partial: bool) -> Result<Vec<SpaceSummary>
         let id = sum.space_id;
         changes.remove(&id);
         match inner.space_cell(&id) {
-            Some(c) if !c.rec.borrow().followed => {
-                changes.insert(id, (c, true));
+            Some(c) => {
+                c.mount_deleted.set(false);
+                if !c.rec.borrow().followed {
+                    changes.insert(id, (c, true));
+                }
             }
-            Some(_) => {}
             None => {
                 added.insert(
                     id,

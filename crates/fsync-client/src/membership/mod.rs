@@ -50,9 +50,31 @@ async fn prepare(inner: &Inner, s: &SpaceId) -> Result<(), Error> {
 async fn prepare_reachable(inner: &Inner, s: &SpaceId) -> Result<Option<SpaceId>, Error> {
     let cell = inner.space_cell(s).ok_or(Error::NotFound)?;
     crate::sync_loop::catch_up(inner, &cell).await?;
+    // S-9.13 deletes a whole subtree. A second device may have missed the
+    // notification. Keep its verified data, but use only active mounts as
+    // the server does when checking membership changes (C-14.5).
+    let mut deleted = std::collections::BTreeSet::new();
     for d in descendants(inner, s) {
         if let Some(c) = inner.space_cell(&d) {
+            if c.rec.borrow().parent.is_some_and(|p| deleted.contains(&p)) {
+                deleted.insert(d);
+                continue;
+            }
             match crate::sync_loop::catch_up(inner, &c).await {
+                Err(e) if e.code() == Some(&ErrorCode::NotFound) => {
+                    // Missing log or object data is not a deleted space. Confirm
+                    // absence on the space resource itself. An active mount still
+                    // has to be present in the server's atomic membership check.
+                    match inner.api.space_get(&d, c.base()).await {
+                        Err(confirm) if confirm.code() == Some(&ErrorCode::NotFound) => {
+                            c.mount_deleted.set(true);
+                            inner.wake(crate::inner::Wake::Refresh);
+                            deleted.insert(d);
+                        }
+                        Ok(_) => return Err(e),
+                        Err(confirm) => return Err(confirm),
+                    }
+                }
                 Err(e)
                     if matches!(e.code(), Some(ErrorCode::NotMember | ErrorCode::KeyNotHeld)) =>
                 {

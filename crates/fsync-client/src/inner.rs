@@ -178,6 +178,9 @@ pub(crate) struct SpaceCell {
     pub rules_current: Cell<bool>,
     /// The last time that a rebuild lacked keys, records or objects.
     pub rebuild_tried: Cell<Option<u64>>,
+    /// A local DELETE or confirmed absence of this mount. Never infer deletion from
+    /// the followed flag. Account-key reconciliation also visits unfollowed spaces.
+    pub mount_deleted: Cell<bool>,
     /// Last committed record (mutated only under `state`).
     pub rec: RefCell<SpaceRecord>,
     /// Last committed keyring view.
@@ -218,6 +221,7 @@ impl SpaceCell {
             rules_current: Cell::new(false),
             rebuild_tried: Cell::new(None),
             signing_stop: Cell::new(None),
+            mount_deleted: Cell::new(false),
             rec: RefCell::new(rec),
             view: RefCell::new(None),
             status: RefCell::new(status),

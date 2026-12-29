@@ -954,3 +954,97 @@ fn a_former_parent_member_administers_the_child() {
         assert_eq!(read(&gone, "/new.txt").await, None);
     });
 }
+
+/// A mounted space can be deleted while its parent stays active. The original
+/// owner and a device that missed the deletion must both be able to change
+/// membership, including the remaining sibling.
+#[test]
+fn deleting_a_mounted_space_keeps_its_parent_manageable() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env
+            .account(&env.person("alice@example.org"), "A", DeviceOpts::default())
+            .await;
+        let bob = env
+            .account(&env.person("bob@example.org"), "B", DeviceOpts::default())
+            .await;
+        env.advance(31 * DAY);
+        let root = alice.sync.space("team").await.unwrap();
+        put(&root, "/discard/sub/a", b"a").await;
+        put(&root, "/keep/b", b"b").await;
+        put(&root, "/c", b"c").await;
+        alice.flush().await;
+        invite_and_join(&alice, &root, "/", &bob, Role::Reader, "/c").await;
+        let mount = async |parent: &fsync_client::Space, path: &str| {
+            let invite = opts(
+                "carol@example.org",
+                Role::Reader,
+                true,
+                Delivery::SelfDelivered,
+            );
+            parent.share(path, invite).await.unwrap().space_id
+        };
+        let discard = mount(&root, "/discard").await;
+        let deleted = alice.sync.space_by_id(discard).await.unwrap();
+        let sub = mount(&deleted, "/sub").await;
+        let keep = mount(&root, "/keep").await;
+        let other = env
+            .second_device(&alice, "A2", DeviceOpts::default(), KeyChoice::Primary)
+            .await;
+        wait_read(&other, sub, "/a").await;
+        wait_read(&other, keep, "/b").await;
+        let stopped = other.stop().await;
+        deleted.delete().await.unwrap();
+        let followed = alice.sync.followed_spaces().unwrap();
+        assert!(
+            followed
+                .iter()
+                .all(|s| ![discard, sub].contains(&s.space_id))
+        );
+        assert!(followed.iter().any(|s| s.space_id == keep));
+        root.set_role(bob.account(), Role::Writer)
+            .await
+            .expect("owner changes role");
+        let other = stopped
+            .start_with(
+                &env,
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let remote = other.sync.space_by_id(root.id()).await.unwrap();
+        // A single missing response for the live sibling cannot drop that mount
+        // from the request. The new membership must reach it on the next try.
+        let before = other.net.count(calls::KEYRING_APPEND);
+        let mut first = true;
+        other
+            .net
+            .on_http(Matcher::call(calls::SPACE_GET), move |req, resp| {
+                if first && req.url.ends_with(&keep.to_hex()) {
+                    first = false;
+                    resp.status = 404;
+                    resp.headers = vec![("content-type".into(), "application/problem+json".into())];
+                    resp.body = serde_json::to_vec(&fsync_proto::Problem::new(
+                        ErrorCode::NotFound,
+                        "missing",
+                    ))
+                    .unwrap();
+                }
+                Action::Keep
+            });
+        let missing = remote.remove_member(bob.account()).await.unwrap_err();
+        assert_eq!(missing.code(), Some(&ErrorCode::NotFound));
+        assert_eq!(other.net.count(calls::KEYRING_APPEND), before);
+        remote
+            .remove_member(bob.account())
+            .await
+            .expect("second device revokes access");
+        for id in [root.id(), keep] {
+            let space = other.sync.space_by_id(id).await.unwrap();
+            let members = space.members().await.unwrap();
+            assert!(!members.iter().any(|m| m.member.0 == bob.account().0));
+        }
+    });
+}

@@ -4726,6 +4726,14 @@ refused before the removal began leaves no replacement.
   every removal, rotation and grant without history as naming an older parent key. A key
   named by C's newest `ParentWrap` but missing from the local copy of R is newer than the
   copy, and is used instead (C-8.5 rule 2).
+- **Deleted mounts.** Deleting C also deletes its subtree (S-9.13). The
+  deleting device stops following those spaces in one local commit. It
+  keeps its verified copies. A device that missed the deletion checks the
+  space itself after a missing response. Only a second `not_found` on that
+  space lets it leave the subtree out of a membership change. This hint
+  lasts until the space is listed again or the client restarts. A fault,
+  a failed connection or a space outside the followed namespace cannot
+  establish deletion. The server still checks every active descendant.
 - **Admins of nested spaces.** Changing R needs entries signed by an admin in every space
   beneath it that the change reaches, always for a removal or rotation. Under the nearest
   grant rule (client-27) a writer of C who becomes an admin of R could sign none of these.
