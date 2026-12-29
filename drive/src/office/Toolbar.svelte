@@ -18,7 +18,7 @@
   const active=$derived(runtime.available && (runtime.cached||runtime.ready));
   const editFull=$derived(active || (!!view.basic && !view.basic.editable && runtime.available));
   const allowed=$derived(!view.draft && !view.basic?.readonly && !view.failure && !!view.ext && canEdit);
-  const canExport=$derived((view.ext||view.original) && (editor?view.full:!!view.pdf));
+  const canExport=$derived((view.ext||view.original) && (editor?view.full && !editor.stopped:!!view.pdf));
   const busy=$derived(!!view.working || editor?.saving);
   const Icon=$derived(kind==="presentation"?Presentation:kind==="spreadsheet"?FileSpreadsheet:FileText);
   let menu=$state(false);
@@ -85,7 +85,7 @@
       <IconButton label="File options" aria-expanded={menu} onclick={()=>menu=!menu}><Ellipsis size={20}/></IconButton>
       {#if menu}
         <div class="popup">
-          <button type="button" onclick={()=>action(()=>view.download())}><Download size={16}/>{editor?"Download changes":"Download original"}</button>
+          <button type="button" disabled={editor?.stopped && !editor.draft} onclick={()=>action(()=>view.download())}><Download size={16}/>{editor?"Download changes":"Download original"}</button>
           {#if canExport}
             <button type="button" disabled={busy} onclick={()=>action(()=>view.exportPdf())}><FileDown size={16}/>Export PDF</button>
           {/if}

@@ -607,6 +607,45 @@ test("native documents move from Quick edit into full Writer and back to the sam
   }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("a native document can be downloaded after Writer crashes",async({page,drive,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror||browserName!=="chromium","Uses the verified Office mirror with worker WebGL");
+  const base=await mkdtemp(join(tmpdir(),"drive-library-crash-"));
+  try{
+    drive.environment.DRIVE_OFFICE=mirror!;
+    await page.addInitScript(()=>{
+      MessagePort.prototype.postMessage=new Proxy(MessagePort.prototype.postMessage,{
+        apply(send,port,args){
+          // Report a crash the way the engine frame does.
+          if(args[0]?.op==="activate") Object.assign(window,{crash:()=>port.onmessage({data:{type:"failed"}})});
+          return Reflect.apply(send,port,args);
+        },
+      });
+    });
+    const root=await configure(page,drive,base);
+    await createNativeOffice(page,"Document","Lake log");
+    const canvas=page.frameLocator('iframe[title="Office editor"]').locator("canvas");
+    await expect(canvas).toBeFocused({timeout:60_000});
+    // An outside change keeps the latest draft in this tab alone.
+    const outside=Buffer.from(await blank("odt").arrayBuffer());
+    const path=join(root,"Lake log.odt");
+    await writeFile(path,outside);
+    await page.keyboard.type("Water level");
+    await button(page,"Save").click();
+    const alert=dialog(page).getByRole("alert");
+    await expect(alert).toContainText("changed on the server");
+    await page.evaluate(()=>(window as unknown as {crash:()=>void}).crash());
+    await expect(alert).toContainText("Download your latest changes before closing.");
+    await expect(button(page,"Save a copy")).toHaveCount(0);
+    const copy=await bytes(page,()=>button(page,"Download changes").click());
+    expect(nativeXml(copy.data)).toContain("Water level");
+    expect((await readFile(path)).equals(outside)).toBe(true);
+    await button(page,"Close file").click();
+    await button(page,"Discard changes").click();
+    await expect(dialog(page)).toHaveCount(0);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("admin shows configured library access without disclosing mounted paths or file names",async({page,drive})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-admin-library-"));
   try{

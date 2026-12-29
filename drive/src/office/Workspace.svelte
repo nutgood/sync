@@ -210,6 +210,12 @@
       <Toolbar view={v} {readable} saveCopy={()=>saveCopy(v)} {status} {viewer} canEdit={v.server?v.server.writable:canEdit(v.file)} settings={configure} copy={()=>importing=true}
         share={!v.server && canShare(v.file)?()=>close(share):undefined}
         history={viewer?undefined:versions} close={()=>close()} {present}/>
+      {#if runtime?.slow}
+        <div class="band issue" role="status">
+          <span>{v.app} is taking longer than usual. Your document is still open. Stopping {v.app} loses edits made after the last draft.</span>
+          <Button onclick={()=>runtime?.stop()}>Stop {v.app}</Button>
+        </div>
+      {/if}
       {#if edit?.error}
         <div class="band issue" role="alert">
           <span>{edit.error}</span>
@@ -218,8 +224,8 @@
             {#if !v.server && edit.draft && !edit.dirty}<Button disabled={edit.saving} onclick={()=>close(undefined,true)}>Keep draft and close</Button>{/if}
           {/if}
           {#if v.server}
-            <Button disabled={edit.saving} onclick={()=>edit.download()}>Download changes</Button>
-            <Button disabled={edit.saving} onclick={()=>discard=true}>Discard edits</Button>
+            {#if !edit.stopped || edit.draft}<Button disabled={edit.saving} onclick={()=>edit.download()}>Download changes</Button>{/if}
+            {#if !edit.stopped || edit.draft || edit.dirty}<Button disabled={edit.saving} onclick={()=>discard=true}>Discard edits</Button>{/if}
           {/if}
         </div>
       {:else if v.draft}

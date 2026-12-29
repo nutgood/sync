@@ -8,6 +8,9 @@ const failed="The Office engine stopped. Your most recent saved copy is still in
 const unsupported="The full editor needs WebGL in a worker and support for shared memory. Use the lightweight editor on this browser.";
 const canceled=()=>new DOMException("Cancelled","AbortError");
 const timeout=60_000;
+// A larger file takes longer to load before anything can be edited.
+const loadTime=(size:number)=>timeout+Math.ceil(size/1048576)*5000;
+const stoppedByUser="You stopped the full editor. Edits made after its last draft weren’t kept.";
 const retryAfter=8_000;
 class StalledLoad extends Error {}
 const preference="drive-office-manual";
@@ -52,6 +55,9 @@ export class Runtime {
   private queue=Promise.resolve();
   private busy=false;
   ready=$state(false);
+  // An open document has outlived the usual response time. Its frame is
+  // the only copy of the latest edits, so only the user may stop it.
+  slow=$state(false);
   get disposed(){return this.life.signal.aborted;}
   private pending?:{id:number;done:(reply:Reply)=>void;fail:(e:Error)=>void};
   onNotice?:(type:Notice)=>void;
@@ -113,13 +119,14 @@ export class Runtime {
     else expected.done(data);
   };
 
-  private receive(id:number,start:()=>void,retryable=false){
+  private receive(id:number,start:()=>void,limit=timeout,late:"stop"|"retry"|"wait"="stop"){
     return new Promise<Reply>((resolve,reject)=>{
       const timer=setTimeout(()=>{
-        if(retryable) this.pending?.fail(new StalledLoad());
+        if(late==="wait") this.slow=true;
+        else if(late==="retry") this.pending?.fail(new StalledLoad());
         else this.dispose(Error("Office didn’t respond. Close the editor and try again."));
-      },retryable?retryAfter:timeout);
-      const finish=()=>{clearTimeout(timer); this.pending=undefined;};
+      },limit);
+      const finish=()=>{clearTimeout(timer); this.slow=false; this.pending=undefined;};
       this.pending={
         id,done:v=>{finish();resolve(v);},fail:e=>{finish();reject(e);},
       };
@@ -242,7 +249,10 @@ export class Runtime {
         // afterwards can redirect the first keystrokes to the frame body.
         if(op==="open") this.iframe?.focus();
         const id=++this.sequence;
-        return this.receive(id,()=>this.port!.postMessage({op,id,blob,ext,page}),retryable);
+        // Closing discards the frame anyway, so it keeps a deadline.
+        return this.receive(id,()=>this.port!.postMessage({op,id,blob,ext,page}),
+          retryable?retryAfter:loading?loadTime(blob?.size??0):timeout,
+          retryable?"retry":loading || op==="close"?"stop":"wait");
       };
       let msg:Reply;
       try {
@@ -277,9 +287,12 @@ export class Runtime {
   }
 
   async close(){
-    if(this.busy) await this.run("close");
+    // The caller has already saved or discarded this document. A frame
+    // that can't close it was removed at the deadline and is closed too.
+    if(this.busy) await this.run("close").catch(e=>{if(!this.disposed) throw e;});
     this.onNotice=undefined;
   }
+  stop(){this.dispose(Error(stoppedByUser));}
   async render(blob:Blob,ext:Extension){
     await this.prepare();
     return (await this.run("render",blob,ext))!;

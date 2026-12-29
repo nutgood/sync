@@ -67,6 +67,7 @@ export class Editing {
   private discarding=false;
   private capturing=false;
   private delay=300;
+  private failures=0;
   private readonly media:string;
   private base:string;
 
@@ -91,8 +92,26 @@ export class Editing {
     if(!pending && this.edits!==this.local) this.schedule();
     if(!this.conflict && (this.edits!==this.local || this.draft)) this.autosave();
   }
+  // The engine has gone, along with any edits it never handed over. The
+  // last captured draft can still be downloaded, and nothing else can.
+  engineClosed(){
+    if(this.closed || this.stopped) return;
+    this.stopped=true;
+    clearTimeout(this.timer);
+    this.timer=undefined;
+    this.settled();
+  }
+  // A capture or save that was already under way can still finish after
+  // the engine has gone. Say where the changes are now.
+  private settled(){
+    if(!this.stopped){this.error="";return;}
+    this.error="The full editor closed. "+(this.draft
+      ? (this.hooks.server?"Download your latest changes before closing.":"Reopen the document to recover your latest encrypted draft.")+
+        (this.dirty?" Edits made after it was captured may be missing.":"")
+      : this.dirty?"Your latest edits couldn’t be recovered. The file has your last save.":"Your changes are saved.");
+  }
   private async commit(){
-    if(!this.editor.commit) return;
+    if(!this.editor.commit || this.stopped) return;
     const sequence=this.inputSequence;
     await this.editor.commit();
     if(this.inputSequence===sequence) this.enteringCell=false;
@@ -112,20 +131,29 @@ export class Editing {
     this.publish=setTimeout(()=>void this.save(false),pause);
   }
   private schedule(){
-    if(this.timer || this.capturing) return;
+    if(this.timer || this.capturing || this.stopped) return;
     this.timer=setTimeout(()=>{
       // Keep a single timer queued, even when an upload is still pending.
       void this.run(async()=>{
         this.timer=undefined;
+        const retrying=this.failures>0;
         await this.capture();
+        // The autosave that would have published this draft gave up with
+        // the failed capture. Don't wait for another edit to restart it.
+        if(retrying && !this.failures && !this.conflict){
+          clearTimeout(this.publish);
+          this.autosave();
+        }
       });
-    },this.delay);
+    },this.failures ? Math.max(this.delay,Math.min(60_000,1000*2**Math.min(this.failures,6))) : this.delay);
   }
   private run(work:()=>Promise<void>){
     const job=this.queue.then(async()=>{
       if(this.closed || this.discarding) return false;
       try {await work();return true;}
-      catch(err){this.error=message(err);return false;}
+      // Whatever a stopped engine left pending fails too. Keep the message
+      // that says what happened to the changes.
+      catch(err){if(!this.stopped) this.error=message(err);return false;}
     });
     this.queue=job.then(()=>{});
     return job;
@@ -133,9 +161,10 @@ export class Editing {
   private async capture(){
     // Passive Calc snapshots include all committed values and leave
     // the active input alone. The next cell must not starve earlier ones.
-    if(this.local===this.edits) return;
+    if(this.local===this.edits || this.stopped) return;
     const n=this.edits;
     this.capturing=true;
+    this.failures++;
     try {
       const start=performance.now();
       const patch=this.editor.checkpoint?.();
@@ -152,10 +181,12 @@ export class Editing {
       this.delay=this.interval(blob.size,performance.now()-start);
       this.draft=patch ? {meta,parts:patch.parts} : {meta,blob};
       this.local=n;
-      if(!this.conflict) this.error="";
+      this.failures=0;
+      if(!this.conflict || this.stopped) this.settled();
     } finally {
       this.capturing=false;
-      if(!this.closed && this.edits!==n) this.schedule();
+      // Also retry a failed capture while its edits exist only in memory.
+      if(!this.closed && this.edits!==this.local) this.schedule();
     }
   }
   rescue():FileDraft|null{
@@ -220,7 +251,7 @@ export class Editing {
     this.conflict=false;
     this.draft=null;
     this.savedAt=Date.now();
-    this.error="";
+    this.settled();
   }
 
   save(explicit=true){
@@ -232,6 +263,9 @@ export class Editing {
         await this.capture();
         if(!this.draft || this.closed) return;
         if(this.conflict) throw Error(this.error);
+        // Never replace the file with a draft that misses later edits
+        // without asking. It stays available to download or recover.
+        if(this.stopped && this.local!==this.edits) return;
         const {meta}=this.draft;
         const blob=await this.savedBytes(this.draft);
         if(this.hooks.server)return await this.publishNative(blob,false);
@@ -252,7 +286,7 @@ export class Editing {
         this.hooks.version(this.file,blob);
         await this.session.bridge.call("discardDraft",{...ref,revision:meta.revision});
         this.draft=null;
-        this.error="";
+        this.settled();
         this.savedAt=Date.now();
       } finally {this.saving=false;}
     });
@@ -293,7 +327,8 @@ export class Editing {
   download(){
     return this.run(async()=>{
       await this.commit();
-      const blob=await (this.dirty || !this.draft?this.editor.snapshot():this.savedBytes(this.draft));
+      if(this.stopped && !this.draft) throw Error(this.error);
+      const blob=await (!this.stopped && this.dirty || !this.draft?this.editor.snapshot():this.savedBytes(this.draft));
       saveBlob(blob,this.file.name);
     });
   }

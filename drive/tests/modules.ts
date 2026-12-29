@@ -1,0 +1,36 @@
+// Serve individual source modules to a real browser. Fault injection for a
+// single class needs neither a Drive host, an account nor the Office suite.
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer, type ViteDevServer } from "vite";
+import { test as base, expect, type Page } from "@playwright/test";
+
+export { expect };
+export const test=base.extend<{sources:Page},{vite:string}>({
+  vite:[async({},use)=>{
+    const cacheDir=await mkdtemp(join(tmpdir(),"drive-modules-"));
+    let server:ViteDevServer|undefined;
+    try {
+      server=await createServer({
+        cacheDir,logLevel:"error",
+        // A late dependency discovery would reload the page mid-test.
+        optimizeDeps:{noDiscovery:true,include:[]},
+        server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false,watch:null,headers:{
+          "Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp",
+        }},
+      });
+      await server.listen();
+      await use(server.resolvedUrls!.local[0]);
+    } finally {
+      await server?.close();
+      await rm(cacheDir,{recursive:true,force:true});
+    }
+  },{scope:"worker"}],
+  sources:async({page,vite},use)=>{
+    await page.route(vite+"blank",route=>route.fulfill({contentType:"text/html",body:"<!doctype html><title>Sources</title><body>",
+      headers:{"Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp"}}));
+    await page.goto(vite+"blank");
+    await use(page);
+  },
+});

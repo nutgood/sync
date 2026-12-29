@@ -317,11 +317,7 @@ export class View {
       if(notice==="input"||notice==="accepted") editor.cellInput(notice==="input");
       if(notice==="modified") editor.changed();
       if(notice==="save") void editor.save();
-      if(notice==="closed"){
-        editor.stopped=true;
-        editor.error=this.server?"The full editor closed. Download your latest changes before closing."
-          :"The full editor closed. Reopen the document to recover your latest encrypted draft.";
-      }
+      if(notice==="closed") editor.engineClosed();
     };
   }
   switching=$state(false);
