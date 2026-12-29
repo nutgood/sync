@@ -362,11 +362,9 @@ fn acquire(
     }
     let pinned = adoption::binding(tx, &space)?;
     let import = if let Some(binding) = &pinned {
-        let source = match st.pools.imports.resolve(tx, &space) {
-            // This server's configuration lacks the selected source.
-            Err(StoreError::Backend(_)) => None,
-            source => source?,
-        };
+        // Missing settings affect only this space. A database error must
+        // still abort the claim so the worker can retry the transaction.
+        let source = st.pools.imports.lookup(tx, &space)?.ok().flatten();
         let Some(source) = source.filter(|s| {
             binding.matches(&space, s) && s.pool == place.pool && state.writer.is_some()
         }) else {

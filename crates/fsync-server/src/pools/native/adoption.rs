@@ -54,7 +54,10 @@ pub(in crate::pools) async fn check_imports(
         for (space, source) in &imports {
             let info = t::space::T.get(tx, &t::space::key(space))?;
             let owner = config::account(&source.owner)?;
-            if info.as_ref().is_some_and(|s| s.status == "deleted" && s.owner == owner) && binding(tx, space)?.is_none() {
+            if info.as_ref().is_none_or(|s| s.status == "deleted" && s.owner == owner) && binding(tx, space)?.is_none() {
+                // Deletion releases the binding and a later purge removes the
+                // row. Neither may turn into a failed restart weeks afterwards.
+                tracing::warn!(space = %hex::encode(space), "ignoring an import for a space that does not exist, remove it from the storage settings");
                 continue;
             }
             if !info.is_some_and(|s| s.owner == owner && s.parent.is_none()

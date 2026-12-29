@@ -263,3 +263,52 @@ fn the_native_scan_limit_is_optional_and_bounded() {
         assert!(load(&format!("[native]\n{bad}")).is_err(), "{bad}");
     }
 }
+
+#[tokio::test]
+async fn an_import_entry_outlives_its_purged_space() {
+    use crate::store::tables as t;
+    let (dir, cfg, db) = fixture();
+    let space = [1; 16];
+    let root = dir.path().join("public");
+    fs::create_dir(&root).unwrap();
+    configure(
+        &cfg,
+        &format!(
+            "[imports.{}]\nname = 'Reports'\nowner = '{}'\npool = 'a'\nroot = {root:?}\n",
+            hex::encode(space),
+            hex::encode([4; 32]),
+        ),
+    );
+    let row = |status: &str| t::SpaceRow {
+        confidentiality: Confidentiality::Plaintext,
+        namespace: "test".into(),
+        owner: [4; 32],
+        parent: None,
+        region: "default".into(),
+        status: status.into(),
+        created_ms: 1,
+        deleted_ms: None,
+        min_suite: 1,
+    };
+    let deleted = row("deleted");
+    run_write(db.clone(), move |tx| {
+        t::space::T.put(tx, &t::space::key(&space), &deleted)
+    })
+    .await
+    .unwrap();
+    Pools::open(&cfg, db.clone()).await.unwrap();
+    run_write(db.clone(), move |tx| {
+        t::space::T.delete(tx, &t::space::key(&space))
+    })
+    .await
+    .unwrap();
+    Pools::open(&cfg, db.clone()).await.unwrap();
+    // An active space still has to match its entry exactly.
+    let active = row("active");
+    run_write(db.clone(), move |tx| {
+        t::space::T.put(tx, &t::space::key(&space), &active)
+    })
+    .await
+    .unwrap();
+    assert!(Pools::open(&cfg, db).await.is_err());
+}

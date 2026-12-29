@@ -453,7 +453,8 @@ Keep the mapping on restart. Losing it stops startup. A changed directory
 identity pauses the publisher. To retire an approved source, first use
 **Stop sharing with everyone** in Drive if that grant is present. Then
 use **Disconnect and move** in Sync Admin. Remove any fixed import entry
-before restarting. The original files remain in place.
+before restarting. The original files remain in place. If the space itself
+was deleted, its entry has no effect. The server logs a reminder to remove it.
 
 ### Encrypted spaces
 

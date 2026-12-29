@@ -107,22 +107,33 @@ impl Catalog {
         Ok(result)
     }
 
-    /// Even a replica that has not loaded the latest config must notice
-    /// an existing selection. It cannot fall back to the default root.
     pub(super) fn resolve(
         &self,
         tx: &mut (impl ReadTx + ?Sized),
         space: &Space,
     ) -> Result<Option<config::Import>, StoreError> {
+        self.lookup(tx, space)?.map_err(invalid)
+    }
+
+    /// Even a replica that has not loaded the latest config must notice
+    /// an existing selection. It cannot fall back to the default root.
+    /// The inner error is limited to this space, unlike a database failure.
+    pub(super) fn lookup(
+        &self,
+        tx: &mut (impl ReadTx + ?Sized),
+        space: &Space,
+    ) -> Result<Result<Option<config::Import>, &'static str>, StoreError> {
         let Some(selection) = get::<Selection>(tx, SELECTION, space)? else {
-            return Ok(self.fixed.get(space).cloned());
+            return Ok(Ok(self.fixed.get(space).cloned()));
         };
-        let import = self
+        let Some(import) = self
             .named
             .get(&selection.id)
             .map(|s| s.offer(selection.owner, selection.limit))
             .filter(|source| source.fingerprint(space) == selection.location)
-            .ok_or_else(|| invalid("restore the named source selected in Sync Admin"))?;
+        else {
+            return Ok(Err("restore the named source selected in Sync Admin"));
+        };
         if self.fixed.contains_key(space)
             || claim(tx, &selection.id)?
                 != Some(Claim {
@@ -130,9 +141,9 @@ impl Catalog {
                     release_after: None,
                 })
         {
-            return Err(invalid("resolve the conflicting native import assignments"));
+            return Ok(Err("resolve the conflicting native import assignments"));
         }
-        Ok(Some(import))
+        Ok(Ok(Some(import)))
     }
 
     pub(super) fn assignments(
@@ -286,4 +297,98 @@ pub(super) fn detach(
         tx.delete(Table::Host, &[SELECTION, space].concat())?;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::testing::{TestOptions, TestServer};
+
+    #[tokio::test]
+    async fn an_outdated_server_still_publishes_the_spaces_it_knows() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = dir.path().join("pool");
+        std::fs::create_dir(&pool).unwrap();
+        let file = dir.path().join("storage.toml");
+        std::fs::write(
+            &file,
+            format!("[pools.a]\ndriver='filesystem'\nroot={pool:?}\nmount='local'\n"),
+        )
+        .unwrap();
+        let mut options = TestOptions::default();
+        options
+            .config
+            .get_or_insert_with(Config::default)
+            .storage_file = Some(file);
+        let server = TestServer::start(options).await;
+        let st = server.server().state().clone();
+        let now = st.now_ms();
+        let (imported, ordinary) = ([1; 16], [2; 16]);
+        // Another replica already offers this source and the owner approved it.
+        let offer = config::Source {
+            name: "Team files".into(),
+            pool: "a".into(),
+            root: "/mnt/team".into(),
+            mount: None,
+        }
+        .offer([10; 32], ServerAccess::Off);
+        run_write(st.meta.clone(), move |tx| {
+            for space in [imported, ordinary] {
+                let row = t::SpaceRow {
+                    confidentiality: Confidentiality::E2ee,
+                    namespace: "test".into(),
+                    owner: [10; 32],
+                    parent: None,
+                    region: "default".into(),
+                    status: "active".into(),
+                    created_ms: 1,
+                    deleted_ms: None,
+                    min_suite: 1,
+                };
+                t::space::T.put(tx, &t::space::key(&space), &row)?;
+                let place = Assignment {
+                    pool: "a".into(),
+                    layout: Layout::Native,
+                };
+                put(tx, BINDING, &space, &place)?;
+                State {
+                    enabled: true,
+                    ..Default::default()
+                }
+                .schedule(tx, &space, Some(now))?;
+            }
+            let selection = Selection {
+                id: "media".into(),
+                owner: [10; 32],
+                location: offer.fingerprint(&imported),
+                limit: ServerAccess::Off,
+            };
+            put(tx, SELECTION, &imported, &selection)?;
+            let plan = fsync_proto::native::ImportPlan {
+                space_id: SpaceId(imported),
+                name: offer.name.clone(),
+                files: 0,
+                folders: 0,
+                bytes: 0,
+                ticket: String::new(),
+            };
+            adoption::pin(tx, &offer, &plan).map_err(|_| invalid("pin"))
+        })
+        .await
+        .unwrap();
+        // Only the other space should be scheduled for publication.
+        assert_eq!(work::run(&st).await.unwrap(), 1);
+        let state = run_read(st.meta.clone(), move |tx| {
+            get::<State>(tx, STATE, &imported)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(state.enabled && state.lease.is_none());
+        assert_eq!(
+            state.reason.as_deref(),
+            Some(tree::Failure::Identity.reason())
+        );
+        assert!(state.due.is_some_and(|due| due > now));
+    }
 }
