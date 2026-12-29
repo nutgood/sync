@@ -982,6 +982,7 @@ and are rewritten under their real seq when the batch is verified.
                  state: "unconfirmed" / "ready" / "pending-enrollment" }
 "enrollment"=> { enrollment_id: tstr, code: tstr, account_id: bstr .size 32 / null, want: "own" / "primary" }
 "next_intent" => uint
+"document-rules\0" || space_id[16] => { seq: uint, base: bstr .size 32 / null, rules: uint }  ; C-12.5
 
 ; table secrets
 SecretRecord = { kind: "device" / "account-key" / "master-pending" / "master-replacement" /
@@ -2096,6 +2097,36 @@ behind its base): objections come only from step 2 failing on a range it decrypt
 entirely.
 On `NOTIFY checkpoint_objection`, or when `GET .../checkpoints` lists objections, emit
 `CheckpointObjection` (spec 6.7 "clients MUST report").
+
+A document stop of this device (`DocumentMemory`, `DocumentEngine`) during this replay is
+no verdict either. The pull returns it after committing the new log records, and the space
+appears in `Status::waiting_for_memory` or `Status::document_errors`. The entry is tried
+again by the next `flush()` or after `DOCUMENT_RETRY_MS`. Later records do not clear the
+warning. `checkpoint_now()` still succeeds if its own entry was already published.
+
+### C-12.5 Trees folded by another build
+
+Two builds can judge the same document update differently. `rules::DOCUMENT_RULES` numbers
+the rules. Raise it with every change that can alter the verdict on a document update, a
+document snapshot or the copy made at a history break.
+
+Every commit that moves the verified tree writes a `document-rules` row in `meta` with the
+rules, `space.seq` and the base checkpoint ID. The tree is current only if all three match.
+A missing row, other rules, or a tree moved by a build without this row all mean that it
+must be rebuilt. The row is separate because `SpaceRecord` is decoded strictly, so an
+older build could no longer open the store if the record had a new field.
+
+After any bootstrap or base replacement, and before new records, signing or sealing:
+
+1. Read `batch_log` after the base. If it holds no document update, snapshot or history
+   break, write the row and stop.
+2. Fold it onto the same base, and commit the overlay, documents, private copies and row
+   together. A failure or crash leaves the previous tree, and the next pull starts over.
+
+A rebuild that stops is reported and retried like C-12.4. Until then the old tree stays
+readable and edits are queued. If the replay lacks an epoch key, a log record or an
+object, the device keeps its tree, continues to sync and refuses to write checkpoints.
+See [upgrades](../document-checkpoints.md#after-an-upgrade).
 
 ---
 

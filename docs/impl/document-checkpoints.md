@@ -52,6 +52,47 @@ digest and save the reconstructed image. A matching table 24 row avoids
 the network on later reads. Scratch replay of an earlier state uses its
 own covering snapshot if the current row is newer.
 
+If the document engine runs out of memory or fails while the client verifies
+a published checkpoint, that says nothing about the checkpoint. The client
+keeps the verified content, shows the document warning for the space and tries
+again on the next sync, or after a minute in the background.
+
+## After an upgrade
+
+A build can judge a document update differently from the one that stored the
+tree. The new build notices this on the first sync and replays the verified log
+since its last checkpoint before it signs, seals or applies anything else. Most
+devices pay for this once. A space without document changes since that checkpoint
+only has its log read, and a new device never replays anything twice.
+
+| Situation | Behavior |
+|---|---|
+| An update is valid now | It appears in the document, and the next checkpoint matches a fresh replay. |
+| An update is invalid now | It leaves the shared document on every device. This device keeps what it showed before as a private version named **Before update**, also offline. |
+| Queued edits | They stay queued. An edit that depends on a dropped update becomes a `document_conflict` with a recoverable draft. |
+| Offline, out of memory, an engine failure or a crash | The old tree stays readable and the replay starts over. The space sends and receives nothing in between. |
+| Long history since the last checkpoint | It is read 64 records at a time, but the whole replay is one commit. Memory grows with the documents it changes, as when verifying a checkpoint. |
+| The server released the base | The client moves to a retained checkpoint without objections first, as any returning device does. It compares the documents before it lets go of the old tree. |
+| Every replacement of a released base is disputed | The client refuses them and keeps the old tree. |
+| The server also removed records this device never saw | It starts from the newest checkpoint, as in C-9.7, and reports the space as disputed if that one is. It compares the documents here too. |
+| Log records, keys or objects are missing on this device | Sync continues on the old tree. The device cannot verify checkpoints and refuses to write any. Pairing it again with a clean store solves this. |
+| An older build used the same store afterwards | The next start of the new build replays again. |
+
+A replay never goes below the base. If an older build already put its verdict
+into a checkpoint, that verdict stands for every device that starts from it. A
+new device that can still replay the log from the beginning objects to that
+checkpoint, and the two keep different results until one of them starts from a
+checkpoint of the other.
+
+Earlier objections stay on record, including those of an outdated device to its
+own checkpoints. The next checkpoint replaces them. An objection does not say
+that an old build caused the difference, because the client cannot know that.
+
+**Before update** versions follow the rules of the private archives below. They
+are not uploaded, not counted against offline storage and not removed
+automatically. If the new build cannot open the old history at all, the version
+is listed and its bytes are kept, but reading it fails.
+
 ## Grants without history
 
 A historical Loro export can contain deleted text, removed list entries and
