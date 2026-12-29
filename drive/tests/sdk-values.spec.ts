@@ -84,10 +84,11 @@ test("a worker that is slow to answer still gets its full time to close", async 
   const schedule = globalThis.setTimeout;
   const now = performance.now;
   let elapsed = 0;
-  // Skip the silent waits, but let the clock show that they passed.
+  // Shorten the silent waits, but let the clock show that they passed. Leave
+  // time for a real reply, which arrives through a message channel.
   globalThis.setTimeout = new Proxy(schedule, {apply(target, receiver, args) {
     const [callback, ms] = args;
-    if (ms >= 4000) args.splice(0, 2, () => { elapsed += ms; callback(); }, 0);
+    if (ms >= 4000) args.splice(0, 2, () => { elapsed += ms; callback(); }, 100);
     return Reflect.apply(target, receiver, args);
   }});
   performance.now = () => now.call(performance) + elapsed;
