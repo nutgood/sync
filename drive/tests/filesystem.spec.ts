@@ -621,6 +621,56 @@ test("a native save whose reply was lost is confirmed before the next one",async
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("an interrupted native save after a lost reply still replaces the same file, and discarding drops its upload",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  let lose:"reply"|"upload"|"request"|undefined,interrupted=0;
+  try{
+    await inspectWorker(page);
+    drive.environment.DRIVE_OFFICE="ask";
+    const root=await configure(page,drive,base);
+    await context.route("**/v1/filesystem/field",async route=>{
+      const op=route.request().postDataJSON()?.op;
+      if(op==="cancel" && lose==="upload"){interrupted++;return route.abort("failed");}
+      if(op!=="finish" || !lose || lose==="upload")return route.continue();
+      if(lose==="reply")expect((await route.fetch()).ok()).toBe(true);
+      return route.abort("failed");
+    });
+    await context.route("**/v1/filesystem/field/uploads/**",route=>lose==="upload"?route.abort("failed"):route.continue());
+    const name="Lock log.odt",path=join(root,name);
+    const alert=dialog(page).getByRole("alert"),paragraph=field(page,"Paragraph 1");
+    await createNativeOffice(page,"Document",name);
+    await expect(button(page,"Save")).toBeEnabled();
+    lose="reply";
+    await paragraph.fill("First reading");
+    await button(page,"Save").click();
+    await expect(alert).toContainText("Couldn’t confirm");
+    expect(nativeXml(await readFile(path))).toContain("First reading");
+    lose="upload";
+    await paragraph.fill("Second reading");
+    await button(page,"Save").click();
+    await expect.poll(()=>interrupted,{timeout:40_000}).toBeGreaterThan(0);
+    await expect(alert).toContainText("Drive keeps trying");
+    lose=undefined;
+    // It saves itself, with nothing left behind.
+    await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible({timeout:40_000});
+    await expect(alert).toHaveCount(0);
+    expect(nativeXml(await readFile(path))).toContain("Second reading");
+    lose="request";
+    await paragraph.fill("Never mind");
+    await button(page,"Save").click();
+    await expect(alert).toContainText("Couldn’t confirm");
+    await button(page,"Discard edits").click();
+    lose=undefined;
+    const cancelled=page.waitForResponse(r=>r.request().postData()?.includes('"cancel"')===true);
+    await button(page,"Discard changes").click();
+    expect((await cancelled).ok()).toBe(true);
+    await expect(open(page,name)).toBeVisible();
+    await expect(page.getByRole("region",{name:"Unfinished uploads"})).toHaveCount(0);
+    await expect(open(page,"Lock log (copy).odt")).toHaveCount(0);
+    expect(nativeXml(await readFile(path))).toContain("Second reading");
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("text saves whose reply was lost are confirmed before the next one",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   // Drop a reply after the server acts on it, or the request before that.
@@ -715,6 +765,44 @@ test("text saves whose reply was lost are confirmed before the next one",async({
     await saved();
     expect(await read("Sailing notes.md")).toBe("Theirs");
     expect(await read("Sailing notes (copy).md")).toBe("Mine");
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("an interrupted text save after a lost reply still replaces the same file",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  let lose:"reply"|"upload"|undefined,interrupted=0;
+  try{
+    await inspectWorker(page);
+    const path=join(await configure(page,drive,base),"Sailing notes.md");
+    await context.route("**/v1/filesystem/field",async route=>{
+      const op=route.request().postDataJSON()?.op;
+      if(op==="cancel" && lose==="upload"){interrupted++;return route.abort("failed");}
+      if(op!=="finish" || lose!=="reply")return route.continue();
+      expect((await route.fetch()).ok()).toBe(true);
+      return route.abort("failed");
+    });
+    await context.route("**/v1/filesystem/field/uploads/**",route=>lose==="upload"?route.abort("failed"):route.continue());
+    const alert=dialog(page).getByRole("alert"),text=field(page,"File contents");
+    await open(page,"Sailing notes.md").click();
+    await button(page,"Edit").click();
+    lose="reply";
+    await text.fill("First");
+    await button(page,"Save").click();
+    await expect(alert).toContainText("Couldn’t confirm the save");
+    expect(await readFile(path,"utf8")).toBe("First");
+    // The first save is confirmed before this upload breaks off.
+    lose="upload";
+    await text.fill("Second");
+    await button(page,"Save").click();
+    await expect.poll(()=>interrupted,{timeout:40_000}).toBeGreaterThan(0);
+    await expect(alert).toContainText("Couldn’t confirm the save");
+    lose=undefined;
+    await text.fill("Third");
+    await button(page,"Save").click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect(await readFile(path,"utf8")).toBe("Third");
+    await expect(open(page,"Sailing notes (copy).md")).toHaveCount(0);
+    await expect(page.getByRole("region",{name:"Unfinished uploads"})).toHaveCount(0);
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 

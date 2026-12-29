@@ -58,7 +58,7 @@ If the browser reports that it is online and already has the suite cached, Drive
 
 Unsaved changes to a file in a server folder exist only in the open tab. If the library can’t be reached, Drive keeps the changes and repeats the save, first after a few seconds and then up to a minute apart, and at once when the browser is back online. It doesn’t repeat a save that the server refused, for example because the file changed or the library is full. While Drive asks whether to discard your changes, it saves nothing. A save already under way is stopped unless the server has it, in which case Drive says so.
 
-If the reply to a save in a server folder is lost, Drive reports that it couldn’t confirm it. The next save first finds out whether the earlier one was published, so it doesn’t conflict with your own change.
+If the reply to a save in a server folder is lost, Drive reports that it couldn’t confirm it. The next save first finds out whether the earlier one was published, so it doesn’t conflict with your own change. This also holds if that next save is interrupted. If you discard the edits instead, Drive cancels an upload that wasn’t published yet, without holding up the window. An upload it can’t reach expires on the server.
 
 ## Preview behavior
 

@@ -252,7 +252,7 @@ export class Editing {
     let file:Item;
     const upload=this.upload=new AbortController();
     try{
-      file=await (copy?server.copy(this.file,blob):server.save(this.file,blob,upload.signal));
+      file=await (copy?server.copy(this.file,blob,upload.signal):server.save(this.file,blob,upload.signal));
     }catch(e){
       if(e instanceof DocumentConflict)this.conflict=true;
       if(copy) throw e;
@@ -392,6 +392,8 @@ export class Editing {
     try {await this.editor.close();}
     catch(err){this.discarding=false;this.error=message(err);this.resume();return false;}
     this.dispose();
+    // Don't keep the window open for this. The upload expires by itself.
+    if(keepDraft) void this.hooks.server?.forget();
     return true;
   }
   dispose(){

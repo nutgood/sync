@@ -1,5 +1,6 @@
 import { message,OfflineError } from "../bridge";
 import { conflict,copyName,display,reason,Unconfirmed,type LibraryClient } from "./client";
+import { Saves } from "./saves";
 import type { NativeEntry } from "./types";
 import type { Browser } from "./browser.svelte";
 import type { Item,Folder } from "../types";
@@ -10,9 +11,7 @@ export class ServerDocuments {
   readonly folder:Folder;
   readonly api:LibraryClient;
   private entries=new Map<string,NativeEntry>();
-  // Saves whose reply was lost, then the entry each turned out to publish.
-  // Without them the next save would conflict with this tab's own change.
-  private lost=new Map<string,string|NativeEntry>();
+  private saves=new Map<string,Saves>();
   constructor(private browser:Browser,private versions:(file:NativeEntry)=>void) {
     this.api=browser.api;
     const {id,name}=this.api.library;
@@ -37,24 +36,17 @@ export class ServerDocuments {
   read(file:Item,signal:AbortSignal,start=0,end=file.size??0){
     return this.api.read(this.resolve(file),start,end,signal);
   }
-  private async write(key:string,name:string,data:Blob,prior?:NativeEntry,signal=new AbortController().signal){
+  private async write(key:string,name:(saves:Saves)=>string|Promise<string>,data:Blob,old?:NativeEntry,
+    signal=new AbortController().signal){
     if(!this.writable)throw Error("This library is not writable right now.");
+    const saves=this.saves.get(key)??new Saves(this.api);
+    this.saves.set(key,saves);
     try{
-      let last=this.lost.get(key);
-      if(typeof last==="string"){
-        last=await this.api.confirm(last);
-        if(last)this.lost.set(key,last);
-        else this.lost.delete(key);
-      }
-      const base=last??prior;
-      const parent=base?.parent??Number(this.folder.node);
-      const file=await this.api.write(parent,base?.name??name,data,base,signal,()=>{},"edit");
-      this.lost.delete(key);
+      const file=await saves.write(await name(saves),data,{parent:Number(this.folder.node),old,signal});
       return this.item(file);
     }catch(e){
-      if(e instanceof Unconfirmed)this.lost.set(key,e.upload);
       if(conflict(e)){
-        if(prior)throw new DocumentConflict();
+        if(old)throw new DocumentConflict();
         throw Error("That name is already used. Choose a different name.");
       }
       const unconfirmed=e instanceof Unconfirmed;
@@ -63,12 +55,22 @@ export class ServerDocuments {
       throw Error(reason(e));
     }
   }
-  create(name:string,data:Blob){return this.write("create "+name,name,data);}
-  save(file:Item,data:Blob,signal?:AbortSignal){return this.write("save "+file.id,file.name,data,this.resolve(file),signal);}
-  async copy(file:Item,data:Blob){
-    const parent=this.resolve(file).parent;
-    const {entries}=await this.api.list(parent);
-    return this.write("copy "+file.id,copyName(file.name,entries),data);
+  create(name:string,data:Blob){return this.write("create",()=>name,data);}
+  save(file:Item,data:Blob,signal?:AbortSignal){return this.write("save "+file.id,()=>file.name,data,this.resolve(file),signal);}
+  async copy(file:Item,data:Blob,signal?:AbortSignal){
+    const {parent}=this.resolve(file);
+    const copy=await this.write("copy "+file.id,async saves=>
+      saves.pending??copyName(file.name,(await this.api.list(parent,false,signal)).entries),data,undefined,signal);
+    // The original keeps what was published. Editing goes on in the copy.
+    void this.forget();
+    return copy;
+  }
+  // The document or dialog was closed, or its edits discarded.
+  async forget(){
+    const saves=[...this.saves.values()];
+    this.saves.clear();
+    const asked=await Promise.all(saves.map(s=>s.forget()));
+    if(asked.includes(true))this.changed();
   }
 }
 

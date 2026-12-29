@@ -55,7 +55,7 @@ async function edit(page:Page,native:boolean){
       }
       if(op==="saveOffice"){saves.push(await blob!.text());return String(saves.length+1);}
     }};
-    const server=native?{async save(file:object,blob:Blob,signal:AbortSignal){
+    const server=native?{async forget(){},async save(file:object,blob:Blob,signal:AbortSignal){
       state.attempts++;
       // As in the library, an upload can only be stopped before it is published.
       if(state.uploading) await Promise.race([state.uploading,new Promise((_,fail)=>signal.addEventListener("abort",()=>fail(signal.reason)))]);

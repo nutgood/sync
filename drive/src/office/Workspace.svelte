@@ -353,9 +353,9 @@
   </Modal>
 {:else if importing && view?.original && view.converted && !viewer}
   <ImportCopy {bridge} readable={homeReadable} server={view.server} space={session.home} name={view.file.name} bytes={view.converted}
-    format={view.original.destination} close={()=>importing=false} open={file=>{const server=view?.server;dismiss();created(file,server);}}/>
+    format={view.original.destination} close={()=>{importing=false;void view?.server?.forget();}} open={file=>{const server=view?.server;dismiss();created(file,server);}}/>
 {:else if create}
-  <Create {bridge} {runtime} readable={spaces.get(create.folder.space)?.confidentiality==="plaintext"} server={create.server} folder={create.folder} source={create.source} initialName={create.name} close={()=>create=undefined} open={created}/>
+  <Create {bridge} {runtime} readable={spaces.get(create.folder.space)?.confidentiality==="plaintext"} server={create.server} folder={create.folder} source={create.source} initialName={create.name} close={()=>{void create?.server?.forget();create=undefined;}} open={created}/>
 {:else if settings && runtime}
   <Settings {runtime} {bridge} close={()=>settings=false} open={view?undefined:recover} {installed} {reset}/>
 {:else if discard && view?.server}

@@ -248,13 +248,27 @@ export class LibraryClient {
 
   // Settle an earlier edit. Returns its entry if it was published and
   // nothing if it never can be, such as after someone else's change.
-  async confirm(upload:string):Promise<NativeEntry|undefined>{
+  async confirm(upload:string,signal:AbortSignal):Promise<NativeEntry|undefined>{
+    // Asking could publish it, so don't once the edit was discarded.
+    signal.throwIfAborted();
     try{
-      return (await retry(()=>this.request({op:"finish",upload},"entry"))).entry;
+      return await this.publish(upload,e=>unconfirmed(upload,"the last save",e),signal);
     }catch(e){
-      if(unsettled(e))throw unconfirmed(upload,"the last save",e);
+      if(e instanceof Unconfirmed)throw e;
       await this.request({op:"cancel",upload},"done").catch(()=>{});
     }
+  }
+
+  // An aborted request may still have been published by an attempt whose
+  // reply was lost. Don't repeat it, but say that the outcome is unknown.
+  private async publish(upload:string,unknown:(e:unknown)=>Unconfirmed,signal?:AbortSignal,copyAs?:string){
+    let open=false;
+    try{
+      return await retry(async()=>{
+        try{return (await this.request({op:"finish",upload,copyAs},"entry")).entry;}
+        catch(e){open=unsettled(e);throw e;}
+      },signal);
+    }catch(e){throw open?unknown(e):e;}
   }
 
   private async continueWrite(upload:string,name:string,data:Blob,from:number,signal:AbortSignal,progress:Progress,
@@ -282,13 +296,12 @@ export class LibraryClient {
         try{
           // Once publication starts the upload may already be visible.
           // Recover its receipt even if Cancel was clicked during the reply.
-          const result=await retry(()=>this.request({op:"finish",upload,copyAs},"entry"));
-          return result.entry;
+          // The owner of an edit does that itself, or gives the edit up.
+          return await this.publish(upload,e=>purpose==="edit"?unconfirmed(upload,"the save",e)
+            :new Unconfirmed(upload,"Couldn’t confirm the save. Refresh the folder before trying again."),
+          purpose==="edit"?signal:undefined,copyAs);
         }catch(e){
-          if(unsettled(e))
-            throw purpose==="edit"?unconfirmed(upload,"the save",e)
-              :new Unconfirmed(upload,"Couldn’t confirm the save. Refresh the folder before trying again.");
-          if(!resolve || !conflict(e))throw e;
+          if(e instanceof Unconfirmed || !resolve || !conflict(e))throw e;
           signal.throwIfAborted();
           copyAs=await resolve(copyAs??name);
           if(!copyAs)throw new DOMException("Upload cancelled.","AbortError");

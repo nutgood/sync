@@ -1,7 +1,8 @@
 import { untrack } from "svelte";
 import { message, type Bridge } from "../bridge";
 import type { UploadFile } from "../model";
-import { conflict, copyName, gone, LibraryClient, reason, retry, target, Unconfirmed, validate } from "./client";
+import { conflict, copyName, gone, LibraryClient, reason, retry, validate } from "./client";
+import { Saves } from "./saves";
 import type { Change, Library, Location, NativeEntry, Page, PendingUpload, Version } from "./types";
 
 export type Progress = {
@@ -27,9 +28,7 @@ export class Browser {
   checked=$state<number>();
   transfer=$state.raw<Progress>();
   conflict=$state.raw<{name:string;save:(name?:string)=>void}>();
-  // The open editor's save whose reply was lost, then the entry it turned
-  // out to publish. Without it, saving again conflicts with that save.
-  private lost?:{key:string;name:string;save:string|NativeEntry};
+  private edits?:{key:string;saves:Saves};
   private pending?:AbortController;
   private controller?:AbortController;
   private closed=false;
@@ -162,49 +161,27 @@ export class Browser {
     return this.run(signal=>this.api.download(file,signal,progress,version));
   }
 
-  // Find what the open editor's last save published, if its reply was lost.
-  private async confirm(key:string,name:string){
-    const {api,lost}=this;
-    if(!lost)return;
-    if(lost.key!==key)return void await this.forget();
-    if(typeof lost.save==="string"){
-      const entry=await api.confirm(lost.save);
-      if(!entry)return this.lost=undefined;
-      lost.save=entry;
-    }
-    if(lost.name!==name){
-      // A new file was given another name before it was saved again.
-      lost.save=await api.once({op:"move",target:target(lost.save),parent:lost.save.parent,name});
-      lost.name=name;
-    }
-    return lost.save;
-  }
-
-  // Closing an editor abandons a save which was never published.
+  // The open editor was closed or its text discarded.
   async forget(){
-    const upload=this.lost?.save;
-    this.lost=undefined;
-    if(typeof upload!=="string")return;
-    const {api}=this;
-    await retry(()=>api.request({op:"cancel",upload},"done")).catch(()=>{});
-    void this.refresh();
+    const saves=this.edits?.saves;
+    this.edits=undefined;
+    if(await saves?.forget())void this.refresh();
   }
 
   async write(name:string,data:Blob,old?:NativeEntry){
     if(!this.writable)throw Error("Choose a writable server folder first.");
+    const {api,parent}=this;
     const progress=this.meter("Uploading",name);
-    const key=old?old.node+"@"+old.revision:"new in "+this.parent;
+    const key=api.library.id+" "+(old?old.node+"@"+old.revision:"new in "+parent);
     progress(0,data.size);
     const file=await this.run(async signal=>{
-      try{
-        const base=await this.confirm(key,name)??old;
-        return await this.api.write(base?.parent??this.parent,base?.name??name,data,base,signal,progress,"edit",this.resolve);
-      }catch(e){
-        if(e instanceof Unconfirmed && e.upload!==this.lost?.save)this.lost={key,name,save:e.upload};
-        throw e;
+      if(this.edits?.key!==key){
+        await this.forget();
+        this.edits={key,saves:new Saves(api)};
       }
+      return this.edits.saves.write(name,data,{parent,old,signal,progress,resolve:this.resolve});
     });
-    this.lost=undefined;
+    this.edits=undefined;
     this.success(file.name===name?"Saved to "+this.library().name:"Saved as "+file.name);
     void this.refresh();
     return file;
