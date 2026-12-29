@@ -114,8 +114,9 @@ impl Worker {
     }
     pub(super) fn change_location(&mut self, id: NodeId, paused: Option<bool>) -> Result<()> {
         self.phase_is(&["ready"])?;
-        if self.scanning || self.transfer.is_some() {
-            return Err(message("Wait for the current folder check to finish."));
+        self.folder_is_free()?;
+        if self.transfer.is_some() {
+            return Err(message("Wait for the current transfer to finish."));
         }
         if let Some(paused) = paused {
             let mut p = self.profile()?;

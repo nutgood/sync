@@ -257,6 +257,7 @@ enum Notice {
     Previewed(u64, Result<crate::disk::Candidate>),
     Linked(u64, Result<Value>),
     Finder(u64, String, bool, Result<Value>),
+    Cancelled(u64, Result<queue::Dropped>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
@@ -319,10 +320,13 @@ struct Worker {
     location_issues: BTreeMap<NodeId, String>,
     issues: Vec<Issue>,
     waiting: bool,
-    cancels: Vec<(u64, u64)>,
+    cancels: std::collections::VecDeque<(u64, u64)>,
+    /// A cancelled upload is being copied to Recovered Files.
+    cancelling: bool,
     vanished: Option<(Vec<u64>, Instant)>,
     control: Rc<Control>,
     scanning: bool,
+    scan: Option<JoinHandle<()>>,
     refreshing: bool,
     /// A retry requested while an earlier refresh was still running.
     retry_next: bool,
@@ -378,10 +382,12 @@ impl Worker {
             location_issues: BTreeMap::new(),
             issues: vec![],
             waiting: false,
-            cancels: vec![],
+            cancels: Default::default(),
+            cancelling: false,
             vanished: None,
             control: Rc::default(),
             scanning: false,
+            scan: None,
             refreshing: false,
             retry_next: false,
             scheduled: None,
@@ -740,6 +746,7 @@ impl Worker {
     }
     fn start_scan(&mut self) -> Result<()> {
         if self.scanning
+            || self.cancelling
             || self.linking
             || self.refreshing
             || self.removed
@@ -759,12 +766,12 @@ impl Worker {
         let space = self.space()?.clone();
         let db = self.db.clone();
         let tx = self.tx.clone();
-        self.control.stop.set(false);
+        self.control.begin();
         let control = self.control.clone();
         self.scanning = true;
         let net = self.network.clone();
         let pauses = net.pauses();
-        tokio::task::spawn_local(async move {
+        self.scan = Some(tokio::task::spawn_local(async move {
             let mut scan = async {
                 let mut out = if profile.binding.is_some() {
                     locations::scan(db, sync.clone(), space.clone(), control).await?
@@ -791,7 +798,7 @@ impl Worker {
                 scan = Err(Error::Changed);
             }
             let _ = tx.send(Notice::Scanned(scan));
-        });
+        }));
         Ok(())
     }
     async fn notice(&mut self, n: Notice) -> Result<()> {
@@ -803,7 +810,7 @@ impl Worker {
                     self.cancel_ranges()?;
                     self.cancel_transfer();
                     self.cancel_finder();
-                    self.control.stop.set(true);
+                    self.control.interrupt();
                     self.network.pause(true);
                     self.items.clear();
                     self.listing = None;
@@ -899,6 +906,7 @@ impl Worker {
                 }
                 self.respond(id, Ok(json!({"finder":data})))?;
             }
+            Notice::Cancelled(id, result) => self.cancelled(id, result)?,
             Notice::Previewed(id, result) => {
                 self.linking = false;
                 let reply = result.and_then(|candidate| self.location_preview(candidate));
@@ -944,11 +952,9 @@ impl Worker {
             }
             Notice::Scanned(result) => {
                 self.scanning = false;
-                self.control.stop.set(false);
-                for (id, intent) in std::mem::take(&mut self.cancels) {
-                    let reply = self.cancel_upload(intent).await;
-                    self.respond(id, reply.map(|()| json!({})))?;
-                }
+                self.scan = None;
+                self.control.begin();
+                self.next_cancel()?;
                 if !matches!(self.phase, "ready" | "folder") {
                     return Ok(());
                 }
@@ -966,7 +972,7 @@ impl Worker {
                 self.waiting = out.waiting;
                 self.review = out.review;
                 self.detail = None;
-                if out.waiting && !out.more && self.review.is_none() {
+                if out.waiting && !out.more && self.review.is_none() && !self.cancelling {
                     // Try again on the next pass. The listing is still valid.
                     if let Err(e) = self.drop_removed_uploads().await {
                         self.detail = Some(e.public());
@@ -983,6 +989,7 @@ impl Worker {
                         && status.blocked.is_empty()
                         && status.faulted.is_empty()
                         && self.phase == "ready"
+                        && !self.cancelling
                     {
                         if self.space()?.pending().await?.is_empty() {
                             self.db.uploads_confirmed()?;
@@ -1012,7 +1019,7 @@ impl Worker {
         Ok(())
     }
     async fn shut_down(&mut self) {
-        self.control.stop.set(true);
+        self.control.interrupt();
         self.ranges.clear();
         self.cancel_transfer();
         self.cancel_finder();

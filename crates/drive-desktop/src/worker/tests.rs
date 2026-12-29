@@ -579,7 +579,15 @@ impl Desk {
                 out.push(fs::read(file.unwrap().path()).unwrap());
             }
         }
-        out
+        sorted(out)
+    }
+
+    fn recovered_names(&self) -> Vec<String> {
+        let folder = self.folder().join(crate::disk::PRIVATE).join("Recovered");
+        fs::read_dir(folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
     }
 }
 
@@ -694,5 +702,414 @@ fn cancelling_a_blocked_upload_keeps_the_local_content() {
             }
         }
         panic!("the next upload did not continue");
+    });
+}
+
+fn noise(seed: u8, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    blake3::Hasher::new()
+        .update(&[seed])
+        .finalize_xof()
+        .fill(&mut bytes);
+    bytes
+}
+
+fn sorted(mut files: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    files.sort();
+    files
+}
+
+impl Desk {
+    /// Nothing is kept offline, as after setup on a phone.
+    async fn online_only(env: Rc<TestEnv>, web: &TestDevice) -> Self {
+        let mut desk = Self::open(env, Rc::new(tempfile::tempdir().unwrap())).await;
+        desk.sign_in().await;
+        desk.ok(json!({"action":"pair"})).await;
+        approve(web).await;
+        desk.until("approval", |w| w.phase == "folder").await;
+        desk.choose_folder(false).await;
+        desk.until("listing", |w| w.last_good.is_some()).await;
+        desk
+    }
+
+    async fn finder(&mut self, query: Value, content: Option<&[u8]>) -> Value {
+        self.last += 1;
+        let file = self.tmp.path().join(format!("request-{}", self.last));
+        if let Some(bytes) = content {
+            fs::write(&file, bytes).unwrap();
+        }
+        let ticket = self.last.to_string();
+        let file = content.map(|_| file);
+        let reply = self
+            .ok(json!({"action":"finder","ticket":ticket,"query":query,"file":file}))
+            .await;
+        assert!(reply["finder"]["fault"].is_null(), "{reply}");
+        reply["finder"]["item"].clone()
+    }
+
+    async fn create(&mut self, parent: NodeId, name: &str, bytes: &[u8]) -> Value {
+        let query = json!({"op":"create","parent":parent,"name":name,"folder":false});
+        self.finder(query, Some(bytes)).await
+    }
+
+    async fn overwrite(&mut self, item: &Value, bytes: &[u8]) -> Value {
+        let query = json!({"op":"write","node":item["id"],"version":item["version"],
+            "metadata":null});
+        self.finder(query, Some(bytes)).await
+    }
+
+    async fn item(&mut self, path: &str) -> Value {
+        let node = self.id(path).unwrap();
+        self.finder(json!({"op":"item","node":node}), None).await
+    }
+
+    async fn cancel(&mut self, row: &Value) -> std::result::Result<Value, String> {
+        self.call(json!({"action":"cancelUpload","intent":row["id"]}))
+            .await
+    }
+
+    async fn queued(&self) -> Vec<u64> {
+        let writes = self.sync().pending_writes().await.unwrap();
+        writes.iter().map(|(_, w)| w.intent).collect()
+    }
+
+    fn history(&self, path: &str) -> Vec<String> {
+        let rows = self.worker.db.activity().unwrap();
+        let rows = rows.into_iter().filter(|a| a.path == path);
+        rows.map(|a| a.kind).collect()
+    }
+}
+
+#[test]
+fn cancelling_an_online_only_save_recovers_every_version() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/report.bin", b"in Drive").await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        leave_free(&env, &web, 1 << 20).await;
+        // A new file, replaced once more while the account is full.
+        let (first, second) = (noise(1, 3 << 20), noise(2, 2 << 20));
+        let item = desk.create(fsync_tree::ROOT, "new.bin", &first).await;
+        let row = desk.blocked().await;
+        desk.overwrite(&item, &second).await;
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == sorted(vec![first.clone(), second.clone()]));
+        assert!(desk.queued().await.is_empty());
+        // An online-only file goes back to the version in Drive.
+        let edit = noise(3, 3 << 20);
+        let item = desk.item("report.bin").await;
+        desk.overwrite(&item, &edit).await;
+        let row = desk.blocked().await;
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == sorted(vec![first, second, edit]));
+        let names = desk.recovered_names();
+        assert_eq!(names.iter().filter(|n| n.ends_with(" new.bin")).count(), 2);
+        assert_eq!(
+            names.iter().filter(|n| n.ends_with(" report.bin")).count(),
+            1
+        );
+        // The next upload empties the queue. It says nothing about the others.
+        desk.create(fsync_tree::ROOT, "note.txt", b"small").await;
+        desk.until("confirmed upload", |w| {
+            let rows = w.db.activity().unwrap();
+            rows.iter()
+                .any(|a| a.path == "note.txt" && a.kind == "uploaded")
+        })
+        .await;
+        for path in ["new.bin", "report.bin"] {
+            let kinds = desk.history(path);
+            assert!(kinds.iter().any(|k| k == "cancelled"), "{kinds:?}");
+            assert!(kinds.iter().any(|k| k == "removed"), "{kinds:?}");
+            let wrong = ["upload", "uploaded", "updated", "noLongerVisible"];
+            assert!(!kinds.iter().any(|k| wrong.contains(&&**k)), "{kinds:?}");
+        }
+        web.flush().await;
+        assert!(home.node("/new.bin").await.unwrap().is_none());
+        let report = home.node("/report.bin").await.unwrap().unwrap();
+        assert_eq!(report.read_all().await.unwrap(), b"in Drive");
+    });
+}
+
+#[test]
+fn cancelling_in_another_space_recovers_the_file() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/one.txt", b"one").await;
+        let team = web.sync.space("Team").await.unwrap();
+        put(&web, &team, "/plan.bin", b"agreed").await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        desk.until("team space", |w| {
+            w.items.iter().any(|i| i.path == "Team/plan.bin")
+        })
+        .await;
+        let folder = desk.id("Team").unwrap();
+        leave_free(&env, &web, 1 << 20).await;
+        let (new, edit) = (noise(4, 3 << 20), noise(5, 3 << 20));
+        desk.create(folder, "draft.bin", &new).await;
+        let row = desk.blocked().await;
+        desk.cancel(&row).await.unwrap();
+        let item = desk.item("Team/plan.bin").await;
+        desk.overwrite(&item, &edit).await;
+        let row = desk.blocked().await;
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == sorted(vec![new, edit]));
+        desk.create(folder, "note.txt", b"small").await;
+        desk.until("confirmed upload", |w| {
+            let rows = w.db.activity().unwrap();
+            rows.iter()
+                .any(|a| a.path == "Team/note.txt" && a.kind == "uploaded")
+        })
+        .await;
+        for path in ["Team/draft.bin", "Team/plan.bin"] {
+            assert_eq!(desk.history(path), ["cancelled"]);
+        }
+    });
+}
+
+#[test]
+fn cancelling_a_document_edit_recovers_readable_text() {
+    run_local(async {
+        use fsync_client::document::Edit;
+        let (env, web, home) = environment(false).await;
+        let doc = home.doc("/Journal").await.unwrap();
+        let start = [Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "Monday.".into(),
+        }];
+        doc.edit(&start).await.unwrap();
+        web.flush().await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        let node = desk.id("Journal.txt").unwrap();
+        let version = desk.item("Journal.txt").await["version"].clone();
+        let opened = desk
+            .ok(json!({"action":"openText","node":node,"version":version}))
+            .await;
+        leave_free(&env, &web, 0).await;
+        let text = format!("Monday. {}", hex::encode(noise(6, 40_000)));
+        desk.ok(json!({"action":"saveText","node":node,"token":opened["token"],"text":text}))
+            .await;
+        let row = desk.blocked().await;
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == [text.into_bytes()]);
+        assert!(desk.recovered_names()[0].ends_with(" Journal.txt"));
+        assert_eq!(desk.history("Journal.txt"), ["removed", "cancelled"]);
+        assert!(desk.queued().await.is_empty());
+        web.flush().await;
+        assert_eq!(doc.read().await.unwrap().text(), "Monday.");
+    });
+}
+
+#[test]
+fn cancelling_an_offline_document_edit_keeps_one_copy() {
+    run_local(async {
+        use fsync_client::document::Edit;
+        let (env, web, home) = environment(false).await;
+        let doc = home.doc("/Journal").await.unwrap();
+        let start = [Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "Monday.".into(),
+        }];
+        doc.edit(&start).await.unwrap();
+        web.flush().await;
+        let mut desk = Desk::pair(env.clone(), &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        let file = desk.folder().join("Journal.txt");
+        assert_eq!(fs::read(&file).unwrap(), b"Monday.");
+        leave_free(&env, &web, 0).await;
+        let text = format!("Monday. {}", hex::encode(noise(13, 40_000)));
+        fs::write(&file, &text).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        let row = desk.blocked().await;
+        desk.until("a quiet mirror", |w| !w.scanning && !w.waiting)
+            .await;
+        desk.cancel(&row).await.unwrap();
+        desk.until("previous text", |_| {
+            fs::read(&file).is_ok_and(|b| b == b"Monday.")
+        })
+        .await;
+        assert!(desk.recovered() == [text.into_bytes()]);
+        assert!(desk.queued().await.is_empty());
+        web.flush().await;
+        assert_eq!(doc.read().await.unwrap().text(), "Monday.");
+    });
+}
+
+#[test]
+fn a_failed_copy_keeps_the_upload() {
+    run_local(async {
+        use std::os::unix::fs::PermissionsExt;
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/one.txt", b"one").await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        leave_free(&env, &web, 1 << 20).await;
+        let (first, second) = (noise(7, 3 << 20), noise(8, 2 << 20));
+        let item = desk.create(fsync_tree::ROOT, "new.bin", &first).await;
+        let row = desk.blocked().await;
+        desk.overwrite(&item, &second).await;
+        let queue = desk.queued().await;
+        assert_eq!(queue.len(), 2);
+
+        let private = desk.folder().join(crate::disk::PRIVATE);
+        let recovered = private.join("Recovered");
+        let mode = |path: &std::path::Path, bits| {
+            fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+        };
+        // The content can't be written, then can't be put in its place.
+        for path in [&private, &recovered] {
+            mode(path, 0o500);
+            let error = desk.cancel(&row).await.unwrap_err();
+            mode(path, 0o700);
+            assert!(!error.is_empty());
+            assert_eq!(desk.queued().await, queue);
+            assert!(desk.recovered().is_empty());
+        }
+        // The disk with the offline folder is missing.
+        let away = desk.tmp.path().join("Away");
+        fs::rename(desk.folder(), &away).unwrap();
+        let error = desk.cancel(&row).await.unwrap_err();
+        assert!(error.contains("folder"), "{error}");
+        fs::rename(&away, desk.folder()).unwrap();
+        assert_eq!(desk.queued().await, queue);
+        // No partial copy is left, and nothing claims to be cancelled.
+        let left = fs::read_dir(&private).unwrap().map(|e| e.unwrap());
+        let names: Vec<_> = left.map(|e| e.file_name()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(desk.history("new.bin").iter().all(|k| k == "upload"));
+
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == sorted(vec![first, second]));
+        assert!(desk.queued().await.is_empty());
+    });
+}
+
+#[test]
+fn content_kept_only_for_recovery_can_be_taken_out() {
+    run_local(async {
+        use fsync_client::{Delivery, Role, ShareOptions};
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/Folder/plan.txt", b"agreed").await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        let folder = desk.id("Folder").unwrap();
+        leave_free(&env, &web, 1 << 20).await;
+        let draft = noise(9, 3 << 20);
+        desk.create(folder, "draft.bin", &draft).await;
+        desk.blocked().await;
+        // The folder becomes a shared space before the file is sent.
+        let invite = ShareOptions {
+            to_email: "guest@example.org".into(),
+            role: Role::Writer,
+            with_history: true,
+            delivery: Delivery::SelfDelivered,
+            expires_in_ms: None,
+        };
+        home.share("/Folder", invite).await.unwrap();
+        web.flush().await;
+        env.server.set_account_quota(web.account().0, 1 << 30).await;
+        desk.ok(json!({"action":"retry"})).await;
+        let stuck = |w: &Worker| {
+            let rows = w.pending.as_array()?;
+            rows.iter().find(|r| r["recovery"] == true).cloned()
+        };
+        desk.until("a change kept for recovery", |w| stuck(w).is_some())
+            .await;
+        let row = stuck(&desk.worker).unwrap();
+        assert_eq!(row["cancellable"], true);
+        desk.until("a quiet mirror", |w| !w.scanning && !w.refreshing)
+            .await;
+        // Signing out would delete the only copy.
+        let error = desk.call(json!({"action":"disconnect"})).await.unwrap_err();
+        assert!(error.contains("Activity"), "{error}");
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == [draft]);
+        assert!(desk.queued().await.is_empty());
+        desk.until("a quiet mirror", |w| {
+            !w.scanning && !w.refreshing && w.finder_jobs.is_empty()
+        })
+        .await;
+        desk.ok(json!({"action":"disconnect"})).await;
+    });
+}
+
+/// Pause while the mirror is in the middle of a large download.
+async fn parked(desk: &mut Desk) {
+    let start = desk.worker.network.totals().1;
+    desk.ok(json!({"action":"select","selection":{"all":true,"exceptions":[]}}))
+        .await;
+    let end = Instant::now() + DEADLINE;
+    while desk.worker.network.totals().1 < start + (1 << 20) {
+        assert!(Instant::now() < end, "the download never started");
+        if !desk.worker.scanning {
+            desk.step().await;
+        }
+        tokio::task::yield_now().await;
+    }
+    desk.pause(true).await;
+    desk.run_for(Duration::from_millis(500)).await;
+    assert!(desk.worker.scanning, "the download still waits");
+}
+
+#[test]
+fn a_paused_download_does_not_prevent_disconnecting() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/video.bin", &noise(10, 32 << 20)).await;
+        let mut desk = Desk::online_only(env, &web).await;
+        parked(&mut desk).await;
+        // These need the finished download, and say how to get there.
+        let locate = json!({"action":"locate","path":desk.folder()});
+        let error = desk.call(locate).await.unwrap_err();
+        assert!(error.starts_with("Resume sync"), "{error}");
+        desk.ok(json!({"action":"disconnect"})).await;
+        assert_eq!(desk.worker.phase, "disconnected");
+        desk.worker.shut_down().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!desk.folder().join("video.bin").exists());
+        let private = fs::read_dir(desk.folder().join(crate::disk::PRIVATE)).unwrap();
+        assert_eq!(private.count(), 2, "a partial download is left");
+    });
+}
+
+#[test]
+fn an_upload_can_be_cancelled_while_a_download_is_paused() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        let video = noise(11, 32 << 20);
+        put(&web, &home, "/video.bin", &video).await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        leave_free(&env, &web, 1 << 20).await;
+        let draft = noise(12, 3 << 20);
+        desk.create(fsync_tree::ROOT, "draft.bin", &draft).await;
+        let row = desk.blocked().await;
+        // The selection can't change with something in the queue.
+        let mut profile = desk.worker.profile().unwrap();
+        profile.selection.include(desk.id("video.bin").unwrap());
+        desk.worker.db.configure(&profile).unwrap();
+        let start = desk.worker.network.totals().1;
+        desk.worker.schedule(Duration::ZERO);
+        let end = Instant::now() + DEADLINE;
+        while desk.worker.network.totals().1 < start + (2 << 20) {
+            assert!(Instant::now() < end, "the download never started");
+            if !desk.worker.scanning {
+                desk.step().await;
+            }
+            tokio::task::yield_now().await;
+        }
+        desk.pause(true).await;
+        desk.run_for(Duration::from_millis(500)).await;
+        assert!(desk.worker.scanning, "the download still waits");
+        let error = desk.call(json!({"action":"disconnect"})).await.unwrap_err();
+        assert!(error.contains("Activity"), "{error}");
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == [draft]);
+        assert!(desk.queued().await.is_empty());
+        assert!(desk.worker.suspended());
+        desk.pause(false).await;
+        desk.until("resumed download", |w| {
+            w.items.iter().any(|i| i.path == "video.bin" && i.local)
+        })
+        .await;
+        assert!(fs::read(desk.folder().join("video.bin")).unwrap() == video);
     });
 }

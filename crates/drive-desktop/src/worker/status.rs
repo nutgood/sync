@@ -83,7 +83,7 @@ impl Worker {
                 let writes = s.pending_writes().await?;
                 self.pending=Value::Array(writes.iter().take(60).map(|(_, w)|json!({"id":w.intent,"name":w.label,"bytes":w.pending_bytes,
                     "state":w.state,"blocked":w.blocked.as_ref().map(|e|e.as_str()),"time":w.created_ms,
-                    "cancellable":queue::cancellable(w)})).collect())
+                    "cancellable":queue::cancellable(w),"recovery":w.recovery_only})).collect())
             } else {
                 self.pending = json!([])
             }
@@ -117,6 +117,7 @@ impl Worker {
             })
             .or_else(|| self.control.progress());
         let busy = self.scanning
+            || self.cancelling
             || self.refreshing
             || self.linking
             || self.scheduled.is_some_and(|i| i <= Instant::now());

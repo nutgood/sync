@@ -32,12 +32,27 @@ impl Worker {
         Ok(())
     }
 
+    /// A folder check reads the settings and files that these commands
+    /// change. While paused, it can be waiting for the rest of a download.
+    pub(super) fn folder_is_free(&self) -> Result<()> {
+        if self.scanning && self.suspended() {
+            return Err(message(
+                "Resume sync so that the current download can finish, then try again.",
+            ));
+        }
+        if self.scanning || self.cancelling {
+            return Err(message("Wait for the current folder check and try again."));
+        }
+        Ok(())
+    }
+
     pub(super) fn require_idle(&self) -> Result<()> {
         self.phase_is(&["ready"])?;
         if self.profile()?.paused {
             return Err(message("Resume sync before organizing files."));
         }
         if self.scanning
+            || self.cancelling
             || self.linking
             || self.refreshing
             || self.transfer.is_some()
@@ -226,9 +241,7 @@ impl Worker {
             Locate { path } => {
                 self.phase_is(&["ready"])?;
                 let mut p = self.profile()?;
-                if self.scanning {
-                    return Err(message("Wait for the current folder check and try again."));
-                }
+                self.folder_is_free()?;
                 let original = p.binding.as_ref().ok_or(Error::Detached)?;
                 p.binding = Some(Root::locate(original, &path, &self.data)?);
                 self.db.configure(&p)?;
@@ -252,10 +265,8 @@ impl Worker {
                     selection.set_included(loc.id, false);
                 }
                 self.validate_selection(&selection)?;
-                if self.scanning
-                    || self.transfer.is_some()
-                    || self.session()?.status().pending_batches > 0
-                {
+                self.folder_is_free()?;
+                if self.transfer.is_some() || self.session()?.status().pending_batches > 0 {
                     return Err(message(
                         "Wait until the current changes finish syncing, then try again.",
                     ));
@@ -533,17 +544,8 @@ impl Worker {
             }
             CancelTransfer => self.cancel_transfer(),
             CancelUpload { intent } => {
-                if self.scanning && self.suspended() {
-                    // A paused download keeps the current pass open.
-                    return Err(message("Resume sync before cancelling this upload."));
-                }
-                if self.scanning {
-                    // The mirror reads the same files. Stop it first.
-                    self.cancels.push((id, intent));
-                    self.control.stop.set(true);
-                    return Ok(None);
-                }
-                self.cancel_upload(intent).await?;
+                self.cancel_upload(id, intent)?;
+                return Ok(None);
             }
             History { node } => {
                 let target = self.target(node, false)?;
@@ -599,19 +601,32 @@ impl Worker {
                         "Finish or cancel your transfer before disconnecting.",
                     ));
                 }
-                if !self.removed
-                    && (self.scanning
-                        || self
-                            .conn
-                            .as_ref()
-                            .is_some_and(|s| s.status().pending_batches > 0))
-                {
-                    return Err(message(
-                        "Wait for pending changes to finish before disconnecting.",
-                    ));
+                if !self.removed {
+                    let paused = self.suspended();
+                    let status = self.conn.as_ref().map(Sync::status).unwrap_or_default();
+                    if !status.blocked.is_empty() {
+                        return Err(message(
+                            "Some changes couldn’t be sent. Resolve or cancel them in Activity before disconnecting.",
+                        ));
+                    }
+                    if status.pending_batches > 0 && paused {
+                        return Err(message(
+                            "Resume sync so that pending changes can finish before disconnecting.",
+                        ));
+                    }
+                    if status.pending_batches > 0 || self.cancelling || self.scanning && !paused {
+                        return Err(message(
+                            "Wait for pending changes to finish before disconnecting.",
+                        ));
+                    }
                 }
                 self.cancel_ranges()?;
-                self.control.stop.set(true);
+                self.control.interrupt();
+                // A paused download never ends by itself. Nothing is waiting
+                // to be sent, and the partial copy is removed.
+                if let Some(scan) = self.scan.take() {
+                    scan.abort();
+                }
                 if let Some(h) = self.pairing.take() {
                     h.abort();
                 }

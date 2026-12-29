@@ -723,7 +723,7 @@ impl Root {
         let dir = self.container(path)?;
         let removed = dir_at(&self.private, REMOVED)?;
         self.unchanged(path, expected)?;
-        let name = format!("{} {}", hex::encode(random::<6>()?), clip(leaf(path), 225));
+        let name = recovered_name(leaf(path))?;
         at::renameat_with(
             &dir,
             leaf(path),
@@ -763,6 +763,16 @@ impl Root {
             return Err(Error::Changed);
         }
         crate::documents::read_text(file, stamp)
+    }
+    /// Collect bytes that may exist nowhere else. They count as recovered
+    /// only after [`Download::recover`]. An unfinished copy is removed.
+    pub fn copy(self: &Arc<Self>) -> Result<Copy> {
+        let (file, staged) = self.partial()?;
+        Ok(Copy {
+            file,
+            staged,
+            hash: blake3::Hasher::new(),
+        })
     }
     fn partial(self: &Arc<Self>) -> Result<(tokio::fs::File, Download)> {
         self.check()?;
@@ -810,6 +820,16 @@ impl Root {
         tmp.hash = digest.finalize().into();
         Ok(tmp)
     }
+}
+
+/// A new name in Recovered Files. It always ends with the original one.
+fn recovered_name(name: &str) -> Result<String> {
+    let name = name.replace(|c: char| c == '/' || c.is_control(), "_");
+    Ok(format!(
+        "{} {}",
+        hex::encode(random::<6>()?),
+        clip(&name, 225)
+    ))
 }
 
 fn clip(name: &str, n: usize) -> &str {
@@ -905,7 +925,7 @@ impl Download {
                     &root.private,
                     self.name.as_str(),
                     recovered,
-                    self.name.as_str(),
+                    recovered_name(leaf(path))?.as_str(),
                     RenameFlags::NOREPLACE,
                 )?;
                 return Err(Error::Changed);
@@ -921,6 +941,49 @@ impl Download {
                 before
             },
         )
+    }
+}
+
+/// A copy of unsent content on its way to Recovered Files.
+pub struct Copy {
+    file: tokio::fs::File,
+    staged: Download,
+    hash: blake3::Hasher,
+}
+impl Copy {
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.hash.update(bytes);
+        self.file.write_all(bytes).await?;
+        Ok(())
+    }
+    /// Store the bytes durably, dated to when they were saved.
+    pub async fn finish(mut self, saved_ms: u64) -> Result<Download> {
+        self.file.flush().await?;
+        let file = self.file.into_std().await;
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(saved_ms));
+        tokio::task::spawn_blocking(move || file.sync_all()).await??;
+        self.staged.hash = self.hash.finalize().into();
+        Ok(self.staged)
+    }
+}
+impl Download {
+    /// Move finished bytes to Recovered Files. Returns their name there.
+    pub fn recover(mut self, name: &str) -> Result<String> {
+        let root = &self.root;
+        root.check()?;
+        let folder = dir_at(&root.private, REMOVED)?;
+        let name = recovered_name(name)?;
+        at::renameat_with(
+            &root.private,
+            self.name.as_str(),
+            &folder,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        self.discard = false;
+        folder.sync_all()?;
+        root.private.sync_all()?;
+        Ok(name)
     }
 }
 

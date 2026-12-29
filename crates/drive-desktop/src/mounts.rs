@@ -50,7 +50,7 @@ impl Target {
     }
 }
 
-fn project(root: NodeId, space: SpaceId, node: NodeId) -> NodeId {
+pub(crate) fn project(root: NodeId, space: SpaceId, node: NodeId) -> NodeId {
     if node == ROOT {
         return root;
     }
@@ -136,6 +136,15 @@ impl Mounts {
             node,
             scope: Some(root),
         })
+    }
+
+    /// The visible root of every mounted space.
+    pub fn scopes(&self) -> BTreeMap<SpaceId, NodeId> {
+        self.routes
+            .values()
+            .filter(|(.., node)| *node == ROOT)
+            .map(|&(sid, root, _)| (sid, root))
+            .collect()
     }
 
     // A star on a shortcut belongs to its parent, as in Drive on the web.

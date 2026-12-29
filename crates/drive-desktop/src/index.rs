@@ -113,6 +113,13 @@ impl Index {
             CREATE TABLE IF NOT EXISTS files(id BLOB PRIMARY KEY, json BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS location_files(scope BLOB, id BLOB, json BLOB NOT NULL, PRIMARY KEY(scope,id)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL, kind TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,detail TEXT NOT NULL);")?;
+        // The item an entry is about. Older versions ignore this column.
+        let known = c
+            .prepare("SELECT 1 FROM pragma_table_info('activity') WHERE name='node'")?
+            .exists([])?;
+        if !known {
+            c.execute_batch("ALTER TABLE activity ADD COLUMN node BLOB")?;
+        }
         Ok(Self(Rc::new(c), None, Rc::default()))
     }
     pub fn scoped(&self, location: &Location) -> Rc<Self> {
@@ -217,6 +224,7 @@ impl Index {
                 &base.path,
                 if base.stamp.folder { 0 } else { base.stamp.len },
                 "",
+                Some(&base.id),
             )?;
         }
         tx.commit()?;
@@ -247,7 +255,7 @@ impl Index {
             }
         }
         if !action.is_empty() {
-            self.log(&tx, action, new, 0, old)?;
+            self.log(&tx, action, new, 0, old, None)?;
         }
         tx.commit()?;
         Ok(())
@@ -272,7 +280,7 @@ impl Index {
             )?;
             // Items inside a moved folder follow it without an entry each.
             if moved.contains(id) {
-                self.log(&tx, "moved", path, 0, &base.path)?;
+                self.log(&tx, "moved", path, 0, &base.path, Some(id))?;
             }
         }
         tx.commit()?;
@@ -294,15 +302,30 @@ impl Index {
             self.delete(&tx, id)?;
         }
         if !action.is_empty() {
-            self.log(&tx, action, path, 0, detail)?
+            self.log(&tx, action, path, 0, detail, None)?
         }
         tx.commit()?;
         Ok(())
     }
-    fn log(&self, c: &Connection, kind: &str, path: &str, bytes: u64, detail: &str) -> Result<()> {
+    fn log(
+        &self,
+        c: &Connection,
+        kind: &str,
+        path: &str,
+        bytes: u64,
+        detail: &str,
+        node: Option<&NodeId>,
+    ) -> Result<()> {
         c.execute(
-            "INSERT INTO activity(time,kind,path,bytes,detail) VALUES(?,?,?,?,?)",
-            params![now_ms() as i64, kind, path, bytes as i64, detail],
+            "INSERT INTO activity(time,kind,path,bytes,detail,node) VALUES(?,?,?,?,?,?)",
+            params![
+                now_ms() as i64,
+                kind,
+                path,
+                bytes as i64,
+                detail,
+                node.map(|id| id.as_bytes().as_slice())
+            ],
         )?;
         c.execute(
             "DELETE FROM activity WHERE id <= (SELECT max(id)-100 FROM activity)",
@@ -343,14 +366,38 @@ impl Index {
         }
         let tx = self.0.unchecked_transaction()?;
         for &(kind, path, bytes, detail) in entries {
-            self.log(&tx, kind, path, bytes, detail)?;
+            self.log(&tx, kind, path, bytes, detail, None)?;
         }
         tx.commit()?;
         Ok(())
     }
-    /// This mirror has one space and does not discard staged writes. Wait
-    /// for an empty verified outbox, including after an offline restart,
-    /// before reporting that Finder uploads have reached Drive.
+    /// One completed change of a known item.
+    pub fn event(
+        &self,
+        kind: &str,
+        path: &str,
+        bytes: u64,
+        detail: &str,
+        node: Option<&NodeId>,
+    ) -> Result<()> {
+        self.log(&self.0, kind, path, bytes, detail, node)
+    }
+    /// A write saved at `since` was discarded, so that change and later ones
+    /// to the item never reach Drive. Returns whether any entry said so.
+    pub fn upload_cancelled(&self, node: &NodeId, since: u64) -> Result<bool> {
+        let changed = self.0.execute(
+            "UPDATE activity SET kind='cancelled'
+             WHERE kind IN ('upload','created') AND node=? AND time>=?",
+            params![node.as_bytes().as_slice(), since as i64],
+        )? > 0;
+        if changed {
+            self.2.set(true);
+        }
+        Ok(changed)
+    }
+    /// Wait for an empty verified outbox, including after an offline restart,
+    /// before reporting that uploads have reached Drive. Entries of discarded
+    /// writes were marked by `upload_cancelled` and stay that way.
     pub fn uploads_confirmed(&self) -> Result<()> {
         if self.0.execute(
             "UPDATE activity SET kind='uploaded' WHERE kind='upload'",
@@ -360,5 +407,59 @@ impl Index {
             self.2.set(true);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_write_is_never_listed_as_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Drive.sqlite3");
+        // The history of an older version has no item for its entries.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE activity(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL,
+                kind TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,detail TEXT NOT NULL);
+            INSERT INTO activity(time,kind,path,bytes,detail) VALUES(1,'uploaded','old',2,'');",
+        )
+        .unwrap();
+        drop(old);
+        let [a, b] = [1, 2].map(|n| NodeId::from_bytes(&[n; 16]).unwrap());
+        let db = Index::open(dir.path()).unwrap();
+        db.event("upload", "first a", 1, "Finder", Some(&a))
+            .unwrap();
+        db.event("upload", "b", 1, "Finder", Some(&b)).unwrap();
+        db.0.execute("UPDATE activity SET time=100 WHERE kind='upload'", [])
+            .unwrap();
+        let since = now_ms();
+        db.event("upload", "second a", 1, "Finder", Some(&a))
+            .unwrap();
+        assert!(db.upload_cancelled(&a, since).unwrap());
+        assert!(!db.upload_cancelled(&b, since).unwrap());
+        drop(db);
+        // Opening again keeps the column. The rest of the queue was sent.
+        let db = Index::open(dir.path()).unwrap();
+        db.uploads_confirmed().unwrap();
+        let rows = db.activity().unwrap();
+        let kinds: Vec<_> = rows.iter().map(|a| (&*a.path, &*a.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("second a", "cancelled"),
+                ("b", "uploaded"),
+                ("first a", "uploaded"),
+                ("old", "uploaded")
+            ]
+        );
+        // An older version can still add entries.
+        let old = Connection::open(&path).unwrap();
+        old.execute(
+            "INSERT INTO activity(time,kind,path,bytes,detail) VALUES(?,?,?,?,?)",
+            params![1, "upload", "older", 0, ""],
+        )
+        .unwrap();
     }
 }

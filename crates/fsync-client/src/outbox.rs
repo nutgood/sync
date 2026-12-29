@@ -110,6 +110,8 @@ pub struct PendingItems {
     pub created: Vec<(NodeId, NodeId)>,
     /// Nodes that get new file or document content.
     pub content: Vec<NodeId>,
+    /// The file versions among that content.
+    pub versions: Vec<(NodeId, crate::VersionId)>,
     /// Every node it changes, including those above.
     pub nodes: Vec<NodeId>,
     /// It also does something else, such as sharing or an event log write.
@@ -123,6 +125,7 @@ impl PendingItems {
             write: PendingWrite::from(intent),
             created: Vec::new(),
             content: Vec::new(),
+            versions: Vec::new(),
             nodes: Vec::new(),
             other: false,
         };
@@ -137,6 +140,9 @@ impl PendingItems {
                 Some(Input::Meta(meta)) => meta.node,
                 Some(Input::Version(version)) => {
                     items.content.push(version.node);
+                    items
+                        .versions
+                        .push((version.node, crate::VersionId(version.version_id)));
                     version.node
                 }
                 Some(Input::Doc(doc)) => {

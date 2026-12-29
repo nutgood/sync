@@ -74,8 +74,26 @@ pub struct Control {
     pub choice: RefCell<Option<(String, bool)>>,
     pub choice_location: Cell<Option<NodeId>>,
     approved: RefCell<BTreeMap<Option<NodeId>, Approved>>,
+    cut: Cell<bool>,
+    wake: tokio::sync::Notify,
 }
 impl Control {
+    /// End the current pass soon, even in the middle of a download that is
+    /// waiting for sync to resume. A pause alone keeps such a download.
+    pub fn interrupt(&self) {
+        self.stop.set(true);
+        self.cut.set(true);
+        self.wake.notify_waiters();
+    }
+    pub fn begin(&self) {
+        self.stop.set(false);
+        self.cut.set(false);
+    }
+    async fn interrupted(&self) {
+        while !self.cut.get() {
+            self.wake.notified().await;
+        }
+    }
     fn start(&self, path: &str, total: u64, transfer: Option<Transfer>) {
         self.bytes.set(0);
         self.active.replace(Some((
@@ -892,10 +910,14 @@ impl Mirror {
             return Err(Error::Changed);
         }
         self.control.start(path, remote.size, None);
-        let tmp = self
+        let fetch = self
             .root
-            .fetch(stream, record.mtime_ms, &self.control.bytes)
-            .await?;
+            .fetch(stream, record.mtime_ms, &self.control.bytes);
+        let tmp = tokio::select! {
+            biased;
+            () = self.control.interrupted() => return Err(Error::Changed),
+            tmp = fetch => tmp?,
+        };
         let hash = tmp.hash;
         self.check()?;
         let mut conflict = None;

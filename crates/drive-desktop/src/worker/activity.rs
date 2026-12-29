@@ -133,7 +133,7 @@ impl Worker {
         // write because the independent history couldn't be saved.
         if let Err(e) = self
             .db
-            .events(&[(kind, path, bytes, detail)])
+            .event(kind, path, bytes, detail, node.as_ref())
             .and_then(|()| self.activity())
         {
             self.detail = Some(e.public());
