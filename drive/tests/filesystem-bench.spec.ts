@@ -89,7 +89,7 @@ if(enabled) {
         await expect(open(page,name)).toBeVisible();
         expect(await fingerprints(join(root,name),size)).toEqual(hashes);
         const down=link.down.bytes;
-        const downloadMs=Math.round(await receive(page,name,size,hashes,timeout));
+        const downloadMs=Math.round((await receive(page,name,size,hashes,timeout)).ms);
         const downloadWire=link.down.bytes-down;
         expect(downloadWire).toBeGreaterThanOrEqual(size);
         const line=JSON.stringify({backend:"filesystem",history:"managed",profile,network,...profiles[network],

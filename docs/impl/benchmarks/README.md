@@ -439,6 +439,15 @@ It took 4,105.5 ms with the installed SDK and 3,762 ms with Drive (+9.13%).
 The separate browser export study met the limit in all 24 comparisons.
 The limit applies to each median. Individual transfers can take longer.
 
+In 58 of the 99 download comparisons the two apps saved differently. For
+1 and 10 MB files Drive used the browser download manager and for 24 files
+it built one ZIP. The SDK wrote separate files to browser storage. Drive's
+extra work can hide a slower SDK there, so those 58 results do not establish
+parity. The other 41 downloads and all 99 uploads compare the same work,
+as does the export study. The current
+[comparison command](../transfers.md#measure-the-browser-client) reports
+such downloads without a limit.
+
 | View | Rows | Comparison |
 | --- | ---: | --- |
 | Installed | 474 | `browser` compares Drive with a clean app that installed `@fsync/browser` from the release archive at `f1521f9` and bundled it with Vite. |

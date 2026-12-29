@@ -485,9 +485,16 @@ The launcher prints a fresh results directory under the Cargo target directory.
 Open `comparison.html` from that directory for an offline graph of this run.
 Select a transfer to inspect the two medians and expand its individual trials.
 The launcher also keeps both JSON Lines files and `comparison.txt`. It removes
-the generated inputs. A failed transfer, a mismatched trial or a median over
-the 10% slowdown limit returns a nonzero status. A complete comparison still
-produces the graph when a median exceeds the limit.
+the generated inputs. A failed transfer, a mismatched trial or a comparable
+median over the 10% slowdown limit returns a nonzero status. A complete
+comparison still produces the graph when a median exceeds the limit.
+
+By default the limit covers every upload and the downloads that both apps
+stream to browser storage, which Drive does above 64 MiB. Below that size
+Drive uses the browser download manager, and it saves a selection as a ZIP.
+The SDK writes separate files to browser storage. Those times are reported
+without a limit, because Drive's extra work can hide a slower SDK. To check
+them too, [run both apps through the download manager](#export-to-the-browser-download-manager).
 
 The default example bundles the installed package with Vite. To measure a
 direct ES module import, run `SYNC_SDK_STATIC=1 ./drive.sh bench-sdk`. This
@@ -618,8 +625,10 @@ node drive/tests/benchmark/compare.mjs "$out/drive.jsonl" "$out/sdk.jsonl"
 
 The comparison matches storage, deployment, browser profile, link,
 payload and trial number. It rejects missing or duplicate trials and mixed
-output types within a group. It fails if either SDK median takes over 110%
-of Drive's time for any case. The text comparison needs only Node. With
+output types within a group. It fails if an SDK median takes over 110%
+of Drive's time for an upload, or for a download that both apps saved to
+the same kind of destination. Logs without Drive's destination have their
+downloads reported without a limit. The text comparison needs only Node. With
 the Drive build dependencies installed, add `--html "$out/comparison.html"`
 to the same command to build the offline graph from the two logs.
 

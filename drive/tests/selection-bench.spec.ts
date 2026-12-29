@@ -75,7 +75,7 @@ for (const network of enabled ? networks : []) {
       expect(sent).toBeGreaterThanOrEqual(size*count);
       expect(received).toBeGreaterThanOrEqual(size*count);
       const output = env.DRIVE_BENCH_OUTPUT === "download" ? "download" : undefined;
-      const result=JSON.stringify({...await storage?.sample(paths,size),backend,deployment,profile,network,...profiles[network],output,trial,count,size,localMs,uploadMs,downloadMs,sent,received,singleReads,groupedReads});
+      const result=JSON.stringify({...await storage?.sample(paths,size),backend,deployment,profile,network,...profiles[network],output,save:"download",trial,count,size,localMs,uploadMs,downloadMs,sent,received,singleReads,groupedReads});
       console.log("SELECTION",result);
       if (env.DRIVE_BENCH_REPORT) await appendFile(env.DRIVE_BENCH_REPORT,result+"\n");
     } finally {

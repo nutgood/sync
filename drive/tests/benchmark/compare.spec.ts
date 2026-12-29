@@ -42,17 +42,28 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
   }
 
   // The median upload is exactly 10% slower even though one trial exceeds it.
-  const control = [row, {...row, trial: 2}];
-  const candidate = [{...row, trial: 2, uploadMs: 111}, {...row, uploadMs: 109}];
+  const control = [row, {...row, trial: 2}].map(r => ({...r, save: "opfs"}));
+  const candidate = [{...row, trial: 2, uploadMs: 111}, {...row, uploadMs: 109}].map(r => ({...r, output: "opfs"}));
   const pass = compare(control, candidate);
   expect(pass.status, pass.stderr).toBe(0);
-  expect(pass.stdout).toContain("2/2 medians");
+  expect(pass.stdout).toContain("2/2 comparable medians");
   const miss = compare(control, [{...candidate[0], downloadMs: 121}, candidate[1]]);
   expect(miss.status).toBe(1);
   expect(miss.stdout).toContain("downloadMs 100 → 110.5");
-  expect(miss.stdout).toContain("1/2 medians");
-  const exports = control.map(r => ({...r, output: "download"}));
-  expect(compare(exports, exports).status).toBe(0);
+  expect(miss.stdout).toContain("1/2 comparable medians");
+  // A download through another kind of destination is reported without a
+  // limit, in either direction. Logs without a destination count as unknown.
+  for (const saved of [{save: "download"}, {}]) {
+    const drive = [row, {...row, trial: 2}].map(r => ({...r, ...saved}));
+    const other = compare(drive, candidate.map(r => ({...r, downloadMs: 300})));
+    expect(other.status, other.stderr).toBe(0);
+    expect(other.stdout).toContain("downloadMs 100 → 300 (200.00%) not checked");
+    expect(other.stdout).toContain("1/1 comparable medians");
+    expect(compare(drive, candidate.map(r => ({...r, uploadMs: 111}))).status).toBe(1);
+  }
+  const exports = control.map(r => ({...r, output: "download", save: "download"}));
+  expect(compare(exports, exports).stdout).toContain("2/2 comparable medians");
+  expect(compare(exports, exports.map(r => ({...r, save: undefined, downloadMs: 111}))).status).toBe(1);
   expect(compare(control, exports).stderr).toContain("browser download manager");
 
   for (const invalid of [
@@ -63,6 +74,8 @@ test("the SDK comparison pairs whole trials and checks each unrounded median sep
     [row, {...row, trial: 2, sent: "1000020"}],
     [row, {...row, trial: 2, count: 1, size: 1_000_000}],
     [row, {...row, trial: 2, output: "other"}],
+    [row, {...row, trial: 2, save: "other"}],
+    [{...row, save: "opfs"}, {...row, trial: 2, save: "download"}],
     [{...row, output: "opfs"}, {...row, trial: 2, output: "indexeddb"}],
   ]) expect(compare(control, invalid).status).toBe(1);
 
@@ -84,8 +97,8 @@ test("a local report includes the paired trials and highlights a missed target o
     up: 50, down: 250, rtt: 40, localMs: 50, uploadMs: 200, downloadMs: 100,
     sent: 2_000_000, received: 2_000_000, extra: "unrelated-private-data",
   };
-  const file = {...base, mb: 1, trial: 1};
-  const selection = {...base, count: 24, size: 64_000, trial: 2};
+  const file = {...base, mb: 1, trial: 1, save: "opfs"};
+  const selection = {...base, count: 24, size: 64_000, trial: 2, save: "download"};
   const drive = info.outputPath("drive.jsonl"), sdk = info.outputPath("sdk.jsonl");
   const html = info.outputPath("comparison.html");
   const write = (path: string, rows: object[]) => writeFileSync(path, rows.map(r => JSON.stringify(r)).join("\n"));
@@ -99,9 +112,15 @@ test("a local report includes the paired trials and highlights a missed target o
     {...selection, trial: 5, uploadMs: 221, downloadMs: 121, output: "opfs"},
     {...selection, uploadMs: 219, output: "opfs"},
     {...file, uploadMs: 150, downloadMs: 80, output: "opfs"},
-  ]);
+  ].map(r => ({...r, save: undefined})));
+  expect(compare().status).toBe(0);
+  write(sdk, [
+    {...selection, trial: 5, uploadMs: 241, downloadMs: 121, output: "opfs"},
+    {...selection, uploadMs: 219, output: "opfs"},
+    {...file, uploadMs: 150, downloadMs: 80, output: "opfs"},
+  ].map(r => ({...r, save: undefined})));
   const result = compare();
-  expect(result.stdout, result.stderr).toContain("3/4 medians");
+  expect(result.stdout, result.stderr).toContain("2/3 comparable medians");
   expect(result.status).toBe(1);
   expect(readFileSync(html, "utf8")).not.toContain(base.extra);
   const external: string[] = [];
@@ -110,15 +129,19 @@ test("a local report includes the paired trials and highlights a missed target o
     return route.abort();
   });
   await page.goto(pathToFileURL(html).href);
-  await expect(page.locator(".intro")).toContainText("3 of 4");
+  await expect(page.locator(".intro")).toContainText("2 of 3 comparable medians");
+  await expect(page.locator(".intro")).toContainText("1 download median was not checked");
   await expect(page.locator(".network strong")).toHaveText("Home · 24 × 64 kB");
-  await expect(page.locator(".miss")).toContainText("+10.5%");
-  await expect(page.locator(".headline strong")).toHaveText(["220 ms", "111 ms"]);
+  await expect(page.locator(".miss")).toContainText("+15%");
+  await expect(page.locator(".comparison tr.selected td").last()).toContainText("+10.5% Not checked");
+  await expect(page.locator(".headline strong")).toHaveText(["230 ms", "111 ms"]);
   await page.locator("summary").click();
   await expect(page.locator(".method tbody th")).toHaveText(["Drive 2", "SDK 2", "Drive 5", "SDK 5"]);
-  await expect(page.locator(".method tbody tr").last().locator("td")).toHaveText(["50", "221", "121"]);
+  await expect(page.locator(".method tbody tr").last().locator("td")).toHaveText(["50", "241", "121"]);
+  await expect(page.locator(".method p")).toContainText("the 10% check skips it");
   await page.getByRole("button", {name: "Home · 1 MB"}).click();
   await expect(page.locator(".headline strong")).toHaveText(["150 ms", "80 ms"]);
+  await expect(page.locator(".method p")).not.toContainText("skips it");
   await expect(page.locator(".method tbody tr")).toHaveCount(2);
   await page.getByRole("button", {name: "Dark theme"}).click();
   for (const width of [320, 740, 1280]) {

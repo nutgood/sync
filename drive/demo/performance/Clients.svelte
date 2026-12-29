@@ -147,7 +147,8 @@
         For each link and workload, the target is an SDK median at most 1.10 times Drive’s median
         in each direction. Local save time is shown separately.
         A selection contains 24 distinct 64 kB files. Drive saves a ZIP and the SDK writes
-        to individual destinations.
+        to individual destinations. Drive also saves files up to 64 MiB through the browser
+        download manager. Its extra work in those downloads can hide a slower SDK.
       </p>
     {:else if scope === "native"}
       <p>

@@ -5,7 +5,8 @@ import { benchmarkSave } from "./save";
 import { fingerprints, verifySaved } from "./verify";
 
 // Exercise the download manager on both sides when requested. Otherwise
-// replace only the OS save dialog and stream to a real OPFS file.
+// replace only the OS save dialog and stream to a real OPFS file. Report
+// which one ran. Only a client saving the same way does comparable work.
 export async function receive(page:Page, name:string, size:number, expected:string[], timeout:number, downloadManager=false) {
   if (downloadManager) await page.evaluate(() => {
     Object.defineProperty(window, "showSaveFilePicker", {configurable: true, value: undefined});
@@ -27,7 +28,7 @@ export async function receive(page:Page, name:string, size:number, expected:stri
     const ms = performance.now() - start;
     expect(await fingerprints(path,size)).toEqual(expected);
     await d.delete();
-    return ms;
+    return {ms, save: "download"};
   }
   await action(page,name,"Download");
   await page.evaluate(async ({name,size}) => {
@@ -43,5 +44,5 @@ export async function receive(page:Page, name:string, size:number, expected:stri
   const ms = performance.now() - start;
   await expect(page.getByRole("alert")).toHaveCount(0);
   await verifySaved(page, name, expected);
-  return ms;
+  return {ms, save: "opfs"};
 }

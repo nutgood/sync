@@ -10,6 +10,7 @@ function group(raw) {
     const ints = [r.trial, r.localMs, r.uploadMs, r.downloadMs, r.sent, r.received, ...shape];
     if (ints.some(v => !Number.isSafeInteger(v) || v < 1) || r.localMs > r.uploadMs ||
         (r.output !== undefined && !["indexeddb", "opfs", "download"].includes(r.output)) ||
+        (r.save !== undefined && !["opfs", "download"].includes(r.save)) ||
         (r.mb != null && (r.count != null || r.size != null)) ||
         ![r.up, r.down, r.rtt].every(v => Number.isSafeInteger(v) && v >= 0) ||
         ![r.network, r.profile, r.deployment, r.backend].every(v => typeof v === "string" && /^[-\w]+$/.test(v)))
@@ -32,7 +33,8 @@ function group(raw) {
     const label = [r.backend, r.deployment, r.profile, ...link, size].join(" ");
     const runs = groups.get(label) ?? new Map();
     if (runs.has(r.trial)) throw Error("Duplicate trial " + r.trial + " in " + label);
-    if (runs.size && runs.values().next().value.output !== r.output)
+    const [other] = runs.values();
+    if (other && (other.output !== r.output || other.save !== r.save))
       throw Error("Mixed save destinations in " + label);
     runs.set(r.trial, r);
     groups.set(label, runs);
@@ -67,7 +69,13 @@ if (manifest) {
 const baseline = group(await readFile(control, "utf8"));
 const candidate = group(await readFile(sample, "utf8"));
 const cases = [];
-let passed = 0;
+let passed = 0, checked = 0;
+// The SDK records its destination as output. Drive picks one by file size
+// and records it as save. Logs from before that field do not say which.
+const saved = runs => {
+  const [r] = runs.values();
+  return r.save ?? r.output;
+};
 for (const key of new Set([...baseline.keys(), ...candidate.keys()])) {
   const a = baseline.get(key);
   const b = candidate.get(key);
@@ -84,11 +92,18 @@ for (const key of new Set([...baseline.keys(), ...candidate.keys()])) {
     const base = median(a, field);
     const actual = median(b, field);
     // The SDK has a parity target. Image comparisons just report the measurements.
-    const ok = releases !== undefined || actual * 10 <= base * 11;
-    if (ok) passed++;
-    timings.push({ok, change: (actual / base - 1) * 100});
+    // Saving to another kind of destination, or a ZIP against separate files,
+    // is different work. Report it, but it says nothing about parity.
+    const compared = !releases && (field === "uploadMs" || (saved(a) !== undefined && saved(a) === saved(b)));
+    const ok = !compared || actual * 10 <= base * 11;
+    if (compared) {
+      checked++;
+      if (ok) passed++;
+    }
+    timings.push({ok, compared, change: (actual / base - 1) * 100});
     const change = ((actual / base - 1) * 100).toFixed(2);
-    console.log(`  ${field} ${base} → ${actual} (${change}%)${ok ? "" : " OVER TARGET"}`);
+    const note = compared || releases ? "" : " not checked, the apps save differently";
+    console.log(`  ${field} ${base} → ${actual} (${change}%)${ok ? note : " OVER TARGET"}`);
   }
   if (output) {
     // Pass only the checked fields needed for the offline report. Pair in
@@ -107,11 +122,11 @@ for (const key of new Set([...baseline.keys(), ...candidate.keys()])) {
   }
 }
 if (!releases) {
-  console.log(passed + "/" + baseline.size * 2 + " medians within the 10% slowdown limit");
-  if (passed !== baseline.size * 2) process.exitCode = 1;
+  console.log(passed + "/" + checked + " comparable medians within the 10% slowdown limit");
+  if (passed !== checked) process.exitCode = 1;
 }
 if (output) {
   // Keep the plain comparison usable with just Node and the two logs.
   const { bundle } = await import("../../demo/performance/bundle.mjs");
-  await bundle(output, "comparison", {cases, passed, releases});
+  await bundle(output, "comparison", {cases, passed, checked, releases});
 }

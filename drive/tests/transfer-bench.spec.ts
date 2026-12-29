@@ -83,17 +83,18 @@ for (const network of enabled ? networks : []) {
         console.log("Visible",network,mb,"MB",localMs,uploadMs);
         const down = link.down.bytes;
         const change = slowdown ? slowDownload(link) : undefined;
-        const downloadMs = Math.round(await receive(peer,name,size,hashes,timeout,downloadManager).catch(error=>{
+        const {ms: saveMs, save} = await receive(peer,name,size,hashes,timeout,downloadManager).catch(error=>{
           // The runner normally defers failure details until all profiles
           // finish, which may be over an hour later. Never log credentials.
           console.error("Save check failed",network,mb,trial,"bytes received",link.down.bytes-down,
             error instanceof Error ? error.message.split("\n")[0].slice(0,300) : "unknown");
           throw error;
-        }).finally(()=>change?.stop()));
+        }).finally(()=>change?.stop());
+        const downloadMs = Math.round(saveMs);
         const received = link.down.bytes - down;
         expect(received).toBeGreaterThanOrEqual(size);
         const result = JSON.stringify({
-          ...await storage?.sample([path],size),backend,deployment,profile,network,...profiles[network],output: downloadManager ? "download" : undefined,
+          ...await storage?.sample([path],size),backend,deployment,profile,network,...profiles[network],output: downloadManager ? "download" : undefined,save,
           mb,trial,feedbackMs,localMs,uploadMs,downloadMs,sentAtLocal,sent,received,
           ...change?.report(),
         });

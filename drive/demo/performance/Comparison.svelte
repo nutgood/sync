@@ -4,12 +4,14 @@
   import { clock, difference, fmt, median, profiles, sig, size } from "./format";
   import Pair from "./Pair.svelte";
 
-  type Timing = {values: number[][]; change: number; ok: boolean};
+  type Timing = {values: number[][]; change: number; ok: boolean; compared: boolean};
   type Case = {
     ids: number[]; network: string; link: string; storage: string; deployment: string; profile: string;
     files: number; bytes: number; output?: "opfs" | "indexeddb" | "download"; local: number[][]; timings: Timing[];
   };
-  let {cases, passed, releases}: {cases: Case[]; passed: number; releases?: string[][]} = $props();
+  let {cases, passed, checked, releases}: {
+    cases: Case[]; passed: number; checked: number; releases?: string[][];
+  } = $props();
   const labels = $derived(releases ? ["Before", "After"] : ["Drive", "SDK"]);
   const digest = (image: string) => image.split("@sha256:")[1].slice(0, 12);
   const captions = ["Upload to the other device", "Cold download and save"];
@@ -54,7 +56,13 @@
           {/each}
         {:else}
           <h1>SDK transfers</h1>
-          <p>{passed} of {2 * cases.length} upload and download medians met the 10% slowdown limit.</p>
+          <p>
+            {passed} of {checked} comparable medians met the 10% slowdown limit.
+            {#if checked < 2 * cases.length}
+              {2 * cases.length - checked} download {2 * cases.length - checked === 1 ? "median was" : "medians were"}
+              not checked because the apps save differently.
+            {/if}
+          </p>
         {/if}
       </div>
     </div>
@@ -106,7 +114,7 @@
               {#each c.timings as t}
                 <td class={{miss: !t.ok}}>
                   {difference(t.change)}
-                  {#if !t.ok}<small>Over limit</small>{/if}
+                  {#if !t.ok}<small>Over limit</small>{:else if !releases && !t.compared}<small>Not checked</small>{/if}
                 </td>
               {/each}
             </tr>
@@ -127,6 +135,9 @@
             Both apps export selections as ZIP files through the browser download manager.
           {:else}
             For selections, Drive saves a ZIP and the SDK saves separate files.
+          {/if}
+          {#if !releases && !selected.timings[1].compared}
+            The apps save this download to different kinds of destinations, so the 10% check skips it.
           {/if}
           {#if !releases}The 10% check uses unrounded times for each direction.{/if}
           All trial times below are in milliseconds.
@@ -169,6 +180,6 @@
   .network strong { color: var(--ink); font-size: 15px }
   .caption { margin: 10px 5px 2px }
   .miss { color: var(--loss); font-weight: 650 }
-  .miss small { display: block; font-size: 11px }
+  td small { display: block; font-size: 11px }
   button { overflow-wrap: anywhere }
 </style>
