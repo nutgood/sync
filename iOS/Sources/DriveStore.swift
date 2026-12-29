@@ -43,6 +43,8 @@ final class DriveStore {
     private(set) var profile: Profile?
     var area: Area = .files
     var presentation: FilePresentation?
+    /// Outlives the editor's view, so a session that ends can't discard it.
+    var draft: TextDraft?
     var trails: [Area: [BrowserRoute]] = [:]
     #if DRIVE_TEST && targetEnvironment(simulator)
     var simulateCompact = false
@@ -51,9 +53,9 @@ final class DriveStore {
     #endif
     var searches: [Area: String] = [:]
     var error: String?
+    @ObservationIgnored var downloadID: UUID?
     @ObservationIgnored private var worker: Worker?
     @ObservationIgnored private var disconnecting = false
-    @ObservationIgnored var downloadID: UUID?
 
     var privacy: SpacePrivacy? { status?.storage?.confidentiality }
     func privacy(of id: String) -> SpacePrivacy? {
@@ -95,15 +97,11 @@ final class DriveStore {
         case .status(let value):
             let previous = status
             status = value
-            if value.phase == "login" || value.phase == "removed" {
-                library = Library()
-                activity = []
-                trails = [:]
-                searches = [:]
-                area = .files
-                presentation = nil
+            if value.phase == "login" || value.phase == "removed" || (previous?.ready == true && !value.ready) {
+                endSession()
             }
             if value.ready && previous?.ready != true {
+                reviewDraft()
                 Task { await self.refresh() }
             }
         case .activity(let rows):
@@ -132,9 +130,9 @@ final class DriveStore {
     }
 
     func prepareOfflineDirectory() async {
+        guard status?.phase == "folder", let profile else { return }
         // The worker has no folder yet. Clear what an interrupted setup left.
         if status?.folder == nil { try? UnfinishedFolder.remove(profile.offline) }
-        guard status?.phase == "folder", let profile else { return }
         let selection = Selection(all: false)
         _ = await run("configure", ["path": profile.offline.path, "selection": selection])
     }
@@ -163,16 +161,42 @@ final class DriveStore {
         send("select", ["selection": selection])
     }
 
-    private func clear() {
+    /// Drop everything that belongs to the account, except text the user
+    /// typed and hasn't saved. The same account must sign in to continue, and
+    /// disconnecting discards the text.
+    private func endSession() {
         library = Library()
-        status = nil
         activity = []
-        profile = nil
         searches = [:]
         trails = [:]
         area = .files
-        presentation = nil
+        draft = TextDraft.surviving(draft)
+        if draft == nil { presentation = nil }
     }
+
+    private func clear() {
+        endSession()
+        status = nil
+        profile = nil
+    }
+
+    /// Bring back unsaved text, whether or not anyone is signed in.
+    func reviewDraft() {
+        guard let draft, draft.edited, presentation == nil else { return }
+        presentation = FilePresentation(panel: .edit(draft.item), parent: draft.item.parent)
+    }
+
+    func saveDraft() async -> Bool {
+        guard let draft, let token = draft.token else { return false }
+        let input = ["node": draft.item.id, "token": token, "text": draft.text]
+        guard await run("saveText", input) != nil else { return false }
+        self.draft?.saved()
+        return true
+    }
+
+    #if DRIVE_TEST && targetEnvironment(simulator)
+    func simulate(_ event: Event) { receive(event) }
+    #endif
 
     func disconnect() async {
         guard let worker, let profile, !disconnecting else { return }
@@ -186,6 +210,7 @@ final class DriveStore {
             try await worker.call("disconnect")
             await worker.waitForExit()
             self.worker = nil
+            draft = nil
             clear()
             try await Task.detached { try profile.remove() }.value
             disconnecting = false

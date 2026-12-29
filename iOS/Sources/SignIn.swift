@@ -53,6 +53,15 @@ struct SignIn: View {
                         step(status)
                     } else { ProgressView() }
                     if submitting { ProgressView() }
+                    // Keep the file name and the text itself off this screen.
+                    if drive.draft?.edited == true {
+                        VStack(spacing: 10) {
+                            Text("Drive kept the text you hadn’t saved.")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Button("Review unsaved text", systemImage: "doc.text") { drive.reviewDraft() }
+                                .buttonStyle(.bordered)
+                        }
+                    }
                 }
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 420)
@@ -247,7 +256,8 @@ private struct DisconnectDialog: ViewModifier {
         content.confirmationDialog("Disconnect this device?", isPresented: $presented, titleVisibility: .visible) {
             Button("Disconnect", role: .destructive) { Task { await drive.disconnect() } }
         } message: {
-            Text("Drive will remove the account, its keys and its offline copies from this device. Your files stay on the server.")
+            Text("Drive will remove the account, its keys and its offline copies from this device. Your files stay on the server."
+                 + (drive.draft?.edited == true ? " Your unsaved text will be lost." : ""))
         }
     }
 }

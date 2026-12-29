@@ -22,9 +22,14 @@ struct FileSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var saving = false
-    @State private var edited = false
     @State private var discard = false
     @FocusState private var focus: Bool
+
+    private var signedIn: Bool { drive.status?.ready == true }
+    private var edited: Bool {
+        guard case .edit = panel else { return false }
+        return drive.draft?.edited == true
+    }
 
     var body: some View {
         NavigationStack {
@@ -38,7 +43,7 @@ struct FileSheet: View {
                     MoveFile(item: item, revision: revision, saving: $saving)
                 case .details(let item): ItemDetails(item: item)
                 case .preview(let item): Preview(item: item)
-                case .edit(let item): DocumentEditor(item: item, edited: $edited, saving: $saving)
+                case .edit(let item): DocumentEditor(item: item, saving: $saving)
                 case .space: SpaceForm(saving: $saving)
                 case .copy(let item): SpaceForm(source: item, saving: $saving)
                 }
@@ -53,7 +58,16 @@ struct FileSheet: View {
         }
         .interactiveDismissDisabled(saving || edited)
         .confirmationDialog("Discard your edits?", isPresented: $discard, titleVisibility: .visible) {
-            Button("Discard", role: .destructive) { dismiss() }
+            // The sign-in screen is behind this sheet.
+            if !signedIn { Button("Keep for now") { dismiss() } }
+            Button("Discard", role: .destructive) {
+                drive.draft = nil
+                dismiss()
+            }
+        }
+        .onDisappear {
+            // Unchanged text is only a copy of the file. Don't hold on to it.
+            if case .edit = panel, drive.draft?.edited != true { drive.draft = nil }
         }
         .driveErrors()
     }

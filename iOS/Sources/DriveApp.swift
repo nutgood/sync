@@ -16,6 +16,11 @@ struct DriveApp: App {
                     SignIn()
                 }
             }
+            // Present from the root. A session that ends replaces the browser
+            // and would take an open editor with it.
+            .sheet(item: $drive.presentation) { request in
+                FileSheet(panel: request.panel, parent: request.parent)
+            }
             .driveErrors()
             .environment(drive)
             .tint(.driveBlue)

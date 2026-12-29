@@ -60,9 +60,6 @@ struct DriveBrowser: View {
         #if DRIVE_TEST && targetEnvironment(simulator)
         .environment(\.dynamicTypeSize, currentTextSize)
         #endif
-        .sheet(item: $store.presentation) { request in
-            FileSheet(panel: request.panel, parent: request.parent)
-        }
     }
 
     private var expanded: some View {
@@ -342,6 +339,8 @@ struct FileList: View {
     }
 
     private func present(_ panel: FilePanel) {
+        // Unsaved text comes first. Opening another editor would replace it.
+        if drive.draft?.edited == true { drive.reviewDraft(); return }
         drive.presentation = FilePresentation(panel: panel, parent: parent)
     }
 
