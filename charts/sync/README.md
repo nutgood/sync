@@ -75,6 +75,29 @@ For [Office](../../docs/impl/office.md#local-mirror), the default `web.office.mo
 
 Keep at least two web replicas for rolling updates. The API uses Recreate with a single writer when using a file volume. A PostgreSQL standby or another web replica cannot take over object writes. The [offline backup](#back-up-both-stores) procedure removes the web deployment during maintenance.
 
+### Update the web pods without missing assets
+
+Each release has its own hashed script and style names. While old and new web pods overlap, a browser can load the page from one and request its files from the other, which returns 404. Reloading after the rollout fixes the page. A tab left open can also fail later, when it first opens a viewer or editor from the replaced release.
+
+`web.assetImages` lists other Drive web images whose hashed assets every pod serves in addition to its own. Init containers copy them into a temporary volume. The page itself always comes from `web.image`. To replace release A with B, run two upgrades and wait for each rollout to finish.
+
+1. Keep `web.image` at A and set `web.assetImages` to B. Every pod can now serve both sets, and browsers still load A.
+2. Set `web.image` to B and `web.assetImages` to A. Both page versions now find their files on every pod. Leave A listed until the next update to cover open tabs.
+
+```yaml
+web:
+  image:
+    repository: ghcr.io/nutgood/drive
+    digest: sha256:<release A>
+  assetImages:
+    - repository: ghcr.io/nutgood/drive
+      tag: main
+      digest: sha256:<release B>
+      pullPolicy: IfNotPresent
+```
+
+The registry must still hold every listed image. Each one adds about 25 MB to the memory of every web pod. Change the API `image` in the second upgrade. This covers only static files. It does not apply to the combined image, where a cluster rollout has the same overlap. Use the split deployment there.
+
 ## Run multiple API replicas
 
 For a new installation on an existing FoundationDB cluster, follow the [FoundationDB checklist](../../docs/foundationdb.md#kubernetes) and [example values](../../deploy/helm/foundationdb.yaml). The chart provisions a StatefulSet with a writable coordinator file per API and a private peer port. The database is operated separately. PostgreSQL pool, partition and promotion settings do not apply.

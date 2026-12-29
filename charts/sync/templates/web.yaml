@@ -39,12 +39,38 @@ spec:
       {{- with $v.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
+      {{- with $web.assetImages }}
+      # Collect the hashed assets of every listed release, this pod's own last.
+      initContainers:
+        {{- range $i, $image := append . $web.image }}
+        - name: assets-{{ $i }}
+          image: {{ include "sync.containerImage" $image | quote }}
+          imagePullPolicy: {{ $image.pullPolicy }}
+          securityContext:
+            {{- include "sync.security" $ | nindent 12 }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /web/public/assets
+              cp /app/public/assets/* /web/public/assets/
+              {{- if eq $i (len $web.assetImages) }}
+              find /app/public -maxdepth 1 -type f -exec cp {} /web/public/ ';'
+              {{- end }}
+          resources: {{ toYaml $web.resources | nindent 12 }}
+          volumeMounts:
+            - name: assets
+              mountPath: /web
+        {{- end }}
+      {{- end }}
       containers:
         - name: drive-web
           image: {{ include "sync.containerImage" $web.image | quote }}
           imagePullPolicy: {{ $web.image.pullPolicy }}
           securityContext:
             {{- include "sync.security" . | nindent 12 }}
+          {{- if $web.assetImages }}
+          args: ["--listen", "0.0.0.0:8081", "--web", "/web/public"]
+          {{- end }}
           env:
             {{- include "sync.officeEnv" $web.office | nindent 12 }}
             - name: DRIVE_PUBLIC_URL
@@ -67,11 +93,25 @@ spec:
             periodSeconds: 15
             timeoutSeconds: 5
           resources: {{ toYaml $web.resources | nindent 12 }}
-          {{- if $web.office.existingClaim }}
+          {{- if or $web.office.existingClaim $web.assetImages }}
           volumeMounts:
+            {{- if $web.office.existingClaim }}
             {{- include "sync.officeMount" $web.office | nindent 12 }}
+            {{- end }}
+            {{- if $web.assetImages }}
+            - name: assets
+              mountPath: /web
+              readOnly: true
+            {{- end }}
       volumes:
+        {{- if $web.office.existingClaim }}
         {{- include "sync.officeVolume" $web.office | nindent 8 }}
+        {{- end }}
+        {{- if $web.assetImages }}
+        - name: assets
+          emptyDir:
+            sizeLimit: 1Gi
+        {{- end }}
           {{- end }}
       topologySpreadConstraints:
         - topologyKey: kubernetes.io/hostname

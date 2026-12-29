@@ -373,6 +373,23 @@ invalid -f "$lab" --set web.replicas=0
 invalid -f "$lab" --set admin.publicUrl=https://drive.example.org
 invalid -f "$lab" --set 'browserApps[0].origin=https://music.example.org' --set 'browserApps[0].clientId=drive-web'
 invalid -f "$lab" --set 'browserApps[0].origin=https://sync-admin.example.ts.net' --set 'browserApps[0].clientId=other'
+# Pods that overlap in a rollout can serve each other's hashed assets.
+render -f "$lab"
+reject 'name: assets'
+reject '/web/public'
+render -f "$lab" --set 'web.assetImages[0].repository=ghcr.io/nutgood/drive,web.assetImages[0].tag=next,web.assetImages[0].pullPolicy=IfNotPresent'
+accept 'image: "ghcr.io/nutgood/drive:next"'
+accept 'args: ["--listen", "0.0.0.0:8081", "--web", "/web/public"]'
+test "$(grep -c 'image: "ghcr.io/nutgood/drive:main"' "$out")" -eq 2
+test "$(grep -c 'readOnlyRootFilesystem: true' "$out")" -ge 4
+# The current release supplies the index and wins on equal names.
+[ "$(grep -n 'maxdepth 1' "$out" | cut -d: -f1)" -gt "$(grep -n 'name: assets-1' "$out" | cut -d: -f1)" ]
+render -f "$lab" --set 'web.assetImages[0].repository=ghcr.io/nutgood/drive,web.assetImages[0].tag=next,web.assetImages[0].pullPolicy=IfNotPresent' \
+    --set web.office.mode=local --set web.office.existingClaim=office-runtime
+accept 'mountPath: /opt/office'
+accept 'name: assets-0'
+invalid --set 'web.assetImages[0].repository=drive-web,web.assetImages[0].tag=next,web.assetImages[0].pullPolicy=Never'
+invalid -f "$lab" --set 'web.assetImages[0].repository=ghcr.io/nutgood/drive,web.assetImages[0].tag=main,web.assetImages[0].pullPolicy=Always'
 # Shared S3 storage and PostgreSQL use the cluster settings on API pods only.
 cluster=deploy/helm/cluster.yaml
 helm lint --strict "$chart" -f "$cluster"

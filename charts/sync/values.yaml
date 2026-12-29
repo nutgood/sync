@@ -28,6 +28,9 @@ web:
     digest: ""
     pullPolicy: IfNotPresent
   replicas: 2
+  # Up to four other Drive web images whose hashed assets these pods also serve.
+  # Prevents missing files while two releases overlap. See the chart README.
+  assetImages: []
   tlsSecret: ""
   resources:
     requests:

@@ -72,6 +72,12 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "publicUrl": { "$ref": "#/properties/publicUrl" },
+        "assetImages": {
+          "type": "array",
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": { "$ref": "#/properties/image" }
+        },
         "office": {
           "type": "object",
           "additionalProperties": false,

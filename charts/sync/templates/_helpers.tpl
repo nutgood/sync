@@ -138,9 +138,17 @@ seccompProfile:
 {{- end -}}
 {{- $origins = append $origins (lower $v.admin.publicUrl) -}}
 {{- end -}}
+{{- if and $v.web.assetImages (not $v.web.enabled) -}}
+{{ fail "web.assetImages requires web.enabled=true" }}
+{{- end -}}
 {{- if $v.web.enabled -}}
 {{- if has (lower $v.web.publicUrl) $origins -}}
 {{ fail "Use a separate web.publicUrl for Drive" }}
+{{- end -}}
+{{- range $v.web.assetImages -}}
+{{- if and (not .digest) (eq .tag $v.web.image.tag) (eq .repository $v.web.image.repository) (not $v.web.image.digest) -}}
+{{ fail "web.assetImages must name other releases than web.image" }}
+{{- end -}}
 {{- end -}}
 {{- if eq $v.image.repository "sync-host" -}}
 {{ fail "Select the sync-api image using image.repository for a split deployment" }}
