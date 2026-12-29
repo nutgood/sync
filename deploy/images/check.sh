@@ -47,6 +47,22 @@ check_drive_assets() {
     check "$1" /office/v1/editor 200
 }
 
+# Every image lists its own dependencies with their license texts.
+check_notices() {
+    local image=$1
+    shift
+    docker run --rm "${common[@]}" --entrypoint sh "$image" -ec '
+        test -s /app/LICENSE.md
+        test -s /app/RUST-LIBRARY.html
+        for package in "$@"; do
+            if ! grep -Eq "^$package [0-9]" /app/THIRD-PARTY.txt; then
+                echo "Missing notices for $package" >&2
+                exit 1
+            fi
+        done
+    ' check "$@"
+}
+
 api=127.0.0.1:8080
 app=127.0.0.1:8081
 admin=localhost:8080
@@ -67,6 +83,12 @@ docker run --rm "${common[@]}" "${data[@]}" --entrypoint sh \
     if sync-fdb-seed seed client 2>/dev/null; then exit 1; fi
     grep -q 4502 client/fdb.cluster
 '
+check_notices "${SYNC_API_IMAGE:-sync-ci/sync:local}" \
+    "Rust +axum" "Rust +foundationdb" "npm +svelte"
+check_notices "${DRIVE_WEB_IMAGE:-sync-ci/drive:local}" \
+    "Rust +axum" "Rust +sqlite-wasm-rs" "npm +svelte"
+check_notices "${SYNC_HOST_IMAGE:-sync-ci/sync-host:local}" \
+    "Rust +foundationdb" "Rust +sqlite-wasm-rs" "npm +svelte"
 start "${SYNC_API_IMAGE:-sync-ci/sync:local}" 8080 "${data[@]}" \
     -e "DRIVE_PUBLIC_URL=http://$app" -e "FSYNC_ADMIN_PUBLIC_URL=http://$admin"
 check "$api" /.well-known/fsync.json 200

@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from third_party import render_notices, run, rust_packages, web_packages
+from third_party import render_notices, rust_library, rust_packages, web_packages
 
 
 def notices(target, server=False):
@@ -40,11 +40,8 @@ def main():
             "Numbers refer to the shared texts below.",
         ]))
         return
-    rust = Path(run("rustc", "--print", "sysroot"))
     (args.resources / "THIRD-PARTY.txt").write_bytes(notices(args.target, args.server))
-    (args.resources / "RUST-LIBRARY.html").write_bytes(
-        (rust / "share/doc/rust/COPYRIGHT-library.html").read_bytes()
-    )
+    (args.resources / "RUST-LIBRARY.html").write_bytes(rust_library())
 
 
 if __name__ == "__main__":

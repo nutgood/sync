@@ -9,6 +9,10 @@
 !crates/**
 crates/**/target/
 crates/**/drive-data/
+!scripts/third_party.py
+!scripts/image-notices.py
+!scripts/drive-MIT.txt
+!scripts/notices/**
 !drive/package*.json
 !drive/index.html
 !drive/tsconfig.json

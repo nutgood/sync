@@ -1,7 +1,7 @@
 FROM node:24-bookworm AS node
 FROM rust:1.100-bookworm AS source
 # Compile SQLite only in the browser build. The runtime stays self-contained.
-RUN apt-get update && apt-get install -y --no-install-recommends clang llvm \
+RUN apt-get update && apt-get install -y --no-install-recommends clang llvm python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
@@ -119,11 +119,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && cp target/release/drive-web /src/drive-web \
     && cd drive && npm run build:drive
 
+# List the packages in each image from the same lockfiles and compiler.
+FROM source AS notices
+COPY scripts/third_party.py scripts/image-notices.py scripts/drive-MIT.txt scripts/
+COPY scripts/notices scripts/notices
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/root/.npm \
+    npm ci --prefix drive --omit=dev --ignore-scripts --no-audit --no-fund \
+    && python3 scripts/image-notices.py /notices
+
 FROM debian:bookworm-slim AS drive-web
 WORKDIR /app
 COPY --from=web-build --chmod=0755 /src/drive-web /usr/local/bin/drive-web
 COPY --from=web-build --chmod=u=rwX,go=rX /src/drive/dist-drive /app/public
 COPY LICENSE.md /app/LICENSE.md
+COPY --from=notices --chmod=u=rwX,go=rX /notices/drive/ /app/
 USER 10001:10001
 ENV DRIVE_PUBLIC_URL=http://127.0.0.1:8081
 EXPOSE 8081
@@ -150,9 +160,11 @@ CMD ["--listen", "0.0.0.0:8080", "--no-setup"]
 FROM runtime AS sync-api
 COPY --from=api-build --chmod=0755 /src/sync-api /usr/local/bin/drive
 COPY --from=api-build --chmod=u=rwX,go=rX /src/drive/dist-admin /app/admin
+COPY --from=notices --chmod=u=rwX,go=rX /notices/sync/ /app/
 ENV FSYNC_API_ONLY=true FSYNC_WEB_DIR=/app/admin FSYNC_PUBLIC_URL=http://127.0.0.1:8080
 
 # Default for Compose and existing installations.
 FROM runtime AS combined
 COPY --from=combined-build --chmod=0755 /src/drive-bin /usr/local/bin/drive
+COPY --from=notices --chmod=u=rwX,go=rX /notices/sync-host/ /app/
 ENV DRIVE_PUBLIC_URL=http://127.0.0.1:8080

@@ -20,12 +20,23 @@ MIT = {
     "serde_columnar_derive 0.3.7": "Copyright (c) 2022 Leonzhao",
     "is-reference 3.0.3": "Author: Rich Harris",
     "locate-character 3.0.0": "Author: Rich Harris",
+    # The sources name the MIT option but the archives omit its text.
+    "foundationdb 0.12.0": "Copyright 2018 foundationdb-rs developers",
+    "foundationdb-gen 0.12.0": "Copyright 2018 foundationdb-rs developers",
+    "foundationdb-macros 0.5.0": "Author: Pierre Zemb",
+    "foundationdb-sys 0.12.0": "Copyright 2018 foundationdb-rs developers",
+    "foundationdb-tuple 0.12.0": "Copyright 2018 foundationdb-rs developers",
+    # An alias for the xml crate, which includes this license.
+    "xml-rs 1.0.0": "Copyright (c) 2014 Vladimir Matveev",
     # Both framework crates point to the workspace license and omit it
     # from their archives. Use its MIT option and the workspace author.
     # https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
     "objc2-core-foundation 0.3.2": "Author: Mads Marquart",
     "objc2-system-configuration 0.3.2": "Author: Mads Marquart",
 }
+
+NOTICE = re.compile(r"(licen[cs]e|copying|notice|copyright)", re.IGNORECASE)
+CODE = {".c", ".cjs", ".h", ".js", ".mjs", ".py", ".rs", ".svelte", ".ts"}
 
 
 def run(*args):
@@ -48,7 +59,8 @@ def web_packages():
 
 
 def rust_packages(package, target, *features):
-    options = ("--locked", "--format-version=1", "--filter-platform", target)
+    # Optional dependencies only appear in the metadata with their features.
+    options = ("--locked", "--format-version=1", "--filter-platform", target, *features)
     metadata = json.loads(run("cargo", "metadata", *options))["packages"]
     packages = {(p["name"], p["version"]): p for p in metadata}
     tree = run(
@@ -74,24 +86,41 @@ def rust_packages(package, target, *features):
             yield (("Rust", name, p["version"]), (p["license"], Path(p["manifest_path"]).parent))
 
 
+def is_notice(file):
+    """Match a license text at any depth, or any file in a license directory."""
+    # Lucide has an icon named copyright.js, and docNoticeRole.js is code.
+    if file.suffix.lower() in CODE or "node_modules" in file.parts:
+        return False
+    return any(NOTICE.match(part) for part in file.parts)
+
+
 def licenses(package, path):
     docs = {}
-    for file in sorted(path.iterdir()):
-        if not re.match(r"(licen[cs]e|copying|notice|copyright)", file.name, re.IGNORECASE):
-            continue
-        for doc in [file] if file.is_file() else sorted(file.rglob("*")):
-            if doc.is_file():
-                docs[doc.relative_to(path)] = doc.read_text(encoding="utf-8").strip()
-    if not docs and package in MIT:
-        terms = Path(__file__).with_name("drive-MIT.txt").read_text()
-        docs["MIT"] = terms.replace("@ATTRIBUTION@", MIT[package]).strip()
-    if not docs and package == "saxes 6.0.0":
-        # npm omits the license, including the notices inherited from sax.
-        # https://github.com/lddubeau/saxes/blob/211fa0ebec9b628affc09219199639887174bfc3/LICENSE
-        docs["LICENSE"] = (ROOT / "scripts/notices/saxes-6.0.0.txt").read_text().strip()
-    if not docs:
-        raise ValueError(f"Missing notices for {package}")
+    # Bundled code carries its own terms next to the source. For example,
+    # loro-internal, regex-syntax and ring each compile files from elsewhere.
+    for file in sorted(path.rglob("*")):
+        name = file.relative_to(path)
+        if is_notice(name) and file.is_file():
+            docs[name] = file.read_text(encoding="utf-8").strip()
+    # A nested license covers only its own directory. The package itself still
+    # needs terms from the top level or from the reviewed list.
+    if not any(len(name.parts) == 1 or NOTICE.match(name.parts[0]) for name in docs):
+        if package in MIT:
+            terms = Path(__file__).with_name("drive-MIT.txt").read_text()
+            docs["MIT"] = terms.replace("@ATTRIBUTION@", MIT[package]).strip()
+        elif package == "saxes 6.0.0":
+            # npm omits the license, including the notices inherited from sax.
+            # https://github.com/lddubeau/saxes/blob/211fa0ebec9b628affc09219199639887174bfc3/LICENSE
+            docs["LICENSE"] = (ROOT / "scripts/notices/saxes-6.0.0.txt").read_text().strip()
+        else:
+            raise ValueError(f"Missing notices for {package}")
     return docs
+
+
+def rust_library():
+    """Read the standard library notices for the active Rust toolchain."""
+    sysroot = Path(run("rustc", "--print", "sysroot"))
+    return (sysroot / "share/doc/rust/COPYRIGHT-library.html").read_bytes()
 
 
 def render_notices(packages, introduction):
