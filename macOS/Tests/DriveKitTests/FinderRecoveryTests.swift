@@ -11,10 +11,17 @@ private final class FakeSystem {
     var opened = 0
     var removed: [String] = []
     var delays: [Duration] = []
+    var failingLookups = 0
+    var elapsing = 0
+    var cancelled = 0
 
     var calls: FinderSystem {
         FinderSystem(
             registration: { id in
+                if self.failingLookups > 0 {
+                    self.failingLookups -= 1
+                    throw CocoaError(.xpcConnectionInterrupted)
+                }
                 guard let domain = self.registered, domain.identifier == id else { return nil }
                 return FinderSystem.Registration(domain: domain, userEnabled: true)
             },
@@ -28,10 +35,17 @@ private final class FakeSystem {
                 self.opened += 1
                 throw NSFileProviderError(.serverUnreachable)
             },
-            // Never elapses. Any further attempt must have another cause.
+            // Elapses only on request. Any other attempt must have another cause.
             pause: { delay in
                 self.delays.append(delay)
-                try await Task.sleep(for: .seconds(3600))
+                if self.elapsing > 0 {
+                    self.elapsing -= 1
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(3600)) } catch {
+                    self.cancelled += 1
+                    throw error
+                }
             }
         )
     }
@@ -39,6 +53,9 @@ private final class FakeSystem {
 
 @MainActor
 final class FinderRecoveryTests: XCTestCase {
+    private var delays: [Duration] = []
+    private var releases = 0
+
     private func status(ready: Bool = true, online: Bool = true, paused: Bool = false, used: Int? = nil,
                         quota: Int = 100, locked: Bool = false) throws -> Status {
         var fields: [String: Any] = [
@@ -106,6 +123,80 @@ final class FinderRecoveryTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(400))
         XCTAssertEqual(system.opened, 2)
         await worker.waitForExit()
+    }
+
+    func testAFailedFirstLookupIsRetried() async throws {
+        let system = FakeSystem()
+        system.failingLookups = 1
+        system.elapsing = 1
+        let worker = try Worker(executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                directory: FileManager.default.temporaryDirectory)
+        let domain = FinderDomain(id: "test", worker: worker, system: system.calls)
+        domain.connect()
+        // Nobody opens Drive, yet the second attempt registers the location.
+        try await wait("second attempt") { system.opened == 1 && system.delays.count == 2 }
+        XCTAssertEqual(system.delays, [.seconds(2), .seconds(4)])
+        XCTAssertEqual(system.registered?.identifier.rawValue, "test")
+        domain.stop()
+        await worker.waitForExit()
+    }
+
+    func testAPendingAttemptDoesNotRestoreARemovedLocation() async throws {
+        let system = FakeSystem()
+        let worker = try Worker(executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                directory: FileManager.default.temporaryDirectory)
+        let domain = FinderDomain(id: "test", worker: worker, system: system.calls)
+        domain.connect()
+        try await wait("first attempt") { system.delays.count == 1 && !domain.state.busy }
+        system.registered = nil
+        NotificationCenter.default.post(name: .fileProviderDomainDidChange, object: nil)
+        try await wait("cancelled attempt") { system.cancelled == 1 }
+        XCTAssertFalse(domain.state.registered)
+        XCTAssertNil(system.registered)
+        XCTAssertEqual(system.opened, 1)
+        domain.stop()
+        await worker.waitForExit()
+    }
+
+    func testARefusedRequestIsReleasedOnceWithoutAStatusChange() async throws {
+        let held = FinderRelease(pause: { delay in
+            self.delays.append(delay)
+            try await Task.sleep(for: .milliseconds(40))
+        }, release: { self.releases += 1 })
+        // Requests that fail together share one release.
+        held.refused()
+        held.refused()
+        try await wait("release") { releases == 1 }
+        XCTAssertEqual(delays, [.seconds(2)])
+        held.refused()
+        try await wait("second release") { releases == 2 }
+        XCTAssertEqual(delays.last, .seconds(4))
+        // Much later, an unrelated failure starts over.
+        held.refused(at: ContinuousClock.now + .seconds(700))
+        try await wait("third release") { releases == 3 }
+        XCTAssertEqual(delays.last, .seconds(2))
+        // Coming back online releases everything, so nothing is left to do.
+        held.refused(at: ContinuousClock.now + .seconds(700))
+        held.reset()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(releases, 3)
+    }
+
+    func testUnsentChangesAreAssumedUnlessTheSystemAnswers() async throws {
+        let system = FakeSystem()
+        var calls = system.calls
+        calls.unsent = { _ in true }
+        let unknown = await FinderDomain.unsent(id: "test", system: calls)
+        XCTAssertFalse(unknown, "Nothing is registered")
+        system.registered = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier("test"), displayName: "Drive")
+        let waiting = await FinderDomain.unsent(id: "test", system: calls)
+        XCTAssertTrue(waiting)
+        calls.unsent = { _ in false }
+        let none = await FinderDomain.unsent(id: "test", system: calls)
+        XCTAssertFalse(none)
+        calls.unsent = { _ in throw URLError(.timedOut) }
+        let unanswered = await FinderDomain.unsent(id: "test", system: calls)
+        XCTAssertTrue(unanswered)
     }
 
     func testLocationFromAnEarlierLaunchIsRemovedByID() async throws {
