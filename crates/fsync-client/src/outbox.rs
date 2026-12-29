@@ -725,7 +725,8 @@ pub(crate) async fn enqueue_guarded(
     };
     put_rec(&mut b, table::OUTBOX, outbox_key(s, id), &intent);
     b.extend(extra(id));
-    inner.transfers.committing()?;
+    inner.transfers.unlanded(*s, id);
+    inner.transfers.committing(*s, id)?;
     commit_outbox(inner, *s, b).await?;
     drop(allocation);
     inner.transfers.queued(*s, id, pending_bytes);
@@ -806,6 +807,7 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
     let mut n = 0u64;
     let mut bytes = 0u64;
     let mut blocked = Vec::new();
+    let mut queued = std::collections::HashMap::new();
     for (k, v) in inner.db.scan(table::OUTBOX, &[], None, usize::MAX).await? {
         let s = k
             .get(..16)
@@ -817,6 +819,7 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
         }
         n += 1;
         bytes += i.pending_bytes;
+        queued.insert((s, i.id), i.pending_bytes);
         if i.state == IntentState::Blocked {
             blocked.push((
                 s,
@@ -837,6 +840,7 @@ pub(crate) async fn refresh_counts(inner: &Inner) -> Result<(), Error> {
         s.pending_bytes = bytes;
         s.blocked = blocked;
     });
+    inner.transfers.settle(&queued);
     inner.outbox_counts_stale.set(false);
     Ok(())
 }

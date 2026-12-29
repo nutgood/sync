@@ -385,6 +385,8 @@ writer for `read_to`. Flush your own writer afterwards.
   put, `progress().intent` identifies the outbox entry and
   `TransferPhase::Synced(seq)` confirms it in the verified log.
   `Space::cancel_pending` is a separate operation on an eligible intent.
+  If the caller is dropped while committing, a clone reports `Pending` or
+  `Cancelled` once the sync loop or `flush` has checked the outbox.
 * `space.blobs().put` and application streams use the same staging
   machinery. SQL transactions guarded by a specific log head keep their
   publication checks. Large inputs are prepared outside the space lock.

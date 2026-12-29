@@ -59,11 +59,15 @@ struct State {
     progress: RefCell<TransferProgress>,
     stop: Cell<bool>,
     wake: RefCell<Option<Waker>>,
+    /// The write in the outbox transaction that started last.
+    commit: Cell<Option<(SpaceId, u64)>>,
+    /// This handle's entry in [`Transfers::pending`].
+    key: Cell<Option<(SpaceId, u64)>>,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        if let Some(key) = self.progress.get_mut().intent
+        if let Some(key) = self.key.get()
             && let Some(inner) = self.owner.upgrade()
         {
             inner.transfers.pending.borrow_mut().remove(&key);
@@ -95,6 +99,8 @@ impl Sync {
             progress: RefCell::default(),
             stop: Cell::new(false),
             wake: RefCell::default(),
+            commit: Cell::default(),
+            key: Cell::default(),
         }))
     }
 }
@@ -137,7 +143,7 @@ impl Transfer {
             ));
         }
         state.progress.borrow_mut().phase = Active;
-        let _guard = Running(state);
+        let _guard = Running(state, &inner);
         let result = {
             futures::pin_mut!(work);
             poll_fn(|cx| {
@@ -168,14 +174,19 @@ impl Transfer {
     }
 }
 
-struct Running<'a>(&'a State);
+struct Running<'a>(&'a Rc<State>, &'a Inner);
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        self.0.wake.take();
-        let mut progress = self.0.progress.borrow_mut();
-        if progress.phase == TransferPhase::Active {
-            progress.phase = TransferPhase::Cancelled;
+        let Self(state, inner) = self;
+        state.wake.take();
+        let mut progress = state.progress.borrow_mut();
+        match (&progress.phase, state.commit.get()) {
+            (TransferPhase::Active, _) => progress.phase = TransferPhase::Cancelled,
+            // Dropped while the store was writing. The next scan of the
+            // outbox finds out whether the write exists.
+            (TransferPhase::Committing, Some(key)) => inner.transfers.follow(state, key),
+            _ => {}
         }
     }
 }
@@ -207,7 +218,41 @@ impl Transfers {
         }
     }
 
-    pub fn committing(&self) -> Result<(), Error> {
+    fn follow(&self, state: &Rc<State>, key: (SpaceId, u64)) {
+        state.key.set(Some(key));
+        self.pending.borrow_mut().insert(key, Rc::downgrade(state));
+    }
+
+    /// Settle handles whose caller was dropped during the local commit.
+    /// `queued` holds every write in the outbox and its remaining bytes.
+    pub fn settle(&self, queued: &HashMap<(SpaceId, u64), u64>) {
+        let states: Vec<_> = self
+            .pending
+            .borrow()
+            .iter()
+            .filter_map(|(key, state)| Some((*key, state.upgrade()?)))
+            .collect();
+        for ((space, id), state) in states {
+            if state.progress.borrow().phase != TransferPhase::Committing {
+                continue;
+            }
+            match queued.get(&(space, id)) {
+                Some(&bytes) => self.update(space, id, TransferPhase::Pending, Some(bytes)),
+                None => self.unlanded(space, id),
+            }
+        }
+    }
+
+    /// The store never kept this write, so another one can use its ID.
+    pub fn unlanded(&self, space: SpaceId, id: u64) {
+        let state = self.pending.borrow_mut().remove(&(space, id));
+        if let Some(state) = state.and_then(|state| state.upgrade()) {
+            state.key.set(None);
+            state.progress.borrow_mut().phase = TransferPhase::Cancelled;
+        }
+    }
+
+    pub fn committing(&self, space: SpaceId, id: u64) -> Result<(), Error> {
         if let Some(state) = &*self.active.borrow() {
             if state.stop.get() {
                 return Err(HostError::Cancelled.into());
@@ -215,6 +260,7 @@ impl Transfers {
             let mut p = state.progress.borrow_mut();
             if p.phase == TransferPhase::Active {
                 p.phase = TransferPhase::Committing;
+                state.commit.set(Some((space, id)));
             }
         }
         Ok(())
@@ -227,9 +273,7 @@ impl Transfers {
                 p.intent = Some((space, id));
                 p.pending_bytes = bytes;
                 p.phase = TransferPhase::Pending;
-                self.pending
-                    .borrow_mut()
-                    .insert((space, id), Rc::downgrade(state));
+                self.follow(state, (space, id));
             }
         }
     }
@@ -243,6 +287,7 @@ impl Transfers {
         if let Some(state) = state {
             let mut p = state.progress.borrow_mut();
             p.phase = phase;
+            p.intent = Some((space, id));
             if let Some(bytes) = bytes {
                 p.pending_bytes = bytes;
             }
@@ -379,5 +424,33 @@ mod tests {
         block_on(space.cancel_pending(other.progress().intent.unwrap().1)).unwrap();
         assert_eq!(other.progress().phase, TransferPhase::Cancelled);
         assert!(block_on(space.pending()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_commit_that_never_landed_does_not_follow_the_next_write() {
+        let (_, sync, space) = setup("dropped@example.org");
+        let transfers = &sync.inner.transfers;
+        let begin = |id| {
+            let handle = sync.transfer();
+            let mut run = Box::pin(handle.run(async {
+                transfers.committing(space.id(), id)?;
+                std::future::pending::<Result<(), Error>>().await
+            }));
+            assert!(run.as_mut().now_or_never().is_none());
+            drop(run);
+            assert_eq!(handle.progress().phase, TransferPhase::Committing);
+            handle
+        };
+        // Its ID is still free, so the store gives it to the next write.
+        let next = block_on(sync.inner.db.next_intent(1)).unwrap().0;
+        let lost = begin(next);
+        block_on(space.mkdir("/next")).unwrap();
+        assert_eq!(block_on(space.pending()).unwrap()[0].intent, next);
+        assert_eq!(lost.progress().phase, TransferPhase::Cancelled);
+        assert_eq!(lost.progress().intent, None);
+        let lost = begin(next + 1);
+        block_on(crate::outbox::refresh_counts(&sync.inner)).unwrap();
+        assert_eq!(lost.progress().phase, TransferPhase::Cancelled);
+        assert!(transfers.pending.borrow().is_empty());
     }
 }

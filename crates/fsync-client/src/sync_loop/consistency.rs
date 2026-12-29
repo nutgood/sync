@@ -773,8 +773,9 @@ fn cancelled_enqueue(background: bool) {
         });
     }
     store.delay_outbox_reply.set(true);
+    let handle = sync.transfer();
     block_on(async {
-        let mut pending = Box::pin(space.mkdir("/cancelled"));
+        let mut pending = Box::pin(handle.run(space.mkdir("/cancelled")));
         for _ in 0..100 {
             assert!(futures::poll!(&mut pending).is_pending());
             if store.outbox_waiting.get() {
@@ -784,6 +785,7 @@ fn cancelled_enqueue(background: bool) {
         assert!(store.outbox_waiting.get());
     });
     store.delay_outbox_reply.set(false);
+    assert_eq!(handle.progress().phase, crate::TransferPhase::Committing);
     assert!(block_on(space.node("/cancelled")).unwrap().is_some());
     if background {
         block_on(async {
@@ -803,6 +805,10 @@ fn cancelled_enqueue(background: bool) {
         block_on(flush_all(&sync.inner, &mut retries)).unwrap();
     }
     assert_eq!(sync.status().pending_batches, 1);
+    let progress = handle.progress();
+    assert_eq!(progress.phase, crate::TransferPhase::Pending);
+    let intent = block_on(space.pending()).unwrap()[0].intent;
+    assert_eq!(progress.intent, Some((space.id(), intent)));
     srv.set_break_after(|_| false);
     block_on(sync.flush()).unwrap();
     assert_eq!(sync.status().pending_batches, 0);
