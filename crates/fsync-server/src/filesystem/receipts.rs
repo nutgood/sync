@@ -10,7 +10,7 @@ use super::error::{Fault, Result};
 use super::uploads::Principal;
 use crate::clock::DAY;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Ticket {
     device: Vec<u8>,
     key: String,

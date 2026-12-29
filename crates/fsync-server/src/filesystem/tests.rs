@@ -2786,6 +2786,90 @@ fn uncaptured_items_move_to_trash_without_room_for_a_copy() {
 }
 
 #[tokio::test]
+async fn deleting_a_folder_compares_large_files_without_the_library_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let (t, cfg) = setup();
+    let d = t.path();
+    let root = d.join("photos");
+    let db = open(d, &cfg, ManualClock::new(10)).unwrap();
+    fs::create_dir_all(root.join("album/nested")).unwrap();
+    fs::write(root.join("other"), "another file").unwrap();
+    let size = super::capture::INTERACTIVE_LIMIT as usize + 1;
+    // More than one listing would verify.
+    let count = 150;
+    let path = |i: usize| root.join(format!("album/nested/{i}"));
+    for i in 0..count {
+        fs::write(path(i), vec![i as u8; size]).unwrap();
+    }
+    let slot = Arc::new(tokio::sync::Mutex::new(super::Slot {
+        index: d.join("index"),
+        info: db.info.clone(),
+        clock: db.clock.clone(),
+        current: Some(db),
+    }));
+    let weak = Arc::downgrade(&slot);
+    let mut folders = vec![0];
+    while let Some(parent) = folders.pop() {
+        let (children, files) = super::checks::background_folder(slot.clone(), parent)
+            .await
+            .unwrap();
+        folders.extend(children);
+        let mut pass = super::capture::Pass::default();
+        assert!(pass.run(&weak, "photos", files).await);
+    }
+    for i in 0..count {
+        fs::set_permissions(path(i), fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let (album, versions) = {
+        let mut lock = slot.lock().await;
+        let db = lock.get().unwrap();
+        let album = db.named(0, "album").unwrap().unwrap().entry;
+        let nested = db.named(album.node, "nested").unwrap().unwrap().entry;
+        assert!(matches!(db.delete(album.target()), Err(Fault::Unverified)));
+        let versions = move |db: &Catalog| -> Vec<_> {
+            db.children(nested.node)
+                .unwrap()
+                .into_iter()
+                .map(|i| (i.entry.node, i.entry.version, i.entry.recoverable))
+                .collect()
+        };
+        let before = versions(db);
+        assert_eq!(before.len(), count);
+        (album, (before, versions))
+    };
+    let work = {
+        let slot = slot.clone();
+        tokio::spawn(async move { super::checks::verify_tree(&slot, album.node).await })
+    };
+    let mut listings = 0;
+    while !work.is_finished() {
+        let mut lock = slot.lock().await;
+        let (page, _) = lock.get().unwrap().first_page(0).unwrap();
+        assert!(matches!(page, Reply::Page { entries, .. } if entries.len() == 2));
+        listings += 1;
+        drop(lock);
+        tokio::task::yield_now().await;
+    }
+    work.await.unwrap().unwrap();
+    assert!(listings > 1, "{listings}");
+    let mut lock = slot.lock().await;
+    let db = lock.get().unwrap();
+    assert_eq!(versions.1(db), versions.0);
+    let gone = db.delete(album.target()).unwrap();
+    assert!(!root.join("album").exists());
+    db.restore(gone.target(), None, None, None).unwrap();
+    assert_eq!(fs::read(path(7)).unwrap(), vec![7; size]);
+    // Entries which Sync cannot manage are reported without a comparison.
+    fs::set_permissions(path(3), fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(d, root.join("album/nested/link")).unwrap();
+    let album = db.named(0, "album").unwrap().unwrap().entry;
+    assert!(matches!(
+        db.delete(album.target()),
+        Err(Fault::Bad(super::error::UNSUPPORTED))
+    ));
+}
+
+#[tokio::test]
 async fn a_refused_file_does_not_hold_back_others_that_fit_the_budget() {
     let (t, cfg) = setup();
     let d = t.path();

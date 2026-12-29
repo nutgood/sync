@@ -269,7 +269,45 @@ struct Pending {
 
 enum Step {
     Done(Reply),
+    // A folder holds large files whose bytes must be compared first.
+    Verify(u64),
     Pending(Box<Pending>),
+}
+
+/// One turn with the library lock for a delete, finish or restore.
+fn step(
+    db: &Catalog,
+    user: Principal,
+    request: Action,
+    ticket: Option<Ticket>,
+    permits: Arc<tokio::sync::Semaphore>,
+) -> Result<Step> {
+    if let Some(t) = ticket.as_ref()
+        && let Some(reply) = t.replay(db)?
+    {
+        return Ok(Step::Done(reply));
+    }
+    let folder = match &request {
+        Action::Delete { target } => Some(target.node),
+        _ => None,
+    };
+    let Some(copies) = Copies::plan(db, &user, &request)? else {
+        return match (db.keyed(&user, request, ticket), folder) {
+            (Err(Fault::Unverified), Some(node)) => Ok(Step::Verify(node)),
+            (result, _) => result.map(Step::Done),
+        };
+    };
+    let Ok(permit) = permits.try_acquire_owned() else {
+        copies.release(db)?;
+        return Err(Fault::Busy);
+    };
+    Ok(Step::Pending(Box::new(Pending {
+        _permit: permit,
+        copies,
+        user,
+        request,
+        ticket,
+    })))
 }
 
 impl Mount {
@@ -330,35 +368,28 @@ impl Mount {
         let permits = self.copies.clone();
         tokio::spawn(async move {
             let _gate = gate;
-            let step = mount
-                .run(&state, &session, move |db| {
-                    if let Some(t) = ticket.as_ref()
-                        && let Some(reply) = t.replay(db)?
-                    {
-                        return Ok(Step::Done(reply));
+            // Another application may keep changing the folder.
+            for attempts in (0..3).rev() {
+                let (request, ticket, permits) = (request.clone(), ticket.clone(), permits.clone());
+                let step = mount
+                    .run(&state, &session, move |db| {
+                        step(db, user, request, ticket, permits)
+                    })
+                    .await?;
+                match step {
+                    Step::Done(reply) => return Ok(reply),
+                    Step::Pending(pending) => {
+                        return pending.complete(&state, &session, mount.catalog).await;
                     }
-                    match Copies::plan(db, &user, &request)? {
-                        None => Ok(Step::Done(db.keyed(&user, request, ticket)?)),
-                        Some(copies) => {
-                            let Ok(permit) = permits.try_acquire_owned() else {
-                                copies.release(db)?;
-                                return Err(Fault::Busy);
-                            };
-                            Ok(Step::Pending(Box::new(Pending {
-                                _permit: permit,
-                                copies,
-                                user,
-                                request,
-                                ticket,
-                            })))
-                        }
+                    Step::Verify(_) if attempts == 0 => break,
+                    Step::Verify(node) => {
+                        let _one = mount.verifier.lock().await;
+                        super::checks::verify_tree(&mount.catalog, node).await?;
+                        crate::auth::session::lookup_session(&state, session.token_hash).await?;
                     }
-                })
-                .await?;
-            match step {
-                Step::Done(reply) => Ok(reply),
-                Step::Pending(pending) => pending.complete(&state, &session, mount.catalog).await,
+                }
             }
+            Err(Fault::Busy.into())
         })
         .await
         .map_err(ApiError::internal)?

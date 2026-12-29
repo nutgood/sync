@@ -55,6 +55,9 @@ pub(super) enum Fault {
     Full,
     #[error("too many active filesystem copies")]
     Busy,
+    /// Large files need a comparison which must not hold the library lock.
+    #[error("file contents are still being compared")]
+    Unverified,
     #[error("the filesystem is not ready")]
     Offline,
     #[error("index: {0}")]
@@ -109,7 +112,7 @@ impl From<Fault> for ApiError {
             ),
             Fault::Full => Self::new(ErrorCode::QuotaExceeded),
             Fault::Io(_) if e.full() => Self::new(ErrorCode::QuotaExceeded),
-            Fault::Busy => Self::unavailable().retry_after(1),
+            Fault::Busy | Fault::Unverified => Self::unavailable().retry_after(1),
             Fault::Offline => Self::new(ErrorCode::Unavailable),
             Fault::Db(_) | Fault::State(_) => Self::internal(e),
             Fault::Io(ref io)

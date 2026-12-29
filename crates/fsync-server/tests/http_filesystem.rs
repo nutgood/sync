@@ -532,15 +532,17 @@ owner="{owner}"
     assert_eq!(bin["entries"], json!([]));
 }
 
-#[tokio::test]
-async fn a_repeated_restore_waits_for_the_first_copy_and_returns_its_receipt() {
-    const SIZE: usize = 24 << 20;
+const FILM: usize = 24 << 20;
+
+async fn library(
+    settings: &str,
+    prepare: impl FnOnce(&std::path::Path),
+) -> (tempfile::TempDir, H, Sess) {
     let owner = Acct::person("owner@example.org");
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::create_dir(dir.join("media")).unwrap();
-    // The scanner takes the first snapshot.
-    fs::write(dir.join("media/film"), vec![b'x'; SIZE]).unwrap();
+    prepare(&dir.join("media"));
     let config = dir.join("spaces.toml");
     fs::write(
         &config,
@@ -551,15 +553,12 @@ index_directory="{p}/index"
 id="photos"
 name="Photos"
 history="full"
-scan_seconds=5
-# Room for the first snapshot, one restored copy and little else.
-max_history_bytes={budget}
+{settings}
 root="{p}/media"
 state="{p}/state"
 owner="{owner}"
 "#,
             p = dir.display(),
-            budget = 2 * SIZE + 4096,
             owner = owner.hex(),
         ),
     )
@@ -574,57 +573,84 @@ owner="{owner}"
     .await;
     h.register(&owner).await;
     let owner = h.session(&owner).await;
-    let entry = async || {
-        let list = action(&h, &owner, json!({"op":"list"})).await.ok();
-        list["entries"][0].clone()
-    };
-    let used = async || {
-        let usage = action(&h, &owner, json!({"op":"usage"})).await.ok()["usage"].clone();
-        usage["historyBytes"].as_u64().unwrap()
-    };
+    (temp, h, owner)
+}
+
+async fn first_entry(h: &H, s: &Sess) -> Value {
+    action(h, s, json!({"op":"list"})).await.ok()["entries"][0].clone()
+}
+async fn history_bytes(h: &H, s: &Sess) -> u64 {
+    let usage = action(h, s, json!({"op":"usage"})).await.ok()["usage"].clone();
+    usage["historyBytes"].as_u64().unwrap()
+}
+async fn captured(h: &H, s: &Sess, bytes: usize) {
     tokio::time::timeout(Duration::from_secs(60), async {
-        while used().await != SIZE as u64 {
+        while history_bytes(h, s).await != bytes as u64 {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .unwrap();
-    let first = entry().await;
-    fs::write(dir.join("media/film"), "replaced").unwrap();
-    let second = entry().await;
-    assert_ne!(first["version"], second["version"]);
+}
+async fn keyed(h: &H, s: &Sess, key: &str, body: &Value) -> R {
+    let request = h
+        .signed_at(
+            s,
+            Method::POST,
+            SPACE,
+            serde_json::to_vec(body).unwrap(),
+            Some("application/json"),
+            h.ts(),
+        )
+        .header("idempotency-key", key);
+    h.send(request).await
+}
 
+/// A large file with an earlier version, and a request to restore it.
+async fn replaced_film(settings: &str) -> (tempfile::TempDir, H, Sess, Value) {
+    let (temp, h, owner) = library(settings, |media| {
+        // The scanner takes the first snapshot.
+        fs::write(media.join("film"), vec![b'x'; FILM]).unwrap();
+    })
+    .await;
+    captured(&h, &owner, FILM).await;
+    let first = first_entry(&h, &owner).await;
+    fs::write(temp.path().join("media/film"), "replaced").unwrap();
+    let second = first_entry(&h, &owner).await;
+    assert_ne!(first["version"], second["version"]);
     let request = json!({
         "op":"restore",
         "target":{"node":second["node"],"revision":second["revision"]},
         "version":first["version"],
     });
-    let send = |key: &str| {
-        let request = h
-            .signed_at(
-                &owner,
-                Method::POST,
-                SPACE,
-                serde_json::to_vec(&request).unwrap(),
-                Some("application/json"),
-                h.ts(),
-            )
-            .header("idempotency-key", key);
-        h.send(request)
-    };
+    (temp, h, owner, request)
+}
+
+#[tokio::test]
+async fn a_repeated_restore_waits_for_the_first_copy_and_returns_its_receipt() {
+    // Room for the first snapshot, one restored copy and little else.
+    let (temp, h, owner, request) = replaced_film(&format!(
+        "scan_seconds=5\nmax_history_bytes={}",
+        2 * FILM + 4096
+    ))
+    .await;
+    let send = |key: &'static str| keyed(&h, &owner, key, &request);
     // A client which times out sends the same request while the first runs.
     let (one, two, three) = tokio::join!(send("restore"), send("restore"), send("restore"));
     let one = one.ok();
     assert_eq!(one, two.ok());
     assert_eq!(one, three.ok());
-    assert_eq!(one["entry"]["size"], SIZE);
+    assert_eq!(one["entry"]["size"], FILM);
     assert_eq!(one, send("restore").await.ok());
-    assert_eq!(used().await, (2 * SIZE + "replaced".len()) as u64);
+    assert_eq!(
+        history_bytes(&h, &owner).await,
+        (2 * FILM + "replaced".len()) as u64
+    );
     // Another request keeps its own outcome.
     send("another").await.expect(409, "head_conflict");
     assert_eq!(
-        fs::metadata(dir.join("media/film")).unwrap().len(),
-        SIZE as u64
+        fs::metadata(temp.path().join("media/film")).unwrap().len(),
+        FILM as u64
     );
 }
 
@@ -685,4 +711,47 @@ editors=[]
     tokio::time::sleep(Duration::from_millis(500)).await;
     action(&h, &owner, json!({"op":"list"})).await.ok();
     drop(held);
+}
+
+#[tokio::test]
+async fn a_folder_with_changed_permissions_moves_to_trash_in_one_request() {
+    use std::os::unix::fs::PermissionsExt;
+    const FILES: usize = 20;
+    let bytes = vec![b'x'; 2 << 20];
+    let (temp, h, owner) = library("scan_seconds=86400", |media| {
+        fs::create_dir_all(media.join("album/nested")).unwrap();
+        for i in 0..FILES {
+            fs::write(media.join(format!("album/nested/{i}")), &bytes).unwrap();
+        }
+    })
+    .await;
+    captured(&h, &owner, FILES * bytes.len()).await;
+    let nested = temp.path().join("media/album/nested");
+    for i in 0..FILES {
+        fs::set_permissions(
+            nested.join(i.to_string()),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    let album = first_entry(&h, &owner).await;
+    let target = |e: &Value| json!({"node":e["node"],"revision":e["revision"]});
+    let request = json!({"op":"delete","target":target(&album)});
+    let (one, two) = tokio::join!(
+        keyed(&h, &owner, "delete", &request),
+        keyed(&h, &owner, "delete", &request),
+    );
+    let gone = one.ok()["entry"].clone();
+    assert_eq!(gone, two.ok()["entry"]);
+    assert_eq!(gone["recoverable"], true);
+    assert!(!temp.path().join("media/album").exists());
+    // Every file matched its snapshot, so there is nothing new to save.
+    assert_eq!(
+        history_bytes(&h, &owner).await,
+        (FILES * bytes.len()) as u64
+    );
+    action(&h, &owner, json!({"op":"restore","target":target(&gone)}))
+        .await
+        .ok();
+    assert_eq!(fs::read(nested.join("7")).unwrap(), bytes);
 }

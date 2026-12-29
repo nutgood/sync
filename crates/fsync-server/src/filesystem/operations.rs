@@ -133,13 +133,20 @@ impl Catalog {
     /// Check a complete, stable view before moving a subtree to Trash.
     /// Special files are not managed and may never be discarded by Sync.
     /// The physical Trash entry keeps every byte, so this never copies.
+    /// Nor does it compare large files, as the caller holds the library.
     fn protect_tree(&self, item: &Item, depth: usize) -> Result<()> {
         if depth > 256 {
             return Err(Fault::Bad(error::TOO_DEEP));
         }
         let node = item.entry.node;
-        if self.reconcile(node)?.0 != 0 {
+        let mut checks = super::checks::Batch::default();
+        let (skipped, _) = self.reconcile_with(node, &mut checks)?;
+        let unverified = checks.unverified();
+        if skipped > unverified {
             return Err(Fault::Bad(error::UNSUPPORTED));
+        }
+        if unverified > 0 {
+            return Err(Fault::Unverified);
         }
         let dir = self.directory(node)?;
         let before = Stamp::require(&dir)?;

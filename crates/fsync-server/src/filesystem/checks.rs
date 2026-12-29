@@ -37,11 +37,20 @@ pub(super) struct Batch {
     done: HashMap<u64, Verified>,
     passes: u8,
     inline: bool,
+    thorough: bool,
 }
 impl Batch {
     pub fn inline() -> Self {
         Self {
             inline: true,
+            ..Self::default()
+        }
+    }
+    /// Continue for as long as another file gets its answer. The caller
+    /// needs the whole folder, not just most of it.
+    fn thorough() -> Self {
+        Self {
+            thorough: true,
             ..Self::default()
         }
     }
@@ -55,6 +64,9 @@ impl Batch {
             && hit.version == version
             && hit.stamp == *stamp
         {
+            if self.thorough && hit.equal.is_ok() {
+                self.passes = 0;
+            }
             return hit.equal;
         }
         // Bound descriptors and rescan passes even in a directory with
@@ -74,6 +86,10 @@ impl Batch {
     }
     pub fn verifying(&self, node: u64) -> bool {
         self.verifying.contains(&node)
+    }
+    /// Files skipped by the last scan until their bytes are compared.
+    pub fn unverified(&self) -> u64 {
+        self.verifying.len() as u64
     }
     pub fn pending(&self) -> bool {
         !self.pending.is_empty()
@@ -160,11 +176,33 @@ pub(super) async fn verify_folder(
     Ok(())
 }
 
-pub(super) async fn background_folder(
-    catalog: Arc<Mutex<Slot>>,
-    parent: u64,
-) -> Result<(Vec<u64>, Vec<(u64, u64)>)> {
-    let mut batch = Batch::default();
+/// Compare every large file in a folder tree which is waiting for it, and
+/// release the library while doing so. Items which moved away or changed in
+/// the meantime are left for the caller to detect.
+pub(super) async fn verify_tree(catalog: &Arc<Mutex<Slot>>, node: u64) -> Result<()> {
+    let mut queue = vec![node];
+    let mut seen = HashSet::new();
+    while let Some(parent) = queue.pop() {
+        if !seen.insert(parent) {
+            continue;
+        }
+        match scan_folder(catalog.clone(), parent, Batch::thorough()).await {
+            Ok((children, _)) => queue.extend(children),
+            Err(Fault::Missing | Fault::Conflict) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The folders inside `parent`, and the files without a snapshot.
+type Scanned = (Vec<u64>, Vec<(u64, u64)>);
+
+pub(super) async fn background_folder(catalog: Arc<Mutex<Slot>>, parent: u64) -> Result<Scanned> {
+    scan_folder(catalog, parent, Batch::default()).await
+}
+
+async fn scan_folder(catalog: Arc<Mutex<Slot>>, parent: u64, mut batch: Batch) -> Result<Scanned> {
     loop {
         let mut slot = catalog.clone().lock_owned().await;
         let (finished, next) = tokio::task::spawn_blocking(move || -> Result<_> {
