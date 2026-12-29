@@ -51,7 +51,7 @@
 </script>
 
 <div class="op-heading">
-  <div><h1>Invitations</h1><p>One-use registration links for new local accounts.</p></div>
+  <div><h1>Invitations</h1><p>One-use registration links for new accounts.</p></div>
   <Button class="primary" icon={MailPlus} onclick={()=>creating=true}>Invite user</Button>
 </div>
 <section class="op-panel">
