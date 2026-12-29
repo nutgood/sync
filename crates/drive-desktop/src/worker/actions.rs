@@ -7,7 +7,8 @@ impl Worker {
         for job in self.finder_jobs.values() {
             job.transfer.cancel();
         }
-        self.finder = None;
+        // Keep the service itself. A document save may still be finishing,
+        // and a repeated request has to wait for it.
     }
     pub(super) fn phase_is(&self, allowed: &[&str]) -> Result<()> {
         if !allowed.contains(&self.phase) {

@@ -875,11 +875,13 @@ impl Worker {
                 if write {
                     self.schedule(Duration::ZERO);
                 }
-                let data = if self.phase == "ready" && !self.removed && !self.creds.requested.get()
-                {
-                    result.unwrap_or_else(|e| crate::finder::failure(&e))
-                } else {
-                    crate::finder::fault("account")
+                let live = self.phase == "ready" && !self.removed && !self.creds.requested.get();
+                let data = match result {
+                    // A finished change is reported even if the session ended
+                    // since. Finder would otherwise save it a second time.
+                    Ok(data) if live || (write && !self.removed && data["fault"].is_null()) => data,
+                    Err(e) if live => crate::finder::failure(&e),
+                    _ => crate::finder::fault("account"),
                 };
                 if let Some(job) = job {
                     self.finder_completed(job, &data);

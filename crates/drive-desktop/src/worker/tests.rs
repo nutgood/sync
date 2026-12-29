@@ -490,3 +490,56 @@ fn a_lost_connection_after_the_approval_completes_the_pairing() {
         assert!(desk.worker.profile().unwrap().has_primary);
     });
 }
+
+#[test]
+fn a_finder_save_finished_during_sign_out_is_reported_and_kept_once() {
+    run_local(async {
+        use fsync_client::document::Edit;
+        let (env, web, home) = environment(false).await;
+        let doc = home.doc("/Journal").await.unwrap();
+        doc.edit(&[Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "Monday.".into(),
+        }])
+        .await
+        .unwrap();
+        web.flush().await;
+        let mut desk = Desk::pair(env, &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        let node = desk.id("Journal.txt").unwrap();
+        let finder = |ticket: &str, query: Value, file: &std::path::Path| json!({"action":"finder","ticket":ticket,"query":query,"file":file});
+        let opened = desk.tmp.path().join("opened");
+        let fetch = json!({"op":"fetch","node":node,"version":null});
+        let got = desk.ok(finder("a", fetch, &opened)).await;
+        let version = got["finder"]["item"]["version"].clone();
+        assert!(version.is_string(), "{got}");
+        let edited = desk.tmp.path().join("edited");
+        fs::write(&edited, "Monday. Tuesday.").unwrap();
+        let write = json!({"op":"write","node":node,"version":version,"metadata":null});
+
+        let command = serde_json::from_value(finder("b", write.clone(), &edited)).unwrap();
+        assert!(desk.worker.handle(901, command).await.unwrap().is_none());
+        // The session ends while the save is running.
+        desk.worker.creds.requested.set(true);
+        desk.worker.maintenance().await.unwrap();
+        assert_eq!(desk.worker.phase, "login");
+        let reply = desk.reply(901).await.unwrap();
+        assert_eq!(reply["finder"]["item"]["id"], json!(node), "{reply}");
+        // Requests that changed nothing still ask for the account.
+        desk.sign_in().await;
+        desk.until("sign in", |w| w.phase == "ready").await;
+        let reply = desk.ok(finder("c", write, &edited)).await;
+        assert!(reply["finder"]["fault"].is_null(), "{reply}");
+        for _ in 0..100 {
+            desk.run_for(Duration::from_millis(50)).await;
+            web.flush().await;
+            if doc.read().await.unwrap().text() != "Monday." {
+                break;
+            }
+        }
+        desk.run_for(Duration::from_millis(500)).await;
+        web.flush().await;
+        assert_eq!(doc.read().await.unwrap().text(), "Monday. Tuesday.");
+    });
+}

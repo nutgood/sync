@@ -39,7 +39,7 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    fn root() -> Self {
+    pub fn root() -> Self {
         Self {
             id: ROOT,
             parent: ROOT,
@@ -230,7 +230,14 @@ impl Catalog {
         Ok(())
     }
 
+    /// The visible item with this name in a folder.
+    pub fn named(&self, parent: NodeId, name: &str) -> Result<Option<Record>> {
+        self.find(parent, name, None)
+    }
     pub fn collision(&self, parent: NodeId, name: &str, except: Option<NodeId>) -> Result<bool> {
+        Ok(self.find(parent, name, except)?.is_some())
+    }
+    fn find(&self, parent: NodeId, name: &str, except: Option<NodeId>) -> Result<Option<Record>> {
         let mut stmt = self
             .db
             .prepare_cached("SELECT body FROM items WHERE parent=?")?;
@@ -239,10 +246,10 @@ impl Catalog {
         while let Some(row) = rows.next()? {
             let item: Record = serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
             if Some(item.id) != except && fold(&item.name) == key {
-                return Ok(true);
+                return Ok(Some(item));
             }
         }
-        Ok(false)
+        Ok(None)
     }
     pub fn entry(&self, id: NodeId) -> Result<Option<Record>> {
         if id == ROOT {

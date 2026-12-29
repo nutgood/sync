@@ -691,7 +691,9 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
         fs::write(&new, b"my edit").unwrap();
         let saved = call(old_write.clone(), Some(new.clone())).await;
         assert_ne!(saved["item"]["version"], *version);
-        assert_eq!(call(old_write, Some(new.clone())).await["fault"], "stale");
+        let other = s._tmp.path().join("other");
+        fs::write(&other, b"another edit").unwrap();
+        assert_eq!(call(old_write, Some(other.clone())).await["fault"], "stale");
         assert_eq!(
             call(fetch, Some(s._tmp.path().join("stale"))).await["fault"],
             "stale"
@@ -717,7 +719,7 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
         let create = json!({"op":"create","parent":dest,"name":"Plan.md","folder":false});
         let newfile = call(create.clone(), Some(new.clone())).await;
         assert_eq!(newfile["item"]["size"], 7);
-        assert_eq!(call(create, Some(new.clone())).await["fault"], "collision");
+        assert_eq!(call(create, Some(other)).await["fault"], "collision");
         let delete = json!({"op":"delete","node":dest,"metadata":folder["item"]["metadata"]});
         assert_eq!(call(delete, None).await["fault"], "stale");
         call(json!({"op":"pin","nodes":[dest],"on":true}), None).await;

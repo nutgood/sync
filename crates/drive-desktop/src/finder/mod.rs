@@ -13,11 +13,13 @@ use std::{
 use tokio::sync::Mutex;
 
 mod catalog;
-#[cfg(test)]
-mod tests;
+mod saves;
 use catalog::{Catalog, Record};
+use saves::{Request, Saved, Saves};
 
-/// Other devices can keep changing the tree while an edit is reported back.
+/// Compare an unexplained repeat with the current content up to this size.
+const COMPARE: u64 = 16 * 1024 * 1024;
+
 const SETTLE: usize = 4;
 
 #[derive(Deserialize)]
@@ -103,6 +105,9 @@ pub(crate) fn failure(e: &Error) -> Value {
 #[derive(Clone)]
 pub(crate) struct Finder {
     catalog: Rc<Mutex<Catalog>>,
+    saves: Rc<Saves>,
+    // One document save at a time, so a repeat waits for the first outcome.
+    documents: Rc<Mutex<()>>,
     data: PathBuf,
     sync: Sync,
     space: Space,
@@ -113,12 +118,29 @@ impl Finder {
     pub fn open(data: &Path, sync: Sync, space: Space) -> Result<Self> {
         Ok(Self {
             catalog: Rc::new(Mutex::new(Catalog::open(data)?)),
+            saves: Rc::new(Saves::open(data)?),
+            documents: Rc::default(),
             data: data.to_owned(),
             sync,
             space,
             #[cfg(test)]
             interrupt: Default::default(),
         })
+    }
+
+    /// Describe a change that is already saved. A later failure must not make
+    /// Finder repeat it, so fall back to what is known about the item.
+    async fn committed(&self, id: NodeId, version: Option<VersionId>, known: Record) -> Value {
+        let current = self.listed(id).await;
+        match current {
+            Ok(Some(item)) => {
+                let refetch = version.is_some() && item.version != version;
+                json!({"item":item,"refetch":refetch})
+            }
+            // Another device removed it in the meantime.
+            Ok(None) => fault("missing"),
+            Err(_) => json!({"item":known,"refetch":version.is_none() || known.version != version}),
+        }
     }
 
     /// Look up an item after changing it. The change is already stored, so a
@@ -190,6 +212,158 @@ impl Finder {
         json!({"item":item,"refetch":true})
     }
 
+    async fn write_document(
+        &self,
+        item: Record,
+        version: VersionId,
+        target: fsync_client::Node,
+        base: Option<Frontier>,
+        file: String,
+    ) -> Result<Value> {
+        let id = item.id;
+        let request = Request::Write(id, version);
+        let hash: [u8; 32] = blake3::hash(file.as_bytes()).into();
+        let _saving = self.documents.lock().await;
+        let saved = match self.saves.find(request, &hash)? {
+            // Read that revision to see that nobody cancelled the edit.
+            Some(Saved::Document(frontier)) => {
+                match target.document().await?.read_at(&frontier).await {
+                    Ok(_) => Some(frontier),
+                    Err(fsync_client::Error::VersionGone) => None,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Some(_) => {
+                // Drive stopped during this save. Repeat it only if nothing
+                // was added since, or its text could appear twice.
+                let content = target.document().await?.read().await?;
+                if content.text() != file && base.as_ref() != Some(&content.frontier) {
+                    return Ok(fault("stale"));
+                }
+                (content.text() == file).then_some(content.frontier)
+            }
+            None => None,
+        };
+        let saved = if let Some(frontier) = saved {
+            frontier
+        } else {
+            let original = match base {
+                Some(frontier) => frontier,
+                None if item.version == Some(version) => {
+                    documents::read(&target, version).await?.frontier
+                }
+                None => return Ok(fault("stale")),
+            };
+            self.saves.record(request, &hash, &Saved::Started)?;
+            match documents::save(&target, &original, &file).await {
+                Ok(frontier) => {
+                    // The marker above still prevents a second insertion if
+                    // this record can't be written.
+                    let _ = self
+                        .saves
+                        .record(request, &hash, &Saved::Document(frontier.clone()));
+                    frontier
+                }
+                Err(e) => {
+                    self.saves.forget(request, &hash)?;
+                    if let Error::Sync(fsync_client::Error::InvalidArgument(reason)) = &e {
+                        // A merge can exceed the text limit, lose the opened
+                        // revision or still wait for its sharing settings.
+                        return Ok(fault(if reason.contains("limit") {
+                            "size"
+                        } else if reason.contains("revision") {
+                            "stale"
+                        } else {
+                            "unavailable"
+                        }));
+                    }
+                    return Err(e);
+                }
+            }
+        };
+        Ok(self.saved_document(item, &target, &file, &saved).await)
+    }
+
+    /// The content already in Drive is what this request wants to save.
+    async fn same_content(&self, item: &Record, size: u64, hash: &[u8; 32]) -> Result<bool> {
+        if item.document || item.folder || item.size != size || size > COMPARE {
+            return Ok(false);
+        }
+        let source = self
+            .catalog
+            .lock()
+            .await
+            .target(&self.space, item.id, false)?;
+        let (record, mut stream) = cloud::node(&source.space, source.node)
+            .await?
+            .read_snapshot()
+            .await?;
+        Ok(record.version == item.version
+            && blake3::hash(&stream.read_to_end().await?).as_bytes() == hash)
+    }
+
+    /// The version an earlier, identical write from this base created.
+    async fn repeated_write(
+        &self,
+        item: &Record,
+        base: VersionId,
+        path: &Path,
+    ) -> Result<Option<VersionId>> {
+        let (stamp, hash) = disk::hash_import(path, &self.data).await?;
+        if let Some(Saved::File(version)) = self.saves.find(Request::Write(item.id, base), &hash)? {
+            if item.version == Some(version) {
+                return Ok(Some(version));
+            }
+            let source = self
+                .catalog
+                .lock()
+                .await
+                .target(&self.space, item.id, false)?;
+            let versions = cloud::node(&source.space, source.node)
+                .await?
+                .versions()
+                .await?;
+            if versions.iter().any(|v| v.id == version) {
+                return Ok(Some(version));
+            }
+        }
+        let same = self.same_content(item, stamp.len, &hash).await;
+        Ok(item.version.filter(|_| same.unwrap_or(false)))
+    }
+
+    /// The item an earlier, identical request created in this place.
+    async fn repeated_create(
+        &self,
+        parent: NodeId,
+        name: &str,
+        path: Option<&Path>,
+    ) -> Result<Option<(Record, Option<VersionId>)>> {
+        let file = match path {
+            Some(path) => Some(disk::hash_import(path, &self.data).await?),
+            None => None,
+        };
+        let hash = file.map_or([0; 32], |f| f.1);
+        let Some(current) = self.catalog.lock().await.named(parent, name)? else {
+            return Ok(None);
+        };
+        let request = Request::Create(parent, name, path.is_none());
+        if let Some(Saved::Created(id, version)) = self.saves.find(request, &hash)?
+            && id == current.id
+        {
+            return Ok(Some((current, version)));
+        }
+        if let Some((stamp, hash)) = file
+            && self
+                .same_content(&current, stamp.len, &hash)
+                .await
+                .unwrap_or(false)
+        {
+            let version = current.version;
+            return Ok(Some((current, version)));
+        }
+        Ok(None)
+    }
+
     pub async fn run(
         &self,
         query: Query,
@@ -205,15 +379,13 @@ impl Finder {
         let space = &self.space;
         // Serialize snapshot validation only. A large Finder operation must
         // never stall enumeration, browsing or another independent download.
-        let result = match query {
-            Anchor => return catalog.current(),
-            Page { parent, cursor } => return catalog.list(parent, cursor.as_deref()),
-            Changes { parent, anchor } => return catalog.changes(parent, &anchor),
-            Item { node } => {
-                return Ok(catalog
-                    .entry(node)?
-                    .map_or_else(|| fault("missing"), |v| json!({"item":v})));
-            }
+        match query {
+            Anchor => catalog.current(),
+            Page { parent, cursor } => catalog.list(parent, cursor.as_deref()),
+            Changes { parent, anchor } => catalog.changes(parent, &anchor),
+            Item { node } => Ok(catalog
+                .entry(node)?
+                .map_or_else(|| fault("missing"), |v| json!({"item":v}))),
             Pin { nodes, on } => {
                 if nodes.is_empty() || nodes.len() > 4096 || nodes.contains(&ROOT) {
                     return Ok(fault("invalid"));
@@ -225,7 +397,7 @@ impl Finder {
                 }
                 catalog.pin(&nodes, on)?;
                 catalog.refresh(&self.sync, space).await?;
-                return catalog.current();
+                catalog.current()
             }
             Create {
                 parent,
@@ -242,26 +414,49 @@ impl Finder {
                     return Ok(fault("readonly"));
                 }
                 if catalog.collision(parent, &name, None)? {
-                    return Ok(fault("collision"));
+                    drop(catalog);
+                    return Ok(
+                        match self.repeated_create(parent, &name, path.as_deref()).await? {
+                            Some((item, version)) => self.committed(item.id, version, item).await,
+                            None => fault("collision"),
+                        },
+                    );
                 }
                 let location = catalog.target(space, parent, true)?;
                 drop(catalog);
                 let target = cloud::node(&location.space, location.node).await?;
-                let created = if folder {
-                    transfer.run(target.create_folder(&name)).await?.id()
-                } else {
-                    let (_, stamp, source) =
-                        disk::import_file(&path.ok_or(Error::Changed)?, &self.data)?;
-                    transfer
-                        .run(target.create_file_streaming(
-                            &name,
-                            source,
-                            mirror::options(&name, stamp, None),
-                        ))
-                        .await?
-                        .id()
+                let mut known = Record {
+                    id: ROOT,
+                    parent,
+                    name: name.clone(),
+                    folder,
+                    pinned: dir.pinned,
+                    ..Record::root()
                 };
-                location.visible(created)
+                let mut hash = [0; 32];
+                if folder {
+                    let node = transfer.run(target.create_folder(&name)).await?;
+                    known.id = location.visible(node.id());
+                } else {
+                    let (stamp, source, digest) =
+                        disk::import_hashed(&path.ok_or(Error::Changed)?, &self.data)?;
+                    let options = mirror::options(&name, stamp, None);
+                    known.modified = options.mtime_ms.and_then(|ms| ms.try_into().ok());
+                    let (node, version) = transfer
+                        .run(target.create_file_streaming_with_version(&name, source, options))
+                        .await?;
+                    known.id = location.visible(node.id());
+                    known.size = stamp.len;
+                    known.version = Some(version);
+                    hash = digest.value().unwrap_or(hash);
+                }
+                // Losing this record only affects a repeated request.
+                let _ = self.saves.record(
+                    Request::Create(parent, &name, folder),
+                    &hash,
+                    &Saved::Created(known.id, known.version),
+                );
+                return Ok(self.committed(known.id, known.version, known).await);
             }
             Fetch { node, version } => {
                 let Some(item) = catalog.entry(node)? else {
@@ -323,39 +518,21 @@ impl Finder {
                     drop(catalog);
                     let file = documents::load(&path.ok_or(Error::Changed)?, &self.data)?;
                     let target = cloud::node(&location.space, location.node).await?;
-                    let original = match base {
-                        Some(frontier) => frontier,
-                        None if item.version == Some(version) => {
-                            documents::read(&target, version).await?.frontier
-                        }
-                        None => return Ok(fault("stale")),
-                    };
-                    let saved = match documents::save(&target, &original, &file).await {
-                        // Never blame the filename. The merged document can be
-                        // too large, lack the opened revision, or still wait
-                        // for its current sharing settings.
-                        Err(Error::Sync(fsync_client::Error::InvalidArgument(reason))) => {
-                            return Ok(fault(if reason.contains("limit") {
-                                "size"
-                            } else if reason.contains("revision") {
-                                "stale"
-                            } else {
-                                "unavailable"
-                            }));
-                        }
-                        result => result?,
-                    };
-                    return Ok(self.saved_document(item, &target, &file, &saved).await);
+                    return self.write_document(item, version, target, base, file).await;
                 }
+                let path = path.ok_or(Error::Changed)?;
                 // Content is bound to the observed version. Moving, renaming
                 // or pinning the same node leaves that version untouched.
                 if item.version != Some(version) {
-                    return Ok(fault("stale"));
+                    drop(catalog);
+                    return Ok(match self.repeated_write(&item, version, &path).await? {
+                        Some(saved) => self.committed(node, Some(saved), item).await,
+                        None => fault("stale"),
+                    });
                 }
                 let location = catalog.target(space, node, true)?;
                 drop(catalog);
-                let (_, stamp, source) =
-                    disk::import_file(&path.ok_or(Error::Changed)?, &self.data)?;
+                let (stamp, source, digest) = disk::import_hashed(&path, &self.data)?;
                 let target = cloud::node(&location.space, location.node).await?;
                 let opts = mirror::options(
                     &item.name,
@@ -368,25 +545,25 @@ impl Finder {
                         .await?
                         .media_type,
                 );
-                let version = transfer
+                let modified = opts.mtime_ms.and_then(|ms| ms.try_into().ok());
+                let saved = transfer
                     .run(target.write_if_current(version, source, opts))
                     .await?;
-                return Ok(match self.listed(node).await {
-                    Ok(Some(current)) => {
-                        json!({"item":current, "refetch":current.version != Some(version)})
-                    }
-                    Ok(None) => fault("missing"),
-                    // The edit is stored. Describe it, or Finder would send
-                    // the same edit again and keep it as a conflict copy.
-                    Err(_) => {
-                        let current = Record {
-                            version: Some(version),
-                            size: stamp.len,
-                            ..item
-                        };
-                        json!({"item":current, "refetch":false})
-                    }
-                });
+                if let Ok(hash) = digest.value() {
+                    // Losing this record only affects a repeated request.
+                    let _ = self.saves.record(
+                        Request::Write(node, version),
+                        &hash,
+                        &Saved::File(saved),
+                    );
+                }
+                let known = Record {
+                    size: stamp.len,
+                    modified,
+                    version: Some(saved),
+                    ..item
+                };
+                return Ok(self.committed(node, Some(saved), known).await);
             }
             Move {
                 node,
@@ -407,7 +584,12 @@ impl Finder {
                     return Ok(fault("invalid"));
                 }
                 if current.metadata != metadata {
-                    return Ok(fault("stale"));
+                    // An earlier reply may have been lost after the move.
+                    return Ok(if current.parent == parent && current.name == name {
+                        json!({"item":current})
+                    } else {
+                        fault("stale")
+                    });
                 }
                 if catalog.collision(parent, &name, Some(node))? {
                     return Ok(fault("collision"));
@@ -426,7 +608,12 @@ impl Finder {
                 {
                     return Ok(fault("stale"));
                 }
-                node
+                let known = Record {
+                    parent,
+                    name,
+                    ..current
+                };
+                return Ok(self.committed(node, None, known).await);
             }
             Delete { node, metadata } => {
                 let Some(current) = catalog.entry(node)? else {
@@ -450,12 +637,13 @@ impl Finder {
                 {
                     return Ok(fault("stale"));
                 }
-                return Ok(json!({}));
+                Ok(json!({}))
             }
-        };
-        Ok(self
-            .listed(result)
-            .await?
-            .map_or_else(|| fault("missing"), |r| json!({"item":r})))
+        }
     }
 }
+
+#[cfg(test)]
+mod repeat_tests;
+#[cfg(test)]
+mod tests;

@@ -178,6 +178,28 @@ pub fn import_file(path: &Path, data: &Path) -> Result<(String, Stamp, PutSource
     Ok((name, stamp, source))
 }
 
+/// As [`import_file`], with the digest of the bytes the transfer read.
+pub fn import_hashed(path: &Path, data: &Path) -> Result<(Stamp, PutSource, Digest)> {
+    let (_, file, stamp) = open_import(path, data)?;
+    let (source, digest) = Upload::source(file, stamp);
+    Ok((stamp, source, digest))
+}
+
+/// The digest of a selected file without transferring it.
+pub async fn hash_import(path: &Path, data: &Path) -> Result<(Stamp, [u8; 32])> {
+    let (_, file, stamp) = open_import(path, data)?;
+    let hash = tokio::task::spawn_blocking(move || {
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&file)?;
+        if Stamp::read(&file.metadata()?) != stamp {
+            return Err(Error::Changed);
+        }
+        Ok(hash.finalize().into())
+    })
+    .await??;
+    Ok((stamp, hash))
+}
+
 pub fn open_import(path: &Path, data: &Path) -> Result<(String, File, Stamp)> {
     let invalid = || message("Choose a regular file outside Drive’s application data.");
     let name = path
