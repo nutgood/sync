@@ -37,8 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check Duo display selection and capture deadlines
-        run: python3 -B iOS/Tests/test_duo.py
+      - name: Check Simulator selection, Duo displays and capture deadlines
+        run: |
+          python3 -B iOS/Tests/test_models.py
+          python3 -B iOS/Tests/test_duo.py
       - name: Install Rust targets and list Simulator runtimes
         run: |
           echo "DEVELOPER_DIR=$(xcode-select --print-path)" >> "$GITHUB_ENV"
@@ -56,34 +58,20 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           OMP_THREAD_LIMIT: "1"
         run: |
-          available() {
-            jq -e --arg id "com.apple.CoreSimulator.SimRuntime.$1" \
-              'any(.runtimes[]; .identifier == $id and .isAvailable)' \
-              "$RUNNER_TEMP/runtimes.json" > /dev/null
-          }
+          # Assign first. A failure inside a loop's input would be ignored.
+          selected=$(./iOS/Scripts/models.sh "$RUNNER_TEMP/runtimes.json")
+          models=()
+          while read -r model; do models+=("$model"); done <<< "$selected"
           # Vision cannot reliably perform OCR on the hosted VM. Read the
           # same nine iPad captures on the CPU, with the same geometry checks.
-          if available iOS-27-2; then
+          if [[ " ${models[*]} " == *" tablet "* ]]; then
             command -v tesseract >/dev/null || brew install tesseract
             DRIVE_IOS_TESSERACT=$(command -v tesseract)
             export DRIVE_IOS_TESSERACT
             "$DRIVE_IOS_TESSERACT" --list-langs | grep -x eng
           fi
-          models=()
-          for model in duo iphone tablet; do
-            runtime=iOS-27-2
-            if [[ "$model" == duo ]]; then runtime=iOS-27-2-iPhone19-4; fi
-            if available "$runtime"; then
-              models+=("$model")
-            else
-              echo "Skipped $model because $runtime is absent" >> "$GITHUB_STEP_SUMMARY"
-              echo "::notice::No $runtime Simulator runtime for $model on this runner"
-            fi
-          done
-          if (( ${#models[@]} )); then
-            ./iOS/test.sh "${models[@]}"
-            printf 'Passed %s on iOS 27.2\n' "${models[@]}" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          ./iOS/test.sh "${models[@]}"
+          printf 'Passed %s on iOS 27.2\n' "${models[@]}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
