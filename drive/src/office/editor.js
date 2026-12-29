@@ -64,6 +64,7 @@ Module.uno_main.then(port=>{
       return;
     }
     active=data;
+    let staged=false;
     try {
       if(keys.length) await pending.ready;
       if(data.op==="open"||data.op==="render"||data.op==="convert") {
@@ -72,12 +73,14 @@ Module.uno_main.then(port=>{
           : /^(docx|odt|xlsx|ods|pptx|odp)$/;
         if(!allowed.test(data.ext) || path) throw Error();
         path="/tmp/drive."+data.ext;
+        staged=true;
         FS.writeFile(path,new Uint8Array(await data.blob.arrayBuffer()));
       }
       port.postMessage({id:data.id,op:data.op,ext:data.ext,page:data.page});
     } catch {
       active=null;
-      if(data.op==="open" || data.op==="render") clean();
+      // A rejected command must not erase a document that is already open.
+      if(staged) clean();
       fail(data.id);
     }
   };
