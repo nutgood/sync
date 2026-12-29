@@ -104,8 +104,12 @@ fn self_delivered_invite_with_history() {
     block_on(a.flush()).unwrap();
     let n = block_on(s.node("/new.txt")).unwrap().unwrap();
     assert_eq!(block_on(n.read_all()).unwrap(), b"from bob");
-    // A completed invitation cannot be accepted again.
-    assert!(block_on(b.accept_invite(&inv.link, None)).is_err());
+    // Retrying the same completed invitation must not add a second member.
+    let prior = srv.state.borrow().acceptances[&inv.invite_id].raw.clone();
+    assert_eq!(block_on(b.accept_invite(&inv.link, None)).unwrap(), s.id());
+    assert_eq!(srv.state.borrow().acceptances[&inv.invite_id].raw, prior);
+    assert_eq!(block_on(s.members()).unwrap().len(), 2);
+    assert_eq!(block_on(s.invites()).unwrap()[0].status, "completed");
 }
 
 /// An approving second device must display the signed policy even when
@@ -720,16 +724,15 @@ fn failed_instance_delivery_can_be_resent() {
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].self_delivered);
 
-    // The reply to the invitation itself is lost, so it was never sent. The list has it.
+    // The keyring reply was lost. Reading the signed entry back confirms
+    // the creation, so delivery still runs exactly once.
     lose_reply(&srv, "/v1/keyring");
-    assert!(share().is_err());
-    let listed = block_on(s.invites()).unwrap();
-    assert_eq!(listed.len(), 2);
-    let unsent = listed.iter().find(|i| i.invite_id != invite_id).unwrap();
-    block_on(s.resend_invite(unsent.invite_id)).unwrap();
+    let second = share().unwrap();
+    assert_ne!(second.invite_id, invite_id);
+    assert_eq!(block_on(s.invites()).unwrap().len(), 2);
     assert_eq!(
         srv.state.borrow().invites_sent,
-        [invite_id, unsent.invite_id]
+        [invite_id, second.invite_id]
     );
 
     block_on(s.cancel_invite(invite_id)).unwrap();

@@ -654,7 +654,7 @@ pub(crate) async fn complete(
         });
         return Ok(());
     }
-    crate::membership::add_member(inner, s, c.record, c.with_history, Some(invite)).await
+    finish(inner, s, invite, c, crate::checkpoint::Mode::Foreground).await
 }
 
 /// C-13.4 step 5: whether the policy completes without confirmation.
@@ -664,6 +664,29 @@ fn auto(inner: &Inner, c: &Checked) -> bool {
         AutoComplete::Always => c.warning.is_none() && (!c.has_secret || c.mac_verified),
         AutoComplete::Never => false,
     }
+}
+
+/// Step 6: apply the signed grant to this space and its descendants.
+/// In the background, a deferred invitation stays accepted. Recheck its
+/// status and the policy on the next tick.
+async fn finish(
+    inner: &Inner,
+    s: SpaceId,
+    invite: InviteId,
+    c: Checked,
+    mode: crate::checkpoint::Mode,
+) -> Result<(), Error> {
+    crate::membership::add_member_checked(
+        inner,
+        s,
+        c.record,
+        c.with_history,
+        Some(invite),
+        mode,
+        |_| Ok(()),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Every accepted invitation of the spaces this account administers (C-13.4 triggers:
@@ -713,16 +736,12 @@ pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
             match check(inner, &cell.id, &it).await {
                 Ok(Ok(c)) => {
                     if auto(inner, &c) {
-                        // A deferred invitation stays accepted. Recheck
-                        // its status and the policy on the next tick.
-                        if let Err(Error::Store(e)) = crate::membership::add_member_checked(
+                        if let Err(Error::Store(e)) = finish(
                             inner,
                             cell.id,
-                            c.record,
-                            c.with_history,
-                            Some(it.invite_id),
+                            it.invite_id,
+                            c,
                             crate::checkpoint::Mode::Background,
-                            |_| Ok(()),
                         )
                         .await
                         {
