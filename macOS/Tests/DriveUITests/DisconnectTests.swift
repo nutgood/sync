@@ -279,6 +279,61 @@ final class DisconnectTests: XCTestCase {
         await model.stop()
     }
 
+    func testOfflineDisconnectWarnsEvenWithoutEnumeratedEdits() async throws {
+        try writeStatus("ready", adding: ["online": false])
+        let model = makeModel()
+        try await connect(model)
+        await model.checkUnsentChanges()
+        XCTAssertFalse(model.unsentChanges)
+        for warning in [model.disconnectMessage, model.finderRemovalMessage] {
+            XCTAssertTrue(warning.contains("Drive is offline"))
+            XCTAssertTrue(warning.contains("may not have reached Drive"))
+        }
+        await model.stop()
+    }
+
+    func testRecoveredCopiesInLinkedLocationsStayReachableAfterRemoval() async throws {
+        func location(_ name: String, external: Bool) throws -> ([String: Any], URL) {
+            let root = folder.appendingPathComponent(name, isDirectory: true)
+            let marker = String(repeating: "a", count: 48)
+            let dir = external ? ".drive-local-" + marker.prefix(12) : ".drive-local"
+            let storage = root.appendingPathComponent(dir, isDirectory: true)
+            let recovered = storage.appendingPathComponent("Recovered", isDirectory: true)
+            try FileManager.default.createDirectory(at: recovered, withIntermediateDirectories: true)
+            try Data(marker.utf8).write(to: storage.appendingPathComponent("identity"))
+            let info = try FileManager.default.attributesOfItem(atPath: root.path)
+            let inode = try XCTUnwrap(info[.systemFileNumber] as? NSNumber)
+            return (["path": root.path, "marker": marker, "inode": inode, "external": external], recovered)
+        }
+        let (main, first) = try location("Drive", external: false)
+        let (linked, second) = try location("Project", external: true)
+        let locations: [[String: Any]] = [["id": "link", "name": "Project", "paused": false, "binding": linked]]
+        try Data("work".utf8).write(to: second.appendingPathComponent("work.txt"))
+        try writeStatus("removed", adding: ["binding": main, "locations": locations])
+        let model = makeModel()
+        var opened: [String] = []
+        model.openFolder = { opened.append($0.path); return true }
+        try await connect(model)
+        XCTAssertTrue(model.hasRecoveryFolders)
+        XCTAssertTrue(model.disconnectMessage.contains("Show Recovered Files"))
+        model.showFolder(recovered: true)
+        XCTAssertEqual(opened, [second.path])
+        XCTAssertNil(model.error)
+
+        try Data("other".utf8).write(to: first.appendingPathComponent("other.txt"))
+        opened = []
+        model.showFolder(recovered: true)
+        XCTAssertEqual(opened, [first.path, second.path])
+
+        try writeStatus("login", adding: ["locations": locations])
+        await model.run("refresh", quiet: true)
+        XCTAssertTrue(model.hasRecoveryFolders)
+        opened = []
+        model.showFolder(recovered: true)
+        XCTAssertEqual(opened, [second.path])
+        await model.stop()
+    }
+
     func testAnUnreadableRecoveryFolderStillWarns() async throws {
         let model = makeModel()
         try await connect(model)

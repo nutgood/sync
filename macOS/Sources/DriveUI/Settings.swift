@@ -152,7 +152,7 @@ struct Preferences: View {
 struct RecoveredFilesButton: View {
     @EnvironmentObject private var model: DriveModel
     var body: some View {
-        if model.status?.binding != nil {
+        if model.hasRecoveryFolders {
             Button("Show Recovered Files") { model.showFolder(recovered: true) }
         }
     }

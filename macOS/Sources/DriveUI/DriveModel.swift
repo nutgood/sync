@@ -64,6 +64,7 @@ package final class DriveModel: ObservableObject {
     private var finderPreference: String { "DriveFinderOff." + (enrollment?.finderID ?? "") }
     var finderSystem: FinderSystem?
     var reveal: ([URL]) -> Void = { NSWorkspace.shared.activateFileViewerSelecting($0) }
+    var openFolder: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     @Published var library = Library() {
         didSet { updateOfflineIDs() }
     }
@@ -436,10 +437,26 @@ package final class DriveModel: ObservableObject {
     }
 
     func showFolder(recovered: Bool = false) {
+        if recovered {
+            // The per-location menus disappear on sign-out. Check the
+            // same folders as the disconnect warning, including links.
+            let folders = recoveryFolders
+            let copies = folders.filter { $0.files == .present }.compactMap { $0.url }
+            var failed = folders.contains { $0.files == .unreadable }
+            if copies.isEmpty, !failed, let empty = folders.first?.url {
+                failed = !openFolder(empty)
+            } else {
+                for folder in copies {
+                    if !openFolder(folder) { failed = true }
+                }
+            }
+            if failed { error = "Drive couldn’t open all Recovered Files. Check that each disk is connected and readable." }
+            return
+        }
         guard let binding = status?.binding else { return }
         do {
-            let folder = try binding.checkedRoot(recovered: recovered)
-            if !NSWorkspace.shared.open(folder) { error = "The Drive folder is unavailable. Reconnect its disk and try again." }
+            let folder = try binding.checkedRoot()
+            if !openFolder(folder) { error = "The Drive folder is unavailable. Reconnect its disk and try again." }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -600,12 +617,17 @@ package final class DriveModel: ObservableObject {
     }
 
     /// Drive can't show these copies any more once it is disconnected.
-    private var recoveredFiles: RecoveredFiles {
-        let bindings = [status?.binding].compactMap { $0 } + (status?.locations ?? []).map(\.binding)
-        let found = bindings.map { binding in
-            (try? binding.checkedRoot(recovered: true)).map(RecoveredFiles.check) ?? .unreadable
+    private var recoveryBindings: [FolderIdentity] {
+        [status?.binding].compactMap { $0 } + (status?.locations ?? []).map(\.binding)
+    }
+
+    var hasRecoveryFolders: Bool { !recoveryBindings.isEmpty }
+
+    private var recoveryFolders: [(url: URL?, files: RecoveredFiles)] {
+        recoveryBindings.map { binding in
+            let url = try? binding.checkedRoot(recovered: true)
+            return (url, url.map(RecoveredFiles.check) ?? .unreadable)
         }
-        return found.contains(.present) ? .present : found.contains(.unreadable) ? .unreadable : .empty
     }
 
     /// Why this Mac may have changes that Drive never received. Every step
@@ -615,6 +637,8 @@ package final class DriveModel: ObservableObject {
         switch status?.phase {
         case "ready" where status?.paused == true:
             return "Drive is paused. \(missed) To send them, resume sync and wait until Drive is up to date."
+        case "ready" where status?.online == false:
+            return "Drive is offline. Changes made on this Mac may not have reached Drive. To send them, reconnect and wait until Drive is up to date."
         case "login" where status?.hasProfile == true:
             return "Drive is signed out. \(missed) To send them, sign in again and wait until Drive is up to date."
         case "removed", "restricted":
@@ -633,12 +657,12 @@ package final class DriveModel: ObservableObject {
     var disconnectMessage: String {
         var parts = [unsentWarning, status?.unsavedWarning].compactMap { $0 }
         parts.append("Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder.")
-        switch recoveredFiles {
-        case .empty: break
-        case .present:
-            parts.append("Recovered Files stay in a hidden folder that Drive can’t open afterwards. Choose Show Recovered Files and copy what you need first.")
-        case .unreadable:
-            parts.append("Drive couldn’t check Recovered Files. Copies there stay in a hidden folder that Drive can’t open afterwards.")
+        let folders = recoveryFolders
+        if folders.contains(where: { $0.files == .present }) {
+            parts.append("Recovered Files stay in hidden folders that Drive can’t open afterwards. Choose Show Recovered Files and copy what you need first.")
+        }
+        if folders.contains(where: { $0.files == .unreadable }) {
+            parts.append("Drive couldn’t check Recovered Files in every location. Reconnect any missing disks and check those folders before disconnecting.")
         }
         return parts.joined(separator: "\n\n")
     }
