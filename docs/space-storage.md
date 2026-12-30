@@ -1053,9 +1053,12 @@ temporary directory inside each mount with support for mode `0700`,
 a separate PostgreSQL database
 for each case and a random prefix in a temporary FoundationDB instance.
 Omit optional flags to mark their combinations as untested.
-If the SMB share ignores case, the script also checks renames such as
-`photos` to `Photos` in both directions. This extra check runs before
-the matrix and prints its result in the terminal.
+With NFS, the script also checks that an open file stays readable while
+the filesystem library replaces or moves it. If the SMB share ignores
+case, the script tests renames such as `photos` to `Photos` in both
+directions and checks that the library keeps file IDs stable.
+These checks run before the matrix. They print their results in the
+terminal and count toward the exit status. The CSV covers the matrix only.
 
 ```sh
 python3 scripts/test-storage.py --foundationdb \

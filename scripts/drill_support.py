@@ -11,22 +11,30 @@ OBJECTS = "rustfs/rustfs:1.1.0"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def e2e_binary(foundationdb):
+def _build_test(target, *args):
     built = subprocess.check_output(
-        [
-            "cargo", "test", "--locked", "--test", "e2e",
-            "--no-run", "--message-format=json-render-diagnostics",
-            *(["-p", "fsync-e2e", "--features", "fsync-server/foundationdb"]
-              if foundationdb else ["--workspace"]),
-        ],
+        ["cargo", "test", "--locked", *args, "--no-run", "--message-format=json-render-diagnostics"],
         cwd=ROOT,
         text=True,
     )
     return next(
-        x["executable"]
-        for x in map(json.loads, built.splitlines())
-        if x.get("executable") and x["target"]["name"] == "e2e"
+        obj["executable"]
+        for obj in map(json.loads, built.splitlines())
+        if obj.get("executable") and obj["target"]["name"] == target
     )
+
+
+def e2e_binary(foundationdb):
+    return _build_test(
+        "e2e", "--test", "e2e",
+        *(["-p", "fsync-e2e", "--features", "fsync-server/foundationdb"]
+          if foundationdb else ["--workspace"]),
+    )
+
+
+def server_lib_binary(foundationdb):
+    features = "testing,foundationdb" if foundationdb else "testing"
+    return _build_test("fsync_server", "-p", "fsync-server", "--lib", "--features", features)
 
 
 def timeout_output(error):
@@ -71,28 +79,7 @@ def wait_for(label, check, seconds=60):
 
 
 def test_binary(*features, target="failover"):
-    built = subprocess.check_output(
-        [
-            "cargo",
-            "test",
-            "--locked",
-            "--release",
-            "-p",
-            "fsync-server",
-            *features,
-            "--test",
-            target,
-            "--no-run",
-            "--message-format=json-render-diagnostics",
-        ],
-        cwd=ROOT,
-        text=True,
-    )
-    return next(
-        obj["executable"]
-        for obj in map(json.loads, built.splitlines())
-        if obj.get("executable") and obj["target"]["name"] == target
-    )
+    return _build_test(target, "--release", "-p", "fsync-server", *features, "--test", target)
 
 
 def provision_s3(tmp, container):

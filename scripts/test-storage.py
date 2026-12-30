@@ -10,7 +10,9 @@ import secrets
 import tempfile
 from pathlib import Path
 
-from drill_support import containers, docker, e2e_binary, provision_s3, run_exact, wait_for
+from drill_support import (
+    containers, docker, e2e_binary, provision_s3, run_exact, server_lib_binary, wait_for,
+)
 
 
 def check(executable, env, metadata, medium, layout, mode, assignment):
@@ -32,6 +34,34 @@ def check(executable, env, metadata, medium, layout, mode, assignment):
         args = ["--ignored"]
     print(f"{layout} / {metadata} / {medium} / {mode} / {assignment}", flush=True)
     return run_exact(executable, f"storage::{case}", *args, env=env)
+
+
+def mount_checks(executable, mounts, clean, foundationdb):
+    """Check the native pools and the separate filesystem library on real mounts."""
+    failures = []
+    library = []
+    if (nfs := mounts["nfs"]) is not None:
+        library.append(("filesystem::tests::native_nfs_round_trip",
+                        dict(clean, FSYNC_TEST_NATIVE_NFS=str(nfs.resolve()))))
+    if (share := mounts["smb"]) is not None:
+        # Probe in a fresh directory. Case-sensitive shares still run the matrix.
+        with tempfile.TemporaryDirectory(dir=share) as probe:
+            (Path(probe) / "Probe").touch()
+            ignores_case = (Path(probe) / "pROBE").exists()
+        if ignores_case:
+            env = dict(clean, FSYNC_TEST_MOUNT="smb", FSYNC_CASEFOLD_DIR=str(share.resolve()))
+            case = "storage::renames::spellings_on_a_real_volume_that_ignores_case"
+            if not run_exact(executable, case, "--ignored", env=env):
+                failures.append(case)
+            library.append(("filesystem::tests::a_new_spelling_keeps_the_item_on_storage_that_ignores_case", env))
+        else:
+            print("SMB is case-sensitive. Skipping the case-only rename checks.", flush=True)
+    if library:
+        server = server_lib_binary(foundationdb)
+        for case, env in library:
+            if not run_exact(server, case, "--ignored", env=env):
+                failures.append(case)
+    return failures
 
 
 def run():
@@ -57,19 +87,7 @@ def run():
     for case in ["native_approval", "native_disk_roundtrip"]:
         if not run_exact(executable, "storage::" + case, env=clean):
             raise SystemExit(f"Failed or missing test storage::{case}")
-    failures = []
-    if (share := mounts["smb"]) is not None:
-        # A case-sensitive server can still run the regular matrix. Probe in
-        # a fresh directory and leave the rest of the share alone.
-        with tempfile.TemporaryDirectory(dir=share) as probe:
-            (Path(probe) / "Probe").touch()
-            if (Path(probe) / "pROBE").exists():
-                env = dict(clean, FSYNC_TEST_MOUNT="smb", FSYNC_CASEFOLD_DIR=str(share.resolve()))
-                case = "storage::renames::spellings_on_a_real_volume_that_ignores_case"
-                if not run_exact(executable, case, "--ignored", env=env):
-                    failures.append(case)
-            else:
-                print("SMB is case-sensitive. Skipping the case-only rename check.", flush=True)
+    failures = mount_checks(executable, mounts, clean, args.foundationdb)
     with contextlib.ExitStack() as cleanup:
         tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         _, container = containers(tmp, cleanup)

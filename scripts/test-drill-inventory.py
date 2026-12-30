@@ -5,7 +5,9 @@ import io
 import json
 import runpy
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from drill_inventory import (
@@ -104,6 +106,48 @@ class Inventory(unittest.TestCase):
             self.assertIn("FSYNC_TEST_DATABASE_URL_FILE", call.kwargs["env"])
         self.assertNotIn("FSYNC_TEST_S3_PREFIX", single.kwargs["env"])
         self.assertIn("FSYNC_TEST_S3_PREFIX", shared.kwargs["env"])
+
+    def test_storage_runs_both_mount_libraries_and_reports_missing_cases(self):
+        script = str(ROOT / "scripts/test-storage.py")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("drill_support.server_lib_binary", return_value="server") as build,
+            patch("drill_support.run_exact", return_value=False) as run,
+        ):
+            check = runpy.run_path(script)["mount_checks"]
+            mounts = {name: Path(tmp, name) for name in ("nfs", "smb")}
+            for path in mounts.values():
+                path.mkdir()
+            with patch.object(Path, "exists", return_value=True):
+                failed = check("e2e", mounts, {}, True)
+            build.assert_called_once_with(True)
+            env = {"FSYNC_TEST_MOUNT": "smb", "FSYNC_CASEFOLD_DIR": str(mounts["smb"].resolve())}
+            expected = [
+                ("e2e", "storage::renames::spellings_on_a_real_volume_that_ignores_case", env),
+                ("server", "filesystem::tests::native_nfs_round_trip",
+                 {"FSYNC_TEST_NATIVE_NFS": str(mounts["nfs"].resolve())}),
+                ("server", "filesystem::tests::a_new_spelling_keeps_the_item_on_storage_that_ignores_case", env),
+            ]
+            self.assertCountEqual(failed, [case for _, case, _ in expected])
+            for exe, case, env in expected:
+                run.assert_any_call(exe, case, "--ignored", env=env)
+            self.assertEqual(run.call_count, len(expected))
+            self.assertEqual(list(mounts["smb"].iterdir()), [])
+
+    def test_storage_skips_mount_checks_without_nfs_or_case_folding(self):
+        script = str(ROOT / "scripts/test-storage.py")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("drill_support.server_lib_binary") as build,
+            patch("drill_support.run_exact") as run,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            check = runpy.run_path(script)["mount_checks"]
+            with patch.object(Path, "exists", return_value=False):
+                for share in (None, Path(tmp)):
+                    self.assertEqual(check("e2e", {"nfs": None, "smb": share}, {}, False), [])
+            build.assert_not_called()
+            run.assert_not_called()
 
     def test_a_timeout_identifies_the_case(self):
         output = io.StringIO()
