@@ -4385,8 +4385,10 @@ a rename, have succeeded. It is cleared when a put fails after its rename. Open 
   Only a primary key holder may request removal of another device. The client
   checks this before storing a request. Older builds could queue a refused
   removal. A device without that key discards the request, including when
-  it gains its first primary grant by pairing. The first browser on a
-  server-readable account already holds the primary key. It can remove
+  it gains its first primary grant by pairing. Refreshing the list of
+  devices can show approval before the browser finishes pairing. The
+  browser still refuses removals until that final step. The first browser
+  on a server-readable account already holds the primary key. It can remove
   devices before the recovery ceremony, but it cannot yet approve a
   pairing request. An app can still rotate its own key.
   Before the first `remove-device`, a `meta."revoke-duty"` row `{devices, put_blob, primary_gen}` is

@@ -1204,6 +1204,88 @@ fn the_first_readable_browser_can_resume_removing_another_device() {
     })
 }
 
+/// A browser can refresh its device list after approval but before it has
+/// finished pairing. An old, refused removal must never become actionable.
+#[test]
+fn a_pending_upgrade_cannot_replay_a_refused_removal() {
+    use fsync_client::store::{RevokeDuty, meta_key, table};
+    use fsync_client::{EnrollmentOutcome, LocalStore, WriteBatch};
+    use fsync_proto::codec::Encode;
+
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let person = env.person("pending@example.org");
+        let primary = env
+            .account(&person, "primary", DeviceOpts::http_only())
+            .await;
+        let fsync_client::AccountStatus::Ready {
+            device_id: target, ..
+        } = primary.sync.account_status()
+        else {
+            panic!("the account creator must be enrolled");
+        };
+        let quiet = DeviceOpts {
+            run: false,
+            ..DeviceOpts::http_only()
+        };
+        for flush_first in [true, false] {
+            let browser = env.device(&person, "browser", quiet.clone()).await;
+            browser.sync.sign_in_plaintext().await.unwrap();
+            let request = browser
+                .sync
+                .request_enrollment(KeyChoice::Primary)
+                .await
+                .unwrap();
+            let stopped = browser.stop().await;
+            {
+                // Older builds could leave an unsupported request in the store.
+                let store = fsync_client_native::FileStore::open(stopped.dir.path()).unwrap();
+                let mut batch = WriteBatch::default();
+                let pending = RevokeDuty {
+                    devices: vec![target],
+                    put_blob: true,
+                    primary_gen: 0,
+                };
+                batch.put(table::META, meta_key::REVOKE_DUTY, pending.to_cbor());
+                store.commit(batch).await.unwrap();
+            }
+            primary
+                .sync
+                .devices()
+                .approve(&request.enrollment_id, KeyChoice::Primary)
+                .await
+                .unwrap();
+            let browser = stopped.start(&env).await;
+            let devices = browser.sync.devices();
+            devices.list().await.unwrap();
+            assert!(browser.sync.plaintext_only());
+            assert!(devices.revocation_pending().await.unwrap());
+            if flush_first {
+                browser.flush().await;
+                assert!(!devices.revocation_pending().await.unwrap());
+                let listed = devices.list().await.unwrap();
+                assert!(listed.iter().any(|d| d.device_id == target));
+            }
+            assert!(!devices.can_remove());
+            assert!(matches!(
+                devices.revoke(target).await,
+                Err(fsync_client::Error::InvalidArgument(_))
+            ));
+            assert_eq!(
+                browser.sync.await_enrollment().await.unwrap(),
+                EnrollmentOutcome::Approved {
+                    key: KeyChoice::Primary
+                }
+            );
+            assert!(devices.can_remove());
+            assert!(!devices.revocation_pending().await.unwrap());
+            browser.flush().await;
+            let listed = devices.list().await.unwrap();
+            assert!(listed.iter().any(|d| d.device_id == target));
+        }
+    });
+}
+
 #[test]
 fn device_approval_upgrades_in_place_without_discarding_plaintext_work() {
     use fsync_client::EnrollmentOutcome;

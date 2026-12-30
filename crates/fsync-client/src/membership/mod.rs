@@ -1135,6 +1135,14 @@ async fn save_revoke_duty(inner: &Inner, d: Option<&RevokeDuty>) -> Result<(), E
     Ok(())
 }
 
+/// A pairing approval can appear in the chain before the browser finishes
+/// enrollment locally. Only the browser that created a server-readable
+/// account already has a primary grant and a pending recovery ceremony.
+pub(crate) fn can_remove(inner: &Inner, chain: &AccountState, device: &DeviceId) -> bool {
+    (!inner.plaintext_only() || inner.master_pending.borrow().is_some())
+        && chain.is_primary_holder(device)
+}
+
 /// C-14.4 for `devices`: the duty is made durable first (merged with one still pending),
 /// then run; see [`run_revoke`].
 async fn revoke_devices(inner: &Inner, devices: &[DeviceId]) -> Result<RevokeOutcome, Error> {
@@ -1145,7 +1153,7 @@ async fn revoke_devices(inner: &Inner, devices: &[DeviceId]) -> Result<RevokeOut
         ));
     }
     let chain = crate::account::onboard::own_chain(inner).await?;
-    if !chain.is_primary_holder(&id.device_id()) {
+    if !can_remove(inner, &chain, &id.device_id()) {
         return Err(Error::InvalidArgument(
             "Use a device with the primary account key to remove another device.".into(),
         ));
@@ -1194,7 +1202,7 @@ pub(crate) async fn resume_revocation(inner: &Inner) -> Result<(), Error> {
         let Some(chain) = chain else {
             return Ok(());
         };
-        if !chain.is_primary_holder(&id.device_id()) {
+        if !can_remove(inner, &chain, &id.device_id()) {
             save_revoke_duty(inner, None).await?;
             pending = None;
         }

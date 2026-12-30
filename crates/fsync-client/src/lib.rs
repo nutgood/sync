@@ -1400,14 +1400,14 @@ impl Devices {
         entry.removed_n.is_none().then(|| entry.label.clone())
     }
 
-    /// Whether this device holds the primary key and may remove other
-    /// devices. Call [`Self::list`] first to refresh this display hint.
-    /// Changes check the chain again.
+    /// Whether this device may remove other devices. An approved pairing
+    /// must finish on this device first. Call [`Self::list`] to refresh this
+    /// display hint. Changes check the chain again.
     pub fn can_remove(&self) -> bool {
         self.inner.ready_identity().is_ok_and(|id| {
             self.inner
                 .chain(&id.account_id())
-                .is_some_and(|chain| chain.is_primary_holder(&id.device_id()))
+                .is_some_and(|chain| membership::can_remove(&self.inner, &chain, &id.device_id()))
         })
     }
 
