@@ -569,6 +569,12 @@ pub(crate) async fn child_of_kind(
     }
 }
 
+// A walk keeps at most one batch of decoded records in addition to its
+// output. Empty listing seeks need only their 17-byte prefixes, so we
+// can share reads across more parents without holding more records.
+const RECORD_BATCH: usize = 512;
+const LISTING_BATCH: usize = 1024;
+
 /// Read a page of names and their records together. The provisional tree is
 /// immutable for the walk, so every name must point to the same live child.
 pub(crate) async fn visit_children(
@@ -578,10 +584,9 @@ pub(crate) async fn visit_children(
     mut remaining: usize,
     mut visit: impl FnMut(String, NodeId, fsync_tree::NodeRecord),
 ) -> Result<(), Error> {
-    const PAGE: usize = 512;
     let mut cursor = after.map(|(name, id)| (name.to_owned(), id));
     while remaining > 0 {
-        let count = remaining.min(PAGE);
+        let count = remaining.min(RECORD_BATCH);
         let rows = state
             .children(
                 parent,
@@ -618,8 +623,6 @@ pub(crate) async fn visit_children(
     Ok(())
 }
 
-const WALK_BATCH: usize = 256;
-
 /// A listing starts at a key that no entry can equal. Looking up several
 /// such keys together warms the first page of each range, even for empty
 /// folders. The normal scan still merges the overlay and checks the entries.
@@ -645,7 +648,7 @@ pub(crate) async fn walk_records<S: PageStore>(
     state: &TreeState<S>,
     queue: impl Iterator<Item = NodeId>,
 ) -> Result<Vec<Option<fsync_tree::NodeRecord>>, Error> {
-    let ids: Vec<_> = queue.take(WALK_BATCH).collect();
+    let ids: Vec<_> = queue.take(RECORD_BATCH).collect();
     let records = state.records_by_id(&ids).await.map_err(tree_err)?;
     let folders = ids.into_iter().zip(&records).filter_map(|(id, rec)| {
         let rec = rec.as_ref()?;
@@ -663,7 +666,7 @@ pub(crate) async fn live_descendants(
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::from([root]);
     while !queue.is_empty() {
-        let parents: Vec<_> = queue.drain(..queue.len().min(WALK_BATCH)).collect();
+        let parents: Vec<_> = queue.drain(..queue.len().min(LISTING_BATCH)).collect();
         prefetch_listings(state, parents.iter().copied()).await?;
         for parent in parents {
             visit_children(state, parent, None, usize::MAX, |_, id, record| {

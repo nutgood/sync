@@ -586,7 +586,7 @@ fn cold_listings_read_records_together() {
 #[test]
 fn cold_subtree_walks_batch_both_records_and_listing_seeks() {
     use fsync_tree::{Input, NodeId, OpPos, Outcome, TreeOp, kind};
-    const CHILDREN: usize = 257;
+    const CHILDREN: usize = 513;
     let email = "walks@example.org";
     let (srv, a, s) = setup(email);
     let padding = "x".repeat(360);
