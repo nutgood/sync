@@ -2,6 +2,7 @@
 """Check the coverage gate without needing a database or the Rust toolchain."""
 import contextlib
 import io
+import runpy
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from drill_inventory import (
     SHARED,
     select,
 )
-from drill_support import run_exact
+from drill_support import ROOT, run_exact
 
 
 def cases(*patterns):
@@ -43,6 +44,22 @@ class Inventory(unittest.TestCase):
         case = "store_foundation::new_ordering_check"
         selected = select(self.feature | {case}, foundationdb=True)
         self.assertIn(case, selected["foundationdb"])
+
+    def test_postgres_runs_named_cases_in_the_workspace(self):
+        check = runpy.run_path(str(ROOT / "scripts/test-postgres.py"))["check"]
+        tests = {"single": ("database", "read"), "shared": ("cluster", "write")}
+        groups = {"database": ["single"], "cluster": ["shared"]}
+        passed = subprocess.CompletedProcess([], 0, stdout="1 passed;")
+        with patch("subprocess.run", return_value=passed) as run:
+            with contextlib.redirect_stdout(io.StringIO()):
+                check(tests, groups, lambda name: name, {"FSYNC_TEST_S3_BUCKET": "bucket"})
+        single, shared = run.call_args_list
+        for call, (exe, name) in zip([single, shared], tests.values(), strict=True):
+            self.assertEqual(call.args[0], [exe, "--ignored", "--exact", name])
+            self.assertEqual(call.kwargs["cwd"], ROOT)
+            self.assertIn("FSYNC_TEST_DATABASE_URL_FILE", call.kwargs["env"])
+        self.assertNotIn("FSYNC_TEST_S3_PREFIX", single.kwargs["env"])
+        self.assertIn("FSYNC_TEST_S3_PREFIX", shared.kwargs["env"])
 
     def test_a_timeout_identifies_the_case(self):
         output = io.StringIO()

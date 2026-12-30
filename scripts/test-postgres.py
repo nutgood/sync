@@ -19,7 +19,8 @@ import tempfile
 import time
 
 from drill_inventory import ignored, select
-from drill_support import containers, docker, provision_s3, wait_for
+from drill_support import ROOT, containers, docker, provision_s3, wait_for
+
 
 def start_database(tmp, container):
     """Start PostgreSQL and return a function that creates a new database."""
