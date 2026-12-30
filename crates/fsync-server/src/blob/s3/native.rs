@@ -540,6 +540,42 @@ impl Keys {
         Ok(stage)
     }
 
+    /// A prefix discovered through its children has no life of its own.
+    /// Keep it visible if Drive is about to remove its last child. Do not
+    /// shadow a marker that another application owns.
+    pub async fn keep_folder(&self, path: &str) -> Checked<()> {
+        self.store.check().await.map_err(|_| Failure::Identity)?;
+        let _slot = self
+            .store
+            .permit()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
+        let marker = ordinary(&self.dirs, path)?;
+        match self.store.objects.head(&marker).await {
+            Ok(_) => return Ok(()),
+            Err(Error::NotFound { .. }) => {}
+            Err(_) => return Err(Failure::Unavailable),
+        }
+        let key = ordinary(&self.files, path)?;
+        match self.store.objects.head(&key).await {
+            Err(Error::NotFound { .. }) => {}
+            Ok(_) => return Err(Failure::Collision),
+            Err(_) => return Err(Failure::Unavailable),
+        }
+        let files = self.inside(&self.files, &key).await?;
+        let dirs = self.inside(&self.dirs, &marker).await?;
+        if files.marker.is_some() || dirs.marker.is_some() {
+            return Ok(());
+        }
+        if !files.contents && !dirs.contents {
+            // An outside writer has already removed the whole prefix.
+            return Err(Failure::Changed);
+        }
+        self.wire
+            .request(&marker, None, Some(&Staged::new(self.scratch.path())?))
+            .await
+    }
+
     pub async fn mkdir(&self, path: &str) -> Checked<Revision> {
         self.confirm_missing(path).await?;
         let key = ordinary(&self.dirs, path)?;

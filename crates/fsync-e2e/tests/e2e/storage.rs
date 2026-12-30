@@ -2055,6 +2055,52 @@ mod native_peer {
     }
 }
 
+/// No marker exists for these two prefixes. Removing the last object
+/// through Drive must leave both folders in place across later scans.
+#[cfg(target_os = "linux")]
+async fn empty_bucket_folder(
+    env: &TestEnv,
+    space: &fsync_client::Space,
+    device: &fsync_e2e::TestDevice,
+    volume: &native_peer::Volume,
+) {
+    if !matches!(volume, native_peer::Volume::Bucket(..)) {
+        return;
+    }
+    let id = space.id();
+    let path = "Imports/Reports/Only.txt";
+    volume.write(id, path, Some(b"only file".to_vec())).await;
+    published(env, space).await;
+    device.flush().await;
+    let reports = space.node("/Imports/Reports").await.unwrap().unwrap();
+    let file = space.node(&format!("/{path}")).await.unwrap().unwrap();
+    file.delete().await.unwrap();
+    device.flush().await;
+    for pass in 0..4 {
+        native_scan(env, space).await;
+        device.flush().await;
+        let current = space.node("/Imports/Reports").await.unwrap();
+        assert_eq!(
+            current.map(|n| n.id()),
+            Some(reports.id()),
+            "lost empty folder on pass {pass}"
+        );
+        assert!(volume.read(id, path).await.is_none());
+    }
+    published(env, space).await;
+    restored_tree(env, id, None).await.unwrap();
+    space
+        .node("/Imports")
+        .await
+        .unwrap()
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    device.flush().await;
+    published(env, space).await;
+}
+
 /// A storage service can lose the response after accepting our write.
 /// A later edit, rename or deletion must not resurrect the old path or
 /// introduce an extra head. Actual changes on the mount still import.
@@ -2259,6 +2305,7 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     peer.flush().await;
     assert!(b.node(&format!("/{moved}")).await.unwrap().is_none());
     interrupted_exports(&env, &b, &peer, &external).await;
+    empty_bucket_folder(&env, &b, &peer, &external).await;
     let check = b"visible only after approving the new destination";
     let fresh = put(&b, "/Keep.txt", check).await;
     peer.flush().await;

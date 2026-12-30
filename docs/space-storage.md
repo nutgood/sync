@@ -199,8 +199,11 @@ deleted it in Drive. If the bytes differ, Sync uses the last confirmed
 version to check for competing edits and keeps both versions when needed.
 A second complete scan and an independent absence check are required to
 move a missing file to Trash. Other changes don't wait for that second
-scan. Drive documents and separately shared folders never appear in the
-tree. If someone removes a folder that still holds one, Sync moves the missing
+scan. In S3, a folder may exist only because it contains a file. When
+you remove the last file in Drive, Sync saves a private directory record
+so the empty folder stays in Drive.
+
+Drive documents and separately shared folders never appear in the tree. If someone removes a folder that still holds one, Sync moves the missing
 files to Trash and creates the folder again. A lost mount, a replaced root or
 a failed bucket listing stops
 publication. Restore the original storage and check the

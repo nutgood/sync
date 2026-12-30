@@ -1121,6 +1121,47 @@ impl Pass<'_> {
         self.retire().await
     }
 
+    /// Plan this before removing anything, since deleting a nested key
+    /// can make several implicit S3 directories disappear at once.
+    async fn keep_empty_folders(&mut self, stale: &[String]) -> Checked<()> {
+        let mut parents = BTreeSet::new();
+        for path in stale {
+            let (parent, _) = tree::parts(path)?;
+            if self
+                .view
+                .live
+                .get(parent)
+                .is_some_and(|item| item.kind == NodeKind::Folder)
+                && self.disk.get(parent).is_some_and(|ext| ext.folder)
+            {
+                parents.insert(parent);
+            }
+        }
+        for parent in parents {
+            let prefix = format!("{parent}/");
+            if self.covers(parent)
+                || self
+                    .view
+                    .live
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(name, _)| name.starts_with(&prefix))
+            {
+                continue;
+            }
+            self.lease.fence().await?;
+            let kept = match &self.tree {
+                Tree::S3(store) => store.keep_folder(parent).await,
+                #[cfg(target_os = "linux")]
+                Tree::Disk(_) => return Ok(()),
+            };
+            if let Err(e) = kept {
+                self.isolate(parent, e).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Remove paths that left the Sync tree. An item that moved keeps its
     /// old external copy until the new one is readable.
     async fn retire(&mut self) -> Checked<()> {
@@ -1139,6 +1180,9 @@ impl Pass<'_> {
             .filter(|path| !self.view.live.contains_key(*path))
             .cloned()
             .collect();
+        if matches!(self.tree, Tree::S3(_)) {
+            self.keep_empty_folders(&stale).await?;
+        }
         for path in stale {
             let old = &self.previous[&path];
             if kept.contains(&old.node) || self.uncertain(&path) || self.below(&path) {
