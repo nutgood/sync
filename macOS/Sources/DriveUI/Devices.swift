@@ -94,6 +94,20 @@ struct DevicesView: View {
                     if let notice {
                         Text(notice).foregroundStyle(.secondary)
                     }
+                    if let deadline = model.status?.resetDate {
+                        Section("Account reset") {
+                            Text("You’ll lose access to your files on \(deadline.formatted(date: .abbreviated, time: .shortened)).")
+                            if devices.canCancelReset == true {
+                                Button("Cancel account reset") {
+                                    Task {
+                                        if await model.run("cancelReset") != nil { notice = "Account reset cancelled." }
+                                    }
+                                }.disabled(busy)
+                            } else {
+                                Text("Open Drive on a device with the primary account key to cancel the reset.")
+                            }
+                        }
+                    }
                     if devices.revoking {
                         Label("Device removal is pending. Sync will retry key updates.", systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)

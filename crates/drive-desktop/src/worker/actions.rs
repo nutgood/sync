@@ -217,6 +217,10 @@ impl Worker {
                 self.detail = None;
             }
             Devices => return Ok(Some(self.list_devices().await?)),
+            CancelReset => {
+                self.devices()?;
+                self.session()?.recovery().cancel_reset().await?;
+            }
             ApproveDevice { request } => self.approve_device(request).await?,
             DeclineDevice { enrollment } => self.devices()?.decline(&enrollment).await?,
             RemoveDevice { device, warned } => {
@@ -667,7 +671,7 @@ impl Worker {
         }
         if let Some(sync) = self.conn.as_ref() {
             sync.shutdown();
-            if !self.removed && matches!(sync.account_status(), AccountStatus::Ready { .. }) {
+            if !self.removed && matches!(sync.device_status(), AccountStatus::Ready { .. }) {
                 self.network.pause(false);
                 let _ = tokio::time::timeout(Duration::from_secs(5), sync.sign_out()).await;
             }

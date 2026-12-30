@@ -94,6 +94,7 @@ enum Command {
     Pair,
     CancelPair,
     Devices,
+    CancelReset,
     ApproveDevice {
         request: fsync_client::EnrollmentRequest,
     },
@@ -561,7 +562,7 @@ impl Worker {
         p = self.profile()?;
         self.detail = None;
         let s = self.session()?;
-        match s.account_status() {
+        match s.device_status() {
             AccountStatus::Ready { .. }
                 if p.has_primary || (p.readable_home && s.plaintext_only()) =>
             {
@@ -610,7 +611,7 @@ impl Worker {
         self.pairing = Some(tokio::task::spawn_local(async move {
             let waiting = || {
                 s.pending_upgrade().is_some()
-                    || matches!(s.account_status(), AccountStatus::PendingEnrollment { .. })
+                    || matches!(s.device_status(), AccountStatus::PendingEnrollment { .. })
             };
             let result = loop {
                 match net.resumable(async || s.await_enrollment().await).await {
@@ -670,7 +671,7 @@ impl Worker {
         // An enrollment that never finished can start over.
         if !self.removed
             && (profile.has_primary || profile.space.is_some())
-            && matches!(self.session()?.account_status(), AccountStatus::NoAccount)
+            && matches!(self.session()?.device_status(), AccountStatus::NoAccount)
             && self.session()?.devices().removed().await?
         {
             self.device_removed()?;
@@ -685,7 +686,7 @@ impl Worker {
         let mut profile = self.profile()?;
         let sync = self.session()?.clone();
         if !(profile.has_primary || (profile.readable_home && sync.plaintext_only()))
-            || !matches!(sync.account_status(), AccountStatus::Ready { .. })
+            || !matches!(sync.device_status(), AccountStatus::Ready { .. })
         {
             self.phase = "restricted";
             return Ok(());

@@ -61,10 +61,27 @@ struct DevicesView: View {
     @State private var selection: PairingRequest?
     @State private var checked = false
     @State private var removal: ConnectedDevice?
+    @State private var cancellingReset = false
 
     var body: some View {
         List {
             if let devices {
+                if let deadline = drive.status?.resetDate {
+                    Section("Account reset") {
+                        Text("You’ll lose access to your files on \(deadline.formatted(date: .abbreviated, time: .shortened)).")
+                        if devices.canCancelReset == true {
+                            Button("Cancel account reset") {
+                                cancellingReset = true
+                                Task {
+                                    _ = await drive.run("cancelReset")
+                                    cancellingReset = false
+                                }
+                            }.disabled(cancellingReset)
+                        } else {
+                            Text("Open Drive on a device with the primary account key to cancel the reset.")
+                        }
+                    }
+                }
                 if !devices.requests.isEmpty {
                     Section("Waiting for approval") {
                         ForEach(devices.requests) { request in

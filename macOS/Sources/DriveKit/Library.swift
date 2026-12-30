@@ -219,6 +219,7 @@ package struct PairingRequest: Codable, Identifiable, Hashable {
 }
 
 package struct DeviceList: Decodable {
+    package let canCancelReset: Bool?
     package let known: [ConnectedDevice]
     package let requests: [PairingRequest]
     package let revoking: Bool
@@ -292,6 +293,8 @@ package struct Status: Decodable {
     package let uploadRate, downloadRate, pendingBytes: UInt64
     package let verified, pending: Int
     package let lastGood, used, quota: UInt64?
+    package let resetAt: UInt64?
+    package var resetDate: Date? { resetAt.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
     package let approval: Approval?
     package let enrollmentRevision: UInt64?
     package let progress: Transfer?
@@ -332,6 +335,7 @@ package struct Status: Decodable {
             default: return "Set up Drive"
             }
         }
+        if resetAt != nil && state == "attention" { return "Account reset scheduled" }
         switch state {
         case "synced" where pausedLocations == 1: return "1 location paused"
         case "synced" where pausedLocations > 1: return "\(pausedLocations) locations paused"
@@ -347,6 +351,9 @@ package struct Status: Decodable {
         }
     }
     package var explanation: String? {
+        if let resetDate, ready {
+            return "You’ll lose access to your files on \(resetDate.formatted(date: .abbreviated, time: .shortened)). Open Devices to cancel the reset."
+        }
         if let detail { return detail }
         switch state {
         case "synced" where pausedLocations > 0: return "Other locations are up to date. Resume paused items in Synced locations."

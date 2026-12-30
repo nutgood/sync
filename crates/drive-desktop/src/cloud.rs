@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub fn star_field(sync: &Sync) -> Result<String> {
-    let AccountStatus::Ready { account_id, .. } = sync.account_status() else {
+    let AccountStatus::Ready { account_id, .. } = sync.device_status() else {
         return Err(message("Sign in again."));
     };
     Ok(format!("drive.star.{account_id}"))

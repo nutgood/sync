@@ -449,6 +449,33 @@ fn a_download_continues_after_a_pause() {
 }
 
 #[test]
+fn pending_reset_still_allows_sync_and_cancellation() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        let mut desk = Desk::pair(env, &web).await;
+        let reset = web.sync.recovery().start_reset().await.unwrap();
+        desk.sign_in().await;
+        assert_eq!(desk.worker.phase, "ready");
+        desk.worker.emit_status(true).unwrap();
+        assert_eq!(desk.worker.prev["resetAt"], reset.effective_at.0 * 1000);
+        assert!(desk.worker.prev["account"].is_string());
+        put(&web, &home, "/during.txt", b"still syncing").await;
+        desk.until("edit during reset", |w| {
+            w.items.iter().any(|i| i.path == "during.txt" && i.local)
+        })
+        .await;
+        desk.pause(true).await;
+        assert!(desk.call(json!({"action":"cancelReset"})).await.is_err());
+        desk.pause(false).await;
+        desk.ok(json!({"action":"cancelReset"})).await;
+        desk.worker.emit_status(true).unwrap();
+        assert!(desk.worker.prev["resetAt"].is_null());
+        assert!(web.sync.me().await.unwrap().reset.is_none());
+        assert_eq!(desk.reopen().await.worker.phase, "ready");
+    });
+}
+
+#[test]
 fn an_approval_saved_before_the_app_quit_is_not_restricted() {
     run_local(async {
         let (env, web, _home) = environment(false).await;

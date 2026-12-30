@@ -142,7 +142,12 @@ impl Worker {
             "blocked"
         } else if paused {
             "paused"
-        } else if memory || engine || full || self.detail.is_some() && status.online {
+        } else if status.reset_at_ms.is_some()
+            || memory
+            || engine
+            || full
+            || self.detail.is_some() && status.online
+        {
             "attention"
         } else if self.review.is_some() {
             "review"
@@ -164,7 +169,7 @@ impl Worker {
         let mut account_id = None;
         let mut approval = None;
         if let Some(sync) = self.conn.as_ref() {
-            match sync.account_status() {
+            match sync.device_status() {
                 AccountStatus::Ready {
                     device_id,
                     account_id: id,
@@ -210,6 +215,7 @@ impl Worker {
             "uploadRate":upload,"downloadRate":download,"verified":self.verified,"lastGood":self.last_good,
             "review":self.review,"issues":self.issues,"used":self.usage.map(|(used,_)|used),"quota":self.usage.map(|(_,quota)|quota),
         });
+        next["resetAt"] = json!(status.reset_at_ms);
         next["cancelling"] = json!(self.cancelling());
         next["unsaved"] = json!(self.unsaved);
         next["storage"] = json!({

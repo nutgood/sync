@@ -37,9 +37,15 @@ impl Worker {
             json!({"id":d.device_id,"label":d.label,"clientId":d.client_id,"current":d.this_device,
                     "recoveryUnavailable":d.recovery_unavailable})
         }).collect();
-        let requests = devices.pending().await?;
-        Ok(json!({"devices":{"known":known,"requests":requests,
-            "revoking":devices.revocation_pending().await?}}))
+        let requests = if devices.can_approve() {
+            devices.pending().await?
+        } else {
+            Vec::new()
+        };
+        Ok(
+            json!({"devices":{"known":known,"requests":requests,"canCancelReset":devices.can_remove(),
+            "revoking":devices.revocation_pending().await?}}),
+        )
     }
 
     pub(super) async fn approve_device(&self, request: EnrollmentRequest) -> Result<()> {
