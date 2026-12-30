@@ -2150,6 +2150,55 @@ async fn bucket_type_replacements(
         assert!(volume.read(id, name).await.is_none());
     }
 
+    // The folder holds a document and cannot safely be replaced. Once
+    // reported, an identical listing should not reload its whole space.
+    space.doc("/In use/Plan").await.unwrap();
+    device.flush().await;
+    published(env, space).await;
+    volume
+        .write(id, "In use", Some(b"replacement".to_vec()))
+        .await;
+    let rows = || {
+        env.server
+            .server()
+            .state()
+            .pools
+            .view_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = rows();
+    for _ in 0..2 {
+        let scan = native_scan(env, space).await;
+        assert!(scan.issues.iter().any(|i| i.path == "In use"), "{scan:?}");
+    }
+    let after = rows();
+    assert!(after > before);
+    native_scan(env, space).await;
+    assert_eq!(rows(), after, "unchanged collision");
+    assert!(volume.read_in(id, "directories", "In use").await.is_some());
+    space
+        .node("/In use/Plan")
+        .await
+        .unwrap()
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    device.flush().await;
+    native_scan(env, space).await;
+    published(env, space).await;
+    device.flush().await;
+    assert_eq!(read(space, "/In use").await.unwrap(), b"replacement");
+    space
+        .node("/In use")
+        .await
+        .unwrap()
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    device.flush().await;
+    published(env, space).await;
     let mut previous = "Report";
     volume
         .write(id, previous, Some(previous.as_bytes().to_vec()))

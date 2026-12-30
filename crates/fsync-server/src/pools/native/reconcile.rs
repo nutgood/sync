@@ -591,9 +591,19 @@ impl Pass<'_> {
         Ok(())
     }
 
+    // Once a write or preflight tells us how much space is left, use
+    // that answer for small files too. A nearly full share can have
+    // thousands of photos waiting for the same space.
+    fn too_large(&self, bytes: u64) -> bool {
+        self.room.is_some_and(|room| room == 0 || bytes > room)
+    }
+
     async fn fits(&mut self, bytes: u64) -> Checked<bool> {
-        if self.room.is_some_and(|room| bytes > room) {
+        if self.too_large(bytes) {
             return Ok(false);
+        }
+        if bytes < CHECK_QUOTA_FROM {
+            return Ok(true);
         }
         let room = self.lease.import_room().await?;
         if bytes > room {
@@ -614,7 +624,7 @@ impl Pass<'_> {
             let ext = &self.disk[path];
             if ext.folder
                 || ext.size > remaining
-                || self.room.is_some_and(|room| ext.size > room)
+                || self.too_large(ext.size)
                 || self.covers(path)
                 || self.view.taken(path)
                 || self.previous.contains_key(path)
@@ -776,11 +786,7 @@ impl Pass<'_> {
         // too large. An existing file may simply have a new timestamp,
         // or we may have committed it and lost the reply. Check those
         // digests first, even when no bytes remain in the quota.
-        if prior.is_none()
-            && remote.is_none()
-            && (self.room == Some(0)
-                || ext.size >= CHECK_QUOTA_FROM && !self.fits(ext.size).await?)
-        {
+        if prior.is_none() && remote.is_none() && !self.fits(ext.size).await? {
             self.blocked.insert(path, Some(Failure::Quota));
             self.recheck = true;
             return Ok(());
@@ -1128,6 +1134,18 @@ impl Pass<'_> {
                 Ok::<_, Failure>((v, r.digest))
             })
             .transpose()?;
+        #[cfg(target_os = "linux")]
+        if expected.is_none()
+            && let Tree::Disk(files) = &self.tree
+        {
+            files.check_file(path)?;
+        }
+        #[cfg(feature = "testing")]
+        self.lease
+            .st
+            .pools
+            .export_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let bytes = content(&self.tree, &self.space, item).await?;
         let version = item.version.ok_or(Failure::Changed)?;
         let record = |staged| {
@@ -1395,6 +1413,10 @@ impl Scan {
 fn fingerprint(listing: &Listing) -> Checked<Digest> {
     let mut hash = blake3::Hasher::new_derive_key("sync verified external listing 1");
     serde_json::to_writer(&mut hash, &listing.files).map_err(|_| Failure::Unsupported)?;
+    if !listing.markers.is_empty() {
+        hash.update(b"markers");
+        serde_json::to_writer(&mut hash, &listing.markers).map_err(|_| Failure::Unsupported)?;
+    }
     if !listing.problems.is_empty() {
         let issues: Vec<_> = listing
             .problems
@@ -1422,7 +1444,6 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     // Sync head are all still checked. Skip only redundant replica work.
     if let Some((seq, saved)) = lease.last
         && first.unsettled.is_empty()
-        && first.markers.is_empty()
         && fingerprint(&first)? == saved
     {
         return Ok(Scan {
@@ -1453,7 +1474,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         // The new names may match items which were renamed on both sides.
         pass.moves().await?;
     }
-    pass.replacements(first.markers).await?;
+    pass.replacements(first.markers.clone()).await?;
     pass.import().await?;
     pass.deletions().await?;
     pass.export().await?;
@@ -1471,7 +1492,10 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     let quiet = !pass.recheck
         && visible
         && last.unsettled.is_empty()
-        && last.markers.is_empty()
+        // A private marker can remain indefinitely when a file and a
+        // folder both need the same name. Retry when either side changes.
+        && (last.markers.is_empty() || (last.markers == first.markers
+            && last.markers.keys().all(|p| pass.blocked.collision(p))))
         && last.files == pass.disk
         && last.problems == first.problems;
     Ok(Scan {

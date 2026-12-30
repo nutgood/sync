@@ -887,6 +887,23 @@ impl Files {
         })
     }
 
+    /// Check before downloading a replacement, and again before creation.
+    /// A folder left behind because of .DS_Store or similar files must
+    /// stay hidden. Publishing it would create a new conflict in Drive.
+    pub fn check_file(&self, path: &str) -> Checked<()> {
+        if let Some(kept) = self.names.kept(path)? {
+            let (dir, name) = self.parent(path)?;
+            if let Ok(Some(found)) = paths::current(&dir, name)
+                && found.kind == Kind::Folder
+                && found.identity == kept
+                && self.residue(path, &dir, name)?
+            {
+                return Err(Failure::HiddenFiles);
+            }
+        }
+        Ok(())
+    }
+
     fn prepare<'a>(
         &self,
         path: &'a str,
@@ -920,18 +937,7 @@ impl Files {
             }
             Some((observed, digest))
         } else {
-            // Removing a folder can leave e.g. a .DS_Store behind. Keep
-            // the original folder hidden until the ordinary listing can
-            // finish that deletion. Revealing it here would import the
-            // folder as a new item that conflicts with the Drive file.
-            if let Some(kept) = self.names.kept(path)?
-                && let Ok(Some(found)) = paths::current(&dir, name)
-                && found.kind == Kind::Folder
-                && found.identity == kept
-                && self.residue(path, &dir, name)?
-            {
-                return Err(Failure::HiddenFiles);
-            }
+            self.check_file(path)?;
             self.claim(path, &dir, name)
                 .and_then(|()| Ok(paths::absent(&dir, name)?))
                 .map_err(|e| self.occupied(path, &dir, name, e))?;

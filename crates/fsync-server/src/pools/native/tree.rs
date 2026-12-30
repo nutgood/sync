@@ -91,7 +91,10 @@ impl Failure {
     /// Waits for a person, while every attempt copies the whole item.
     pub fn costly(self) -> bool {
         #[cfg(target_os = "linux")]
-        if matches!(self, Self::Ownership | Self::Permissions) {
+        if matches!(
+            self,
+            Self::Ownership | Self::Permissions | Self::HiddenFiles
+        ) {
             return true;
         }
         self == Self::Quota
@@ -202,6 +205,10 @@ impl Blocked {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn collision(&self, path: &str) -> bool {
+        self.0.get(path) == Some(&Some(Failure::Collision))
     }
 
     /// True for a blocked path and everything inside it.

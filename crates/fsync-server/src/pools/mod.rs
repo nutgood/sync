@@ -197,6 +197,8 @@ pub struct Pools {
     pub view_rows: std::sync::atomic::AtomicU64,
     #[cfg(feature = "testing")]
     pub import_checks: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testing")]
+    pub export_reads: std::sync::atomic::AtomicU64,
 }
 
 impl Pools {

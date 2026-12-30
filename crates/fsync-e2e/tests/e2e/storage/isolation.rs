@@ -625,6 +625,42 @@ fn a_refused_edit_does_not_guess_the_quota_for_later_files() {
 }
 
 #[test]
+fn a_nearly_full_quota_skips_small_photos_but_allows_smaller_files_and_deletions() {
+    run_local(async {
+        let n = Native::start().await;
+        n.write("gone", b"before");
+        n.published().await;
+        n.quota(100 << 10).await;
+        fs::remove_file(n.root.join("gone")).unwrap();
+        let count = 1_000;
+        for i in 0..count {
+            fs::File::create(n.root.join(format!("{i:04}.jpg")))
+                .unwrap()
+                .set_len(200 << 10)
+                .unwrap();
+        }
+        n.write("tiny", b"hello");
+        for scan in 1..=2 {
+            let checks = || {
+                n.env
+                    .server
+                    .server()
+                    .state()
+                    .pools
+                    .import_checks
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            let before = checks();
+            let status = n.scan().await;
+            assert_eq!(status.issue_count, count);
+            assert_eq!(checks() - before, 1);
+            assert_eq!(n.drive("/tiny").await.unwrap(), b"hello");
+            assert_eq!(n.drive("/gone").await.is_some(), scan == 1);
+        }
+    });
+}
+
+#[test]
 fn a_full_quota_is_checked_once_for_a_thousand_new_files() {
     run_local(async {
         let n = Native::start().await;
@@ -1282,6 +1318,16 @@ fn hidden_mount_files_explain_a_blocked_drive_replacement() {
         folder.delete().await.unwrap();
         put(&n.space, "/X", b"now a file").await;
         put(&n.space, "/Y", b"neighbour").await;
+        let reads = || {
+            n.env
+                .server
+                .server()
+                .state()
+                .pools
+                .export_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = reads();
         for _ in 0..3 {
             let status = n.scan().await;
             assert_eq!(paths(&status), ["X"]);
@@ -1294,6 +1340,7 @@ fn hidden_mount_files_explain_a_blocked_drive_replacement() {
             assert!(n.external("X/a").is_none());
             assert_eq!(n.external("Y").unwrap(), b"neighbour");
         }
+        assert_eq!(reads() - before, 1, "only Y needed to be downloaded");
         fs::remove_file(n.root.join("X/.DS_Store")).unwrap();
         fs::remove_dir_all(n.root.join("X/@eaDir")).unwrap();
         n.published().await;
