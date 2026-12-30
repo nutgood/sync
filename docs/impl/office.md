@@ -81,9 +81,11 @@ Set `DRIVE_OFFICE` on the service that serves the Drive UI. In a split deploymen
 | `off` | Disable the full editor and the installer on this host. Quick edit and PDF viewing remain available. |
 | Absolute directory | Download on first Office use from a read-only local mirror. The external installer is disabled. |
 
-If the connection to the vendor drops or the server reports a temporary failure
-before the first 512 KiB of a file arrive, the installer tries that file once
-more. It keeps the other downloads. Later interruptions need a manual retry.
+If the connection drops during a download or the vendor reports a temporary
+failure, the installer tries that file once more. It starts the file from
+the beginning, so the progress bar may move back. It keeps the other
+downloads. If the second attempt fails, you can keep working in Quick edit
+and choose **Retry Office** when the connection returns.
 
 Sign-in, folder browsing, uploaded-file indexing, PDFs and opening public links never start an automatic download of the suite. Browsers reporting Data Saver wait for an explicit installation. **Cancel** stops a download and disables automatic downloads for this browser. You can change that preference in **Office settings**. Concurrent tabs share the download through a browser lock. If a component is missing, only missing or invalid components are fetched again.
 

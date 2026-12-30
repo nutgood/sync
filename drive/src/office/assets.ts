@@ -169,7 +169,10 @@ async function fetchMissing(mode:Exclude<Source,"off">,missing:Component[],signa
     // Do not restart the stall timer or overwrite the retry prompt.
     if(attempt.signal.aborted) return;
     const last=parts.get(item.name)??0;
-    if(n-last<512*1024 && n!==item.size) return;
+    // The installer discards the interrupted file before trying it again.
+    // Count the new attempt from zero, even on a very slow connection.
+    const restarted=n===0 && last>0;
+    if(!restarted && n-last<512*1024 && n!==item.size) return;
     parts.set(item.name,n);
     total+=n-last;
     progress(total);

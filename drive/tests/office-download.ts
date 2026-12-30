@@ -1,5 +1,33 @@
-import { expect, type Request } from "@playwright/test";
+import { expect, type BrowserContext, type Request } from "@playwright/test";
 import manifest from "../src/office/engine.json" with { type: "json" };
+
+// route.abort drops a request before headers. For a mid-body connection
+// loss, mark the response with a 202 and fail its second read.
+export async function interruptOfficeBody(context: BrowserContext, waitForProgress = false) {
+  await context.addInitScript(wait => {
+    if (location.pathname !== "/office/v1/download") return;
+    const original = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      if (response.status !== 202) return response;
+      const ready = wait && new Promise<void>(done => {
+        addEventListener("drop-office-body", () => done(), { once: true });
+      });
+      let started = false;
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          if (started) {
+            if (ready) await ready;
+            controller.error(new TypeError("Connection lost"));
+            return;
+          }
+          started = true;
+          controller.enqueue(new Uint8Array(1024 * 1024));
+        },
+      }, { highWaterMark: 0 }));
+    };
+  }, waitForProgress);
+}
 
 // Every file must finish once. A retry is valid only after a network
 // failure or a temporary HTTP error, never after a successful download.

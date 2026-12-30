@@ -7,7 +7,7 @@ import { PreviewIndex } from "../src/office/preview-index";
 import { blank, type NewFormat } from "../src/office/new";
 import { formats } from "../src/office/formats";
 import type { Page, Request as PlaywrightRequest } from "@playwright/test";
-import { expectOfficeDownload } from "./office-download";
+import { expectOfficeDownload, interruptOfficeBody } from "./office-download";
 import { holdListings } from "./preview-reads";
 
 // The ordinary suite must work without contacting a distribution server.
@@ -1137,4 +1137,36 @@ test("reopening a saved presentation reads the new version before the folder ref
     const saved=await bytes(page,()=>button(page,"Download original").click());
     expect(content(saved.data)).toContain("Follow the river");
   } finally {await resume();}
+});
+
+test("Office progress keeps completed files when a network change restarts one download",async({page,context,browserName})=>{
+  test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  const host=new Instance();
+  const hold=gate();
+  const complete=manifest.find(part=>part.name==="soffice.data.js.metadata")!;
+  const headers={"Access-Control-Allow-Origin":"*","Cross-Origin-Resource-Policy":"cross-origin"};
+  let attempts=0;
+  await host.start();
+  try {
+    await interruptOfficeBody(context,true);
+    await context.route("https://cdn.zetaoffice.net/**",async route=>{
+      const url=route.request().url();
+      if(url.endsWith("/"+complete.name)) return route.fulfill({headers,body:Buffer.alloc(complete.size)});
+      if(url.endsWith("/soffice.data") && ++attempts===1) return route.fulfill({status:202,headers});
+      await hold.promise;
+      await route.abort().catch(()=>{});
+    });
+    await register(page,host.setup);
+    await create(page,"Document","Trip log");
+    const progress=page.getByRole("progressbar",{name:"Office download"});
+    await expect(progress).toHaveJSProperty("value",complete.size+1024*1024);
+    await field(page,"Paragraph 1").fill("Keep this text");
+    const installer=page.frameLocator('iframe[title="Office installation"]');
+    await installer.locator("html").evaluate(()=>window.dispatchEvent(new Event("drop-office-body")));
+    await expect.poll(()=>attempts).toBe(2);
+    await expect(progress).toHaveJSProperty("value",complete.size);
+    await button(page,"Cancel Office download").click();
+    await expect(progress).toHaveCount(0);
+    await expect(field(page,"Paragraph 1")).toHaveValue("Keep this text");
+  } finally {hold.resolve();await host.cleanup();}
 });

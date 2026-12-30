@@ -31,9 +31,9 @@ const receive = async event => {
 };
 addEventListener("message",receive);
 
-// Return null for a transient failure before the first progress report.
-// Retrying one component keeps the other files, without silently repeating
-// a 160 MB transfer when its last bytes fail to arrive.
+// A network change can break a response after fetch has returned its
+// headers. Retry just that file. Progress counts decoded bytes, so it
+// cannot be used as a range offset into a compressed response.
 async function component(name,requested,port,signal){
   let size=0, last=0;
   try {
@@ -59,8 +59,12 @@ async function component(name,requested,port,signal){
     }));
     return await new Response(stream).blob();
   } catch(err){
-    // Fetch and response streams use TypeError for network failures.
-    if(signal.aborted || size>=512*1024 || !(err instanceof TypeError)) throw err;
+    // blob() can report a broken stream as TypeError or AbortError. It
+    // can also mask our size error, so check the limit and cancellation
+    // independently of the browser's choice of exception.
+    const interrupted=err instanceof TypeError || (err instanceof DOMException && err.name==="AbortError");
+    if(signal.aborted || size>limits[name] || !interrupted) throw err;
+    if(last) port.postMessage({name,loaded:0});
     return null;
   }
 }
