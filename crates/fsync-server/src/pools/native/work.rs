@@ -39,7 +39,7 @@ pub(in crate::pools) struct Passes {
     #[cfg(feature = "testing")]
     after_write: std::sync::Mutex<BTreeMap<Space, AfterWrite>>,
     /// Lets a test stop the blocking thread of a space like a hung mount.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     hung: (
         std::sync::Mutex<std::collections::BTreeSet<Space>>,
         std::sync::Condvar,
@@ -53,7 +53,7 @@ impl Passes {
             idle_ms,
             #[cfg(feature = "testing")]
             after_write: Default::default(),
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             hung: Default::default(),
         }
     }
@@ -120,7 +120,7 @@ impl Default for Passes {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl Passes {
     fn hold(&self, space: Space) {
         self.hung.0.lock().unwrap().insert(space);
@@ -734,7 +734,7 @@ async fn process(lease: Lease, slot: Arc<Slot>) -> ApiResult<()> {
     let mut work = tokio::task::spawn_blocking(move || {
         // A runtime cannot stop this thread. Count it until it returns.
         let _held = held;
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         worker.st.pools.passes.hang(&worker.space);
         if worker.stopping() {
             return Err(Failure::Lease);

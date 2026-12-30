@@ -1569,10 +1569,12 @@ fn identical_offline_files_survive_separate_upload_receipts() {
     });
 }
 
+#[cfg(target_os = "linux")]
 fn native_options(dir: &tempfile::TempDir) -> TestOptions {
     native_options_on(dir, None)
 }
 
+#[cfg(target_os = "linux")]
 fn native_options_on(dir: &tempfile::TempDir, mount: Option<&Mounted>) -> TestOptions {
     let mut opts = TestOptions::default();
     pool_config(&mut opts, dir, "native", mount);
@@ -1702,6 +1704,7 @@ async fn restored_tree(
         .await
 }
 
+#[cfg(target_os = "linux")]
 async fn native_scan(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::StorageStatus {
     use fsync_server::{Worker, Workers};
     // TestServer starts the listener asynchronously. Direct worker calls
@@ -1724,6 +1727,7 @@ async fn native_scan(env: &TestEnv, space: &fsync_client::Space) -> fsync_client
     checked
 }
 
+#[cfg(target_os = "linux")]
 async fn published(env: &TestEnv, space: &fsync_client::Space) -> fsync_client::StorageStatus {
     let state = native_scan(env, space).await;
     assert_eq!(
@@ -3709,6 +3713,7 @@ fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
 
 #[cfg(target_os = "linux")]
 mod import_review;
+#[cfg(target_os = "linux")]
 mod isolation;
 #[cfg(target_os = "linux")]
 mod renames;

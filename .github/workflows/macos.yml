@@ -58,6 +58,9 @@ jobs:
           ./macOS/test.sh
           codesign --verify --deep --strict macOS/build/Drive.app
           (cd macOS/build && shasum -a 256 -c Drive-*.sha256)
+      - name: Test portable storage and device enrollment on macOS
+        run: |
+          cargo test --locked -p fsync-e2e --test e2e -- storage:: --test-threads=4
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
