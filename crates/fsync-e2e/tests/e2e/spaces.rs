@@ -503,6 +503,66 @@ fn native_download_selection_publishes_each_revision_atomically() {
 }
 
 #[test]
+fn directory_changes_cover_pending_and_confirmed_edits_or_request_a_rescan() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let d = env
+            .account(
+                &alice,
+                "Mac",
+                DeviceOpts {
+                    run: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let s = d.sync.space("Files").await.unwrap();
+        let other = d
+            .sync
+            .space("Other")
+            .await
+            .unwrap()
+            .directory()
+            .await
+            .unwrap();
+        let empty = s.directory().await.unwrap();
+        assert_eq!(empty.changed_node_ids(&empty, 0), Some(vec![]));
+        assert_eq!(empty.changed_node_ids(&other, 5), None);
+
+        let left = s.mkdir("/Left").await.unwrap();
+        let right = s.mkdir("/Right").await.unwrap();
+        let file = put(&s, "/Left/report", b"draft").await;
+        d.flush().await;
+        let before = s.directory().await.unwrap();
+        let mut ids = vec![left.id(), right.id(), file.id()];
+        ids.sort();
+        assert_eq!(before.changed_node_ids(&empty, 2), None);
+        assert_eq!(before.changed_node_ids(&empty, 3), Some(ids.clone()));
+        assert_eq!(empty.changed_node_ids(&before, 3), Some(ids));
+
+        // Both the previous and the replacement listing key identify one file.
+        file.relocate(right.id(), "draft").await.unwrap();
+        let pending = s.directory().await.unwrap();
+        assert_eq!(pending.changed_node_ids(&before, 1), Some(vec![file.id()]));
+        assert_eq!(before.changed_node_ids(&pending, 1), Some(vec![file.id()]));
+        d.flush().await;
+        let moved = s.directory().await.unwrap();
+        assert_eq!(moved.changed_node_ids(&before, 1), Some(vec![file.id()]));
+
+        right.delete().await.unwrap();
+        d.flush().await;
+        let deleted = s.directory().await.unwrap();
+        assert_eq!(deleted.changed_node_ids(&moved, 1), Some(vec![right.id()]));
+        assert_eq!(deleted.changed_node_ids(&before, 1), None);
+        s.checkpoint_now().await.unwrap();
+        let rebased = s.directory().await.unwrap();
+        assert!(rebased.same_state(&deleted).await.unwrap());
+        assert_eq!(rebased.changed_node_ids(&before, 3), None);
+    });
+}
+
+#[test]
 fn checked_folder_changes_refuse_a_stale_listing() {
     run_local(async {
         let env = TestEnv::default_env().await;

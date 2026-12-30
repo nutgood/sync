@@ -104,6 +104,56 @@ impl Directory {
                     == other.0.state.state_hash().await.map_err(terr)?))
     }
 
+    /// The IDs whose records or listing keys may have changed between two
+    /// snapshots, including pending writes. The IDs are sorted and unique.
+    /// A folder move can affect the paths of children not in this list.
+    ///
+    /// Returns `None` if the snapshots belong to different spaces, have
+    /// different base trees, include changes to other kinds of keys, or
+    /// exceed `limit` distinct IDs. In those cases, rebuild the view.
+    /// This scans the changes since the common base without fetching pages
+    /// or following mounts. Some IDs may still have the same visible data.
+    pub fn changed_node_ids(&self, earlier: &Self, limit: usize) -> Option<Vec<NodeId>> {
+        use fsync_tree::keys::{self, Key};
+        let a = &earlier.0.state;
+        let b = &self.0.state;
+        if self.1 != earlier.1 || a.reader().root().hash != b.reader().root().hash {
+            return None;
+        }
+        if Rc::ptr_eq(&self.0, &earlier.0) {
+            return Some(Vec::new());
+        }
+        // Merge the two ordered overlays. A key present only in the old
+        // snapshot matters too, e.g. after rolling back a pending write.
+        let mut old = a.overlay().0.iter().peekable();
+        let mut new = b.overlay().0.iter().peekable();
+        let mut ids = std::collections::BTreeSet::new();
+        loop {
+            let key = match (old.peek(), new.peek()) {
+                (Some((k, _)), Some((l, _))) if k == l => {
+                    let (key, before) = old.next()?;
+                    if before == new.next()?.1 {
+                        continue;
+                    }
+                    key
+                }
+                (Some((k, _)), Some((l, _))) if l < k => new.next()?.0,
+                (Some(_), _) => old.next()?.0,
+                (None, Some(_)) => new.next()?.0,
+                (None, None) => break,
+            };
+            let id = match keys::parse(key).ok()? {
+                Key::Node(id) | Key::Listing { id, .. } => id,
+                Key::Journal(_) => return None,
+            };
+            ids.insert(id);
+            if ids.len() > limit {
+                return None;
+            }
+        }
+        Some(ids.into_iter().collect())
+    }
+
     /// Look up a node, including a trashed one.
     pub async fn entry(&self, id: NodeId) -> Result<NodeInfo, Error> {
         let r = self
