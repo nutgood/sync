@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { WorkerMessage } from "../src/types";
+import type { Requests } from "../src/database/api";
 import { readableHome, inspectWorker, credentials, diagnose, expect, register, test, type Instance } from "./fixtures";
 import { action, button, bytes, clearCache, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 
@@ -483,6 +484,90 @@ test("previewing a migration is local, its source is read-only, and both version
   await expect(dialog(page).locator(".db-row")).toHaveCount(2);
   await button(page,"Open trip planner").click();
   await expect(button(page,"Vote for Lago di Braies")).toContainText("4 votes");
+});
+
+// Reach the worker directly, as an earlier version of the app could.
+async function captureWorker(page: Page) {
+  await inspectWorker(page);
+  await page.addInitScript(()=>{
+    const Base=window.Worker;
+    window.Worker=class extends Base {
+      postMessage(packet:WorkerMessage, options?:StructuredSerializeOptions|Transferable[]) {
+        if("request" in packet && packet.request.op==="sql")
+          Object.assign(window,{databases:{worker:this,space:packet.request.space}});
+        super.postMessage(packet,Array.isArray(options)?{transfer:options}:options);
+      }
+    };
+  });
+  let id=1_000_000;
+  return <K extends keyof Requests>(kind:K, data:Requests[K][0]) => page.evaluate(({id,action})=>
+    new Promise<unknown>((resolve,reject)=>{
+      const {worker,space}=(window as unknown as {databases:{worker:Worker; space:string}}).databases;
+      worker.addEventListener("message",function reply({data}){
+        if(data?.id!==id || "transferred" in data) return;
+        worker.removeEventListener("message",reply);
+        if(data.error) reject(new Error(data.error)); else resolve(data.value);
+      });
+      worker.postMessage({id,request:{op:"sql",space,action}});
+    }),{id:id++,action:{kind,...data}}) as Promise<Requests[K][1]>;
+}
+
+test("a database with a broken trigger still opens and migrates, but a new one is refused",async({page,drive})=>{
+  const command=await captureWorker(page);
+  await register(page,drive.setup,"wren");
+  await app(page);
+  const ddl=(value:string)=>`CREATE TABLE nests (id INTEGER PRIMARY KEY, eggs INTEGER, state TEXT);
+CREATE TRIGGER counted AFTER UPDATE OF eggs ON nests BEGIN
+  UPDATE nests SET state=${value} WHERE id=NEW.id;
+END;`;
+  const schema={version:1,ddl:ddl('"counted"'),rules:[]};
+  const problem=dialog(page).getByText(/Some UPDATE statements on nests would fail/);
+  await button(page,"New database").click();
+  await field(page,"Database name").fill("Nest survey");
+  await field(page,"Schema SQL").fill(schema.ddl);
+  await button(page,"Check schema").click();
+  await expect(problem).toBeVisible();
+  await expect(button(page,"Create database")).toHaveCount(0);
+  await button(page,"Back").click();
+  await button(page,"Discard edit").click();
+  await expect(heading(page,"Databases")).toBeVisible();
+  const seed="INSERT INTO nests VALUES (1,2,'new')";
+  for(const source of [{},{seed}])
+    await expect(command("open",{name:"Nest survey",schema,create:true,...source})).rejects.toThrow("would fail");
+  expect(await command("catalogue",{})).toEqual([]);
+
+  // Earlier versions could write to and list this schema.
+  const {handle,generation}=await command("open",{name:"Nest survey",schema,create:false});
+  await command("run",{handle,sql:seed});
+  await command("publish",{handle,generation,rows:false});
+  await command("close",{handle});
+  await button(page,"Refresh databases").click();
+  await dialog(page).locator(".db-row").filter({hasText:"Nest survey"}).click();
+  await button(page,"Review merge rules").click();
+  await expect(problem).toBeVisible();
+  await expect(dialog(page).getByRole("alert")).toHaveCount(0);
+  await screenshot(page,"database-trigger");
+  await button(page,"Open database").click();
+  await expect(grid(page)).toContainText("new");
+  await sql(page,"UPDATE nests SET state='visited'");
+  await expect(dialog(page)).toContainText("Transaction saved");
+  await sql(page,"UPDATE nests SET eggs=3");
+  await expect(dialog(page).getByRole("alert")).toContainText("counted");
+
+  await button(page,"Schema").click();
+  await button(page,"New schema version").click();
+  await button(page,"Check new schema").click();
+  await expect(problem).toBeVisible();
+  await field(page,"New schema SQL").fill(ddl("'counted'"));
+  await button(page,"Check new schema").click();
+  await button(page,"Preview migration").click();
+  await expect(dialog(page)).toContainText("1 row in 1 table");
+  await button(page,"Save version 2").click();
+  await expect(button(page,"Insert row")).toBeVisible();
+  await sql(page,"UPDATE nests SET eggs=3");
+  await expect(dialog(page)).toContainText("Transaction saved");
+  await sql(page,"SELECT eggs,state FROM nests");
+  await expect(grid(page).locator("td")).toHaveText(["3","counted"]);
 });
 
 test("a newly invited writer can use the planner without overwriting an unpublished copy", async ({page,drive,browser})=>{
