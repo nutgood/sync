@@ -95,6 +95,10 @@ impl Fixture {
         })
         .await
         .unwrap();
+        Self::with_store(dir, inner).await
+    }
+
+    async fn with_store(dir: tempfile::TempDir, inner: Arc<dyn MetaStore>) -> Self {
         let db = Arc::new(Probe {
             inner,
             reads: Default::default(),
@@ -421,6 +425,30 @@ backends! {
     every_policy_source_reaches_idle_spaces, postgres_every_policy_source_reaches_idle_spaces;
     truncation_follows_windows_devices_and_members, postgres_truncation_follows_windows_devices_and_members;
     old_checkpoints_are_found_and_leftovers_released, postgres_old_checkpoints_are_found_and_leftovers_released;
+}
+
+#[cfg(feature = "foundationdb")]
+#[tokio::test]
+#[ignore = "requires a disposable FoundationDB cluster and a fresh subspace"]
+async fn foundationdb_idle_expiry_queues_share_a_read() {
+    use fsync_server::store::{FoundationConfig, FoundationStore};
+
+    let db = tokio::task::spawn_blocking(|| {
+        FoundationStore::open(&FoundationConfig {
+            cluster_file: Some(
+                std::env::var_os("FSYNC_TEST_FDB_CLUSTER_FILE")
+                    .unwrap()
+                    .into(),
+            ),
+            prefix: Some(std::env::var("FSYNC_TEST_FDB_PREFIX").unwrap()),
+            ..Default::default()
+        })
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    let f = Fixture::with_store(tempfile::tempdir().unwrap(), Arc::new(db)).await;
+    cases::idle_expiry_queues_share_a_read(f).await;
 }
 
 mod cases {

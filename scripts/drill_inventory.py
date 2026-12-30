@@ -85,6 +85,7 @@ FOUNDATION = (
     "fsync_server::blob::s3::tests::live_foundationdb_and_s3",
     "fsync_server::cluster::foundation::tests::*",
     "fsync_server::store::foundation::engine::*",
+    "maintenance::foundationdb_idle_expiry_queues_share_a_read",
     "store_foundation::*",
     "realtime::membership_refresh_queues_without_losing_subscribers",
 )

@@ -186,6 +186,23 @@ async fn expiry_and_housekeeping() {
     // Sessions: an expired session and an unproven pending session are removed.
     let a = h.create_person("b@x.org").await;
     let _s = h.session(&a).await;
+    // A proof sent too late consumes the pending session and its hint too.
+    let nonce = rand32();
+    let late = h
+        .session_create(
+            &a.id,
+            &a.dev.id,
+            Some(h.srv.issue_id_token("b@x.org")),
+            nonce,
+        )
+        .await
+        .ok();
+    let (sig, _) = h.prove_sig(&a.id, &a.dev, &late, nonce);
+    h.advance_secs(61);
+    let sid = late["session_id"].as_str().unwrap();
+    h.post_json(&format!("/v1/sessions/{sid}/prove"), &json!({"sig": sig}))
+        .await
+        .expect(401, "unauthorized");
     h.session_create(
         &a.id,
         &a.dev.id,
