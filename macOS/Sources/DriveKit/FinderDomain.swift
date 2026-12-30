@@ -198,6 +198,7 @@ package final class FinderDomain {
     package func update(_ status: Status) {
         let next = FinderAvailability(status)
         let codes = next.resolved(since: availability)
+        if next.needsEnumeration(since: availability) { notify([Item.root]) }
         availability = next
         if codes.contains(.serverUnreachable) { held.reset() }
         resolve(codes)

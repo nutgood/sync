@@ -127,16 +127,25 @@ package final class FinderRelease {
 package struct FinderAvailability: Equatable {
     package static let held: [NSFileProviderError.Code] = [.serverUnreachable, .notAuthenticated, .insufficientQuota]
     package let reachable: Bool
+    private let revision: UInt64?
     private let unlocked: Bool
     private let free: UInt64?
 
     package init(_ status: Status) {
+        revision = status.finderRevision
         reachable = status.ready && status.online && !status.paused
         unlocked = status.ready && status.storage?.canUnlock != true
         if let used = status.used, let quota = status.quota {
             // Zero means that the server sets no limit.
             free = quota == 0 ? UInt64.max : (quota > used ? quota - used : 0)
         } else { free = nil }
+    }
+
+    // Working-set enumeration reads the current tree independently of
+    // mirror scans. Ignore repeated progress ticks for the same revision.
+    package func needsEnumeration(since previous: FinderAvailability?) -> Bool {
+        guard reachable, let previous else { return false }
+        return !previous.reachable || revision != previous.revision
     }
 
     package func resolved(since previous: FinderAvailability?) -> [NSFileProviderError.Code] {

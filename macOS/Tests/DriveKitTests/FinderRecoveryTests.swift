@@ -57,7 +57,7 @@ final class FinderRecoveryTests: XCTestCase {
     private var releases = 0
 
     private func status(ready: Bool = true, online: Bool = true, paused: Bool = false, used: Int? = nil,
-                        quota: Int = 100, locked: Bool = false) throws -> Status {
+                        quota: Int = 100, locked: Bool = false, revision: UInt64? = nil) throws -> Status {
         var fields: [String: Any] = [
             "phase": ready ? "ready" : "login", "state": "synced", "label": "Mac", "unverified": false, "local": true,
             "hasProfile": true, "busy": false, "paused": paused, "askBeforeDelete": false, "realtime": true,
@@ -66,6 +66,7 @@ final class FinderRecoveryTests: XCTestCase {
             "storage": ["allowEncrypted": true, "allowPlaintext": true, "plaintextOnly": locked,
                         "readableLogin": false, "unlocking": false],
         ]
+        if let revision { fields["finderRevision"] = revision }
         if let used { fields["used"] = used; fields["quota"] = quota }
         return try JSONDecoder().decode(Status.self, from: JSONSerialization.data(withJSONObject: fields))
     }
@@ -76,6 +77,17 @@ final class FinderRecoveryTests: XCTestCase {
             guard ContinuousClock.now < deadline else { throw DriveError.message("Timed out: " + label) }
             try await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    func testWorkingSetRefreshesOnTreeChangesEvenWithoutALibrarySnapshot() throws {
+        let initial = FinderAvailability(try status(revision: 7))
+        let changed = FinderAvailability(try status(revision: 8))
+        let offline = FinderAvailability(try status(online: false, revision: 8))
+        XCTAssertFalse(initial.needsEnumeration(since: nil))
+        XCTAssertTrue(changed.needsEnumeration(since: initial))
+        XCTAssertFalse(changed.needsEnumeration(since: changed))
+        XCTAssertFalse(offline.needsEnumeration(since: initial))
+        XCTAssertTrue(changed.needsEnumeration(since: offline))
     }
 
     func testHeldErrorsAreReleasedWhenTheirCauseClears() throws {

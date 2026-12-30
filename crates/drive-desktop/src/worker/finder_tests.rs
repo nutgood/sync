@@ -105,6 +105,48 @@ fn finder_works_while_a_location_is_being_added() {
             .find(|i| i["name"] == "notes.md")
             .unwrap()
             .clone();
+        // A remote edit must wake the Finder working set before the
+        // location and its following scan have finished.
+        worker.emit_status(true).unwrap();
+        let revision = worker.prev["finderRevision"].clone();
+        let mut events = s.mac.sync.events();
+        s.put("/notes.md", b"on the web").await;
+        s.mac.flush().await;
+        let update = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let e = events.next().await.unwrap();
+                if matches!(&e, Event::SpaceUpdated {space, ..} if *space == s.mirror.space.id()) {
+                    break e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        worker.notice(Notice::Event(update)).await.unwrap();
+        worker.emit_status(false).unwrap();
+        assert_ne!(worker.prev["finderRevision"], revision);
+        let download = base.join("download");
+        let fetch = json!({"op":"fetch","node":item["id"],"version":null});
+        assert!(
+            worker
+                .handle(6, finder("updated", fetch, Some(download.clone())))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        while output.reply(6).is_none() {
+            match next(&mut rx).await {
+                linked @ Notice::Linked(..) => held = Some(linked),
+                other => worker.notice(other).await.unwrap(),
+            }
+        }
+        let fetched = output.reply(6).unwrap()["result"]["finder"].clone();
+        assert!(fetched["fault"].is_null(), "{fetched}");
+        assert_ne!(fetched["item"]["version"], item["version"]);
+        assert_eq!(fs::read(download).unwrap(), b"on the web");
+        assert!(worker.linking);
+        let item = &fetched["item"];
+
         let edited = base.join("edited");
         fs::write(&edited, b"after").unwrap();
         let write = json!({"op":"write","node":item["id"],"version":item["version"],

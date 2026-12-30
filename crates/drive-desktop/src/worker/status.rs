@@ -227,6 +227,7 @@ impl Worker {
             "uploadRate":upload,"downloadRate":download,"verified":self.verified,"lastGood":self.last_good,
             "review":self.review,"issues":self.issues,"used":self.usage.map(|(used,_)|used),"quota":self.usage.map(|(_,quota)|quota),
         });
+        next["finderRevision"] = json!(self.finder_revision);
         next["resetAt"] = json!(status.reset_at_ms);
         next["historyIncomplete"] = json!(status.history_incomplete);
         next["cancelling"] = json!(self.cancelling());

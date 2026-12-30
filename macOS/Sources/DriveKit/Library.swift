@@ -297,6 +297,7 @@ package struct Status: Decodable {
     package var resetDate: Date? { resetAt.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
     package let approval: Approval?
     package let enrollmentRevision: UInt64?
+    package let finderRevision: UInt64?
     package let progress: Transfer?
     package let saving: Bool?
     package let issues: [Issue]

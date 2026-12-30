@@ -325,6 +325,7 @@ struct Worker {
     detail: Option<String>,
     removed: bool,
     enrollment_revision: u64,
+    finder_revision: u64,
     items: Vec<Item>,
     revision: u64,
     listing: Option<fsync_client::Directory>,
@@ -393,6 +394,7 @@ impl Worker {
             detail: None,
             removed: false,
             enrollment_revision: 0,
+            finder_revision: 0,
             items: vec![],
             revision: 0,
             listing: None,
@@ -874,6 +876,10 @@ impl Worker {
                 Event::SpaceAccessChanged { .. }
                 | Event::SpaceUpdated { .. }
                 | Event::SpaceAdded { .. } => {
+                    // Finder can enumerate the updated tree now. A location
+                    // upload or a long mirror scan can delay the next library
+                    // snapshot for hours. Status coalesces these notifications.
+                    self.finder_revision = self.finder_revision.wrapping_add(1);
                     self.schedule(Duration::from_millis(300));
                 }
                 Event::WriteCommitted { .. } | Event::Conflict { .. } => {
