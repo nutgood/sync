@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
@@ -495,6 +495,37 @@ test("an operator can review and verify a space move and set future assignments"
     expect(preview.operation.stage).toBe("ready");
     expect(preview.operation.planned_bytes).toBeGreaterThan(sample.length);
     expect(readdirSync(join(root,"archive"))).toHaveLength(1); // Only its private marker.
+    // An outage since the review must leave both the binding and report intact.
+    const unplugged=join(root,"offline");
+    renameSync(join(root,"archive"),unplugged);
+    try {
+      await button(page,"Start move").click();
+      await expect(page.getByRole("dialog").getByRole("alert")).toContainText("destination is offline");
+      const kept=(await list()).spaces[0];
+      expect(kept.assignment.pool).toBe("studio");
+      expect(kept.operation.revision).toBe(preview.operation.revision);
+    } finally { renameSync(unplugged,join(root,"archive")); }
+    // An unavailable source can instead fail during copying. Return to it
+    // once it comes back, without changing the space or its access.
+    renameSync(join(root,"studio"),unplugged);
+    try {
+      await button(page,"Start move").click();
+      await expect(button(page,"Move back")).toBeVisible();
+      expect((await list()).spaces[0].assignment.pool).toBe("archive");
+    } finally { renameSync(unplugged,join(root,"studio")); }
+    await button(page,"Move back").click();
+    const confirm = page.getByRole("dialog");
+    await expect(confirm).toContainText("New uploads will go back to studio");
+    await expect(confirm.locator(".route span")).toHaveText(["archive · Managed","studio · Managed"]);
+    await screenshot(page,"admin-return");
+    await button(page,"Cancel").click();
+    expect((await list()).spaces[0].assignment.pool).toBe("archive");
+    await button(page,"Move back").click();
+    await button(page,"Confirm move back").click();
+    await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
+    expect((await list()).spaces[0]).toMatchObject({id:space,assignment:{pool:"studio",layout:"managed"},operation:{returning:true}});
+    await page.getByRole("combobox",{name:"Destination pool"}).selectOption("archive");
+    await button(page,"Review move").click();
     await button(page,"Start move").click();
     await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
     await screenshot(page,"admin-moved");
@@ -555,6 +586,7 @@ test("an operator can review and verify a space move and set future assignments"
     const audit=await (await request.get(api+"/audit",{headers})).text();
     expect(audit).toContain("Updated storage defaults");
     expect(audit).toContain("Start move");
+    expect(audit).toContain("Reverse move");
     expect(audit).not.toContain(root);
     await drive.stop();
     await drive.start();

@@ -17,7 +17,7 @@
   type Defaults={home:Profile|null;e2ee:Assignment|null;plaintext:Assignment|null};
   type Operation={
     revision:string;stage:"reviewing"|"ready"|"copying"|"paused"|"failed"|"complete";
-    source:Assignment|null;destination:Assignment|null;
+    source:Assignment|null;destination:Assignment|null;returning?:boolean;
     reviewed_bytes:number;reviewed_objects:number;inherited_bytes:number;planned_bytes:number;
     copied_objects:number;copied_bytes:number;updated_ms:number;problem:string|null;
   };
@@ -33,7 +33,7 @@
     inherited:Defaults;overrides:Defaults;workers:boolean;
     spaces:Space[];next:string|null;
   };
-  type Command="review"|"dismiss"|"start"|"pause"|"resume";
+  type Command="review"|"dismiss"|"start"|"pause"|"resume"|"reverse";
   let {api,id,summary,inform}:{api:AdminApi;id:string;summary:Summary;inform:(text:string)=>void}=$props();
   let page=$state.raw<Page>();
   let cursors=$state<string[]>([""]);
@@ -45,6 +45,7 @@
   let destination=$state("");
   let layout=$state<Layout>("managed");
   let consent=$state(false);
+  let returning=$state("");
   let layouts=$state<Record<Profile,Layout>>({e2ee:"managed",plaintext:"managed"});
   let previous=$state.raw<Defaults>();
   let draft=$state({home:"",e2ee:"",plaintext:""});
@@ -53,6 +54,7 @@
   let disposed=false;
   const current=$derived(page?.spaces.find(s=>s.id===selected));
   const options=$derived(page?.pools??[]);
+  const online=(pool?:string)=>!pool||options.some(item=>item.name===pool&&item.available!==false);
   const available=$derived(page?.sources?.filter(s=>s.pool===current?.assignment?.pool) ?? []);
   const unchanged=$derived(destination===current?.assignment?.pool && layout===current.assignment.layout);
   const path=$derived("/users/"+id+"/storage");
@@ -64,6 +66,7 @@
   const phase={managed:"Managed",awaiting_approval:"Owner approval required",pending:"Publication pending",paused:"Writer paused",failed:"Retrying",published:"Published"};
   function selectSpace(space:Space) {
     selected=space.id;
+    returning="";
     destination="";
     consent=false;
     issue="";
@@ -120,10 +123,11 @@
         close();
         inform("Defaults saved for new spaces");
       } else if(current) {
+        if(action==="reverse" && (returning!==current.operation?.revision || (current.publication&&!consent))) return;
         const change=typeof action==="object" ? action : action==="review"||action==="measure"
           ? {action:"review",destination:action==="measure"?null:assignment(destination,layout)}
-          : action==="start" && current.publication
-            ? {action:"disconnect",head:current.publication.head,published:current.publication.published}
+          : (action==="start" || action==="reverse") && current.publication
+            ? {action:action==="reverse"?"reverse":"disconnect",head:current.publication.head,published:current.publication.published}
             : {action};
         if (change.action==="disconnect" && !consent) return;
         await api.request(path+"/"+current.id,"POST",{change,revision:current.operation?.revision??null});
@@ -131,7 +135,9 @@
           inform(action.action==="attach" ? "Import offered to the owner in Drive" : action.action==="withdraw" ? "Import withdrawn" : "Sharing limit saved");
         }
         if(action==="start") inform("Moving to "+current.operation?.destination?.pool);
-        if(action==="dismiss" || action==="start") destination="";
+        if(action==="reverse") inform("Moving back to "+name(current.operation?.source??null));
+        if(action==="dismiss" || action==="start" || action==="reverse") destination="";
+        returning="";
         consent=false;
       }
       await load();
@@ -235,6 +241,8 @@
   </Modal>
 {:else if current&&page}
   {const op=$derived(current.operation)}
+  {const reversing=$derived(!!op && (op.stage==="failed"||op.stage==="paused") && returning===op.revision)}
+  {const blocked=$derived(!!current.publication&&(!consent||(current.publication.server_sharing?.access??"off")!=="off"))}
   <Modal title="Manage storage" onClose={close} {busy}>
     <div class="storage-form">
       <div class="identity">
@@ -262,21 +270,29 @@
           {/key}
         {/if}
       {/if}
-      {#if op}
+      {#if reversing && op}
         <div class="report" aria-live="polite">
-          <div class="op-flex"><strong>{op.stage==="complete"?(op.destination?"Move complete":"Usage measured"):stage[op.stage]}</strong>
+          <strong>Move back to {name(op.source)}?</strong>
+          <div class="route"><span>{location(op.destination)}</span><ArrowRight size={15}/><span>{name(op.source)} · Managed</span></div>
+          {#if op.copied_bytes}<small>Already copied to {name(op.destination)} · {binarySize(op.copied_bytes)}</small>{/if}
+        </div>
+      {:else if op}
+        <div class="report" aria-live="polite">
+          <div class="op-flex"><strong>{op.stage==="complete"?(op.destination||op.returning?"Move complete":"Usage measured"):stage[op.stage]}</strong>
             {#if op.stage==="reviewing"||op.stage==="copying"}<Spinner/>{:else if op.stage==="complete"}<Check size={17} color="#087a5a"/>{/if}
           </div>
-          {#if op.destination}
+          {#if op.destination||op.returning}
             <div class="route"><span>{location(op.source)}</span><ArrowRight size={15}/><span>{location(op.destination)}</span></div>
           {/if}
           <dl>
-            <div><dt>Referenced objects</dt><dd>{count(op.reviewed_objects)} · {binarySize(op.reviewed_bytes)}</dd></div>
+            {#if !op.returning}
+              <div><dt>Referenced objects</dt><dd>{count(op.reviewed_objects)} · {binarySize(op.reviewed_bytes)}</dd></div>
+            {/if}
             {#if op.inherited_bytes}
               <div><dt>Retained in original pool</dt><dd>{binarySize(op.inherited_bytes)}</dd></div>
             {/if}
-            {#if op.destination}
-              <div><dt>Estimated transfer</dt><dd>{binarySize(op.planned_bytes)}</dd></div>
+            {#if op.destination||op.returning}
+              {#if !op.returning}<div><dt>Estimated transfer</dt><dd>{binarySize(op.planned_bytes)}</dd></div>{/if}
               {#if op.stage!=="reviewing"&&op.stage!=="ready"}
                 <div><dt>Copied and verified</dt><dd>{binarySize(op.copied_bytes)}</dd></div>
               {/if}
@@ -302,21 +318,28 @@
           <p>New uploads will go to <b>{name(op.destination)}</b> immediately. Sync verifies each copy before switching reads. Keep both pools online through the seven-day cleanup period.</p>
         {/if}
         {#if op.destination?.layout==="native"}{@render explanation(current.confidentiality)}{/if}
-        {#if op.source?.layout==="native"}
-          {#if current.publication?.server_sharing && current.publication.server_sharing.access!=="off"}
+        {#if !online(op.destination?.pool)}<p class="op-warning">The destination is offline. Restore the connection before starting the move.</p>{/if}
+      {:else if reversing&&op}
+        <p>New uploads will go back to <b>{name(op.source)}</b> immediately. Sync will copy back files from {name(op.destination)} and verify each one. If that pool goes offline, restore its connection and resume the move to finish.</p>
+        {#if op.source?.layout==="native"}<p>Sync will use managed storage. Your previous external folder will stay disconnected.</p>{/if}
+      {:else if op?.stage==="copying"||op?.stage==="paused"||op?.stage==="failed"}
+        <p>New uploads go to <b>{name(op.destination)}</b>. Pausing stops the background copies. Keep both pools online.</p>
+        {#if !online(op.source?.pool)}<p class="op-warning">The previous pool is offline. Restore its connection before moving back.</p>{/if}
+      {/if}
+      {#if op?.stage==="ready" || reversing}
+        {#if current.publication}
+          {#if current.publication.server_sharing && current.publication.server_sharing.access!=="off"}
             <p class="op-warning">The owner must turn off server sharing in Drive before disconnecting this source.</p>
           {/if}
           <p class="op-warning">Stop outside writers and check pending changes. The old external files will stay in place with their existing permissions. Later changes there will no longer sync.</p>
           <label class="ack"><input type="checkbox" disabled={busy} bind:checked={consent}/>I have checked the external files and am ready to disconnect them.</label>
         {/if}
-      {:else if op?.stage==="copying"||op?.stage==="paused"||op?.stage==="failed"}
-        <p>New uploads go to <b>{name(op.destination)}</b>. Pausing stops the background copies. Keep both pools online.</p>
-      {:else if op?.stage!=="reviewing"}
+      {:else if !op || op.stage==="complete"}
         {#if options.length}
           <label>Destination pool
             <select bind:value={destination} disabled={busy||!page.workers}>
               <option value="">Choose a destination</option>
-              {#each options as pool}<option value={pool.name}>{pool.name} · {medium[pool.medium]}{pool.available===false?" · Offline":""}</option>{/each}
+              {#each options as pool}<option disabled={pool.available===false} value={pool.name}>{pool.name} · {medium[pool.medium]}{pool.available===false?" · Offline":""}</option>{/each}
             </select>
           </label>
           {#if destination}
@@ -333,21 +356,27 @@
           <p>Measure the stored objects referenced by this space. This includes history and staged uploads. Account quotas also cover signed records.</p>
         {/if}
       {/if}
+      {#if !reversing && options.some(pool=>pool.available===false)}
+        <Button disabled={busy} onclick={()=>void load()}>Refresh pool status</Button>
+      {/if}
       {#if issue||problem}<div role="alert" class="op-error">{issue||problem}</div>{/if}
       <div class="modal-actions">
         {#if op?.stage==="ready"||op?.stage==="reviewing"}
           <Button disabled={busy} onclick={()=>submit("dismiss")}>Discard review</Button>
-          {#if op.stage==="ready"}<Button class="primary" disabled={busy||!page.workers||(op.source?.layout==="native"&&(!consent||(current.publication?.server_sharing?.access??"off")!=="off"))} onclick={()=>submit("start")}>{op.source?.layout==="native"?"Disconnect and move":"Start move"}</Button>{/if}
+          {#if op.stage==="ready"}<Button class="primary" disabled={busy||!page.workers||!online(op.destination?.pool)||blocked} onclick={()=>submit("start")}>{op.source?.layout==="native"?"Disconnect and move":"Start move"}</Button>{/if}
         {:else if op?.stage==="copying"}
           <Button disabled={busy} onclick={()=>submit("pause")}>Pause move</Button>
           <Button class="primary" disabled={busy} onclick={close}>Close</Button>
+        {:else if reversing && op}
+          <Button disabled={busy} onclick={()=>{returning="";consent=false;}}>Cancel</Button>
+          <Button class="primary" disabled={busy||!page.workers||!online(op.source?.pool)||blocked} onclick={()=>submit("reverse")}>Confirm move back</Button>
         {:else if op?.stage==="failed"||op?.stage==="paused"}
-          <Button disabled={busy} onclick={close}>Close</Button>
-          <Button class="primary" disabled={busy||!page.workers} onclick={()=>submit("resume")}>Resume move</Button>
+          <Button disabled={busy||!page.workers||!online(op.source?.pool)} onclick={()=>{returning=op.revision;consent=false;issue="";}}>Move back</Button>
+          <Button class="primary" disabled={busy||!page.workers||!online(op.destination?.pool)} onclick={()=>submit("resume")}>Resume move</Button>
         {:else}
           <Button disabled={busy||!page.workers} onclick={()=>submit("measure")}>Measure usage</Button>
           {#if options.length}
-            <Button class="primary" disabled={busy||!destination||unchanged||!page.workers} onclick={()=>submit("review")}>Review move</Button>
+            <Button class="primary" disabled={busy||!destination||!online(destination)||unchanged||!page.workers} onclick={()=>submit("review")}>Review move</Button>
           {:else}
             <Button class="primary" disabled={busy} onclick={close}>Close</Button>
           {/if}
