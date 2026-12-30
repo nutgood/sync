@@ -316,6 +316,14 @@ personal files in a different space.
    `mount` from the source and skip preparation. Sync then stages files in
    the private pool.
 
+   On Linux, keep `serverino` enabled so the SMB client uses the file IDs
+   from the server. For a share that ignores case, also use `nocase`.
+   Otherwise, when another program looks up the same folder under two
+   spellings, the client can stop using those IDs across the whole mount.
+   Sync checks how the share spells folder names before looking up ASCII
+   case changes such as `photos` to `Photos`. Test your own filenames on
+   the mount, especially if they use other alphabets.
+
 4. Start or restart the API with the same settings on each replica. A
    source that is missing, unprepared or on the wrong mount type is logged as
    unavailable. It cannot be reviewed or imported until these checks pass.

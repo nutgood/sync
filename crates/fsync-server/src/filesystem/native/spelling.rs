@@ -3,6 +3,48 @@
 //! renaming an entry to such a name does nothing. Decide this only from what
 //! the volume answers. Its rules can differ from any table in here.
 use super::*;
+use std::{collections::BTreeMap, sync::Mutex};
+
+/// On Linux, looking up a second spelling of an SMB directory can make
+/// the client discard server file IDs for the entire mount. Test with a
+/// private regular file. Only use the shortcut for ASCII case changes.
+pub(super) struct Smb(Mutex<BTreeMap<String, Option<String>>>);
+
+impl Smb {
+    pub(super) fn detect(dir: &File, marker: &str) -> Checked<Option<Self>> {
+        let actual = paths::current(dir, marker)?.ok_or(Failure::Identity)?;
+        match paths::current(dir, &marker.to_ascii_uppercase()) {
+            Ok(Some(other)) if actual.identity == other.identity => {
+                Ok(Some(Self(Mutex::default())))
+            }
+            Ok(_) | Err(Fault::Missing) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    // A hint only. Confirm the exact spelling in this parent every time.
+    // Most queries are about files, which need no extra directory read.
+    pub(super) fn remember(&self, name: &str) -> Checked<()> {
+        self.0
+            .lock()
+            .map_err(|_| Failure::Unavailable)?
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|prior| {
+                if prior.as_deref() != Some(name) {
+                    *prior = None;
+                }
+            })
+            .or_insert_with(|| Some(name.to_owned()));
+        Ok(())
+    }
+
+    fn may_alias(&self, name: &str) -> Checked<bool> {
+        let hints = self.0.lock().map_err(|_| Failure::Unavailable)?;
+        Ok(hints
+            .get(&name.to_ascii_lowercase())
+            .is_some_and(|seen| seen.as_deref() != Some(name)))
+    }
+}
 
 fn same(before: &Stamp, after: &Stamp) -> bool {
     if before.kind == Kind::Folder {
@@ -39,6 +81,36 @@ fn listed_otherwise(dir: &File, name: &str) -> Checked<Option<String>> {
 }
 
 impl Files {
+    pub(super) fn smb_alias(&self, dir: &File, name: &str) -> Checked<Option<String>> {
+        let Some(smb) = &self.smb else {
+            return Ok(None);
+        };
+        if !smb.may_alias(name)? {
+            return Ok(None);
+        }
+        let mut alias = None;
+        for entry in fs::Dir::read_from(dir).map_err(Fault::from)? {
+            let entry = entry.map_err(Fault::from)?;
+            let Ok(other) = entry.file_name().to_str() else {
+                continue;
+            };
+            if other == name {
+                return Ok(None);
+            }
+            if other.eq_ignore_ascii_case(name) {
+                if alias.is_some() {
+                    return Err(Failure::Incomplete);
+                }
+                alias = Some(
+                    paths::current(dir, other)?
+                        .ok_or(Failure::Changed)?
+                        .identity,
+                );
+            }
+        }
+        Ok(alias)
+    }
+
     pub fn confirm_missing(&self, path: &str) -> Checked<()> {
         if self.absent(path)? {
             return Ok(());
@@ -77,6 +149,9 @@ impl Files {
             Err(Failure::Changed) => return Ok(None),
             found => found?,
         };
+        if let Some(id) = self.smb_alias(&dir, name)? {
+            return Ok(Some(id));
+        }
         match paths::current(&dir, name) {
             Err(Fault::Missing) => Ok(None),
             found => Ok(found?.map(|s| s.identity)),
@@ -89,7 +164,10 @@ impl Files {
         if why != Failure::Changed {
             return why;
         }
-        let Ok(Some(identity)) = listed_otherwise(dir, name) else {
+        let Ok(Some(identity)) = self.smb_alias(dir, name).and_then(|found| match found {
+            Some(_) => Ok(found),
+            None => listed_otherwise(dir, name),
+        }) else {
             return why;
         };
         // A folder kept for the files of other programs is hidden so far.
@@ -112,8 +190,9 @@ impl Files {
             return Err(Failure::Collision);
         }
         let observed = paths::current(&dir, from)?.ok_or(Failure::Changed)?;
-        let found = paths::current(&dir, to)?.ok_or(Failure::Changed)?;
-        if revision(&observed) != *want || found.identity != observed.identity {
+        if revision(&observed) != *want
+            || self.occupant(new)?.as_deref() != Some(&observed.identity)
+        {
             return Err(Failure::Changed);
         }
         let key = token()?;
@@ -135,6 +214,11 @@ impl Files {
         dir.sync_all()?;
         self.stage.sync_all()?;
         let actual = paths::current(&dir, to)?.ok_or(Failure::Changed)?;
+        if actual.kind == Kind::Folder
+            && let Some(smb) = &self.smb
+        {
+            smb.remember(to)?;
+        }
         self.names.relocate(old, new)?;
         self.clear()?;
         self.mounted()?;
@@ -162,6 +246,36 @@ mod tests {
 
     fn list(f: &Files) -> Vec<String> {
         f.scan().unwrap().into_keys().collect()
+    }
+
+    #[test]
+    fn smb_uses_the_spelling_still_present_in_this_directory() {
+        let (_temp, volume, root, _, mut f) = folding();
+        let private = File::open(root.parent().unwrap()).unwrap();
+        f.smb = Smb::detect(&private, "publisher.lock").unwrap();
+        assert!(f.smb.is_some());
+        f.mkdir("photos").unwrap();
+        f.mkdir("other").unwrap();
+        let seen = f.scan().unwrap();
+        let id = &seen["photos"].identity;
+        assert_eq!(f.smb_alias(&f.root, "Photos").unwrap().as_ref(), Some(id));
+        assert_eq!(f.smb_alias(&f.root, "photos").unwrap(), None);
+        assert_eq!(
+            f.smb_alias(&f.child_dir(&f.root, "other").unwrap(), "Photos")
+                .unwrap(),
+            None
+        );
+        f.respell("photos", "Photos", &seen["photos"]).unwrap();
+        assert_eq!(f.smb_alias(&f.root, "photos").unwrap().as_ref(), Some(id));
+        f.confirm_missing("photos/gone").unwrap();
+        assert_eq!(f.confirm_missing("Photos"), Err(Failure::Incomplete));
+        assert_eq!(f.mkdir("PHOTOS"), Err(Failure::Collision));
+        drop(volume);
+        assert!(Smb::detect(&private, "publisher.lock").unwrap().is_none());
+        disk::create_dir(root.join("photos")).unwrap();
+        assert_eq!(f.smb_alias(&f.root, "photos").unwrap(), None);
+        assert_eq!(f.smb_alias(&f.root, "PHOTOS"), Err(Failure::Incomplete));
+        assert_eq!(f.confirm_missing("photos"), Err(Failure::Incomplete));
     }
 
     #[test]

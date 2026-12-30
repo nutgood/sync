@@ -187,6 +187,7 @@ pub(crate) struct Files {
     stage: File,
     medium: Option<Mount>,
     names: names::Names,
+    smb: Option<spelling::Smb>,
     /// The first listing of a new tree also tries its permissions.
     untried: AtomicBool,
     attached: bool,
@@ -283,6 +284,13 @@ impl Files {
         {
             return Err(Failure::Identity);
         }
+        let smb = if !access::in_place(&root)? {
+            None
+        } else if medium.is_some() {
+            spelling::Smb::detect(&stage, "space.id")?
+        } else {
+            spelling::Smb::detect(&dir, "publisher.lock")?
+        };
         let names = if initialize {
             names::Names::create(dir)?
         } else {
@@ -290,6 +298,7 @@ impl Files {
         };
         let files = Self {
             names,
+            smb,
             untried: AtomicBool::new(initialize),
             attached: matches!(mode, Open::Attached(_)),
             stage,
@@ -474,6 +483,11 @@ impl Files {
                         {
                             audit.file(&dir, &name, &stamp)?;
                         }
+                        if stamp.kind == Kind::Folder
+                            && let Some(smb) = &self.smb
+                        {
+                            smb.remember(&name)?;
+                        }
                         let item = revision(&stamp);
                         if let Some(watch) = watch {
                             watch.found(&item)?;
@@ -537,6 +551,9 @@ impl Files {
     /// name or a kept folder, show it in the next listing. The two sides are
     /// then reconciled like any other independent creation.
     fn claim(&self, path: &str, dir: &File, name: &str) -> Checked<()> {
+        if self.smb_alias(dir, name)?.is_some() {
+            return Err(Failure::Changed);
+        }
         if !self.names.ignored(path)? && self.names.kept(path)?.is_none() {
             return Ok(());
         }
@@ -574,6 +591,10 @@ impl Files {
         let mut dir = self.root.try_clone()?;
         let mut parts = path.split('/').peekable();
         while let Some(name) = parts.next() {
+            if self.smb_alias(&dir, name)?.is_some() {
+                self.mounted()?;
+                return Ok(true);
+            }
             match paths::current(&dir, name) {
                 Err(Fault::Missing) => {
                     paths::absent(&dir, name)?;
@@ -616,6 +637,9 @@ impl Files {
         self.claim(path, dir, name)?;
         if access::in_place(dir)? {
             let folder = paths::create_dir(dir, name)?;
+            if let Some(smb) = &self.smb {
+                smb.remember(name)?;
+            }
             return Ok(revision(&Stamp::require(&folder)?));
         }
         paths::absent(dir, name)?;

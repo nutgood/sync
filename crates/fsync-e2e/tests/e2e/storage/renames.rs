@@ -242,6 +242,27 @@ async fn independent_items(v: &Volume) {
     assert_eq!(v.trash().await, ["gone", "old.txt"]);
 }
 
+async fn independent_folders(v: &Volume) {
+    v.write("reports/first.txt", b"outside");
+    v.published().await;
+    let original = v.id("reports").await;
+    put(&v.space, "/Reports/second.txt", b"inside").await;
+    for _ in 0..2 {
+        let status = v.scan().await;
+        assert!(paths(&status).contains(&"Reports"), "{status:?}");
+        assert_eq!(v.listed(""), ["reports"]);
+        assert_eq!(v.listed("reports"), ["first.txt"]);
+        assert_eq!(v.external("reports/first.txt").unwrap(), b"outside");
+        assert_eq!(v.drive("/Reports/second.txt").await.unwrap(), b"inside");
+    }
+    v.rename("Reports", "New").await;
+    v.published().await;
+    v.agree("", &["New", "reports"]).await;
+    v.agree("New", &["second.txt"]).await;
+    assert_eq!(v.id("reports").await, original);
+    assert!(v.trash().await.is_empty());
+}
+
 #[test]
 fn a_new_spelling_outside_keeps_the_item() {
     run_local(async { renamed_outside(&Volume::emulated(true, true).await).await });
@@ -260,6 +281,7 @@ fn different_spellings_from_both_sides_settle_on_one() {
 #[test]
 fn names_that_differ_only_in_case_never_replace_each_other() {
     run_local(async { independent_items(&Volume::emulated(true, true).await).await });
+    run_local(async { independent_folders(&Volume::emulated(true, true).await).await });
 }
 
 #[test]
@@ -269,6 +291,7 @@ fn spellings_on_a_real_volume_that_ignores_case() {
     run_local(async { renamed_in_drive(&Volume::real().await).await });
     run_local(async { renamed_on_both_sides(&Volume::real().await).await });
     run_local(async { independent_items(&Volume::real().await).await });
+    run_local(async { independent_folders(&Volume::real().await).await });
 }
 
 /// Renaming a file and writing another one over it looks the same as
