@@ -48,7 +48,7 @@
     await focus(line,col);
   }
   function move(e:KeyboardEvent){
-    if(e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+    if(e.isComposing || e.keyCode===229 || e.ctrlKey || e.altKey || e.metaKey) return;
     if(e.key==="Enter" && !e.shiftKey){
       e.preventDefault();
       if(line<count-1) void focus(line+1,col);

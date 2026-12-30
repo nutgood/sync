@@ -24,7 +24,7 @@
     else if(cell.text!==before) change?.(cell,before);
   }
   function move(e:KeyboardEvent & {currentTarget:HTMLTextAreaElement},row:number,col:number){
-    if(e.isComposing) return;
+    if(e.isComposing || e.keyCode===229) return;
     const {value,selectionStart:from,selectionEnd:to}=e.currentTarget;
     let step=0;
     if(e.key==="Enter"){

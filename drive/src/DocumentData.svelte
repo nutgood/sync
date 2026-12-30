@@ -20,7 +20,7 @@
   // WebKit truncates single-line inputs at 524,288 characters before
   // validation. Keep the whole paste, including the part over our limit.
   function submitOnEnter(event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
       event.currentTarget.form?.requestSubmit();
     }
@@ -96,6 +96,7 @@
   form { display:grid; gap:8px }
   form.row { flex-direction:row }
   .data input,.data textarea { padding:9px 10px; font-size:13px }
+  .value,bdi.grow { white-space:pre-wrap }
   .value,.num { color:var(--muted) }
   .num { align-self:flex-start }
   h3:not(:first-child) { border-top:1px solid var(--line); padding-top:15px; margin-top:8px }

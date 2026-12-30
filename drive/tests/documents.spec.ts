@@ -345,3 +345,27 @@ test("a Writer copy preserves formatting and unsaved text without changing the c
     await sync(page);
   } finally {await host.cleanup();}
 });
+
+test("confirming composed text waits for a second Enter and pasted lines stay visible",async({page,drive})=>{
+  await register(page,drive.setup,"voyage");
+  await create(page,"Ports");
+  await button(page,"Fields and list").click();
+  await field(page,"Field name").fill("Route");
+  for(const [label,value] of [["Field value","大阪\n東京"],["List item","Auckland\nWellington"]]){
+    const input=field(page,label);
+    await input.fill(value);
+    // Some WebKit input methods finish composition before the keydown.
+    const accepted=await input.evaluate(el=>{
+      const event=new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true});
+      Object.defineProperty(event,"keyCode",{value:229});
+      return el.dispatchEvent(event);
+    });
+    expect(accepted).toBe(true);
+    await expect(input).toHaveValue(value);
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+    const shown=dialog(page).locator("bdi").filter({hasText:value.split("\n")[0]});
+    await expect(shown).toHaveText(value);
+    await expect(shown).toHaveCSS("white-space","pre-wrap");
+  }
+});
