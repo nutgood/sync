@@ -54,6 +54,26 @@ private final class RefusingSession: ProviderSession {
     }
 }
 
+/// Passes requests to the app without a connection in between. A descriptor
+/// that can't be written stands for a full disk or an interrupted copy.
+private final class DirectSession: ProviderSession {
+    let host: FinderHost
+    var readOnly = false
+    var operations: [String] = []
+    init(_ host: FinderHost) { self.host = host }
+    func send(_ query: FinderQuery, file: FileHandle?, progress: Progress?) async throws -> FinderReply {
+        operations.append(query.op)
+        let request = try JSONEncoder().encode(query)
+        let target = readOnly && file != nil ? FileHandle(forReadingAtPath: "/etc/hosts") : file
+        let data: Data = await withCheckedContinuation { c in
+            host.perform(UUID().uuidString, request: request, file: target) { c.resume(returning: $0) }
+        }
+        let reply = try JSONDecoder().decode(FinderReply.self, from: data)
+        try reply.validate()
+        return reply
+    }
+}
+
 @MainActor
 final class RefusalTests: XCTestCase {
     private var folder = URL(fileURLWithPath: "/")
@@ -63,6 +83,10 @@ final class RefusalTests: XCTestCase {
     while IFS= read -r line; do
         id=${line##*'"id":'}
         id=${id%%[!0-9]*}
+        case $line in *'"file":"'*)
+            file=${line##*'"file":"'}
+            [ ! -e contents ] || cp contents "$(printf '%s' "${file%%'"'*}" | sed 's,\\/,/,g')";;
+        esac
         if [ -e broken ]; then printf '{"id":%s,"error":"Not now."}\n' "$id"
         else printf '{"id":%s,"result":{"finder":%s}}\n' "$id" "$(cat answer)"; fi
     done
@@ -109,6 +133,39 @@ final class RefusalTests: XCTestCase {
         let invalid = await ask("not a ticket")
         XCTAssertTrue(invalid.contains("unavailable"))
         XCTAssertEqual(refused.value, 4)
+        host.invalidate()
+        await worker.waitForExit()
+    }
+
+    /// The helper has the whole file by then, Finder doesn't.
+    func testAFailedCopyIsNeverReportedAsDelivered() async throws {
+        let id = String(repeating: "a", count: 32)
+        let record = "{\"id\":\"\(id)\",\"parent\":\"\(FinderWire.root)\",\"name\":\"Plan.md\",\"folder\":false,"
+            + "\"size\":12,\"version\":\"v1\",\"metadata\":\"m\",\"pinned\":false,\"readOnly\":false}"
+        try Data("From the web".utf8).write(to: folder.appendingPathComponent("contents"))
+        try Data("{\"item\":\(record),\"bytes\":12,\"receipt\":\"r1\"}".utf8)
+            .write(to: folder.appendingPathComponent("answer"))
+        let worker = try Worker(executable: folder.appendingPathComponent("helper"), directory: folder)
+        let host = FinderHost(worker)
+        let session = DirectSession(host)
+        let target = folder.appendingPathComponent("Finder", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        func fetch() async throws -> (URL, ProviderItem) {
+            try await ProviderFiles.fetch(NSFileProviderItemIdentifier(id), version: nil, to: target,
+                                          link: session, progress: Progress(totalUnitCount: 1))
+        }
+        session.readOnly = true
+        do {
+            _ = try await fetch()
+            XCTFail("A failed copy was accepted")
+        } catch { XCTAssertEqual((error as? NSFileProviderError)?.code, .serverUnreachable) }
+        XCTAssertEqual(session.operations, ["fetch"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.path), [])
+        session.readOnly = false
+        let (url, item) = try await fetch()
+        XCTAssertEqual(try Data(contentsOf: url), Data("From the web".utf8))
+        await ProviderFiles.received(item, link: session)
+        XCTAssertEqual(session.operations, ["fetch", "fetch", "deliver", "received"])
         host.invalidate()
         await worker.waitForExit()
     }

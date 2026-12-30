@@ -304,6 +304,35 @@ impl Catalog {
         Ok(())
     }
 
+    /// Finder is about to get this version of a document. Whether it does can
+    /// remain unknown. If it held another text, a save could then start from
+    /// either one, so refuse saves until the answer arrives.
+    pub fn deliver(
+        &mut self,
+        id: NodeId,
+        version: VersionId,
+        base: &fsync_client::document::Frontier,
+    ) -> Result<()> {
+        let outdated = self.outdated(id, version)?;
+        match self.base(id, version)? {
+            Some(held) if held == *base && !outdated => return Ok(()),
+            None if !outdated => return self.remember(id, version, base),
+            _ => {}
+        }
+        self.db
+            .prepare_cached("DELETE FROM doc_bases WHERE id=? AND version=?")?
+            .execute(params![id.as_bytes(), version.as_bytes()])?;
+        // Without a base, a save from a version that isn't current is refused
+        // anyway. Keep what is noted about the current one.
+        if self
+            .entry(id)?
+            .is_some_and(|item| item.version == Some(version))
+        {
+            self.outdate(id, version)?;
+        }
+        Ok(())
+    }
+
     /// Finder was told about this version, but still shows older contents
     /// until it downloads them. A save from it would drop what it never saw.
     pub fn outdate(&self, id: NodeId, version: VersionId) -> Result<()> {

@@ -65,6 +65,7 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                 let (url, item) = try await ProviderFiles.fetch(
                     identifier, version: version, to: directory, link: link, progress: progress)
                 completionHandler(url, item, nil)
+                await ProviderFiles.received(item, link: link)
             } catch { completionHandler(nil, nil, FinderWire.failure(error)) }
         }
     }
@@ -197,6 +198,7 @@ enum ProviderFiles {
                       to directory: URL, link: ProviderSession, progress: Progress) async throws -> (URL, ProviderItem) {
         var query = FinderQuery("fetch", node: try FinderWire.node(identifier))
         if let version { query.version = try token(version.contentVersion) }
+        query.confirm = true
         let url = directory.appendingPathComponent(UUID().uuidString)
         try Data().write(to: url, options: .withoutOverwriting)
         do {
@@ -208,7 +210,17 @@ enum ProviderFiles {
             guard record.id == query.node, query.version == nil || query.version == record.version,
                   try handle.seekToEnd() == record.size else { throw NSFileProviderError(.versionNoLongerAvailable) }
             try handle.synchronize()
-            return (url, ProviderItem(record))
+            let item = ProviderItem(record)
+            item.receipt = reply.receipt
+            // Until here, Drive compares a save with the contents this Mac had
+            // before. If it can't be told, don't hand over anything.
+            if let receipt = reply.receipt {
+                var delivery = FinderQuery("deliver", node: record.id)
+                delivery.receipt = receipt
+                _ = try await link.request(delivery)
+                try Task.checkCancellation()
+            }
+            return (url, item)
         } catch {
             try? FileManager.default.removeItem(at: url)
             throw error

@@ -67,6 +67,8 @@ package struct FinderQuery: Codable, Sendable {
     /// The system's identifier for a new item that has no Drive ID yet.
     package var source: String?
     package var receipt: String?
+    /// Set for a download if `deliver` and `received` will follow.
+    package var confirm: Bool?
     package var folder, on: Bool?
     package var nodes: [String]?
     package init(_ op: String, node: String? = nil) {

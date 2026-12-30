@@ -49,6 +49,10 @@ pub(crate) enum Query {
     Fetch {
         node: NodeId,
         version: Option<VersionId>,
+        /// Finder reports what becomes of the download. Earlier extensions
+        /// don't, so their downloads count once they are written.
+        #[serde(default)]
+        confirm: bool,
     },
     Create {
         parent: NodeId,
@@ -58,11 +62,15 @@ pub(crate) enum Query {
         #[serde(default)]
         source: Option<String>,
     },
+    /// The download with this receipt is complete and goes to Finder next.
+    Deliver {
+        node: NodeId,
+        receipt: Receipt,
+    },
     /// Finder has the reply that carried this receipt.
     Received {
         node: NodeId,
-        #[serde(rename = "receipt")]
-        _receipt: String,
+        receipt: Receipt,
     },
     Write {
         node: NodeId,
@@ -110,6 +118,7 @@ impl Query {
         match self {
             Self::Item { node, .. }
             | Self::Fetch { node, .. }
+            | Self::Deliver { node, .. }
             | Self::Received { node, .. }
             | Self::Write { node, .. }
             | Self::Move { node, .. }
@@ -117,6 +126,31 @@ impl Query {
             Self::Pin { nodes, .. } => nodes,
             _ => &[],
         }
+    }
+}
+
+/// What Drive notes once Finder has a reply. Finder only hands it back, so
+/// that nothing has to be remembered for replies that never arrive.
+#[derive(Default, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct Receipt {
+    /// The downloaded version, unless this confirms a create.
+    version: Option<VersionId>,
+    /// The revision of a downloaded document.
+    base: Option<Frontier>,
+}
+
+impl TryFrom<String> for Receipt {
+    type Error = serde_json::Error;
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        let (version, base) = serde_json::from_str(&text)?;
+        Ok(Self { version, base })
+    }
+}
+
+impl Receipt {
+    fn token(&self) -> Result<String> {
+        Ok(serde_json::to_string(&(&self.version, &self.base))?)
     }
 }
 
@@ -583,8 +617,9 @@ impl Finder {
         let id = serde_json::from_value(reply.data["item"]["id"].clone());
         if let Ok(id) = id
             && self.saves.open_create(id).unwrap_or(false)
+            && let Ok(token) = Receipt::default().token()
         {
-            reply.data["receipt"] = "created".into();
+            reply.data["receipt"] = token.into();
         }
         reply
     }
@@ -638,10 +673,26 @@ impl Finder {
             Some(target) => Some(self.turns.take(target).await),
             None => None,
         };
-        if let Received { .. } = query {
-            return Ok(Reply::new(json!({})));
-        }
         let mut catalog = self.catalog.lock().await;
+        // Neither depends on the current tree. A receipt stays valid if the
+        // item has changed since.
+        match &query {
+            Deliver { node, receipt } => {
+                if let (Some(version), Some(base)) = (receipt.version, &receipt.base) {
+                    catalog.deliver(*node, version, base)?;
+                }
+                return Ok(Reply::new(json!({})));
+            }
+            Received { node, receipt } => {
+                match (receipt.version, &receipt.base) {
+                    (Some(version), Some(base)) => catalog.remember(*node, version, base)?,
+                    (Some(version), None) => catalog.downloaded(*node, version)?,
+                    _ => {}
+                }
+                return Ok(Reply::new(json!({})));
+            }
+            _ => {}
+        }
         catalog.refresh(&self.sync, &self.space).await?;
         let space = &self.space;
         // Serialize snapshot validation only. A large Finder operation must
@@ -670,7 +721,7 @@ impl Finder {
                 catalog.refresh(&self.sync, space).await?;
                 catalog.current().map(Reply::new)
             }
-            Received { .. } => Ok(Reply::fault("invalid")),
+            Deliver { .. } | Received { .. } => Ok(Reply::fault("invalid")),
             Create {
                 parent,
                 name,
@@ -743,7 +794,11 @@ impl Finder {
                 let data = self.committed(known.id, known.version, known).await;
                 Ok(self.receipted(Reply::new(data)))
             }
-            Fetch { node, version } => {
+            Fetch {
+                node,
+                version,
+                confirm,
+            } => {
                 let Some(item) = catalog.entry(node)? else {
                     return Ok(Reply::fault("missing"));
                 };
@@ -766,14 +821,22 @@ impl Finder {
                             FileMode::CreateNew,
                         ))
                         .await?;
-                    // Until here a save still starts from the previous text.
-                    self.catalog
-                        .lock()
-                        .await
-                        .remember(node, revision, &content.frontier)?;
                     let mut item = item;
                     item.size = bytes;
-                    return Ok(Reply::new(json!({"item": item, "bytes": bytes})));
+                    let mut data = json!({"item": item, "bytes": bytes});
+                    // Finder doesn't have this yet. Until it does, a save
+                    // still starts from the previous text.
+                    if confirm {
+                        let receipt = Receipt {
+                            version: Some(revision),
+                            base: Some(content.frontier),
+                        };
+                        data["receipt"] = receipt.token()?.into();
+                    } else {
+                        let mut catalog = self.catalog.lock().await;
+                        catalog.remember(node, revision, &content.frontier)?;
+                    }
+                    return Ok(Reply::new(data));
                 }
                 let (record, stream) = cloud::node(&source.space, source.node)
                     .await?
@@ -789,10 +852,22 @@ impl Finder {
                         FileMode::CreateNew,
                     ))
                     .await?;
-                if let Some(version) = item.version {
-                    self.catalog.lock().await.downloaded(node, version)?;
+                let mut data = json!({"item":item,"bytes":bytes});
+                let catalog = self.catalog.lock().await;
+                if let Some(version) = item.version
+                    && catalog.outdated(node, version)?
+                {
+                    if confirm {
+                        let receipt = Receipt {
+                            version: Some(version),
+                            base: None,
+                        };
+                        data["receipt"] = receipt.token()?.into();
+                    } else {
+                        catalog.downloaded(node, version)?;
+                    }
                 }
-                Ok(Reply::new(json!({"item":item,"bytes":bytes})))
+                Ok(Reply::new(data))
             }
             Write { node, version, .. } => {
                 let Some(item) = catalog.entry(node)? else {

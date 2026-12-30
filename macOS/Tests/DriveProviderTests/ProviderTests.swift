@@ -184,9 +184,11 @@ private final class ScriptedSession: ProviderSession {
     var replies: [String]
     var queries: [FinderQuery] = []
     var operations: [String] { queries.map(\.op) }
+    var body = Data()
     init(_ replies: String...) { self.replies = replies }
     func send(_ query: FinderQuery, file: FileHandle?, progress: Progress?) async throws -> FinderReply {
         queries.append(query)
+        if query.downloads { try file?.write(contentsOf: body) }
         let reply = try JSONDecoder().decode(FinderReply.self, from: Data(replies.removeFirst().utf8))
         try reply.validate()
         return reply
@@ -298,6 +300,49 @@ extension ProviderTests {
                 XCTAssertEqual(host.queries.last?.receipt, "created")
             }
         }
+    }
+
+    func testOnlyACompleteDownloadIsConfirmed() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let record = String(decoding: try JSONEncoder().encode(sampleRecord()), as: UTF8.self)
+        let version = ProviderItem(try sampleRecord()).itemVersion
+        func fetch(_ session: ScriptedSession, _ body: String) async throws -> (URL, ProviderItem) {
+            session.body = Data(body.utf8)
+            return try await ProviderFiles.fetch(NSFileProviderItemIdentifier(id), version: version, to: folder,
+                                                 link: session, progress: Progress(totalUnitCount: 1))
+        }
+        let answer = "{\"item\":\(record),\"receipt\":\"r1\"}"
+        let unavailable = #"{"fault":"unavailable"}"#
+        let short = ScriptedSession(answer)
+        let refused = ScriptedSession(answer, unavailable)
+        for (session, body, operations) in [(short, "From the", ["fetch"]), (refused, "From the web", ["fetch", "deliver"])] {
+            do {
+                _ = try await fetch(session, body)
+                XCTFail("An incomplete download was accepted")
+            } catch {}
+            XCTAssertEqual(session.operations, operations)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+        }
+        // Losing the confirmation is harmless, so it never fails a download.
+        for last in ["{}", unavailable] {
+            let session = ScriptedSession(answer, "{}", last)
+            let (url, item) = try await fetch(session, "From the web")
+            XCTAssertEqual(session.operations, ["fetch", "deliver"])
+            XCTAssertEqual(session.queries[0].confirm, true)
+            XCTAssertEqual(try Data(contentsOf: url), Data("From the web".utf8))
+            await ProviderFiles.received(item, link: session)
+            XCTAssertEqual(session.operations, ["fetch", "deliver", "received"])
+            XCTAssertEqual(session.queries.dropFirst().map(\.receipt), ["r1", "r1"])
+            XCTAssertEqual(session.queries.map(\.node), [id, id, id])
+            try FileManager.default.removeItem(at: url)
+        }
+        // Drive asks for nothing if it has nothing to note.
+        let plain = ScriptedSession("{\"item\":\(record)}")
+        let (_, item) = try await fetch(plain, "From the web")
+        await ProviderFiles.received(item, link: plain)
+        XCTAssertEqual(plain.operations, ["fetch"])
     }
 
     func testIgnoredNamesStayOnThisMac() throws {

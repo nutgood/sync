@@ -114,6 +114,17 @@ impl Setup {
         fs::read_to_string(path).unwrap()
     }
 
+    /// As [`Self::fetch`], but return the reply before Finder has anything.
+    async fn download(&self, item: &Value) -> Value {
+        let path = self.tmp.path().join("staged");
+        let _ = fs::remove_file(&path);
+        let fetch =
+            json!({"op":"fetch","node":item["id"],"version":item["version"],"confirm":true});
+        let got = self.call(fetch, Some(path)).await;
+        assert!(got["fault"].is_null(), "{got}");
+        got
+    }
+
     fn started(&self, item: &Value, text: &str, from: Option<Frontier>) {
         let request = Request::Write(
             serde_json::from_value(item["id"].clone()).unwrap(),
@@ -144,6 +155,10 @@ fn create(name: &str, source: &str) -> Value {
 
 fn received(reply: &Value) -> Value {
     json!({"op":"received","node":reply["item"]["id"],"receipt":reply["receipt"]})
+}
+
+fn deliver(reply: &Value) -> Value {
+    json!({"op":"deliver","node":reply["item"]["id"],"receipt":reply["receipt"]})
 }
 
 fn insert(text: &str) -> [Edit; 1] {
@@ -603,6 +618,143 @@ fn describing_a_newer_version_requires_a_download() {
         s.remote("/Plans.md", "later").await;
         let plain = json!({"op":"item","node":old["id"]});
         assert_eq!(s.call(plain, None).await["refetch"], false);
+    })
+}
+
+#[test]
+fn a_download_that_never_reached_finder_protects_the_remote_edit() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        s.remote("/plan.md", "one").await;
+        let old = s.item("plan.md").await;
+        // Nothing older is known to be in Finder, so there is nothing to
+        // confirm.
+        assert!(s.download(&old).await["receipt"].is_null());
+        s.remote("/plan.md", "from the web").await;
+        let held = json!({"op":"item","node":old["id"],"version":old["version"]});
+        let current = s.call(held.clone(), None).await;
+        assert_eq!(current["refetch"], true);
+        let edited = s.file("edited", "one and two");
+        // The helper has the bytes. Copying them to Finder fails or is
+        // cancelled, once before and once after the last check.
+        for delivering in [false, true] {
+            let got = s.download(&current["item"]).await;
+            assert!(got["receipt"].is_string(), "{got}");
+            if delivering {
+                assert_eq!(s.call(deliver(&got), None).await, json!({}));
+            }
+            s.restart();
+            let refused = s.call(write(&current["item"]), Some(edited.clone())).await;
+            assert_eq!(refused["fault"], "stale");
+            assert_eq!(s.stored("/plan.md").await, "from the web");
+        }
+        let got = s.download(&current["item"]).await;
+        s.call(received(&got), None).await;
+        let saved = s.call(write(&current["item"]), Some(edited)).await;
+        assert_eq!(saved["refetch"], false, "{saved}");
+        assert_eq!(s.stored("/plan.md").await, "one and two");
+        assert_eq!(s.count().await, 1);
+    })
+}
+
+#[test]
+fn a_late_receipt_never_vouches_for_a_newer_version() {
+    run_local(async {
+        let s = Setup::new().await;
+        let doc = s.other.doc("/Journal").await.unwrap();
+        doc.edit(&insert("Monday.")).await.unwrap();
+        s.remote("/plan.md", "one").await;
+        for name in ["plan.md", "Journal.txt"] {
+            let old = s.item(name).await;
+            let edit = async |text: &str| {
+                if name == "plan.md" {
+                    s.remote("/plan.md", text).await;
+                } else {
+                    // Finder holds a text that Drive can't tell.
+                    doc.edit(&insert(text)).await.unwrap();
+                    s.settle().await;
+                }
+            };
+            edit("second. ").await;
+            let held =
+                |v: &Value| json!({"op":"item","node":old["id"],"version":v["version"].clone()});
+            let second = s.call(held(&old), None).await;
+            assert_eq!(second["refetch"], true, "{second}");
+            let got = s.download(&second["item"]).await;
+            edit("third. ").await;
+            let third = s.call(held(&second["item"]), None).await;
+            assert_eq!(third["refetch"], true, "{third}");
+            s.call(deliver(&got), None).await;
+            s.call(received(&got), None).await;
+            let edited = s.file("edited", "my own text");
+            let refused = s.call(write(&third["item"]), Some(edited)).await;
+            assert_eq!(refused["fault"], "stale", "{name}");
+        }
+        assert_eq!(s.stored("/plan.md").await, "third. ");
+        let text = doc.read().await.unwrap().text();
+        assert_eq!(text, "third. second. Monday.");
+    })
+}
+
+#[test]
+fn an_interrupted_document_download_leaves_the_previous_text_as_base() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        let doc = s.other.doc("/Journal").await.unwrap();
+        doc.edit(&insert("Monday.")).await.unwrap();
+        s.settle().await;
+        let item = s.item("Journal.txt").await;
+        let got = s.download(&item).await;
+        s.call(deliver(&got), None).await;
+        // Finder had no other text, so a lost receipt changes nothing.
+        s.restart();
+        doc.edit(&insert("Week 1. ")).await.unwrap();
+        s.settle().await;
+        let saved = s
+            .call(write(&item), Some(s.file("edited", "Monday. Tuesday.")))
+            .await;
+        assert_eq!(saved["refetch"], true, "{saved}");
+        // The copy to Finder breaks off. A restart forgets no part of it.
+        let current = saved["item"].clone();
+        s.download(&current).await;
+        s.restart();
+        let edited = s.file("edited", "Monday. Tuesday. Wednesday.");
+        let saved = s.call(write(&current), Some(edited)).await;
+        assert!(saved["fault"].is_null(), "{saved}");
+        s.settle().await;
+        let text = "Week 1. Monday. Tuesday. Wednesday.";
+        assert_eq!(doc.read().await.unwrap().text(), text);
+
+        // Now it stops at the moment of the handover. Finder may have either
+        // text, and taking the wrong one would remove or repeat a part.
+        let held =
+            |v: &Value| json!({"op":"item","node":item["id"],"version":v["version"].clone()});
+        let listed = s.call(held(&saved["item"]), None).await;
+        assert_eq!(listed["refetch"], true, "{listed}");
+        let current = listed["item"].clone();
+        let got = s.download(&current).await;
+        s.call(deliver(&got), None).await;
+        s.restart();
+        for text in [
+            "Monday. Tuesday. Wednesday. Rest.",
+            &format!("{text} Rest."),
+        ] {
+            let refused = s.call(write(&current), Some(s.file("edited", text))).await;
+            assert_eq!(refused["fault"], "stale");
+        }
+        assert_eq!(s.call(held(&current), None).await["refetch"], true);
+        s.settle().await;
+        assert_eq!(doc.read().await.unwrap().text(), text);
+        let got = s.download(&current).await;
+        s.call(deliver(&got), None).await;
+        s.call(received(&got), None).await;
+        s.restart();
+        let edited = s.file("edited", &format!("{text} Rest."));
+        let saved = s.call(write(&current), Some(edited)).await;
+        assert_eq!(saved["refetch"], false, "{saved}");
+        s.settle().await;
+        assert_eq!(doc.read().await.unwrap().text(), format!("{text} Rest."));
+        assert_eq!(s.count().await, 1);
     })
 }
 
