@@ -858,6 +858,71 @@ fn access(s: &Space) -> Option<(Role, bool, u64)> {
     Some((m.role, m.inherited, m.expires_at_ms / 1000))
 }
 
+/// A replica which used to have the folder still has its former history.
+/// It must skip the unreadable gap through a verified current-only checkpoint.
+#[test]
+fn returning_service_catches_up_below_a_no_history_grant() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let [root, child, nested] = nested(&owner).await;
+        let (service, account) = service(&env, &owner).await;
+        root.delegate_machine(
+            account,
+            MachineGrant {
+                with_history: true,
+                ..MachineGrant::reader(env.clock(0).now_ms() + 60_000)
+            },
+        )
+        .await
+        .unwrap();
+        owner.flush().await;
+        service.flush().await.unwrap();
+        let seen = service.space_by_id(child.id()).await.unwrap();
+        let deep = service.space_by_id(nested.id()).await.unwrap();
+        assert_eq!(read(&seen, "/file").await.unwrap(), b"file");
+        assert_eq!(read(&deep, "/deep").await.unwrap(), b"deep");
+
+        env.advance(Duration::from_secs(70));
+        owner.sync.machines().maintain().await.unwrap();
+        owner.flush().await;
+        assert!(access(&child).is_none());
+        let file = child.node("/file").await.unwrap().unwrap();
+        let private = file
+            .write(
+                PutSource::Bytes(b"between grants".to_vec()),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        put(&nested, "/added", b"now visible").await;
+        owner.flush().await;
+        file.write(PutSource::Bytes(b"current".to_vec()), Default::default())
+            .await
+            .unwrap();
+        owner.flush().await;
+        root.delegate_machine(
+            account,
+            MachineGrant::reader(env.clock(0).now_ms() + 600_000),
+        )
+        .await
+        .unwrap();
+        owner.flush().await;
+        service.flush().await.unwrap();
+        let updated = seen.node("/file").await.unwrap().unwrap();
+        assert_eq!(updated.read_all().await.unwrap(), b"current");
+        assert!(matches!(
+            updated.at(private).await,
+            Err(Error::KeyUnavailable | Error::NotFound)
+        ));
+        assert_eq!(read(&deep, "/added").await.unwrap(), b"now visible");
+        put(&child, "/after", b"still syncing").await;
+        owner.flush().await;
+        service.flush().await.unwrap();
+        assert_eq!(read(&seen, "/after").await.unwrap(), b"still syncing");
+    })
+}
+
 /// The end of a folder's own grant leaves the access that a wider grant gives. Ending or
 /// renewing the wider grant still reaches the folder.
 #[test]

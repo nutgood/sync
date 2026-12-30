@@ -171,6 +171,16 @@ async fn space_summary(inner: &Inner, cell: &SpaceCell) -> Result<SpaceSummary, 
     }
 }
 
+/// An earlier direct grant can still open an intermediate checkpoint
+/// while the current grant needs the parent. Do not commit to a starting
+/// position until the keys for the current epoch are also available.
+fn bootstrap_epoch(inner: &Inner, cell: &SpaceCell) -> Option<u32> {
+    let keys = crate::keyring::keys::Deriver::new(inner);
+    let current = cell.view()?.state.current_epoch()?;
+    keys.epoch_keys(&cell.id, current)?;
+    keys.first_obtainable(&cell.id)
+}
+
 async fn catch_up_locked(
     inner: &Inner,
     cell: &SpaceCell,
@@ -242,16 +252,7 @@ async fn catch_up_locked(
         .view()
         .is_some_and(|v| v.state.checkpoints().any(|(_, b)| b.seq == 0));
     if fresh && seq0 {
-        // An earlier direct grant can still open an intermediate checkpoint
-        // while the current grant needs the parent. Do not commit to a starting
-        // position until we know the keys for the current epoch as well.
-        let keys = crate::keyring::keys::Deriver::new(inner);
-        let first = cell
-            .view()
-            .and_then(|v| v.state.current_epoch())
-            .and_then(|e| keys.epoch_keys(&s, e))
-            .and_then(|_| keys.first_obtainable(&s));
-        match first {
+        match bootstrap_epoch(inner, cell) {
             Some(f) => {
                 if !crate::checkpoint::bootstrap_promoted(inner, cell, st, f, summary.oldest_seq)
                     .await?
@@ -348,13 +349,17 @@ async fn catch_up_locked(
                 // the break. Bootstrap still verifies the signed checkpoint,
                 // skipped prefix and pinned head before advancing.
                 let me = fsync_proto::ids::MemberId::from(inner.ready_identity()?.account_id());
-                let first = cell
-                    .view()
-                    .and_then(|v| v.state.member_at(v.state.len(), &me).map(|m| m.first_epoch));
-                let f = crate::keyring::keys::Deriver::new(inner).first_obtainable(&s);
-                if let (Some(first), Some(f)) = (first, f)
-                    && first > 0
-                    && f >= first
+                if let Some(f) = bootstrap_epoch(inner, cell)
+                    && f > 0
+                    && let Some(view) = cell.view()
+                    && let Some(record) = view.state.member_at(view.state.len(), &me)
+                    // Inherited records always have first_epoch zero. Their
+                    // history boundary is in this child's verified epoch log.
+                    && (if record.inherited {
+                        view.state.is_history_break(f)
+                    } else {
+                        record.first_epoch > 0 && f >= record.first_epoch
+                    })
                     && crate::checkpoint::bootstrap(inner, cell, st, f).await?
                     && cell.rec().seq > rec.seq
                 {
