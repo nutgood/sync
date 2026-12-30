@@ -12,7 +12,11 @@ export const packageSize=manifest.reduce((size,item)=>size+item.size,0);
 const cacheName="drive-office-v1";
 const key=(item:Component)=>assetRoot+"verified/"+encodeURIComponent(item.sha256);
 const lock="drive-office-install";
-const badPackage="The Office download didn’t match this version of Drive. You can still use Quick edit. Ask your administrator to update Drive or restore its matching Office mirror.";
+export class PackageMismatch extends Error {
+  constructor(){
+    super("The Office download didn’t match this version of Drive. You can still use Quick edit. Ask your administrator to update Drive or restore its matching Office mirror.");
+  }
+}
 const failed="Office couldn’t finish downloading. Check the connection and try again.";
 
 export async function source():Promise<Source> {
@@ -76,7 +80,7 @@ function download(missing:Component[],signal:AbortSignal,received:Received){
         return;
       }
       if(!(data.blob instanceof Blob) || part.size!==data.blob.size) {
-        reject(Error(badPackage));
+        reject(new PackageMismatch());
         return;
       }
       files[part.name]=data.blob;
@@ -134,7 +138,7 @@ async function fromHost(missing:Component[],signal:AbortSignal,received:Received
     const stream=r.body.pipeThrough(new TransformStream({
       transform(part,sink){
         loaded+=part.byteLength;
-        if(loaded>item.size) throw Error(badPackage);
+        if(loaded>item.size) throw new PackageMismatch();
         received(item,loaded);
         sink.enqueue(part);
       },
@@ -174,7 +178,7 @@ async function fetchMissing(mode:Exclude<Source,"off">,missing:Component[],signa
     return await (mode==="local"?fromHost:download)(missing,attempt.signal,received);
   } catch(err){
     if(attempt.signal.aborted) throw attempt.signal.reason;
-    throw err instanceof Error && err.message===badPackage?err:Error(failed);
+    throw err instanceof PackageMismatch?err:Error(failed);
   } finally {
     clearTimeout(timer!);
     signal.removeEventListener("abort",stop);
@@ -200,7 +204,7 @@ export function collect(mode:Exclude<Source,"off">, allowDownload:()=>boolean, s
     for(const item of missing){
       signal.throwIfAborted();
       const blob=fresh[item.name];
-      if(!await verified(item,blob)) throw Error(badPackage);
+      if(!await verified(item,blob)) throw new PackageMismatch();
       files[item.name]=blob.slice(0,blob.size,media(item.name));
     }
     let saved=false;

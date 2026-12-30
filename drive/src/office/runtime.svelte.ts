@@ -1,4 +1,4 @@
-import { collect, frame, installed, source, type Source } from "./assets";
+import { collect, frame, installed, PackageMismatch, source, type Source } from "./assets";
 import type { Extension } from "./formats";
 import { message } from "../bridge";
 import { assetError, load } from "../release";
@@ -211,9 +211,9 @@ export class Runtime {
     } catch(err){
       if(!this.disposed) this.cached=await installed();
       if(this.disposed || err instanceof DOMException && err.name==="AbortError") throw err;
-      // Only a local engine is tied to the release on the Drive host.
+      // A different package can mean this tab still has an old manifest.
       // For a vendor outage, keep the download error and the retry action.
-      if(this.mode==="local") throw await assetError(err);
+      if(this.mode==="local" || err instanceof PackageMismatch) throw await assetError(err);
       throw err;
     } finally {
       this.phase="";

@@ -146,13 +146,16 @@ test("an open draft survives an update and saves before the reload",async({drive
   await expect(dialog(page)).toContainText("Typed after the update");
 });
 
-test("a failed Office download after an update leaves the local preview usable",async({drive,page,context,browserName})=>{
+for(const fault of ["offline","mismatch","updated"] as const)
+test("an Office download failure keeps the local preview usable – "+fault,async({drive,page,context,browserName})=>{
   test.skip(browserName!=="chromium","Requires WebGL in a worker");
   let failDownload!:()=>void;
   const downloading=new Promise<void>(resolve=>failDownload=resolve);
   await context.route("https://cdn.zetaoffice.net/**",async route=>{
     await downloading;
-    await route.abort().catch(()=>{});
+    if(fault==="offline") await route.abort().catch(()=>{});
+    else await route.fulfill({body:"wrong version",contentType:"application/octet-stream",
+      headers:{"Access-Control-Allow-Origin":"*","Cross-Origin-Resource-Policy":"cross-origin"}}).catch(()=>{});
   });
   try {
     await register(page,drive.setup);
@@ -161,10 +164,15 @@ test("a failed Office download after an update leaves the local preview usable",
     await open(page,"Letter.odt").click();
     await expect(page.getByRole("progressbar",{name:"Office download"})).toBeVisible();
     await expect(dialog(page).getByText("Blank page")).toBeVisible();
-    await serve(drive,nextRelease());
+    if(fault!=="mismatch") await serve(drive,nextRelease());
     failDownload();
-    await expect(dialog(page)).toContainText("Office couldn’t finish downloading.");
-    await expect(banner(page)).toHaveCount(0);
+    if(fault==="updated") {
+      await expect(banner(page)).toBeVisible();
+      await expect(dialog(page)).not.toContainText("Ask your administrator");
+    } else {
+      await expect(dialog(page)).toContainText(fault==="offline"?"Office couldn’t finish downloading.":"matching Office mirror");
+      await expect(banner(page)).toHaveCount(0);
+    }
     await expect(button(page,"Retry Office")).toBeVisible();
     await expect(dialog(page).getByText("Blank page")).toBeVisible();
   } finally { failDownload(); }
