@@ -728,6 +728,36 @@ test("an interrupted native save after a lost reply still replaces the same file
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
+test("retrying the same text after a lost save reply creates one version",async({page,drive,context})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try{
+    await inspectWorker(page);
+    const root=await configure(page,drive,base);
+    let lose=true,parts=0;
+    await context.route("**/v1/filesystem/field",async route=>{
+      if(!lose||route.request().postDataJSON()?.op!=="finish")return route.continue();
+      expect((await route.fetch()).ok()).toBe(true);
+      return route.abort("failed");
+    });
+    await context.route("**/v1/filesystem/field/uploads/**",route=>{
+      parts++;
+      return route.continue();
+    });
+    await open(page,"Sailing notes.md").click();
+    await button(page,"Edit").click();
+    await field(page,"File contents").fill("The same draft");
+    await button(page,"Save").click();
+    await expect(dialog(page).getByRole("alert")).toContainText("Couldn’t confirm the save");
+    expect(await readFile(join(root,"Sailing notes.md"),"utf8")).toBe("The same draft");
+    lose=false;
+    await button(page,"Save").click();
+    await expect(dialog(page)).toHaveCount(0);
+    expect(parts).toBe(1);
+    await action(page,"Sailing notes.md","Version history");
+    await expect(button(page,"Download previous version")).toHaveCount(1);
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("text saves whose reply was lost are confirmed before the next one",async({page,drive,context})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   // Drop a reply after the server acts on it, or the request before that.
