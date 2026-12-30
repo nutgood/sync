@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { strToU8, zipSync } from "fflate";
 import { expect, register, test, type Instance } from "./fixtures";
-import { add, button, createLink, dialog, heading, newFolder, open, reloadDocument, screenshot, sync } from "./actions";
+import { add, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
 
 // The next release has the same app under new hashed names, like a real
@@ -100,7 +100,7 @@ test("an Office window that was already loaded names the update for the parts it
   await sync(page);
   await reloadDocument(page);
   await open(page,"Letter.odt").click();
-  await expect(dialog(page).getByText("Opening document…")).toHaveCount(0);
+  await expect(dialog(page).getByText("Blank page")).toBeVisible();
   await button(page,"Close file").click();
   const other=await context.newPage();
   await other.goto(drive.origin);
@@ -144,6 +144,50 @@ test("an open draft survives an update and saves before the reload",async({drive
   await reloadDocument(page);
   await open(page,"Notes.txt").click();
   await expect(dialog(page)).toContainText("Typed after the update");
+});
+
+test("a failed Office download after an update leaves the local preview usable",async({drive,page,context,browserName})=>{
+  test.skip(browserName!=="chromium","Requires WebGL in a worker");
+  let failDownload!:()=>void;
+  const downloading=new Promise<void>(resolve=>failDownload=resolve);
+  await context.route("https://cdn.zetaoffice.net/**",async route=>{
+    await downloading;
+    await route.abort().catch(()=>{});
+  });
+  try {
+    await register(page,drive.setup);
+    await add(page,"Letter.odt",Buffer.from(await blank("odt").arrayBuffer()),blank("odt").type);
+    await sync(page);
+    await open(page,"Letter.odt").click();
+    await expect(page.getByRole("progressbar",{name:"Office download"})).toBeVisible();
+    await expect(dialog(page).getByText("Blank page")).toBeVisible();
+    await serve(drive,nextRelease());
+    failDownload();
+    await expect(dialog(page)).toContainText("Office couldn’t finish downloading.");
+    await expect(banner(page)).toHaveCount(0);
+    await expect(button(page,"Retry Office")).toBeVisible();
+    await expect(dialog(page).getByText("Blank page")).toBeVisible();
+  } finally { failDownload(); }
+});
+
+test("a saved cover does not hide a missing Office reader",async({drive,page,browser})=>{
+  await register(page,drive.setup);
+  await add(page,"Letter.odt",Buffer.from(await blank("odt").arrayBuffer()),blank("odt").type);
+  await expect(open(page,"Letter.odt").locator("img.office-cover")).toBeVisible();
+  await sync(page);
+  // Another browser has the encrypted cover but no cached file parser.
+  const peer=await browser.newPage();
+  try {
+    await pair(page,peer,drive.origin);
+    await expect(open(peer,"Letter.odt").locator("img.office-cover")).toBeVisible();
+    await serve(drive,without(/archive\.worker-/));
+    const miss=peer.waitForResponse(r=>/\/archive\.worker-[^/]+\.js$/.test(r.url()) && r.status()===404);
+    await open(peer,"Letter.odt").click();
+    await miss;
+    await expect(dialog(peer).getByRole("alert")).toContainText("Only the first page is available.");
+    await expect(dialog(peer).getByRole("img",{name:"First page"})).toBeVisible();
+    await expect(button(peer,"Next page")).toBeDisabled();
+  } finally { await peer.close(); }
 });
 
 for (const force of [false,true]) test(force ? "a confirmed reload preserves the session and pending writes" :
@@ -206,9 +250,12 @@ test("a lost connection or an unrelated page never looks like an update",async({
   await attempt();
   await button(page,"New Office file").click();
   await expect(page.locator(".banner").filter({hasText:connection})).toBeVisible();
-  // Two pods can disagree about one file while the page is still current.
-  await drive.start(false,without(/PackageView-/));
+  // The styles can come back before the script. This failure must not
+  // poison the browser's module map for the rest of the session.
+  await drive.start(false,without(/PackageView-.*\.js/));
+  const failed=page.waitForResponse(r=>/\/PackageView-[^/]+\.js$/.test(r.url()) && r.status()===404);
   await attempt();
+  expect((await failed).request().resourceType()).toBe("fetch");
   // A network's sign-in page also answers with HTML and scripts.
   await page.route(drive.origin+"/",route=>route.fulfill({contentType:"text/html",
     body:'<!doctype html><title>Wi-Fi</title><script type="module" src="/portal.js"></script>'}));

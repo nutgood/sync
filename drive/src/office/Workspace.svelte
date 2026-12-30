@@ -236,6 +236,9 @@
           <Button onclick={()=>runtime?.stop()}>Stop {v.app}</Button>
         </div>
       {/if}
+      {#if v.coverOnly}
+        <div class="band issue" role="alert">Only the first page is available. {v.failure}</div>
+      {/if}
       {#if edit?.error}
         <div class="band issue" role="alert">
           <span>{edit.error}</span>

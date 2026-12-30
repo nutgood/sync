@@ -1,7 +1,7 @@
 import { collect, frame, installed, source, type Source } from "./assets";
 import type { Extension } from "./formats";
 import { message } from "../bridge";
-import { assetError } from "../release";
+import { assetError, load } from "../release";
 
 export type Notice="input"|"accepted"|"modified"|"save"|"closed";
 type Command="commit"|"open"|"close"|"save"|"pdf"|"render"|"convert";
@@ -203,7 +203,7 @@ export class Runtime {
       this.cached=cached;
       if(announce) this.updates?.postMessage(null);
       this.phase="Starting Office…";
-      const {scripts}=await import("./scripts");
+      const {scripts}=await load(()=>import("./scripts"));
       this.life.signal.throwIfAborted();
       const state=await this.receive(0,()=>this.port!.postMessage({...files,...scripts()}));
       if(state.type!=="ready") throw Error(failed);
@@ -211,8 +211,10 @@ export class Runtime {
     } catch(err){
       if(!this.disposed) this.cached=await installed();
       if(this.disposed || err instanceof DOMException && err.name==="AbortError") throw err;
-      // The host serves the engine that matches its current release.
-      throw await assetError(err);
+      // Only a local engine is tied to the release on the Drive host.
+      // For a vendor outage, keep the download error and the retry action.
+      if(this.mode==="local") throw await assetError(err);
+      throw err;
     } finally {
       this.phase="";
       this.downloaded=undefined;

@@ -6,6 +6,17 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   plugins: [svelte(), {
+    // Use Vite's dependency graph with retryable loading for optional
+    // parts of Drive. Keep this hook covered by the outage tests when
+    // updating Vite. The worker and playground builds use other configs.
+    name: "drive-preload",
+    apply: "build",
+    enforce: "post",
+    transform(_,id) {
+      if (id==="\0vite/preload-helper.js")
+        return 'export { preload as __vitePreload } from "/src/preload.ts"';
+    },
+  }, {
     name: "drive-precompress",
     apply: "build",
     enforce: "post",
@@ -24,6 +35,12 @@ export default defineConfig({
   build: {
     target: "es2022",
     assetsInlineLimit: 0,
+    modulePreload: {
+      // Include the entry even if it has no dependencies of its own.
+      resolveDependencies(file,deps,{hostType}) {
+        return hostType==="js" ? [file,...deps.filter(dep=>dep!==file)] : deps;
+      },
+    },
     reportCompressedSize: false,
   },
   worker: { format: "es" },

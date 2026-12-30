@@ -17,7 +17,6 @@ async function open() {
     const {default: Admin} = await import("./admin/Admin.svelte");
     return () => mount(Admin,{target,props:{callback}});
   }
-  await import("./drive.css");
   const {default: App} = await import("./App.svelte");
   return () => mount(App,{target});
 }

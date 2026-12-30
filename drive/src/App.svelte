@@ -1,4 +1,5 @@
 <script lang="ts">
+  import "./drive.css";
   import { announceOpen, observeOpen, openSessions, sessionLeases, waitForTabs } from "./tabs";
   import { onMount, untrack } from "svelte";
   import { arriving, discard, leave, reloadWindow, type Arrival, type Handoff } from "./reload";

@@ -50,7 +50,12 @@ export class View {
   converted=$state.raw<Blob>();
   kind=$derived(this.ext ? formats[this.ext].kind : this.original ? formats[this.original.destination].kind : "pdf");
   basicVisible=$derived(!!this.basic?.pages.length && (!this.pdf || !!this.editor && !this.full));
-  count=$derived(this.basicVisible?this.basic?.pages.length??1:this.pdf?.count??this.cover?.pages??1);
+  coverOnly=$derived(!!this.failure && !!this.cover && !this.basicVisible && !this.pdf);
+  count=$derived.by(()=>{
+    if(this.basicVisible) return this.basic?.pages.length??1;
+    if(this.coverOnly) return 1;
+    return this.pdf?.count??this.cover?.pages??1;
+  });
   current=$derived(this.basicVisible?this.basic?.pages[this.page-1]:undefined);
 
   runtime=$state.raw<Runtime>()!;
