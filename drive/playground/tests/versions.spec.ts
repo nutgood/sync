@@ -1,8 +1,8 @@
-import { button, expect, offline, test } from "./browser";
+import { button, expect, offline, sendAndSync, test } from "./browser";
 
 test("compare two selected records without assuming they belong to one file", async ({ page }) => {
   await page.goto(offline + "#playground");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await button(page, "Keys & signatures").click();
   await button(page, "Compare views").click();
   await page.getByText("Compare stored versions", { exact: true }).click();

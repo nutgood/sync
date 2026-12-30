@@ -1,8 +1,8 @@
-import { test, expect, offline, button } from "./browser";
+import { button, expect, offline, sendAndSync, test } from "./browser";
 
 test("run every API tour on a fresh server without resetting the workspace", async ({ page }) => {
   await page.goto(offline + "#playground");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await expect(button(page, /Inspect transaction/)).toBeVisible();
   for (const [set, count] of [["Core API", 40], ["Extensions", 19], ["Apps", 7]] as const) {
     await button(page, "API explorer").click();

@@ -1,8 +1,8 @@
-import { button, expect, offline, test } from "./browser";
+import { button, expect, offline, sendAndSync, test } from "./browser";
 
 test("query the database at two points in one trace and reject changes to its rows", async ({ page }) => {
   await page.goto(offline + "#playground");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await expect(button(page, /Inspect transaction/)).toBeVisible();
   const count = "SELECT COUNT(*) AS versions FROM version";
   const query = page.getByLabel("Snapshot query");
@@ -50,7 +50,7 @@ test("query the database at two points in one trace and reject changes to its ro
 
 test("trace a write from the transaction grid to its SQL and back, then inspect a rollback", async ({ page }) => {
   await page.goto(offline + "#playground");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await button(page, "Transactions").click();
   const row = page.getByLabel("Changed row in transaction");
   await expect(row).toBeVisible();
@@ -90,7 +90,7 @@ test("reset the playground without clearing the unfinished lesson", async ({ pag
   const body = page.getByRole("textbox", { name: "Contents", exact: true });
   await name.fill("list.txt");
   await body.fill("coffee");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await expect(button(page, /Inspect transaction/)).toBeVisible();
   await button(page, "Spaces & quotas").click();
   await button(page, "Reset playground").click();

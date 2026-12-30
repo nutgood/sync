@@ -10,6 +10,14 @@ export function button(page: Page, name: string | RegExp) {
   return page.getByRole("button", { name, exact: typeof name === "string" });
 }
 
+export async function sendAndSync(page: Page) {
+  const name = await page.getByRole("textbox", { name: "File name", exact: true }).inputValue();
+  await button(page, "Send & sync").click();
+  // Pairing already has an Inspect transaction button. Wait for this write
+  // to finish before reading its trace or switching to another workspace.
+  await expect(page.getByRole("status").getByText("Sync " + name.trim(), { exact: true })).toBeVisible();
+}
+
 // Run the same replay code as the UI against each independent snapshot the
 // server sends. Keep the actual rows in the page, out of test logs and reports.
 type Model = typeof import("../src/model");

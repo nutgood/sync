@@ -1,4 +1,4 @@
-import { button, expect, offline, test } from "./browser";
+import { button, expect, offline, sendAndSync, test } from "./browser";
 
 test("follow one save from the cryptographic calls back to the matching HTTP request", async ({ page }) => {
   await page.goto(offline + "#guide/one-save");
@@ -196,7 +196,7 @@ test("show every key derivation and check the limits of reuse", async ({ page })
 
 test("show a signature result only after the corresponding check in replay", async ({ page }) => {
   await page.goto(offline + "#playground");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await button(page, "Keys & signatures").click();
   await button(page, "Who signed").click();
   const outcome = page.locator(".inspector-keys").getByRole("status");

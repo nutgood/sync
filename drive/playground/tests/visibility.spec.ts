@@ -1,4 +1,4 @@
-import { button, expect, offline, test } from "./browser";
+import { button, expect, offline, sendAndSync, test } from "./browser";
 
 test("tell a stored label from a file name and a server read from a local read", async ({ page }) => {
   const note = "Meet outside the café 🌳";
@@ -49,7 +49,7 @@ test("tell a stored label from a file name and a server read from a local read",
 
 test("select a version in the playground and compare the devices after a save", async ({ page }) => {
   await page.goto(offline + "#playground");
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await button(page, "Keys & signatures").click();
   await button(page, "Compare views").click();
   const panel = page.locator(".visibility");

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { strFromU8, unzipSync } from "fflate";
-import { button, dist, expect, offline, test } from "./browser";
+import { button, dist, expect, offline, sendAndSync, test } from "./browser";
 
 // Serve the exact contents of the distribution ZIP at a nested path using
 // Playwright's route handler. No test web server or internet access is needed.
@@ -54,7 +54,7 @@ test("the static ZIP runs from a subdirectory and works after the network goes a
   // must not share an account, a change log, or a live worker.
   await button(page, "Playground").click();
   await expect(button(page, "Send & sync")).toBeVisible();
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await expect(button(page, /Inspect transaction/)).toBeVisible();
   await button(page, "Guide").click();
   await button(page, "Open both copies").click();
@@ -75,7 +75,7 @@ test("the standalone file has no external assets and starts with disposable data
   for (const name of ["Source First License", "svelte", "fflate", "rusqlite", "ml-kem", "ml-dsa"]) {
     expect(notices.includes(name), name).toBe(true);
   }
-  await button(page, "Send & sync").click();
+  await sendAndSync(page);
   await expect(button(page, /Inspect transaction/)).toBeVisible();
   await button(page, "Browse files").click();
   await expect(button(page, /hello\.txt/)).toBeVisible();
