@@ -103,7 +103,6 @@ final class RefusalTests: XCTestCase {
 
     override func tearDown() async throws { try? FileManager.default.removeItem(at: folder) }
 
-    /// The system holds these requests back, so Drive has to release them.
     func testOnlyRequestsHeldBackByTheSystemAreReported() async throws {
         let worker = try Worker(executable: folder.appendingPathComponent("helper"), directory: folder)
         let refused = Counter()
@@ -117,9 +116,13 @@ final class RefusalTests: XCTestCase {
             }
         })
         let request = try JSONEncoder().encode(FinderQuery("anchor"))
-        func ask(_ ticket: String = UUID().uuidString) async -> String {
+        @MainActor
+        func ask(_ ticket: String = UUID().uuidString, cancel: Bool = false) async -> String {
             let reply: Data = await withCheckedContinuation { c in
                 host.perform(ticket, request: request, file: nil) { c.resume(returning: $0) }
+                // Worker.call needs the main actor, so its reply cannot
+                // arrive before Finder cancels this request.
+                if cancel { host.cancel(ticket) }
             }
             // The report follows the reply.
             try? await Task.sleep(for: .milliseconds(100))
@@ -141,6 +144,11 @@ final class RefusalTests: XCTestCase {
         // Success, stale version, bad encoding, a full disk and a missing
         // item are final. The other replies need the app or system to act.
         XCTAssertEqual(resolved.value, 5)
+        // The same reply as a pause, but Finder cancelled the work itself.
+        let cancelled = await ask(cancel: true)
+        XCTAssertEqual(cancelled, #"{"fault":"cancelled"}"#)
+        XCTAssertEqual(resolved.value, 6)
+        XCTAssertEqual(refused.value, 2)
         try Data().write(to: folder.appendingPathComponent("broken"))
         let failed = await ask()
         XCTAssertTrue(failed.contains("unavailable"))
