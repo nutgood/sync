@@ -171,6 +171,41 @@ async fn session_revocation_during_put_prevents_publication() {
     assert_eq!(me_usage(&h, &observer).await["account"]["reserved"], 0);
 }
 
+/// A real upload reads quota before reserving it, then updates usage when
+/// staging the chunk. Exercise both phases against the same writer's limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database and S3"]
+async fn replicas_reserve_while_staging_for_one_writer() {
+    let (a, b) = H::cluster_pair().await;
+    let owner = a.create_person("owner@example.org").await;
+    let s = a.session(&owner).await;
+    let space = seed_space(&a, &owner, NS).await;
+    let mut parts = Vec::new();
+    for i in 0..32 {
+        // Half can publish immediately while the others request capacity.
+        let reserved = if i % 2 == 0 {
+            Some(reserve(&a, &s, &space, 1024).await)
+        } else {
+            None
+        };
+        parts.push((chunk(i, 1024), reserved));
+    }
+    futures_util::future::join_all(parts.iter().map(async |((bytes, id), reserved)| {
+        let result = match reserved {
+            Some(rid) => put_raw(&a, &s, &space, rid, upload_body(&[bytes]))
+                .await
+                .ok(),
+            None => upload(&a, &s, &space, &[bytes]).await,
+        };
+        assert_eq!(result["staged"], json!([hex::encode(id)]));
+    }))
+    .await;
+    let usage = me_usage(&b, &s).await;
+    assert_eq!(usage["account"]["used"], 32 * 1024);
+    assert_eq!(usage["account"]["reserved"], 0);
+    assert_eq!(ns_used(&b, &owner.id, NS).await, 32 * 1024);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable PostgreSQL or FoundationDB database and S3"]
 async fn replicas_race_duplicate_groups_and_preserve_one_mapping() {

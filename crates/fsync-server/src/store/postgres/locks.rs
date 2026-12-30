@@ -91,7 +91,7 @@ impl Queues {
         Self((0..1024).map(|_| Arc::new(Mutex::default())).collect())
     }
     pub fn record(&self, retry: &mut WriteRetry, locks: &Locks) {
-        let Some(&(key, _)) = locks.conflicts.first() else {
+        let Some(&(key, exclusive)) = locks.conflicts.first() else {
             return;
         };
         // The intent lock must precede all prefix locks in this table.
@@ -103,6 +103,7 @@ impl Queues {
             *retry.needed.entry(id).or_default() |= write;
         }
         let index = ((key ^ (key >> 32)) as usize) % self.0.len();
+        retry.exclusive_guard = exclusive;
         retry.queue(self.0[index].clone());
     }
 }

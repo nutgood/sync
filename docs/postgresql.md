@@ -116,6 +116,8 @@ Schema 5 uses PostgreSQL snapshots for reads. Writers take advisory locks for ta
 
 A device can record its position in a shared space while other devices update theirs. Point accesses take shared intent on the space and lock the full space and device pair. This allows a single device to update unrelated spaces concurrently. A truncation scan of that space excludes position updates, including inserts. A range crossing prefixes takes the whole logical table. Locks also cover missing rows.
 
+Writers that encounter a busy lock queue locally before borrowing another connection. With at least four connections, a retry that takes the exclusive lock lets the next writer in that queue start waiting in PostgreSQL. This prevents new arrivals from repeatedly passing an older request between commits. Smaller pools and shared locks keep the local turn through commit. The four-second wait budget includes both queues.
+
 A waiting writer temporarily prevents new readers in other write transactions from taking its slot. On a retry, the `fsync_prelock` function takes the ordered locks in a single statement under the caller’s privileges. One deadline covers the entire list. The pool discards a connection interrupted while holding a gate. The protected SQL statement runs at READ COMMITTED after lock acquisition. Locks stay held through commit or rollback. This preserves serializable operations across cooperating writers, including empty scans and missing keys. Never modify the live protocol tables directly. Imports use the same interface. Incompatible changes to lock keys or event encoding require another coordinated upgrade. Relay readers must understand any new event format before a writer emits it.
 
 ## Keep commits durable

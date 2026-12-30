@@ -944,12 +944,10 @@ where
     let mut retry = WriteRetry::default();
     loop {
         let st = Arc::clone(&store);
-        let turn = retry.enter().await.map_err(E::from)?;
+        retry.enter().await.map_err(E::from)?;
         let permit = admit(st.as_ref(), Work::Write).await?;
         let res = crate::runtime::blocking(move || {
             let _permit = permit;
-            #[cfg(not(feature = "foundationdb"))]
-            let _turn = turn;
             #[cfg(feature = "foundationdb")]
             let start = crate::runtime::Instant::now();
             let mut call = WriteCall {
@@ -963,12 +961,13 @@ where
                 let result = st.write_attempt(&mut retry, &mut |tx| call.apply(tx));
                 call.outcome(result)
             };
+            // A failed prelock can still own the turn. Never wait for our
+            // own queue on the next attempt. Counters account for the commit
+            // before passing their turn on to the next writer.
+            #[cfg(not(feature = "foundationdb"))]
+            retry.release_turn();
             #[cfg(feature = "foundationdb")]
-            retry.completed(
-                turn,
-                start.elapsed(),
-                matches!(out, WriteOutcome::Done(Ok(_))),
-            );
+            retry.completed(start.elapsed(), matches!(out, WriteOutcome::Done(Ok(_))));
             (f, out, retry)
         })
         .await;

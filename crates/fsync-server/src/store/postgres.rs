@@ -537,7 +537,18 @@ impl PostgresStore {
                 self.totals.queued(retry.local_wait + started.elapsed());
             }
             match result {
-                Ok(held) => Some(held),
+                Ok(held) => {
+                    // Keep the database lock through commit, but let one
+                    // successor block on it now. Its PostgreSQL gate stops
+                    // fresh try-locks from passing the queue at every commit.
+                    // Keep small pools and shared guards at one local turn.
+                    if retry.exclusive_guard
+                        && self.pool.as_ref().expect("live pool").max_size() >= 4
+                    {
+                        retry.release_turn();
+                    }
+                    Some(held)
+                }
                 Err(e) => {
                     // Dropping tokio-postgres's transaction only queues the
                     // rollback. Drive it now instead of waiting for reuse.
@@ -1263,6 +1274,88 @@ mod tests {
             .get(0);
         assert_eq!(n, 0);
         lock.commit().unwrap();
+    }
+
+    /// A retry holds the row until commit. Its successor must already be
+    /// waiting in PostgreSQL so fresh try-locks cannot keep passing it.
+    #[test]
+    #[ignore = "requires FSYNC_TEST_DATABASE_URL_FILE pointing to a disposable PostgreSQL database"]
+    fn live_retry_hands_off_before_commit() {
+        use crate::store::run_write;
+        use std::{sync::mpsc, time::Instant};
+
+        const KEY: &[u8] = b"retry handoff";
+        const WAIT: Duration = Duration::from_secs(2);
+        let db = Arc::new(
+            PostgresStore::open(&DatabaseConfig {
+                url_file: std::env::var_os("FSYNC_TEST_DATABASE_URL_FILE").map(Into::into),
+                ca_file: std::env::var_os("FSYNC_TEST_DATABASE_CA_FILE").map(Into::into),
+                pool_size: 6,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut observer = db.get().unwrap();
+        let mut wait_for_queue = |conflicts| {
+            const BLOCKED: &str = "SELECT count(*) FROM pg_stat_activity
+                WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0";
+            let start = Instant::now();
+            loop {
+                let waiting: i64 = observer.query_one(BLOCKED, &[]).unwrap().get(0);
+                let activity = db.activity();
+                if activity.conflicts == conflicts && waiting == 1 {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < WAIT,
+                    "blocked backends: {waiting}, {activity:?}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let pause_writer = || {
+            let (held, ready) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let job = rt.spawn(run_write::<_, StoreError, _>(db.clone(), move |tx| {
+                tx.put(Table::Host, KEY, b"held")?;
+                held.send(()).unwrap();
+                resume.recv_timeout(WAIT * 2).unwrap();
+                Ok(())
+            }));
+            (ready, release, job)
+        };
+
+        let (ready, release, first) = pause_writer();
+        ready.recv_timeout(WAIT).unwrap();
+        let (ready, resume, retry) = pause_writer();
+        wait_for_queue(1);
+        release.send(()).unwrap();
+        rt.block_on(first).unwrap().unwrap();
+        ready.recv_timeout(WAIT).unwrap();
+
+        let before = db.activity().checkouts;
+        let followers: Vec<_> = (0..4)
+            .map(|_| {
+                rt.spawn(run_write::<_, StoreError, _>(db.clone(), |tx| {
+                    tx.delete(Table::Host, KEY)
+                }))
+            })
+            .collect();
+        wait_for_queue(5);
+        // Just one successor needs a connection. Other keys can still commit.
+        assert_eq!(db.activity().checkouts - before, followers.len() as u64 + 1);
+        db.write(&mut |tx| tx.delete(Table::Host, b"independent"))
+            .unwrap();
+        resume.send(()).unwrap();
+        rt.block_on(retry).unwrap().unwrap();
+        for job in followers {
+            rt.block_on(job).unwrap().unwrap();
+        }
     }
 
     #[test]

@@ -115,6 +115,8 @@ async fn hot_owner(db: Db, second: Option<Db>, stats: Arc<Stats>, contexts: Vec<
                 let ctx = ctx.clone();
                 let key = id();
                 let s = stats.clone();
+                let before = stats.committed.load(Ordering::Relaxed);
+                let started = Instant::now();
                 let result = run_write(db.clone(), move |tx| {
                     s.attempts.fetch_add(1, Ordering::Relaxed);
                     stage_chunk(tx, &ctx, &key, 1024, 1_000_000)
@@ -125,7 +127,13 @@ async fn hot_owner(db: Db, second: Option<Db>, stats: Arc<Stats>, contexts: Vec<
                         stats.committed.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(false) => panic!("new chunk was unexpectedly deduplicated"),
-                    Err(_) => {
+                    Err(err) => {
+                        let others = stats.committed.load(Ordering::Relaxed) - before;
+                        eprintln!(
+                            "stage_chunk failed with {} after {:?} while {others} other uploads committed",
+                            err.status(),
+                            started.elapsed(),
+                        );
                         stats.failures.fetch_add(1, Ordering::Relaxed);
                     }
                 }

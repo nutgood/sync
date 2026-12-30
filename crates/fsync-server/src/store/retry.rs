@@ -35,6 +35,9 @@ pub struct WriteRetry {
     #[cfg(feature = "foundationdb")]
     pub(super) local_miss: bool,
     local: Option<Queue>,
+    turn: Option<Turn>,
+    /// The PostgreSQL guard that selected this queue must exclude its successor.
+    pub(super) exclusive_guard: bool,
     pub(super) local_wait: Duration,
     until: Option<Instant>,
 }
@@ -73,9 +76,9 @@ impl WriteRetry {
         })
     }
 
-    pub(super) async fn enter(&mut self) -> Result<Option<Turn>, StoreError> {
+    pub(super) async fn enter(&mut self) -> Result<(), StoreError> {
         let Some(lock) = self.local.clone() else {
-            return Ok(None);
+            return Ok(());
         };
         let start = Instant::now();
         let guard = tokio::time::timeout(self.remaining()?, lock.lock_owned())
@@ -87,12 +90,19 @@ impl WriteRetry {
             self.remaining()?;
         }
         self.local_wait = start.elapsed();
-        Ok(Some(guard))
+        self.turn = Some(guard);
+        Ok(())
+    }
+
+    pub(super) fn release_turn(&mut self) {
+        self.turn = None;
     }
 
     #[cfg(feature = "foundationdb")]
-    pub(super) fn completed(&self, turn: Option<Turn>, elapsed: Duration, ok: bool) {
-        let Some(mut gate) = turn else { return };
+    pub(super) fn completed(&mut self, elapsed: Duration, ok: bool) {
+        let Some(mut gate) = self.turn.take() else {
+            return;
+        };
         if self.contended() {
             return;
         }
