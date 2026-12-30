@@ -204,6 +204,37 @@ final class FinderRecoveryTests: XCTestCase {
         XCTAssertEqual(releases, 4)
     }
 
+    func testRefusedRequestsKeepTheirDelaysWhenTheRetryOrderChanges() async throws {
+        let held = FinderRelease(pause: { self.delays.append($0) }, release: { self.releases += 1 })
+        let a = FinderRetryKey("fetch", item: "a")
+        let b = FinderRetryKey("fetch", item: "b")
+        for (round, keys) in [[a, b], [b, a, b], [a, b], [b, a]].enumerated() {
+            for key in keys { held.refused(key) }
+            try await wait("shared release") { releases == round + 1 }
+        }
+        held.succeeded(a)
+        held.refused(a)
+        try await wait("reset a") { releases == 5 }
+        held.refused(b)
+        try await wait("preserve b") { releases == 6 }
+        XCTAssertEqual(delays, [2, 4, 8, 16, 2, 32].map { .seconds($0) })
+    }
+
+    func testLargeGroupsBackOffEvenWhenTheFirstFileKeepsChanging() async throws {
+        let held = FinderRelease(pause: { self.delays.append($0) }, release: { self.releases += 1 })
+        for round in 0..<10 {
+            for i in 0..<128 {
+                let item = String((i + 64 * round) % 128)
+                held.refused(FinderRetryKey("fetch", item: item))
+            }
+            try await wait("large group") { releases == round + 1 }
+        }
+        // A single new failure isn't part of the repeated large group.
+        held.refused(FinderRetryKey("fetch", item: "other"))
+        try await wait("unrelated") { releases == 11 }
+        XCTAssertEqual(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 2].map { .seconds($0) })
+    }
+
     func testUnsentChangesAreAssumedUnlessTheSystemAnswers() async throws {
         let system = FakeSystem()
         var calls = system.calls

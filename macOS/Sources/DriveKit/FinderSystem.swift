@@ -102,8 +102,12 @@ package final class FinderRelease {
     // macOS releases a whole error category at once. Remember delays
     // for recent requests separately, with a bound for items the system
     // never retries (for example a file that disappeared).
+    private let limit = 64
     private var recent: [(key: FinderRetryKey, retry: FinderRetry)] = []
-    private var waiting: Task<Void, Never>?
+    private var pending: Set<FinderRetryKey> = []
+    private var overflow = FinderRetry()
+    private var overLimit = false
+    private var waiting: (delay: Duration, task: Task<Void, Never>)?
 
     package init(pause: @escaping @MainActor (Duration) async throws -> Void,
                  release: @escaping @MainActor () -> Void) {
@@ -113,34 +117,61 @@ package final class FinderRelease {
 
     /// Requests refused before the next release share it.
     package func refused(_ key: FinderRetryKey) {
-        guard waiting == nil else { return }
+        // The system can change the retry order. Count every request
+        // once per release, even if another file started the timer.
+        if pending.count == limit {
+            guard !overLimit, !pending.contains(key) else { return }
+            overLimit = true
+            // We can't remember every item in a large outage. Only
+            // repeated large groups extend the shared delay.
+            let delay = overflow.next()
+            if let waiting, delay > waiting.delay {
+                waiting.task.cancel()
+                schedule(delay)
+            }
+            return
+        }
+        guard pending.insert(key).inserted else { return }
         var retry = FinderRetry()
         if let index = recent.firstIndex(where: { $0.key == key }) {
             retry = recent.remove(at: index).retry
         }
         let delay = retry.next()
-        if recent.count == 64 { recent.removeFirst() }
+        if recent.count == limit { recent.removeFirst() }
         recent.append((key, retry))
+        if waiting == nil { schedule(delay) }
+    }
+
+    private func schedule(_ delay: Duration) {
         let pause = self.pause
-        waiting = Task { [weak self] in
+        let task = Task { [weak self] in
+            guard !Task.isCancelled else { return }
             do { try await pause(delay) } catch { return }
             guard !Task.isCancelled, let self else { return }
             self.waiting = nil
+            self.pending.removeAll()
+            if !self.overLimit { self.overflow = FinderRetry() }
+            self.overLimit = false
             self.release()
         }
+        waiting = (delay, task)
     }
 
     /// A long transfer might fail twice many minutes apart. Only a
     /// success for this item and operation resets its delay. Preserve
     /// any pending release, as other requests may still depend on it.
     package func succeeded(_ key: FinderRetryKey) {
+        pending.remove(key)
         recent.removeAll { $0.key == key }
     }
 
     package func reset() {
-        waiting?.cancel()
+        waiting?.task.cancel()
         waiting = nil
+        pending.removeAll()
         recent.removeAll()
+        overLimit = false
+        overflow = FinderRetry()
     }
 }
 
