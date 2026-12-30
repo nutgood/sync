@@ -77,7 +77,11 @@ jobs:
         run: |
           for browser in chromium firefox webkit; do
             echo "Running the playground in $browser"
-            DRIVE_BROWSER="$browser" npm run test:playground
+            DRIVE_BROWSER="$browser" npm run test:playground -- --add-reporter=github || {
+              status=$?
+              echo "::error title=Playground tests failed::Browser: $browser"
+              exit "$status"
+            }
           done
       - name: Save the verified packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -50,7 +50,13 @@ jobs:
           python3 scripts/test-transfer-results.py
           python3 scripts/test-space-transfer-results.py
           python3 scripts/test-reference-results.py
-          cargo test --locked --workspace --no-fail-fast
+          log="$RUNNER_TEMP/workspace.log"
+          cargo test --locked --workspace --no-fail-fast | tee "$log" || {
+            status=$?
+            # Show test names on the run page without copying fixture output.
+            sed -nE 's/^test ([a-zA-Z0-9_:]+) \.\.\. FAILED$/::error title=Rust test failed::\1/p' "$log"
+            exit "$status"
+          }
           for example in sqlite_bench protocol; do
             log="$RUNNER_TEMP/$example.log"
             cargo test --locked --workspace --example "$example" | tee "$log"
@@ -265,7 +271,7 @@ jobs:
           npm run build:example
           export DRIVE_BIN="$PWD/bin/drive" DRIVE_WEB_BIN="$PWD/bin/drive-web"
           export LD_LIBRARY_PATH="$PWD/bin" DRIVE_TEST_BUNDLE=1 DRIVE_SDK_TEST=1
-          npm test -- --workers=2 --retries=1
+          npm test -- --workers=2 --retries=1 --add-reporter=github
 
   publish:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
