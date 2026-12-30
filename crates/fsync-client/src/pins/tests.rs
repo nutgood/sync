@@ -865,6 +865,76 @@ fn full(store: &CountingStore, spare: u64) {
     store.capacity.set(Some(store.inner.blob_bytes() + spare));
 }
 
+// This device knows the checkpoint but must fetch the tree before it
+// can list or save the folder. Fill all remaining space, as on first use
+// of a connected laptop whose downloads have filled the disk.
+async fn cold_folder(disposable: usize) -> (FakeServer, CountingStore, Sync, Space) {
+    let (srv, store, sync, space) = device(LIMIT);
+    let id = space.id();
+    put(&space, "/trip/note", b"gate 11").await;
+    sync.flush().await.unwrap();
+    space.checkpoint_now().await.unwrap();
+    // The base manifest is durable metadata, unlike the pages it names.
+    let root = space.cell().unwrap().rec().tree_base.unwrap().cp_id.0;
+    drop((space, sync));
+    for page in store.blob_list(BlobKind::Page).await.unwrap() {
+        if page != root {
+            store.blob_delete(BlobKind::Page, &page).await.unwrap();
+        }
+    }
+    assert_eq!(store.blob_list(BlobKind::Page).await.unwrap(), [root]);
+    let host = Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new(EMAIL));
+    let mut cfg = config("laptop");
+    cfg.policy.pin_limit_bytes = LIMIT;
+    let sync = Sync::open(cfg, host).await.unwrap();
+    let space = sync.space_by_id(id).await.unwrap();
+    assert!(store.blob_list(BlobKind::Cache).await.unwrap().is_empty());
+    if disposable > 0 {
+        crate::objects::cache::put(&sync.inner, &[42; 32], &data(176, disposable))
+            .await
+            .unwrap();
+    }
+    full(&store, 0);
+    (srv, store, sync, space)
+}
+
+#[test]
+fn a_cold_folder_can_be_listed_without_any_room_for_cache() {
+    block_on(async {
+        let (_srv, store, _sync, space) = cold_folder(0).await;
+        assert_eq!(space.list("/trip").await.unwrap().len(), 1);
+        assert!(store.blob_list(BlobKind::Cache).await.unwrap().is_empty());
+    });
+}
+
+#[test]
+fn saving_a_cold_folder_reclaims_room_for_its_tree() {
+    block_on(async {
+        let (srv, store, sync, space) = cold_folder(1 << 20).await;
+        let pin = space.pin("/trip", true).await.unwrap().unwrap();
+        assert_eq!(pin.state, PinState::Ready);
+        assert_eq!(pin.files, 1);
+        let id = space.id();
+        drop((space, sync));
+        srv.set_intercept(|req| panic!("network while offline: {:?}", req.url));
+        let sync = open(&srv, &store, LIMIT);
+        let space = sync.space_by_id(id).await.unwrap();
+        assert_eq!(space.list("/trip").await.unwrap().len(), 1);
+        assert_eq!(
+            space
+                .node("/trip/note")
+                .await
+                .unwrap()
+                .unwrap()
+                .read_all()
+                .await
+                .unwrap(),
+            b"gate 11"
+        );
+    });
+}
+
 #[test]
 fn a_save_takes_room_from_the_cache_but_not_from_other_copies() {
     let (srv, store, sync, space) = device(LIMIT);

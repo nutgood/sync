@@ -146,7 +146,8 @@ pub(super) async fn put_optional_group(
     }
 }
 
-/// Store a verified container even if it will be evicted immediately.
+/// Exercise strict cache writes, including eviction and quota errors.
+#[cfg(test)]
 pub(crate) async fn put(inner: &Inner, id: &[u8; 32], bytes: &[u8]) -> Result<(), Error> {
     put_group(inner, &[BlobWrite { id, bytes }]).await
 }

@@ -166,7 +166,7 @@ impl PageStore for ClientPages {
                         return Err(PageError::Transport("chunks/read: wrong page".into()));
                     }
                     if !(damaged.contains(id) && replace_page(&inner, id, &v).await) {
-                        crate::objects::cache::put(&inner, &id.0, &v)
+                        crate::objects::cache::put_optional(&inner, &id.0, &v)
                             .await
                             .map_err(page_error)?;
                     }
