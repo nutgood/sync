@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { Locator, Page } from "@playwright/test";
+import type { Dialog, Locator, Page } from "@playwright/test";
 import { acknowledgeStorage, credentials, expect } from "./fixtures";
 
 export const button = (page: Page,name: string) => page.getByRole("button",{name,exact:true});
@@ -16,6 +16,34 @@ export async function reloadDocument(page: Page) {
   const type = await page.evaluate(()=>
     (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type);
   expect(type).toBe("reload");
+}
+
+// Keep listening through the navigation. Without a listener Playwright
+// automatically accepts a second, native beforeunload prompt.
+export async function answerReload(control: Locator, choice: "cancel" | "reload", beforeAccept?: () => Promise<void>) {
+  const page = control.page();
+  const prompts: string[] = [];
+  const record = (prompt: Dialog) => {
+    prompts.push(prompt.type());
+    // Let the navigation finish so the assertion reports both prompts.
+    if (prompts.length > 1) void prompt.accept().catch(() => {});
+  };
+  page.on("dialog", record);
+  try {
+    await Promise.all([
+      page.waitForEvent("dialog").then(async prompt => {
+        expect(prompt.type()).toBe("confirm");
+        expect(prompt.message()).toContain("may lose changes");
+        if (choice === "cancel") return prompt.dismiss();
+        await beforeAccept?.();
+        await Promise.all([page.waitForEvent("load"), prompt.accept()]);
+      }),
+      control.click(),
+    ]);
+    expect(prompts).toEqual(["confirm"]);
+  } finally {
+    page.off("dialog", record);
+  }
 }
 
 export async function action(page: Page, name: string, option: string) {

@@ -1,5 +1,5 @@
 import { expect, credentials, register, test } from "./fixtures";
-import { action, add, button, bytes, dialog, heading, open, pair, reloadDocument, screenshot, sync } from "./actions";
+import { action, add, answerReload, button, bytes, dialog, heading, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { emptyTransfers, needsAttention, syncSummary, writeStage } from "../src/transfers";
 import type { Pending, SyncStatus } from "../src/types";
 
@@ -106,7 +106,14 @@ test("a policy change pauses old tabs and keeps a queued file through the update
     await drive.start(false);
     await older.close();
     await reloadDocument(tab);
-    await Promise.all([restored.waitForEvent("load"),button(restored,"Reload Drive").click()]);
+    // This tab still has a local draft. Declining the warning must leave
+    // it available, and a second click must still be able to reload.
+    const reload=button(restored,"Reload Drive");
+    await answerReload(reload,"cancel");
+    await expect(dialog(restored)).toContainText(name);
+    const kept=await bytes(restored,()=>button(restored,"Export").click());
+    expect(kept.data.toString()).toBe(text);
+    await answerReload(reload,"reload");
     for(const current of [tab,restored,page]){
       await expect(open(current,name)).toBeVisible({timeout:30000});
       await expect(current.locator("#sync-status")).toHaveText("Synced");

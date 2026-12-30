@@ -1,4 +1,5 @@
 import type { Page } from "@playwright/test";
+import { answerReload } from "./actions";
 import { expect, test } from "./modules";
 
 async function showStatus(page: Page, affected: string, expected: string) {
@@ -54,16 +55,34 @@ for (const [affected,expected] of [
 test("canceling a reload in Sync details leaves the next reload available",async({sources:page})=>{
   await showStatus(page,"here","Update required");
   const reload=page.getByRole("button",{name:"Reload Drive"});
-  for(const proceed of [false,true]) {
-    const asked=page.waitForEvent("dialog");
-    const click=reload.click();
-    const prompt=await asked;
-    const type=prompt.type();
-    if(proceed) await Promise.all([page.waitForEvent("load"),prompt.accept()]);
-    else await prompt.dismiss();
-    await click;
-    expect(type).toBe("confirm");
-    if(!proceed) await expect(reload).toBeVisible();
-    else await expect(reload).toHaveCount(0);
-  }
+  await answerReload(reload,"cancel");
+  await expect(reload).toBeVisible();
+  await answerReload(reload,"reload");
+  await expect(reload).toHaveCount(0);
+});
+
+test("an interrupted update cannot approve a later reload",async({sources:page})=>{
+  test.skip(!await page.evaluate(()=>!!window.navigation?.currentEntry),"Requires the Navigation API");
+  await showStatus(page,"here","Update required");
+  const reload=page.getByRole("button",{name:"Reload Drive"});
+  await page.evaluate(()=>{
+    window.navigation.addEventListener("navigate",event=>event.preventDefault(),{once:true});
+  });
+  await Promise.all([
+    page.waitForEvent("dialog").then(prompt=>{
+      expect(prompt.type()).toBe("confirm");
+      return prompt.accept();
+    }),
+    reload.click(),
+  ]);
+  await expect(reload).toBeVisible();
+  // The user now reloads independently, without going through Sync details.
+  await Promise.all([
+    page.waitForEvent("dialog").then(prompt=>{
+      expect(prompt.type()).toBe("beforeunload");
+      return prompt.accept();
+    }),
+    page.waitForEvent("load"),
+    page.evaluate(()=>location.reload()),
+  ]);
 });

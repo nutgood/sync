@@ -55,7 +55,7 @@ On a Mac, [build and test Drive.app](../../macOS/README.md#build-and-test) to ch
 
 - Set `DRIVE_TEST_PREVIOUS_WEB` to a bundle that writes version 1 blob records to test pending uploads across a storage upgrade. Set `DRIVE_TEST_DEPLOYED_WEB` to a build that already writes version 2 records to test a UI upgrade with the same storage format. For the reverse direction, set `DRIVE_TEST_ROLLBACK_WEB` to a compatible fallback bundle. The [refresh tests](../../drive/tests/refresh.spec.ts) stage unsent data, replace the UI on the same origin and verify the finished file on a second device. Use `DRIVE_TEST_LEGACY_WEB` for a browser with a password-protected OIDC replica.
 - The image workflow checks staggered tab updates against the combined executable. For a split OIDC rehearsal, point `DRIVE_TEST_DEPLOYED_WEB` at the previous Drive assets with a different worker URL and set `DRIVE_WEB_BIN` to the static server. The test stops Sync, queues a file, updates two tabs and saves another file in the third. After Sync restarts, all three tabs must share a single writer and provider exchange. A separate browser verifies the queued file byte for byte.
-- Two tests also exercise a server outage with an upload visible in two tabs and a tree upgrade on a second device while the first has a pending file. For these, the older interface comes from `DRIVE_TEST_ROLLBACK_WEB` or, if unset, `DRIVE_TEST_PREVIOUS_WEB`. Without either setting, they run across a restart of the current release. Only the first test needs a browser with shared workers.
+- Two tests also exercise a server outage with an upload visible in two tabs and a tree upgrade on a second device while the first has a pending file. They use `DRIVE_TEST_ROLLBACK_WEB` or, if unset, `DRIVE_TEST_PREVIOUS_WEB`. Without either setting, they run across a restart of the current release. Only the first test needs a browser with shared workers. For the [tree upgrade](../../drive/tests/trash.spec.ts), use the pre-tree-v2 Drive assets pinned by [the image checks](../../deploy/images/test-upgrade.sh). A recent fallback that already supports tree v2 can finish both uploads instead of leaving two drafts to export.
 - For [full Office coverage](office.md#limits-and-verification), set `DRIVE_TEST_OFFICE_DIR` to a verified local mirror and run Chromium with WebGL in workers. Set `DRIVE_TEST_OFFICE_CDN=1` to test direct vendor downloads. The combined and split deployments each download a full suite into a fresh Chromium profile. The [split test](../../drive/tests/origins.spec.ts) starts typing during installation, switches to Writer and verifies the saved text after a reload without fetching the components again.
 - Set `DRIVE_TEST_SOFFICE` to the path of the LibreOffice executable alongside `DRIVE_TEST_OFFICE_DIR` to generate the full set of import fixtures. Without the executable or a prepared `DRIVE_TEST_IMPORT_DIR`, the conversion test uses a single RTF file.
 - For playback, install FFmpeg with libvpx and libx264. Codec support also depends on the browser. Set `DRIVE_TEST_WEBM` to the absolute path of a disposable seekable WebM larger than 128 MiB to use it for both encrypted and Linux filesystem playback. Set `DRIVE_TEST_MEDIA_PAUSE_MS=180000` to seek after a three-minute pause.
@@ -67,8 +67,13 @@ On a Mac, [build and test Drive.app](../../macOS/README.md#build-and-test) to ch
 The [version-change test](../../drive/tests/version-change.spec.ts) checks
 two idle tabs and a third tab with an offline draft. All three must notice
 a signed policy change, including when the outbox is empty. The test exports
-the draft, reloads the compatible reader and compares the file on a different
-device. It needs shared workers. The [service check](../../drive/tests/service-client.spec.ts)
+the draft, cancels the reload and checks that the same bytes can still be
+exported. It then confirms the reload and compares the synced file on a
+different device. It needs shared workers. Use a browser with the Navigation
+API to check that each click shows just one prompt. Older WebKit versions
+may also show their own warning before leaving the page.
+
+The [service check](../../drive/tests/service-client.spec.ts)
 also exercises an older unattended client. It must identify the paused grant,
 refuse to list stale files and recover with the same private replica.
 

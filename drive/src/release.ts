@@ -52,9 +52,9 @@ export async function load<T>(module:()=>Promise<T>):Promise<T> {
 
 // The same event can reach several editors and transfers. Consent only
 // covers the single browser event from the requested reload.
-let approved: "next"|BeforeUnloadEvent|undefined;
+let approved: AbortSignal|BeforeUnloadEvent|undefined;
 export function warnBeforeLeaving(event:BeforeUnloadEvent) {
-  if (approved==="next" && event.isTrusted) approved=event;
+  if (event.isTrusted && approved instanceof AbortSignal && !approved.aborted) approved=event;
   if (event===approved) return;
   event.preventDefault();
   event.returnValue=true;
@@ -80,7 +80,19 @@ export function reload(link?:string|null) {
 export function reloadAnyway(link:string|null) {
   if (link || !unsaved()) return reload(link);
   if (!window.confirm("Reload Drive? You may lose changes that haven’t been saved or synced.")) return;
-  approved="next";
-  setTimeout(()=>{approved=undefined;},0);
-  location.reload();
+  const nav=window.navigation;
+  if (!nav?.currentEntry) {
+    // Older browsers can only grant permission for the current turn.
+    approved=AbortSignal.timeout(0);
+    return location.reload();
+  }
+  // WebKit can fire beforeunload after a zero-delay timer. Match this
+  // reload by identity. Its signal expires if another navigation wins.
+  const info={};
+  const allow=(event:NavigateEvent)=>{
+    if (event.info===info) approved=event.signal;
+  };
+  nav.addEventListener("navigate",allow,{once:true});
+  const {committed,finished}=nav.reload({info});
+  void Promise.all([committed,finished]).catch(()=>nav.removeEventListener("navigate",allow));
 }

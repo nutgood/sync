@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { expect, register, test, type Instance } from "./fixtures";
-import { add, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
+import { add, answerReload, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
 
 // The next release has the same app under new hashed names, like a real
@@ -232,23 +232,14 @@ for (const force of [false,true]) test(force ? "a confirmed reload preserves the
   await expect(page.getByText("Some work isn’t saved or synced yet.",{exact:false})).toBeVisible();
   if (!force) await screenshot(page,"outdated-unsynced");
   // Declining keeps both the document and its normal unload guard.
-  const asked=page.waitForEvent("dialog");
-  const click=button(page,"Reload anyway").click();
-  const question=await asked;
-  expect(question.type()).toBe("confirm");
-  expect(question.message()).toContain("may lose changes");
-  await question.dismiss();
-  await click;
+  const reload=button(page,"Reload anyway");
+  await answerReload(reload,"cancel");
   expect(await original(page)).toBe(true);
   await expect(open(page,"Offline.txt")).toBeVisible();
 
   expect(await page.evaluate(()=>!window.dispatchEvent(new Event("beforeunload",{cancelable:true})))).toBe(true);
   if (force) {
-    const prompt=page.waitForEvent("dialog");
-    const proceed=button(page,"Reload anyway").click();
-    const confirm=await prompt;
-    await drive.start(false,web);
-    await Promise.all([page.waitForEvent("load"),confirm.accept(),proceed]);
+    await answerReload(reload,"reload",()=>drive.start(false,web));
   } else {
     await drive.start(false,web);
     await expect(page.locator("#sync-status")).toHaveText("Synced",{timeout:60_000});
