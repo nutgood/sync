@@ -1067,7 +1067,8 @@ async fn wait(
             }
             Either::Left((Some(Wake::Live), _)) => continue,
             Either::Left((Some(Wake::Shutdown) | None, _)) => return Ok(true),
-            Either::Left((Some(Wake::Refresh | Wake::Followed), _)) | Either::Right(_) => {
+            Either::Left((Some(Wake::Refresh | Wake::Unlocked | Wake::Followed), _))
+            | Either::Right(_) => {
                 return Ok(inner.shutdown.get());
             }
         }
@@ -1420,10 +1421,8 @@ async fn realtime_session<'a>(
                     }
                 }
                 Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(Some(true)),
-                Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
-                    if w == Wake::Refresh {
-                        resume::list(inner).await?;
-                    }
+                Tick::Wake(Some(w @ (Wake::Refresh | Wake::Unlocked | Wake::Followed))) => {
+                    pulls.on_wake(w).await?;
                     // C-15.1: subscribe the spaces followed since the connection started.
                     let new = pulls.follow(
                         &subscribed_ids,
@@ -1717,7 +1716,7 @@ async fn poll_wakes(
                 let _ = flush.try_send(()); // full: a pass is already due
             }
             Some(Wake::Live) => {} // long-poll has no live path
-            Some(w @ (Wake::Refresh | Wake::Followed)) => {
+            Some(w @ (Wake::Refresh | Wake::Unlocked | Wake::Followed)) => {
                 let _ = events.unbounded_send(w);
             }
         }
@@ -1777,10 +1776,8 @@ async fn poll_spaces(
         match tick {
             Tick::Failed(e) => return Err(e),
             Tick::Wake(None) | Tick::Wake(Some(Wake::Shutdown)) => return Ok(()),
-            Tick::Wake(Some(w @ (Wake::Refresh | Wake::Followed))) => {
-                if w == Wake::Refresh {
-                    resume::list(inner).await?;
-                }
+            Tick::Wake(Some(w @ (Wake::Refresh | Wake::Unlocked | Wake::Followed))) => {
+                pulls.on_wake(w).await?;
                 pulls.follow(&BTreeSet::new(), 0);
             }
             Tick::Wake(Some(Wake::Outbox(_) | Wake::Live)) => {} // see poll_wakes
@@ -2129,7 +2126,12 @@ mod flush_tests {
         let before = srv.clock.now.get();
         assert!(!block_on(wait(&sync.inner, &mut rx, 2_000)).unwrap());
         assert_eq!(srv.clock.now.get(), before + 2_000);
-        for event in [Wake::Followed, Wake::Refresh, Wake::Shutdown] {
+        for event in [
+            Wake::Followed,
+            Wake::Refresh,
+            Wake::Unlocked,
+            Wake::Shutdown,
+        ] {
             tx.unbounded_send(Wake::Outbox(space.id())).unwrap();
             tx.unbounded_send(event.clone()).unwrap();
             assert_eq!(

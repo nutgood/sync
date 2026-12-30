@@ -331,6 +331,9 @@ pub(crate) enum Wake {
     Outbox(SpaceId),
     /// Refresh the followed spaces.
     Refresh,
+    /// An existing session gained its first primary grant. Catch up even
+    /// spaces we already follow but couldn't read with the previous keys.
+    Unlocked,
     /// The set of followed spaces grew (a space was created, found or added outside the
     /// loop): subscribe or long-poll the new ones (C-15.1).
     Followed,

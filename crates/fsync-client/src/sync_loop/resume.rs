@@ -126,6 +126,16 @@ impl<'a> Pulls<'a> {
         }
     }
 
+    pub(super) async fn on_wake(&mut self, wake: Wake) -> Result<(), Error> {
+        match wake {
+            // The grant changes the keys this device can use. It need not
+            // change any space's log or cause another push to arrive.
+            Wake::Unlocked => self.refresh().await,
+            Wake::Refresh => list(self.inner).await.map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) async fn refresh(&mut self) -> Result<(), Error> {
         let inner = self.inner;
         // C-18.11: a disconnected device may have missed either the

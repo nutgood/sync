@@ -3802,6 +3802,94 @@ fn late_plaintext_upgrade_is_completed() {
     });
 }
 
+/// The device is already following its readable home when access changes.
+/// A vault with no new writes must become visible without a manual flush.
+async fn unlock_idle_vault(realtime: bool) {
+    let env = TestEnv::start(plaintext_login_options()).await;
+    let p = env.person("idle-vault@example.org");
+    let a = env.account(&p, "primary", DeviceOpts::http_only()).await;
+    a.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
+    let vault = a
+        .sync
+        .create_space_with_confidentiality("Vault", Confidentiality::E2ee)
+        .await
+        .unwrap();
+    put(&vault, FILE, b"private").await;
+    a.flush().await;
+    let b = env
+        .device(
+            &p,
+            "tablet",
+            DeviceOpts {
+                realtime,
+                ..DeviceOpts::default()
+            },
+        )
+        .await;
+    let polling = Rc::new(std::cell::Cell::new(false));
+    if !realtime {
+        let active = polling.clone();
+        b.net.on_request(
+            fsync_e2e::Matcher::call(fsync_e2e::calls::LOG_GET),
+            move |req| {
+                if fsync_e2e::net::query_u64(&req.url, "wait").is_some() {
+                    active.set(true);
+                }
+                None
+            },
+        );
+    }
+    b.sync.sign_in_plaintext().await.unwrap();
+    b.sync.home(HOME, Confidentiality::Plaintext).await.unwrap();
+    eventually(&[], "running sync session", || async {
+        (if realtime {
+            b.sync.status().realtime
+        } else {
+            polling.get()
+        })
+        .then_some(())
+    })
+    .await;
+    let request = b.sync.request_primary_access().await.unwrap().unwrap();
+    b.sync.withdraw_enrollment().await.unwrap();
+    a.sync
+        .devices()
+        .approve(&request.enrollment_id, KeyChoice::Primary)
+        .await
+        .unwrap();
+    b.flush().await;
+    // The local membership can already be known, but the device must
+    // wait for an explicit unlock before it can open the vault.
+    assert!(b.sync.plaintext_only());
+    assert!(matches!(
+        b.sync.space_by_id(vault.id()).await,
+        Err(fsync_client::Error::KeyUnavailable)
+    ));
+    assert!(b.sync.request_primary_access().await.unwrap().is_none());
+    let head = vault.verified_info().unwrap().seq;
+    eventually(&[], "first pull after unlocking", || async {
+        b.sync
+            .followed_spaces()
+            .unwrap()
+            .into_iter()
+            .find(|space| space.space_id == vault.id() && space.seq == head)
+    })
+    .await;
+    let unlocked = b.sync.space_by_id(vault.id()).await.unwrap();
+    let file = unlocked.node(FILE).await.unwrap().unwrap();
+    assert_eq!(file.read_all().await.unwrap(), b"private");
+}
+
+#[test]
+fn unlock_idle_vault_with_websocket() {
+    run_local(unlock_idle_vault(true));
+}
+
+#[test]
+fn unlock_idle_vault_with_long_poll() {
+    run_local(unlock_idle_vault(false));
+}
+
 /// An offline withdrawal stops the wait locally. A late grant must not
 /// unlock anything until the user asks again, even after the code expires.
 #[test]

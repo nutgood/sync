@@ -714,7 +714,8 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
         .clone()
         .ok_or(Error::NoAccount)?;
     let mut b = WriteBatch::default();
-    if rec.state == IdentityState::Plaintext && state == IdentityState::Ready {
+    let unlocked = rec.state == IdentityState::Plaintext && state == IdentityState::Ready;
+    if unlocked {
         // This browser just acquired its first primary grant by pairing.
         // Never carry a refused removal into the new grant. A browser
         // which created the account finishes its own ceremony separately.
@@ -726,7 +727,11 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
     inner.db.commit(b).await?;
     *inner.enrollment.borrow_mut() = None;
     *inner.identity_rec.borrow_mut() = Some(rec);
-    inner.wake(Wake::Refresh);
+    inner.wake(if unlocked {
+        Wake::Unlocked
+    } else {
+        Wake::Refresh
+    });
     Ok(())
 }
 
