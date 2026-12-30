@@ -97,11 +97,9 @@ impl Catalog {
         if self.info.ignored(name) {
             return Err(Fault::Bad(error::IGNORED));
         }
+        self.check_destination(parent, name, 0)?;
         let dir = self.directory(parent)?;
         paths::absent(&dir, name)?;
-        if self.named(parent, name)?.is_some() {
-            return Err(Fault::Conflict);
-        }
         Ok(dir)
     }
 
@@ -140,9 +138,7 @@ impl Catalog {
             return Ok(false);
         }
         paths::name(name)?;
-        if self.named(parent, name)?.is_some() {
-            return Ok(false);
-        }
+        self.check_destination(parent, name, item.entry.node)?;
         let dir = self.directory(parent)?;
         if self.smb_aliases
             && item.entry.kind == Kind::Folder

@@ -940,6 +940,42 @@ fn a_new_spelling_keeps_the_item_on_storage_that_ignores_case() {
         };
         let photo = db.named(0, "IMG.JPG").unwrap().unwrap().entry;
         let album = db.named(0, "Album").unwrap().unwrap().entry;
+        // On Linux SMB a failed lookup through a second spelling of a
+        // directory can change identities across the whole mount. A
+        // rejected write must not disturb unrelated items or their history.
+        let spare = db.mkdir(0, "spare".into()).unwrap();
+        let trashed = db.delete(spare.target()).unwrap();
+        assert!(matches!(db.mkdir(0, "album".into()), Err(Fault::Conflict)));
+        assert!(matches!(
+            db.begin(&[1; 48], 0, "album".into(), 4, None, None),
+            Err(Fault::Conflict)
+        ));
+        assert!(matches!(
+            db.relocate(photo.target(), 0, "album".into()),
+            Err(Fault::Conflict)
+        ));
+        assert!(matches!(
+            db.restore(trashed.target(), None, None, Some("album".into())),
+            Err(Fault::Conflict)
+        ));
+        let page = db.named(album.node, "page").unwrap().unwrap().entry;
+        let moved = db.relocate(photo.target(), 0, "test.jpg".into()).unwrap();
+        let photo = db.relocate(moved.target(), 0, "IMG.JPG".into()).unwrap();
+        assert_eq!(db.scan(0).unwrap(), 0);
+        assert_eq!(db.scan(album.node).unwrap(), 0);
+        assert_eq!(
+            db.named(0, "Album").unwrap().unwrap().entry.node,
+            album.node
+        );
+        assert_eq!(
+            db.named(album.node, "page").unwrap().unwrap().entry.node,
+            page.node
+        );
+        assert_eq!(
+            db.named(0, "IMG.JPG").unwrap().unwrap().entry.node,
+            photo.node
+        );
+
         // Another application takes the same two steps.
         for (from, to) in [("IMG.JPG", "img.jpg"), ("Album", "ALBUM")] {
             fs::rename(root.join(from), root.join("between")).unwrap();

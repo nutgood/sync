@@ -262,6 +262,13 @@ impl Catalog {
         )?;
         let smb_aliases = crate::pools::mount_kind(&dirs.root)? == crate::pools::Mount::Smb
             && paths::ascii_aliases(&dirs.state, "space.id")?;
+        if smb_aliases {
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS smb_names ON items(parent, name COLLATE NOCASE)
+                 WHERE deleted IS NULL",
+                [],
+            )?;
+        }
         Ok(Self {
             db,
             info,
@@ -317,6 +324,26 @@ impl Catalog {
         Ok(stmt
             .query_row(params![parent, name], Item::row)
             .optional()?)
+    }
+
+    /// Check the catalog before looking up a proposed name on disk. A
+    /// second spelling of an SMB folder can disable server inode numbers
+    /// for this entire mount. SQLite NOCASE folds ASCII, like the scanner.
+    /// The caller must still check for unindexed entries on the volume.
+    pub fn check_destination(&self, parent: u64, name: &str, moving: u64) -> Result<()> {
+        let query = if self.smb_aliases {
+            "SELECT 1 FROM items WHERE parent=? AND name=? COLLATE NOCASE AND id<>? AND deleted IS NULL"
+        } else {
+            "SELECT 1 FROM items WHERE parent=? AND name=? AND id<>? AND deleted IS NULL"
+        };
+        if self
+            .db
+            .prepare_cached(query)?
+            .exists(params![parent, name, moving])?
+        {
+            return Err(Fault::Conflict);
+        }
+        Ok(())
     }
 
     pub fn matching(&self, target: Target) -> Result<Item> {
