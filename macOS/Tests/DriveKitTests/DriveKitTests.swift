@@ -390,8 +390,7 @@ extension DriveKitTests {
             case "$line" in
                 *'"action":"cancelUpload"'* | *'"action":"disconnect"'*)
                     sleep 1
-                    printf '{"id":%s,"result":{}}
-' "$id" ;;
+                    printf '{"id":%s,"result":{}}\n' "$id" ;;
             esac
         done
         """# + "\n").utf8).write(to: script)
