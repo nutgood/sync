@@ -1986,12 +1986,25 @@ fn unrelated_import_does_not_restart_or_expand_a_reader_snapshot() {
         let (items, paths, _) = follow(&b, &mut sub, budget).await;
         assert_eq!((items, paths), (0, 0));
         assert!(sub.progress().verified);
+        // Adding one link to this reader's album also invalidates an
+        // already complete view. No partial graph is exposed on refresh.
+        let added = lib.create(b"One more").await.unwrap();
+        lib.link(relation, &album, &added, b"New", vec![])
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        let first = b.follow(&mut sub, budget).await.unwrap();
+        assert!(!first.complete && sub.catalog().is_none());
+        let (items, paths, _) = follow(&b, &mut sub, budget).await;
+        assert_eq!((first.items + items, first.paths + paths), (9, 9));
+        assert!(sub.catalog().unwrap().objects.contains_key(&added.id));
+        assert!(sub.progress().verified);
         // A removal in the visible audience must force a fresh view.
         lib.unlink(&visible[0]).await.unwrap();
         let first = b.follow(&mut sub, budget).await.unwrap();
         assert!(!first.complete && sub.catalog().is_none());
         follow(&b, &mut sub, budget).await;
-        assert_eq!(sub.catalog().unwrap().links.len(), 7);
+        assert_eq!(sub.catalog().unwrap().links.len(), 8);
         assert!(
             !sub.catalog()
                 .unwrap()

@@ -301,10 +301,19 @@ without blocking other work. The failed job remains queued for retry.
 The protocol authenticates history and detects contradictions with locally
 pinned state. A disconnected client cannot learn about a newer head that
 the operator withholds. Coverage does not establish global freshness.
-The shared policy head serializes access changes. Adding or removing a link
-in one of a reader's audiences restarts a snapshot that is still loading.
-So does any membership change in the library. Steady sharing can delay the
-first complete view of a very large library.
+
+The shared policy head serializes access changes. When a reader learns
+that a link was added to or removed from one of their audiences, the
+client hides even a finished view and loads a fresh snapshot. A membership
+change anywhere in the library has the same effect. A link change in an
+unrelated audience can usually be skipped. Keep polling while the view
+is hidden. Show a loading message and leave the source rows alone.
+
+A page can scan at most 128 records. A large album can take many requests
+to reload, and each new access change can restart the work. Group imports
+into batches of up to 32 rows and allow time for readers to catch up
+between bursts. If you import continuously, a reader may never see a
+complete view.
 
 When an owner trashes a photo, the server checks up to 64 album links and
 64 direct grants. It remembers the last affected position for up to 64
