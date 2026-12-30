@@ -3,6 +3,19 @@ import Foundation
 import XCTest
 
 final class DriveKitTests: XCTestCase {
+    func testUnlockCanUseAnExistingApprovalWithoutASecondCode() throws {
+        let decoder = JSONDecoder()
+        let approved = try decoder.decode(Reply.self, from: Data(#"{"unlocked":true}"#.utf8))
+        XCTAssertEqual(approved.unlocked, true)
+        XCTAssertNil(approved.code)
+        XCTAssertNil(approved.fingerprint)
+        let payload = #"{"code":"123456","fingerprint":"1234-5678"}"#
+        let pairing = try decoder.decode(Reply.self, from: Data(payload.utf8))
+        XCTAssertNil(pairing.unlocked)
+        XCTAssertEqual(pairing.code, "123456")
+        XCTAssertEqual(pairing.fingerprint, "1234-5678")
+    }
+
     func testDeviceRemovalWarningsAlsoDecodeOlderWorkers() throws {
         let decoder = JSONDecoder()
         let legacy = #"{"id":"abc","label":"Phone","clientId":"drive","current":false}"#

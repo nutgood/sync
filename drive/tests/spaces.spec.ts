@@ -141,6 +141,62 @@ test("a readable OIDC session stays separate from an encrypted vault until expli
   } finally { await other.close(); await close(); }
 });
 
+test("a late approval can unlock encrypted spaces after the browser cancelled", async ({page, browser}) => {
+  const { drive, close } = await host();
+  const other = await browser.newContext();
+  let release!: () => void;
+  const gate = new Promise<void>(done => release = done);
+  try {
+    await inspectWorker(page);
+    await readable(page, drive.origin);
+    await button(page, "Unlock encrypted spaces").click();
+    await finishSetup(page, true);
+    await create(page, "Confidential", true);
+    await add(page, "Private.txt", "Private vault body");
+    await sync(page);
+
+    const fresh = await other.newPage();
+    await readable(fresh, drive.origin);
+    await button(fresh, "Unlock encrypted spaces").click();
+    const displayed = fresh.locator(".pair-values strong");
+    await expect(displayed).toHaveCount(2);
+    await button(page, "Devices").click();
+    const requested = dialog(page).locator(".pair-values strong");
+    await expect(requested).toHaveCount(2);
+    for (const n of [0, 1]) {
+      expect(await displayed.nth(n).innerText() === await requested.nth(n).innerText()).toBe(true);
+    }
+    // Delay only the grant already on its way to the server. The browser
+    // withdraws its request before that grant lands on the account chain.
+    let inFlight = false;
+    await page.context().route("**/v1/accounts/*/chain**", async route => {
+      if (route.request().method() === "POST") {
+        inFlight = true;
+        await gate;
+      }
+      await route.continue();
+    });
+    await field(page, "Both values match my other device").check();
+    await button(page, "Approve device").click();
+    await expect.poll(() => inFlight).toBe(true);
+    await button(fresh, "Cancel request").click();
+    await expect(dialog(fresh)).toHaveCount(0);
+    release();
+    await expect(requested).toHaveCount(0);
+    await expect(dialog(page).getByRole("alert")).toHaveCount(0);
+    await button(page, "Close").click();
+    await sync(fresh);
+    await expect(button(fresh, "Confidential")).toHaveCount(0);
+    await button(fresh, "Unlock encrypted spaces").click();
+    await expect(dialog(fresh)).toHaveCount(0);
+    await button(fresh, "Confidential").click();
+    await expect(open(fresh, "Private.txt")).toBeVisible();
+    await fresh.reload();
+    await expect(button(fresh, "Confidential")).toBeVisible();
+    await expect(button(fresh, "Unlock encrypted spaces")).toHaveCount(0);
+  } finally { release(); await other.close(); await close(); }
+});
+
 test("a failed cancellation leaves the approval request working",async ({page,browser}) => {
   const { drive, close } = await host();
   const other = await browser.newContext();
