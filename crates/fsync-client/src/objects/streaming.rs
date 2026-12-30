@@ -225,6 +225,7 @@ impl Start {
         explicit: bool,
     ) -> Option<Self> {
         if inner.host.upload_policy == crate::UploadPolicy::AfterCommit
+            || inner.host.upload_preflight.is_some()
             || !available(inner, cell)
             || inner.status.borrow().pending_batches != 0
         {

@@ -607,6 +607,9 @@ impl<I: IdTokenSource> DynIdTokenSource for I {
     }
 }
 
+type UploadPreflight =
+    dyn Fn(crate::SpaceId, u64) -> LocalBoxFuture<'static, Result<(), crate::Problem>>;
+
 type ReadCancel = Shared<LocalBoxFuture<'static, ()>>;
 
 /// When the client may send encrypted containers for an ongoing local write.
@@ -630,6 +633,7 @@ pub struct Host {
     read_cancel: Rc<RefCell<Option<ReadCancel>>>,
     pub(crate) stream_window: usize,
     pub(crate) upload_policy: UploadPolicy,
+    pub(crate) upload_preflight: Option<Rc<UploadPreflight>>,
     pub(crate) workers: Option<Rc<dyn crate::TransferWorkers>>,
 }
 
@@ -657,6 +661,7 @@ impl Host {
             read_cancel: Rc::default(),
             stream_window: 4,
             upload_policy: UploadPolicy::default(),
+            upload_preflight: None,
             workers: None,
         }
     }
@@ -681,6 +686,28 @@ impl Host {
     /// A transaction built with [`crate::Space::tx`] always waits for commit.
     pub fn with_upload_policy(mut self, policy: UploadPolicy) -> Self {
         self.upload_policy = policy;
+        self
+    }
+
+    /// Ask the host before uploading a file or group of small files from
+    /// the outbox. It receives the space and the number of new bytes,
+    /// including manifests, after querying the server for existing chunks.
+    /// It may reject the upload with a server problem, such as a quota
+    /// refusal. A retry checks again. The check does not reserve any bytes.
+    ///
+    /// An importer with direct access to quota information can avoid
+    /// starting a file it cannot finish. This defers early uploads even
+    /// under [`UploadPolicy::Automatic`]. Ordinary clients need no callback.
+    pub fn with_upload_preflight<F>(
+        mut self,
+        check: impl Fn(crate::SpaceId, u64) -> F + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<(), crate::Problem>> + 'static,
+    {
+        self.upload_preflight = Some(Rc::new(move |space, bytes| {
+            check(space, bytes).boxed_local()
+        }));
         self
     }
 

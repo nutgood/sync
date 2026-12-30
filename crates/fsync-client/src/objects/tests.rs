@@ -2821,3 +2821,88 @@ fn managed_modes_share_a_replica_and_plaintext_is_an_explicit_choice() {
         assert!(block_on(n.read_all()).unwrap() == bytes);
     }
 }
+
+/// An importer can check the exact transfer before any chunk is sent.
+/// Repeated chunks and data already held by the server do not count twice.
+#[test]
+fn upload_preflight_counts_only_new_chunks_and_can_refuse_and_retry() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let srv = server();
+    let accepted = Rc::new(Cell::new(false));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let observations = Rc::clone(&calls);
+    let allow = Rc::clone(&accepted);
+    let host = crate::Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone())
+        .with_id_tokens(crate::testing::TestIdTokens::new("preflight@example.org"))
+        .with_upload_preflight(move |space, bytes| {
+            observations.borrow_mut().push((space, bytes));
+            let ok = allow.get();
+            async move {
+                ok.then_some(()).ok_or_else(|| {
+                    crate::Problem::new(crate::ProtoErrorCode::QuotaExceeded, "over quota")
+                })
+            }
+        });
+    let sync = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    sync.inner.set_online(true);
+    let root = block_on(space.node("/")).unwrap().unwrap();
+    let stored = || {
+        srv.state
+            .borrow()
+            .chunks
+            .values()
+            .map(|v| v.len() as u64)
+            .sum::<u64>()
+    };
+
+    let before = stored();
+    let input = data(192, 15 << 20);
+    block_on(sync.with_transfers(root.create_file_streaming(
+        "large.bin",
+        PutSource::Bytes(input.clone()),
+        PutOptions::default(),
+    )))
+    .unwrap();
+    assert_eq!(stored(), before);
+    assert!(calls.borrow().is_empty());
+    block_on(sync.flush()).unwrap();
+    assert_eq!(stored(), before);
+    assert_eq!(calls.borrow().len(), 1);
+    assert_eq!(
+        block_on(space.pending()).unwrap()[0].blocked,
+        Some(crate::ProtoErrorCode::QuotaExceeded)
+    );
+
+    accepted.set(true);
+    block_on(sync.retry_blocked()).unwrap();
+    block_on(sync.flush()).unwrap();
+    let amount = stored() - before;
+    assert!(amount > input.len() as u64);
+    assert_eq!(&*calls.borrow(), &[(space.id(), amount); 2]);
+
+    calls.borrow_mut().clear();
+    let before = stored();
+    let mut changed = input;
+    changed[77] ^= 1;
+    put(&space, "/second.bin", changed);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(&*calls.borrow(), &[(space.id(), stored() - before)]);
+    assert!(stored() - before < amount);
+
+    calls.borrow_mut().clear();
+    let before = stored();
+    let group = ["a", "b", "c"].map(|name| {
+        (
+            name.to_string(),
+            PutSource::Bytes(data(9, 300_000)),
+            PutOptions::default(),
+        )
+    });
+    block_on(root.create_files(group.into())).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert_eq!(&*calls.borrow(), &[(space.id(), stored() - before)]);
+}

@@ -473,6 +473,15 @@ manifest, edges and signed changes wait for the local commit.
 `Host::with_upload_policy(UploadPolicy::AfterCommit)` delays all upload
 traffic until then. Explicit transactions use this behavior already.
 
+A host with direct access to quota information can use
+`Host::with_upload_preflight`. It also delays uploads until local commit.
+After the server reports which chunks it has, the callback gets a space ID
+and the number of missing bytes for a file or group of small files. This
+includes the manifest and counts each missing chunk once. Returning a
+quota error blocks the write before the first group goes out. Retrying
+checks again. Normal clients skip the callback. This adds no wire calls
+and leaves the server's reservation checks in place.
+
 Without a running sync loop, one large write at a time can overlap
 preparation and upload. When the write returns, the temporary worker
 stops and the next flush checks what arrived. For a sequence of writes,

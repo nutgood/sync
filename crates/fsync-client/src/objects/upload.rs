@@ -470,6 +470,27 @@ async fn send_groups(
     failure.map_or(Ok(()), Err)
 }
 
+/// Use the same missing set as the transfer. Repeated data chunks in
+/// one or more files are charged just once. The default host skips this
+/// extra pass entirely.
+async fn preflight<'a>(
+    inner: &Inner,
+    t: &Target,
+    held: &HashSet<ChunkId>,
+    chunks: impl Iterator<Item = &'a JobChunk>,
+) -> Result<(), Error> {
+    if let Some(check) = &inner.host.upload_preflight {
+        let mut seen = HashSet::new();
+        let bytes = chunks
+            .filter(|c| !held.contains(&c.0) && seen.insert(c.0))
+            .fold(0u64, |n, c| n.saturating_add(c.1));
+        if bytes != 0 {
+            check(t.space, bytes).await.map_err(Error::server)?;
+        }
+    }
+    Ok(())
+}
+
 /// C-10.2 for one job, resuming at `uploaded`; `uploaded` is persisted after each group and
 /// `edges_done` at the end. `missing_chunk` from the edges call resets `uploaded` and redoes
 /// have/upload (at most 3 times, C-17.4).
@@ -499,6 +520,7 @@ async fn upload_job(
         if next > start {
             save_job(inner, owner, job, next).await?;
         }
+        preflight(inner, t, &held, job.chunks[next..].iter()).await?;
         let plan = Groups { next, held };
         send_groups(inner, owner, t, job, plan, pace).await?;
         match register_edges(inner, t, &job.manifest_id, &job.edges, &job.edges_hash).await {
@@ -613,6 +635,7 @@ async fn send_small_files(
     }
     let ids: Vec<_> = group.iter().map(|item| item.0).collect();
     let held = have(inner, t, &ids).await?;
+    preflight(inner, t, &held, jobs.iter().flat_map(|job| &job.chunks)).await?;
     group.retain(|item| !held.contains(&item.0));
     put_local_group(inner, t, group.into_iter()).await?;
 
