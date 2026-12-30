@@ -117,6 +117,15 @@ async fn retry(
 }
 
 impl<'a> Pulls<'a> {
+    pub(super) async fn notify(&mut self, kind: &str, reference: &str) {
+        let result = super::handle_notify(self.inner, kind, reference).await;
+        if kind == "reset_started" {
+            // Keep this connection alive on failure, but retry the account
+            // read at the next refresh even if we have no remembered date.
+            self.checked_reset = result.is_ok();
+        }
+    }
+
     pub(super) async fn refresh(&mut self) -> Result<(), Error> {
         let inner = self.inner;
         // C-18.11: a disconnected device may have missed either the
@@ -269,6 +278,36 @@ impl<'a> Pulls<'a> {
 mod tests {
     use crate::store::memory::MemoryStore;
     use crate::testing::flows::{open, problem_resp, report_reset, server, signed_up};
+
+    #[test]
+    fn failed_reset_notifications_retry_on_the_same_connection() {
+        let srv = server();
+        let sync = open(&srv, &MemoryStore::new(), "travel@example.org", "laptop");
+        signed_up(&sync);
+        let inner = &*sync.inner;
+        inner.update_status(|s| s.realtime = true);
+        let sync = &sync;
+        pollster::block_on(super::run(inner, |mut pulls| async move {
+            let mut previous = None;
+            for at in [Some(1_900_000_000_000), None] {
+                report_reset(&srv, at);
+                srv.set_intercept(|req| {
+                    req.url
+                        .ends_with("/v1/me")
+                        .then(|| problem_resp(crate::ProtoErrorCode::Unavailable))
+                });
+                pulls.notify("reset_started", "").await;
+                assert_eq!(sync.status().reset_at_ms, previous);
+                srv.set_intercept(|_| None);
+                // The five-minute refresh runs on the same live connection.
+                pulls.refresh().await?;
+                assert_eq!(sync.status().reset_at_ms, at);
+                previous = at;
+            }
+            Ok(())
+        }))
+        .unwrap();
+    }
 
     #[test]
     fn a_missed_reset_is_discovered_on_connect_and_when_polling() {

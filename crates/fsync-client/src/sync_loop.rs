@@ -1382,7 +1382,7 @@ async fn realtime_session<'a>(
                             }
                         }
                         Frame::Notify(n) => {
-                            let _ = handle_notify(inner, &n.kind, &n.r#ref).await;
+                            pulls.notify(&n.kind, &n.r#ref).await;
                             if n.kind == "space_added" || n.kind == "spaces_changed" {
                                 subscribed_ids.retain(|s| {
                                     inner.space_cell(s).is_some_and(|c| c.rec.borrow().followed)
