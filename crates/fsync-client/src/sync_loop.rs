@@ -242,8 +242,16 @@ async fn catch_up_locked(
         .view()
         .is_some_and(|v| v.state.checkpoints().any(|(_, b)| b.seq == 0));
     if fresh && seq0 {
-        let f = crate::keyring::keys::Deriver::new(inner).first_obtainable(&s);
-        match f {
+        // An earlier direct grant can still open an intermediate checkpoint
+        // while the current grant needs the parent. Do not commit to a starting
+        // position until we know the keys for the current epoch as well.
+        let keys = crate::keyring::keys::Deriver::new(inner);
+        let first = cell
+            .view()
+            .and_then(|v| v.state.current_epoch())
+            .and_then(|e| keys.epoch_keys(&s, e))
+            .and_then(|_| keys.first_obtainable(&s));
+        match first {
             Some(f) => {
                 if !crate::checkpoint::bootstrap_promoted(inner, cell, st, f, summary.oldest_seq)
                     .await?
@@ -651,11 +659,37 @@ fn followed(inner: &Inner) -> Vec<Rc<SpaceCell>> {
         .collect()
 }
 
+/// An inherited grant may need every ancestor's verified keyring before
+/// the first pull. Remove each space once so even a cycle in an unverified
+/// listing terminates. This is scheduling only, never proof of membership.
+fn pull_order(inner: &Inner) -> Vec<Rc<SpaceCell>> {
+    let cells = followed(inner);
+    // In particular, a list of independent spaces is already in order.
+    if cells
+        .iter()
+        .all(|c| c.rec.borrow().parent.is_none_or(|p| p < c.id))
+    {
+        return cells;
+    }
+    let mut pending: BTreeMap<_, _> = cells.into_iter().map(|c| (c.id, c)).collect();
+    let mut ordered = Vec::with_capacity(pending.len());
+    while let Some((_, cell)) = pending.pop_first() {
+        let start = ordered.len();
+        let mut next = Some(cell);
+        while let Some(c) = next {
+            next = c.rec.borrow().parent.and_then(|id| pending.remove(&id));
+            ordered.push(c);
+        }
+        ordered[start..].reverse();
+    }
+    ordered
+}
+
 /// Catch up the other spaces even if one backend asks for a retry. Surface
 /// transport failures, including a rate limit's retry hint, to explicit flushes.
 async fn catch_up_all(inner: &Inner) -> Result<(), Error> {
     let mut retry = None;
-    for c in followed(inner) {
+    for c in pull_order(inner) {
         match catch_up(inner, &c).await {
             Ok(()) => {}
             Err(Error::Store(e)) => return Err(Error::Store(e)),

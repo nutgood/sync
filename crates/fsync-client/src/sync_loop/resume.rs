@@ -127,7 +127,7 @@ impl<'a> Pulls<'a> {
             .into_iter()
             .map(|summary| (summary.space_id, summary))
             .collect::<BTreeMap<_, _>>();
-        for cell in followed(inner) {
+        for cell in pull_order(inner) {
             if self.deferred.contains(&cell.id) {
                 continue;
             }
