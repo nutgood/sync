@@ -46,6 +46,7 @@ pub(crate) enum Failure {
     /// Progress could not be saved in the metadata store.
     Database,
     /// A failed replacement still owns the publication journal.
+    #[cfg(target_os = "linux")]
     Interrupted,
     Stopped,
 }
@@ -168,6 +169,7 @@ impl Failure {
                 "This item doesn't fit in the owner's storage quota. Free up space or raise the quota. Sync will try again."
             }
             Self::Database => "The server could not save its progress. Sync will try again.",
+            #[cfg(target_os = "linux")]
             Self::Interrupted => {
                 "An interrupted file replacement could not be recovered. Check the mount and its permissions."
             }
@@ -706,10 +708,10 @@ impl Tree {
     }
 
     /// Confirm that nothing is left under the old name of a renamed item.
-    pub async fn confirm_renamed(&self, old: &str, new: &str) -> Checked<()> {
+    pub async fn confirm_renamed(&self, old: &str, _new: &str) -> Checked<()> {
         match self {
             #[cfg(target_os = "linux")]
-            Self::Disk(f) => f.confirm_renamed(old, new),
+            Self::Disk(f) => f.confirm_renamed(old, _new),
             Self::S3(s) => s.confirm_missing(old).await,
         }
     }

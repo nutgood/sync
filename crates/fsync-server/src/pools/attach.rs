@@ -26,6 +26,7 @@ pub(super) struct Slot {
     name: String,
     id: PoolId,
     driver: Driver,
+    #[cfg(target_os = "linux")]
     identity: [u8; 32],
     db: Arc<dyn MetaStore>,
     current: Mutex<Current>,
@@ -34,12 +35,13 @@ pub(super) struct Slot {
 }
 
 impl Slot {
-    pub fn new(name: String, driver: Driver, identity: [u8; 32], db: Arc<dyn MetaStore>) -> Self {
+    pub fn new(name: String, driver: Driver, _identity: [u8; 32], db: Arc<dyn MetaStore>) -> Self {
         Self {
             id: pool_id(&name),
             name,
             driver,
-            identity,
+            #[cfg(target_os = "linux")]
+            identity: _identity,
             db,
             current: Mutex::default(),
             probing: Arc::new(Semaphore::new(1)),
