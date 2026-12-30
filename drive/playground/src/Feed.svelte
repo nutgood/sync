@@ -74,7 +74,8 @@
           <div><strong>{feed.complete?"All parts of this update arrived":"The update is incomplete"}</strong>
             <p>
               {#if feed.needsSnapshot}Sam needs a fresh copy. Choose “Catch up” to request one.
-              {:else if !feed.complete && !local}The app hides the list while it checks what Sam can still open. Choose “Catch up” to get the rest of the pages.
+              {:else if !feed.complete && !stored && !local}Sam has no list yet. Choose “Read one page” to start or “Catch up” to get all the pages.
+              {:else if !feed.complete && !local}Sam can see the list once the app checks which items the owner shared. Choose “Catch up” to get the rest of the pages.
               {:else if !feed.complete}Sam can use the last complete list while the new pages arrive.
               {:else if behind}The owner saved newer changes. Choose “Catch up” to get them.
               {:else}Sam got {quantity(feed.items,"item")} and {quantity(feed.paths,"way")} to read on the last page.

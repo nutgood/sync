@@ -76,12 +76,20 @@
       history=[];past=undefined;
     }
   }
+  // An experiment stays mounted when the reader visits another one.
+  // Finish the refresh there, but save the error for the SQL page.
+  let deferred=$state<{session:number;message:string}>();
+  $effect(()=>{
+    if(!deferred||lab.scene!=="sql")return;
+    if(deferred.session===lab.session)lab.error=deferred.message;
+    deferred=undefined;
+  });
   // The devices commit separately. A later failure cannot undo the
   // first edit, or a choice saved just before losing the connection.
   async function apply(title:string,commands:Command[],animate=true){
     const session=lab.session;
     const v=await lab.run(title,commands,animate);
-    if(v||!lab.error||session!==lab.session||lab.scene!=="sql")return v;
+    if(v||!lab.error||session!==lab.session)return v;
     const completed=lab.activeRun.checkpoints.length;
     const failed=commands[completed];
     let help="";
@@ -92,10 +100,15 @@
     }
     const error=help+lab.error;
     const local=await lab.run("Check both local databases",fresh(),false);
-    if(session!==lab.session||lab.scene!=="sql")return;
+    if(session!==lab.session)return;
     if(local)show(local);
+    const message=local?error:error+" Could not refresh the results. "+lab.error;
     lab.last="";
-    lab.error=local?error:error+" Could not refresh the results. "+lab.error;
+    if(lab.scene==="sql")lab.error=message;
+    else{
+      deferred={session,message};
+      lab.error="";
+    }
   }
   async function both(){
     const v=await apply("Edit both databases offline",[...lab.connections(false),write(0),write(1)],false);

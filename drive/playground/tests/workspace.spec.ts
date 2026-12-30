@@ -247,6 +247,38 @@ test("show the laptop write if the phone statement fails", async ({ page }) => {
   await expect(laptop.getByRole("cell", { name: "13", exact: true })).toBeVisible();
 });
 
+for (const delay of ["sql-run", "sql-refresh"]) {
+  test("keep a saved laptop edit when leaving SQLite during " + delay, async ({ page }) => {
+    await page.goto(offline + "#playground/sql");
+    await button(page, "Open on both devices").click();
+    await page.getByLabel("Phone SQL").fill("UPDATE missing_table SET plays = 0");
+    // Deliver the real command only once the other experiment is visible.
+    await page.evaluate(op => {
+      Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+        apply(post, worker, args) {
+          if (!args[0].commands?.some((c: {op: string}) => c.op === op))
+            return Reflect.apply(post, worker, args);
+          Worker.prototype.postMessage = post;
+          window.addEventListener("resume-sql", () => Reflect.apply(post, worker, args), { once: true });
+          document.body.dataset.held = op;
+        },
+      });
+    }, delay);
+    await button(page, "Run both offline").click();
+    await expect(page.locator("body")).toHaveAttribute("data-held", delay);
+    await button(page, "Offline changes").click();
+    await expect(page.getByRole("heading", { name: "Offline changes", exact: true })).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event("resume-sql")));
+    await expect(page.locator(".feedback .spinner")).toHaveCount(0);
+    await expect(page.locator(".feedback.error")).toHaveCount(0);
+    await button(page, "SQLite sync").click();
+    await expect(page.getByText("1 local transaction pending")).toBeVisible();
+    const laptop = page.locator("section.boxed").filter({ has: page.getByLabel("Laptop SQL") });
+    await expect(laptop.getByRole("cell", { name: "10", exact: true })).toBeVisible();
+    await expect(page.locator(".feedback.error")).toContainText("Run on Phone");
+  });
+}
+
 test("an old choice cannot resolve a different SQL conflict", async ({ page }) => {
   await page.goto(offline + "#playground/sql");
   await button(page, "Schema & merge rules").click();
@@ -349,6 +381,8 @@ test("explain why Sam’s list disappears during an access check", async ({ page
   await page.goto(offline + "#playground/references");
   await button(page, "Create albums").click();
   await page.getByText("Sam’s copy of the library").click();
+  await button(page, "Start subscription").click();
+  await expect(page.getByText(/Sam has no list yet/)).toBeVisible();
   await button(page, "Catch up").click();
   const list = page.getByRole("list", { name: "Sam’s saved items" });
   await expect(list.getByRole("listitem")).toHaveCount(1);
@@ -356,7 +390,7 @@ test("explain why Sam’s list disappears during an access check", async ({ page
   await button(page, "Import into Family").click();
   await button(page, "Read one page").click();
   await expect(list).toHaveCount(0);
-  await expect(page.getByText(/hides the list while it checks/)).toBeVisible();
+  await expect(page.getByText(/Sam can see the list once the app checks/)).toBeVisible();
   await button(page, "Catch up").click();
   await expect(list.getByRole("listitem")).toHaveCount(4);
 });
