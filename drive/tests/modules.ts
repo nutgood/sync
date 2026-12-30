@@ -21,12 +21,18 @@ export const test=base.extend<{sources:Page},{vite:string}>({
         cacheDir,logLevel:"error",
         // A late dependency discovery would reload the page mid-test.
         optimizeDeps:{noDiscovery:true,include:[]},
-        server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false,watch:null,headers:isolation},
+        server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false,watch:null},
         // WebKit applies the isolation headers needed by Office only when
         // the document comes from the server, not from route.fulfill().
         plugins:[{name:"test-sources",configureServer({middlewares}){
+          // Vite can answer a conditional request before applying its
+          // configured headers. WebKit checks COEP on worker 304s too.
+          middlewares.use((_,res,next)=>{
+            for(const [name,value] of Object.entries(isolation)) res.setHeader(name,value);
+            next();
+          });
           middlewares.use("/blank",(_,res)=>{
-            res.writeHead(200,{...isolation,"Content-Type":"text/html"});
+            res.writeHead(200,{"Content-Type":"text/html"});
             res.end("<!doctype html><title>Sources</title><body>");
           });
         }}],
