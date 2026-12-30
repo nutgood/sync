@@ -272,21 +272,25 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
     // prepare() still checks for a real revision conflict before sending.
     let repair =
         d.kind == Annotate && d.caption.is_some() && d.target.is_some() && d.expected.is_some();
-    let Some((seq, action)) = db
-        .prepare_cached(
-            "SELECT seq,action FROM (SELECT * FROM __fsync_ref_queue
+    // Only adjacent edits of the same link and revision are superseded.
+    // A second move can already be waiting behind the blocked first one.
+    // Inspect the nearest draft before testing whether it is safe to drop.
+    let mut previous = db.prepare_cached(
+        "SELECT seq,action FROM (SELECT * FROM __fsync_ref_queue
           WHERE kind=?1 AND album IS ?2 AND asset IS ?3 AND seq<?4
           ORDER BY seq DESC LIMIT 1)
-          WHERE operation IS NULL
+          WHERE operation IS NULL AND sent=0
           AND (conflict IN (0,4) OR (?7 AND action=2 AND conflict=1 AND caption IS NULL))
           AND (action=1 OR (action=2 AND target IS ?5 AND expected IS ?6))",
-        )?
+    )?;
+    let mut before = d.sequence;
+    while let Some((seq, action)) = previous
         .query_row(
             params![
                 kind,
                 d.album,
                 d.asset,
-                d.sequence,
+                before,
                 d.target.as_ref().map(|x| x.as_ref()),
                 d.expected.as_ref().map(|x| x.as_ref()),
                 repair
@@ -294,25 +298,28 @@ fn coalesce(db: &Connection, d: &Draft) -> Result<()> {
             |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u8>(1)?)),
         )
         .optional()?
-    else {
-        return Ok(());
-    };
-    if action == 2 {
+    {
+        if action == 1 {
+            // Creation must still precede its dependent links. Only fold
+            // a direct edit into it, never a repair of an existing link.
+            if before == d.sequence {
+                db.prepare_cached(
+                    "UPDATE __fsync_ref_queue SET label=?2,revision=?3,position=?4,caption=?5 WHERE seq=?1",
+                )?
+                .execute(params![seq, d.label, d.revision, d.position, d.caption])?;
+                db.prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1")?
+                    .execute([d.sequence])?;
+            }
+            break;
+        }
         // Keep the last edit in order. Moving a later edit before a queued
         // removal in another album would publish it to the former audience.
         db.prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1")?
             .execute([seq])?;
-    } else {
-        // Creation must still precede its dependent links. Keep its identity
-        // and audience assignment, replacing just the local values.
-        db.prepare_cached(
-            "UPDATE __fsync_ref_queue SET label=?2,revision=?3,position=?4,caption=?5 WHERE seq=?1",
-        )?
-        .execute(params![seq, d.label, d.revision, d.position, d.caption])?;
-    }
-    if action == 1 {
-        db.prepare_cached("DELETE FROM __fsync_ref_queue WHERE seq=?1")?
-            .execute([d.sequence])?;
+        if !repair {
+            break;
+        }
+        before = seq;
     }
     Ok(())
 }

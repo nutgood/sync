@@ -3182,10 +3182,17 @@ fn a_malformed_caption_affects_only_its_own_link() {
                     "UPDATE album_assets SET position=8 WHERE caption IS NULL",
                 );
                 assert_eq!(binding.flush(handle, 1).await.unwrap().conflicts, 1);
-                change(
-                    binding,
-                    "UPDATE album_assets SET caption='Repaired' WHERE caption IS NULL",
-                );
+                // Another move can be queued behind the blocked draft. Test
+                // both transaction boundaries and the two SQL statements
+                // issued together by apps that save position and caption.
+                let again = "UPDATE album_assets SET position=9 WHERE caption IS NULL";
+                let caption = "UPDATE album_assets SET caption='Repaired' WHERE caption IS NULL";
+                if repair_as_owner {
+                    change(binding, &format!("{again}; {caption}"));
+                } else {
+                    change(binding, again);
+                    change(binding, caption);
+                }
                 let report = binding.flush(handle, 1).await.unwrap();
                 assert_eq!(
                     (report.accepted, report.conflicts, report.pending),
@@ -3199,7 +3206,7 @@ fn a_malformed_caption_affects_only_its_own_link() {
                             binding,
                             "SELECT position FROM album_assets WHERE caption='Repaired'"
                         ),
-                        V::Integer(8)
+                        V::Integer(9)
                     );
                 }
             }
