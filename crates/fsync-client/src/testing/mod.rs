@@ -106,6 +106,8 @@ pub(crate) struct CountingStore {
     /// Model a durable IndexedDB commit whose completion callback is delayed.
     pub delay_log_reply: Rc<Cell<bool>>,
     pub delay_outbox_reply: Rc<Cell<bool>>,
+    /// As above, for a commit that rewrites the tree without a new record.
+    pub delay_tree_reply: Rc<Cell<bool>>,
     pub outbox_waiting: Rc<Cell<bool>>,
     pub log_waiting: Rc<Cell<bool>>,
     pub inner: crate::store::memory::MemoryStore,
@@ -202,7 +204,13 @@ impl crate::host::LocalStore for CountingStore {
         let delay_outbox = self.delay_outbox_reply.get() && batch.ops.iter().any(|op| {
             matches!(op, crate::WriteOp::Put { table, .. } | crate::WriteOp::Delete { table, .. } if *table == crate::store::table::OUTBOX)
         });
+        let delay_tree = self.delay_tree_reply.get() && batch.ops.iter().any(|op| {
+            matches!(op, crate::WriteOp::DeleteRange { table, .. } if *table == crate::store::table::TREE_OVERLAY)
+        });
         self.inner.commit(batch).await?;
+        while delay_tree && self.delay_tree_reply.get() {
+            yield_now().await;
+        }
         if delay_outbox {
             self.outbox_waiting.set(true);
             while self.delay_outbox_reply.get() {

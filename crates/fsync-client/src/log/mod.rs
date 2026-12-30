@@ -82,6 +82,42 @@ pub(crate) async fn guard<T>(
     r
 }
 
+/// Commit a batch that moves the verified tree. A caller can be dropped while
+/// it waits. On the web the transaction still completes, so what is in memory
+/// may be behind the store until the next holder of the space mutex looks.
+pub(crate) async fn commit_tree(
+    inner: &Inner,
+    cell: &SpaceCell,
+    b: WriteBatch,
+) -> Result<(), Error> {
+    cell.commit_open.set(true);
+    let result = inner.db.commit(b).await;
+    cell.commit_open.set(false);
+    Ok(result?)
+}
+
+/// Called with the space mutex held. Continue from the store if nobody saw the
+/// end of the last [`commit_tree`], instead of applying its records twice or
+/// combining the old position with the new tree.
+pub(crate) async fn settle_commit(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut SpaceState,
+) -> Result<(), Error> {
+    if !cell.commit_open.get() {
+        return Ok(());
+    }
+    if let Some(rec) = inner.db.get_rec(table::SPACE, &cell.id.0).await? {
+        *cell.rec.borrow_mut() = rec;
+    }
+    st.tree = None;
+    cell.rules_current.set(false);
+    crate::tree::invalidate(cell);
+    inner.outbox_counts_stale.set(true);
+    cell.commit_open.set(false);
+    Ok(())
+}
+
 /// Makes sure the verified tree is loaded (C-11.2). `None` if no epoch key is obtainable.
 pub(crate) async fn ensure_tree(
     inner: &Inner,
@@ -89,6 +125,7 @@ pub(crate) async fn ensure_tree(
     st: &mut SpaceState,
 ) -> Result<bool, Error> {
     cell.check_engine()?;
+    settle_commit(inner, cell, st).await?;
     if st.tree.is_some() {
         return Ok(true);
     }
@@ -356,7 +393,7 @@ async fn commit_group(
     if cell.rules_current.get() {
         crate::checkpoint::rules::mark(&mut b, &s, &rec);
     }
-    inner.db.commit(b).await?;
+    commit_tree(inner, cell, b).await?;
     st.tree = Some(tree);
     for (v, _) in &group {
         if let Some(p) = &v.promotion {

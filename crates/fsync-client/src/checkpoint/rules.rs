@@ -80,6 +80,7 @@ pub(crate) async fn refresh(
     cell: &SpaceCell,
     st: &mut SpaceState,
 ) -> Result<bool, Error> {
+    crate::log::settle_commit(inner, cell, st).await?;
     if current(inner, cell).await? {
         return Ok(true);
     }
@@ -106,6 +107,7 @@ pub(crate) async fn before_records(
     cell: &SpaceCell,
     st: &mut SpaceState,
 ) -> Result<(), Error> {
+    crate::log::settle_commit(inner, cell, st).await?;
     if current(inner, cell).await? {
         return Ok(());
     }

@@ -770,11 +770,12 @@ async fn install(
     }
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
     rules::mark(&mut b, &s, &rec);
-    inner.db.commit(b).await?;
+    st.tree = None;
+    crate::log::commit_tree(inner, cell, b).await?;
     *cell.rec.borrow_mut() = rec;
-    cell.rules_current.set(true);
     st.tree = Some(tree);
     crate::tree::invalidate(cell);
+    cell.rules_current.set(true);
     let finished = receipts.finish(inner, s).await;
     inner.wake(crate::inner::Wake::Outbox(s));
     let seq = c.info.seq;
@@ -1088,11 +1089,12 @@ async fn rebase(
     rec.pending_docs = t.pending_docs();
     put_rec(&mut b, table::SPACE, s.0.to_vec(), &rec);
     rules::mark(&mut b, &s, &rec);
-    inner.db.commit(b).await?;
+    st.tree = None;
+    crate::log::commit_tree(inner, cell, b).await?;
     *cell.rec.borrow_mut() = rec;
-    cell.rules_current.set(true);
     st.tree = Some(t);
     crate::tree::invalidate(cell);
+    cell.rules_current.set(true);
     inner.pins.wake();
     Ok(())
 }

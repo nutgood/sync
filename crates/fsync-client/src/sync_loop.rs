@@ -164,6 +164,7 @@ async fn catch_up_locked(
     inventory: &mut Option<u64>,
 ) -> Result<bool, Error> {
     let s = cell.id;
+    crate::log::settle_commit(inner, cell, st).await?;
     // Step 1: position and rollback checks (C-8.1 step 3, C-9.4).
     // On reconnect an unchanged, verified tip needs no second HTTP request.
     // Compare under the lock. A local write or push can outpace a list page.

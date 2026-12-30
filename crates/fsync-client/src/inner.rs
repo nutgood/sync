@@ -178,6 +178,8 @@ pub(crate) struct SpaceCell {
     pub rules_current: Cell<bool>,
     /// The last time that a rebuild lacked keys, records or objects.
     pub rebuild_tried: Cell<Option<u64>>,
+    /// A commit of the tree whose end nobody has seen (`log::commit_tree`).
+    pub commit_open: Cell<bool>,
     /// A local DELETE or confirmed absence of this mount. Never infer deletion from
     /// the followed flag. Account-key reconciliation also visits unfollowed spaces.
     pub mount_deleted: Cell<bool>,
@@ -220,6 +222,7 @@ impl SpaceCell {
             checkpoint_stop: Cell::new(None),
             rules_current: Cell::new(false),
             rebuild_tried: Cell::new(None),
+            commit_open: Cell::new(false),
             signing_stop: Cell::new(None),
             mount_deleted: Cell::new(false),
             rec: RefCell::new(rec),

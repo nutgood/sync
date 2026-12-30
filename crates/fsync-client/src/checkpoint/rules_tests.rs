@@ -530,3 +530,80 @@ fn a_history_over_the_cost_limit_takes_no_edits_and_blocks_nothing() {
         drop(limit);
     }
 }
+
+/// On the web the transaction ends even if nobody waits for it any more.
+#[test]
+fn a_rebuild_that_is_dropped_while_it_commits_continues_from_the_store() {
+    use crate::testing::{CountingStore, TestIdTokens, config};
+    let (srv, disk, sync, space) = laptop();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "one");
+    block_on(sync.flush()).unwrap();
+    // No document needs a snapshot according to the old position.
+    block_on(space.checkpoint_now()).unwrap();
+    let phone = second_device(&srv, &sync, USER);
+    let there = block_on(phone.space_by_id(space.id())).unwrap();
+    type_text(&block_on(there.doc("/plan")).unwrap(), "two ");
+    let update = queued(&there);
+    block_on(phone.flush()).unwrap();
+    test_reject(update);
+    block_on(sync.flush()).unwrap();
+    test_reject(Vec::new());
+    as_older_build(&space);
+    drop((doc, sync));
+
+    let store = CountingStore {
+        inner: disk,
+        ..Default::default()
+    };
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new(USER));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    let space = block_on(sync.space_by_id(space.id())).unwrap();
+    assert_eq!(text(&space, "/plan"), "one");
+    let cell = space.cell().unwrap();
+    store.delay_tree_reply.set(true);
+    block_on(async {
+        let mut flush = Box::pin(sync.flush());
+        for _ in 0..2000 {
+            assert!(futures::poll!(&mut flush).is_pending());
+            if cell.commit_open.get() {
+                break;
+            }
+        }
+        assert!(cell.commit_open.get());
+    });
+    store.delay_tree_reply.set(false);
+    // Offline readers continue from the store as well.
+    srv.set_intercept(|r| panic!("a local read used the network: {}", r.url));
+    assert_eq!(text(&space, "/plan"), "two one");
+    srv.set_intercept(|_| None);
+    assert_eq!(state_hash(&space), state_hash(&there));
+
+    // The same can happen to records. They must not be applied twice.
+    let before = cell.rec().seq;
+    type_text(&block_on(there.doc("/plan")).unwrap(), "three ");
+    block_on(phone.flush()).unwrap();
+    store.delay_log_reply.set(true);
+    block_on(async {
+        let mut flush = Box::pin(sync.flush());
+        for _ in 0..2000 {
+            assert!(futures::poll!(&mut flush).is_pending());
+            if store.log_waiting.get() {
+                break;
+            }
+        }
+        assert!(store.log_waiting.get());
+    });
+    store.delay_log_reply.set(false);
+    assert_eq!(cell.rec().seq, before);
+    assert_eq!(text(&space, "/plan"), "three two one");
+    assert!(cell.rec().seq > before);
+    let cp = block_on(space.checkpoint_now()).unwrap();
+    assert_eq!(position(&space), (cp.seq, Some(cp.seq), Vec::new()));
+    srv.truncate(&space.id(), cp.seq + 1);
+    let fresh = second_device(&srv, &sync, USER);
+    let anew = block_on(fresh.space_by_id(space.id())).unwrap();
+    assert_eq!(text(&anew, "/plan"), "three two one");
+    assert_eq!(state_hash(&anew), state_hash(&space));
+}
