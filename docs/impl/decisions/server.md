@@ -2395,15 +2395,19 @@ impl Workers {
     pub fn kick(&self, w: Worker);                                     // wake the periodic loop early
 }
 pub enum Worker { Reservations, Resets, Purge, Retention, Truncation, PendingManifests,
-                  ManifestDrops, StagedChunks, Gc, BlobDeletes, NamespaceRefresh, Housekeeping }
+                  ManifestDrops, StagedChunks, Gc, BlobDeletes, StorageMoves, NativeFiles,
+                  SharedReferences, NamespaceRefresh, Housekeeping }
 ```
 
 With `workers.enabled`, each worker has its own interval and uses the configured
-clock. The scheduler starts a pass immediately. To spread database work over
-the first minute, the next manifest drop check is due after 3 seconds. The
-next reservation, reset and blob deletion checks are due after 7, 27 and
-47 seconds respectively. Each then repeats at the interval in the table.
-An explicit kick can still wake a worker early without moving its timer.
+clock. The scheduler starts a pass immediately. It spreads subsequent passes
+across the hour to avoid starting several database transactions together.
+The timer for each regular sweep uses the interval in the table below.
+After a delay, it runs once for overdue work and skips missed ticks up to
+the next scheduled time. A kick can wake the worker early. Neither event
+moves the regular schedule. Passes may still overlap. Native file scans
+use the separate loop described below.
+
 Shared object installations elect one maintenance process. `run_all_once`
 follows enum order, attempts later workers after failures and reports the failure.
 Each worker checks current state during a transaction before applying a due item.
@@ -2436,6 +2440,9 @@ and a lost coordination session. See
 | StagedChunks | 1 h | `owner_chunk_staged` rows with `staged_ms + 7 d <= now`: if `chunk_ref == 0`, unmarked, no `mstate[O,C]`: delete the owner row (uncharge), see "owner row deletion" (spec 10.1 "deleted after 7 days") |
 | Gc | 1 h | `owner_chunk_del` rows with `del_ms + 30 d <= now`: if still `chunk_ref == 0` and marked: owner row deletion (spec 10.4 "MUST NOT be physically deleted until 30 days later") |
 | BlobDeletes | kicked + 60 s | Files use `blob_delete[C]` under a stripe lock and recheck `blob[C]` is absent. One sweep per pass, because uploads in progress also have rows. Shared storage fences `object_reap` generations, confirms each deletion and reschedules failures. |
+| StorageMoves | kicked + 15 s | Resume pending storage moves and clean up old copies. |
+| NativeFiles | kicked + 5 s | Fill available slots for native file scans. |
+| SharedReferences | 5 s | Expire cursors and resume cleanup for shared objects when enabled. |
 | NamespaceRefresh | 1 h | S-9.12.2 |
 | Housekeeping | 5 min | expired `session`, `pending_session` (> 60 s), `enrollment` (expired + 1 d), `idem` (> 24 h), `lease` rows; rate-limit buckets idle > 1 h |
 

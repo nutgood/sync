@@ -78,20 +78,33 @@ impl Worker {
         }
     }
 
-    // The initial pass runs immediately. Spread subsequent checks across
-    // the minute so the minute, ten-second and fifteen-second workers do
-    // not all open database transactions together. Kicks keep their place.
-    fn timer(self) -> tokio::time::Interval {
-        let delay = match self {
-            Worker::Reservations => Duration::from_secs(7),
-            Worker::Resets => Duration::from_secs(27),
-            Worker::BlobDeletes => Duration::from_secs(47),
-            Worker::ManifestDrops => Duration::from_secs(3),
-            _ => self.interval(),
-        };
-        let mut timer =
-            tokio::time::interval_at(tokio::time::Instant::now() + delay, self.interval());
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Every worker starts immediately. Reserve distinct seconds for the
+    // regular sweeps that follow, including at five-minute and hour boundaries.
+    // The native file loop has its own timer at multiples of five seconds.
+    fn timer(self, start: tokio::time::Instant) -> tokio::time::Interval {
+        let delay = Duration::from_secs(match self {
+            Worker::NativeFiles => self.interval().as_secs(),
+            Worker::SharedReferences => 4,
+            Worker::ManifestDrops => 3,
+            Worker::StorageMoves => 11,
+            Worker::Reservations => 7,
+            Worker::Resets => 27,
+            Worker::BlobDeletes => 47,
+            Worker::Housekeeping => 2 * 60 + 1,
+            // Hourly jobs run eight minutes apart, at second two.
+            Worker::Purge => 6 * 60 + 2,
+            Worker::Retention => 14 * 60 + 2,
+            Worker::Truncation => 22 * 60 + 2,
+            Worker::PendingManifests => 30 * 60 + 2,
+            Worker::StagedChunks => 38 * 60 + 2,
+            Worker::Gc => 46 * 60 + 2,
+            Worker::NamespaceRefresh => 54 * 60 + 2,
+        });
+        let mut timer = tokio::time::interval_at(start + delay, self.interval());
+        // After a slow pass, run once for overdue work and return to the
+        // original schedule. Restarting every timer at resume would bunch
+        // their future database transactions together.
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         timer
     }
 
@@ -203,6 +216,7 @@ impl Workers {
     /// Spawns the periodic loops (only when `workers.enabled`, S-1.3). Each worker runs on
     /// its interval or when kicked; failures are logged and retried next tick.
     pub fn spawn_periodic(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let start = tokio::time::Instant::now();
         Worker::ALL
             .iter()
             .map(|&w| {
@@ -213,7 +227,7 @@ impl Workers {
                     return tokio::spawn(crate::pools::native::serve(me.state));
                 }
                 tokio::spawn(async move {
-                    let mut tick = w.timer();
+                    let mut tick = w.timer(start);
                     loop {
                         if let Err(e) = me.run(w).await {
                             tracing::warn!(worker = w.name(), "worker failed: {e}");
@@ -293,20 +307,16 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
-    async fn frequent_sweeps_keep_their_period_without_waking_together() {
+    async fn scheduled_sweeps_keep_their_period_without_waking_together() {
         use tokio::time::Instant;
         let mut wakes = std::collections::BTreeMap::new();
-        for worker in [
-            Worker::Reservations,
-            Worker::Resets,
-            Worker::BlobDeletes,
-            Worker::ManifestDrops,
-            Worker::StorageMoves,
-        ] {
+        // Include the nominal five-second slot of NativeFiles even though
+        // the native build drives that timer in the separate file loop.
+        for worker in Worker::ALL {
             let start = Instant::now();
-            let mut timer = worker.timer();
+            let mut timer = worker.timer(start);
             let mut previous = start;
-            for i in 0..120 / worker.interval().as_secs() {
+            for i in 0..7200 / worker.interval().as_secs() {
                 let wake = timer.tick().await;
                 let gap = wake - previous;
                 if i == 0 {
@@ -322,6 +332,26 @@ mod tests {
                 );
                 previous = wake;
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_passes_skip_missed_sweeps_without_losing_their_offset() {
+        use tokio::time::{Instant, advance};
+        for worker in Worker::ALL {
+            if worker == Worker::NativeFiles {
+                continue;
+            }
+            let mut timer = worker.timer(Instant::now());
+            let period = worker.interval();
+            let first = timer.tick().await;
+            advance(period * 2 + Duration::from_secs(1)).await;
+            let resumed = Instant::now();
+            // Take one overdue wake and continue at the next scheduled
+            // instant. Do not replay all the missed passes in a burst.
+            assert_eq!(timer.tick().await, first + period, "{worker:?}");
+            assert_eq!(Instant::now(), resumed);
+            assert_eq!(timer.tick().await, first + period * 3, "{worker:?}");
         }
     }
 }
