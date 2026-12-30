@@ -458,6 +458,15 @@ or `"local"` to the import entry. Keep it separate from private storage, credent
 server data, other imports and any legacy library. Avoid aliases including
 bind mounts. Do not grant the service any unnecessary filesystem access.
 
+In a bucket, Sync treats an empty object whose key ends in a slash as a
+folder. The AWS console and other S3 tools create these. Deleting or
+moving such a folder in Drive also deletes that object. Sync ignores the
+one for the import prefix itself. Keys with an empty, `.` or `..` part,
+such as `reports//may.pdf`, and nonempty objects whose key ends in a slash
+can't be files in Drive. Rename them before the import. If one appears
+later, Sync lists it under **External files** and leaves it in place, while
+other files continue.
+
 4. Restart with the new settings. On the primary device open **External
    files → Review import**. Check the label, target, counts and byte
    total. Select **Import and allow access**. Wait for **Published**
