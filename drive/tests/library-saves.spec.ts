@@ -246,9 +246,10 @@ for(const kind of ["Office","text"] as const) test("retrying the same "+kind+" d
     lib.lose.reply.clear();
     await save();
     return {first,unchanged:lib.entry(name).revision===receipt.revision,
-      writes:lib.calls.filter(c=>c==="part").length,unfinished:lib.unfinished()};
+      writes:lib.calls.filter(c=>c==="part").length,checks:lib.calls.filter(c=>c==="read").length,
+      unfinished:lib.unfinished()};
   },{kind,name});
-  expect(result).toEqual({first:"lost",unchanged:true,writes:1,unfinished:0});
+  expect(result).toEqual({first:"lost",unchanged:true,writes:1,checks:1,unfinished:0});
 });
 
 test("confirming the same Office draft still checks for a newer version",async({sources:page})=>{

@@ -6,7 +6,7 @@ import { OfflineError, type Bridge } from "../src/bridge";
 import { Browser } from "../src/filesystem/browser.svelte";
 import { reason } from "../src/filesystem/client";
 import { DocumentConflict, DocumentUnreachable, ServerDocuments } from "../src/filesystem/office";
-import type { Action, Library, NativeEntry, Response } from "../src/filesystem/types";
+import type { Action, Library, NativeEntry, Range as NativeRange, Response } from "../src/filesystem/types";
 import { Editing } from "../src/office/editing.svelte";
 import type { Session } from "../src/session";
 
@@ -34,11 +34,8 @@ export function library(names:string[]){
   function act(action:Action):Response{
     switch(action.op){
       case "list":return {kind:"page",revision:clock,entries:[...files.values()].map(f=>f.entry),next:null,skipped:0};
-      case "versions":{
-        const entry=files.get(action.target.node)?.entry;
-        if(entry?.revision!==action.target.revision)throw refuse("head_conflict");
-        return {kind:"versions",versions:[]};
-      }
+      // A catalog query can still succeed before the mount is scanned.
+      case "versions":return {kind:"versions",versions:[]};
       case "changes":return {kind:"changes",reset:false,revision:clock,more:false,changes:[]};
       case "begin":{
         if(access==="reader")throw refuse("not_writer");
@@ -80,6 +77,11 @@ export function library(names:string[]){
   }
   const bridge={
     call:(_op:string,{action}:{action:Action})=>send(action.op,()=>act(action)),
+    filesystemRead:({read}:{read:NativeRange})=>send("read",()=>{
+      const file=files.get(read.target.node);
+      if(!file || file.entry.revision!==read.target.revision)throw refuse("head_conflict");
+      return file.data.slice(read.offset,read.offset+read.length);
+    }),
     filesystemPart:({upload,offset,length}:{upload:string;offset:number;length:number},blob:Blob)=>send("part",()=>{
       const u=uploads.get(upload);
       if(!u)throw refuse("not_found");

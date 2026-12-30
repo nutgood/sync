@@ -38,11 +38,12 @@ export class Saves {
     const attempt=async()=>{
       const saved=await this.settle(name,signal);
       if(saved && await sameDraft(saved.draft,data,signal)){
-        // A receipt records the original save. Check its revision is
-        // still current before acknowledging it to the editor.
+        // The receipt and version list can both predate a change on
+        // the mount. An empty range checks the live file and revision
+        // without downloading the document again.
         signal.throwIfAborted();
         try{
-          await this.api.request({op:"versions",target:target(saved.file)},"versions");
+          await this.api.read(saved.file,0,0,signal);
           signal.throwIfAborted();
           progress(data.size,data.size);
           return saved.file;
