@@ -405,8 +405,11 @@ DRIVE_BROWSER=webkit ./drive.sh test
 
 The `test` command builds the standalone executable, runs the Drive host's
 Rust tests, runs the portable WebAssembly tests under Node.js and starts
-the browser suite against that executable. Use `test-wasm` to run only the
-Node.js part, including documents and SQLite. Both commands need the
+the browser suite against that executable. The `test` and `test-sdk` suites
+run the tab handoff tests in Node.js. They need Web Locks, available since
+Node.js 24.5. The [version used by CI](.node-version) also works locally.
+Use `test-wasm` to run just the portable WebAssembly tests, including
+documents and SQLite. Both `test` and `test-wasm` need the
 WebAssembly compiler and archiver above. The browser commands use fresh
 test accounts and temporary storage. The launcher installs the selected
 Playwright browser when needed. Install any required system browser

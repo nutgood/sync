@@ -28,6 +28,13 @@ check_node() {
     ' || die 'Install Node.js 24 with npm.'
 }
 
+# Playwright runs the tab handoff tests in its own Node process.
+check_tab_tests() {
+    check_node
+    node -e 'if (typeof globalThis.navigator?.locks?.query !== "function") process.exit(1)' ||
+        die 'Tab tests need Web Locks in Node.js. Install Node.js 24.5 or later.'
+}
+
 ensure_packages() {
     # Reuse an existing npm install, including one made outside the launcher.
     if ! npm ls --depth=0 --include=dev >/dev/null 2>&1 || ! node -e '
@@ -236,7 +243,9 @@ case "${1:-}" in
         command=$1
         shift
         check_rust
-        if [[ $command == bench-sdk ]]; then
+        if [[ $command == test-sdk ]]; then
+            check_tab_tests
+        else
             [[ $# == 0 ]] || die 'Usage: drive.sh bench-sdk'
             ensure_wasm wasm-bindgen
             ./crates/fsync-web/build.sh --drive
@@ -289,6 +298,7 @@ case "${1:-}" in
         ;;
     test)
         shift
+        check_tab_tests
         build_bundle
         cargo test --locked --release -p drive -p drive-web
         cargo build --locked --release -p drive-web

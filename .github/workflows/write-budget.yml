@@ -47,6 +47,10 @@ jobs:
           fi
           sudo apt-get install -y postgresql-19
           echo "/usr/lib/postgresql/19/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: drive/.node-version
+          package-manager-cache: false
       - name: Install the browser
         working-directory: drive
         run: |

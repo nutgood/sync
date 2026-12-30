@@ -247,6 +247,10 @@ jobs:
         with:
           name: browser-inputs
           path: ${{ runner.temp }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: drive/.node-version
+          package-manager-cache: false
       - name: Install browsers and the WebAssembly toolchain for SQLite
         run: |
           sudo apt-get update
