@@ -2257,6 +2257,11 @@ fn added_links_keep_the_view_while_a_new_photo_waits_for_delivery() {
         let legacy = old.sync.reference_library(lib.scope()).unwrap();
         let mut prior = legacy.subscribe(None, [family]).await.unwrap();
         assert!(legacy.follow(&mut prior, big).await.unwrap().verified);
+        let mut custom = Subscription::new(reader.scope(), None, [family]);
+        custom
+            .poll_with(&reader, big, |_| Ok::<_, fsync_client::Error>(()))
+            .await
+            .unwrap();
         let two = lib.create(b"Two").await.unwrap();
         let draft = lib
             .prepare_link(policy, &album, &two, b"Second", vec![])
@@ -2267,6 +2272,18 @@ fn added_links_keep_the_view_while_a_new_photo_waits_for_delivery() {
         assert_eq!(view.stored_pages(), 2);
         assert!(page.complete && !page.verified);
         assert_eq!((page.items, page.paths), (1, 1));
+        custom
+            .poll_with(&reader, big, |part| {
+                assert!(part.added_links);
+                let catalog = part.catalog.unwrap();
+                assert_eq!(
+                    catalog.rows(policy).all(|row| row.available()),
+                    !encrypted(&lib)
+                );
+                Ok::<_, fsync_client::Error>(())
+            })
+            .await
+            .unwrap();
         drop(view);
         let mut view = reader.subscribe(None, [family]).await.unwrap();
         let catalog = view.catalog().unwrap();
@@ -2288,6 +2305,22 @@ fn added_links_keep_the_view_while_a_new_photo_waits_for_delivery() {
         let delivery = reader.follow(&mut view, big).await.unwrap();
         assert!(delivery.complete && delivery.verified);
         assert!(delivery.items <= 1);
+        if encrypted(&lib) {
+            // The object becomes readable, but its link did not change.
+            // Rebuild both rows, even in a custom store without SQLite.
+            let applied = custom
+                .poll_with(&reader, big, |part| {
+                    assert!(!part.replace);
+                    assert!(part.changed_rows(policy).is_none());
+                    let catalog = part.catalog.unwrap();
+                    assert_eq!(catalog.rows(policy).count(), 5);
+                    assert!(catalog.rows(policy).all(|row| row.available()));
+                    Ok::<_, fsync_client::Error>(())
+                })
+                .await
+                .unwrap();
+            assert!(applied.complete && !applied.idle);
+        }
         let catalog = view.catalog().unwrap();
         assert!(catalog.objects[&two.id].content.is_some());
         assert_eq!(catalog.links.len(), 2);

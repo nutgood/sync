@@ -620,7 +620,13 @@ impl Subscription {
         match (self.kind, self.catalog.collections.get(&album.endpoint.id)) {
             (FeedKind::Snapshot, None) => {}
             (FeedKind::Delta, Some(old))
-                if old.endpoint == album.endpoint && old.space == album.space => {}
+                if old.endpoint == album.endpoint && old.space == album.space =>
+            {
+                // Links withheld with this album may not appear in the delta.
+                if old.metadata.is_none() {
+                    self.changes = None;
+                }
+            }
             _ => return Err(invalid()),
         }
         if let Some(changes) = &mut self.changes {
@@ -718,10 +724,13 @@ impl Subscription {
             // A caption-only delta may arrive through a path whose keys
             // are still preparing. Keep an independently verified path for
             // this exact revision. A new revision never inherits old bytes.
-            let content = self
-                .catalog
-                .objects
-                .get_mut(&id)
+            let prior = self.catalog.objects.get_mut(&id);
+            if prior.as_ref().is_some_and(|old| old.content.is_none()) {
+                // A late key can make unchanged links visible again. A list
+                // of just the changed rows cannot restore those joins.
+                self.changes = None;
+            }
+            let content = prior
                 .filter(|prior| prior.revision == revision && prior.signed == signed)
                 .and_then(|prior| prior.content.take());
             if content.is_none()

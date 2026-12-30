@@ -112,7 +112,11 @@ impl Applied<'_> {
     /// order. Use only when the previous projection is intact. None means
     /// this page is incomplete or the consumer must replace the entire view.
     /// An [Applied::added_links] page can introduce new objects and links.
-    /// If an endpoint is preparing, also withhold its dependent joins.
+    /// If any [Row::available] check fails or a prior row was withheld,
+    /// rebuild from [Catalog::rows] and withhold each unavailable endpoint
+    /// and its joins together. A late key can restore a photo without
+    /// changing any links. When a preparing endpoint is redelivered,
+    /// this method returns None so the rebuild includes those links.
     pub fn changed_rows(&self, policy: RefId) -> Option<impl Iterator<Item = Row<'_>> + Clone> {
         let catalog = self.catalog?;
         let changes = self.changes?;

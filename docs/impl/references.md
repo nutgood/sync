@@ -315,6 +315,14 @@ on version 3 can receive a link before its key. It keeps the other photos
 visible and marks the new one as `Preparing` until the key arrives. A
 version 2 reader needs the key with the link.
 
+If you keep your own tables, use `Applied::changed_rows(policy)` only when
+all the previous rows are present and every new row passes `Row::available()`.
+If a row is missing, a key is pending or the method returns `None`, rebuild
+from `catalog.rows(policy)` once the page is complete. Leave out each
+unavailable photo or album and the links that need it. Rebuild again when
+the key arrives. The photo can become readable without a change to its link.
+This uses the local catalog and needs no extra request.
+
 Use a **1 MiB page budget** if possible. In [one test](benchmarks/references.md#add-photos-to-an-album-that-a-reader-already-has),
 one photo needed about 23 KB of responses and 32 needed about 342 KB.
 The limit covers all the proofs too. Each scan can check up to 128
@@ -333,7 +341,9 @@ album even if the reader has a complete copy. Common reasons include
 - A reader follows one album and another album in the same group changed.
   A change in an unrelated group can often be skipped when it happens
   on its own.
-- The approvals, access checks or links do not fit in one page.
+- A photo gets its missing key and another photo is added between polls.
+- More than 32 links arrive between polls, or the approvals, access
+  checks or links do not fit in one page.
 
 Keep polling while the view is hidden. Show a loading message and leave
 the source rows alone. If a reader is still loading a large album, another
