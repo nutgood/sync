@@ -165,7 +165,7 @@
         {:else}
           This browser can’t verify all earlier changes in {incomplete.length} spaces{needsHistory ? ", including this one" : ""}.
         {/if}
-        Files still sync, but this browser can’t check or create checkpoints there. Drive will retry.
+        This prevents the browser from checking or creating checkpoints there. It does not block file transfers. Drive will retry.
         If this continues, save unsent changes and check your files on another device before pairing a fresh browser.
       </div>
     {/if}

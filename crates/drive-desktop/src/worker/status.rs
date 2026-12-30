@@ -154,7 +154,6 @@ impl Worker {
         } else if status.reset_at_ms.is_some()
             || memory
             || engine
-            || incomplete
             || full
             || self.detail.is_some() && status.online
         {
@@ -171,6 +170,10 @@ impl Worker {
             "attention"
         } else if self.last_good.is_none() {
             "checking"
+        } else if incomplete {
+            // History affects checkpoints. Keep the current transfer or
+            // connectivity state visible while there is other work to do.
+            "attention"
         } else {
             "synced"
         };
@@ -207,7 +210,7 @@ impl Worker {
                 Some("Sync needs more memory to read a document. It will retry in a minute.")
             } else {
                 incomplete.then_some(
-                    "Files still sync, but this device can’t verify all earlier changes or create checkpoints for affected spaces. Drive will retry. If this continues, save unsent changes and check your files on another device before pairing a fresh copy of Drive.",
+                    "This device can’t verify all earlier changes or create checkpoints for affected spaces. Drive will retry. If this continues, save unsent changes and check your files on another device before pairing a fresh copy of Drive.",
                 )
             }
         });

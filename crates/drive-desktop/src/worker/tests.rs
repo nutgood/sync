@@ -455,6 +455,27 @@ fn incomplete_history_needs_attention_until_repaired() {
         let mut desk = Desk::pair(env, &web).await;
         let mut status = desk.worker.conn.as_ref().unwrap().status();
         status.history_incomplete.insert(home.id());
+        desk.worker.scheduled = None;
+        desk.worker.last_good = Some(now_ms());
+        desk.worker.waiting = false;
+        status.online = false;
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "offline");
+        assert_eq!(desk.worker.prev["historyIncomplete"], json!([home.id()]));
+        status.online = true;
+        status.pending_batches = 1;
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "syncing");
+        status.pending_batches = 0;
+        desk.worker.review = Some(Review {
+            token: "test".into(),
+            paths: vec!["first.txt".into()],
+            count: 1,
+            location: None,
+        });
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "review");
+        desk.worker.review = None;
         desk.worker.emit_snapshot(true, status).unwrap();
         let message = &desk.worker.prev;
         assert_eq!(message["state"], "attention");
