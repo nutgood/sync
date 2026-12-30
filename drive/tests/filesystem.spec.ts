@@ -289,9 +289,18 @@ test("a native download commits to disk only after every range of one revision a
     await action(page,name,"Download");
     await expect(page.getByRole("alert")).toContainText(/changed|no longer available/);
     await original();
-    await context.unroute("**/v1/filesystem/field/read");
+    // Another range can still be in the handler when the first one fails.
+    // Let it finish before removing the route and restoring the host file.
+    await context.unrouteAll({behavior:"wait"});
     await writeFile(path,payload);
-    await button(page,"Refresh").click();
+    // Refresh clears the conflict immediately. If the server is busy, the
+    // old row stays visible until a later listing picks up the new revision.
+    await Promise.all([
+      page.waitForResponse(r=>r.url().endsWith("/v1/filesystem/field") && r.ok() &&
+        r.request().postDataJSON()?.op==="list",{timeout:20_000}),
+      button(page,"Refresh").click(),
+    ]);
+    await expect(page.getByText("Checking folder…")).toHaveCount(0);
     await expect(page.getByRole("alert")).toHaveCount(0);
     await receive(page,name,size,await fingerprints(path,size),30_000);
   }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
