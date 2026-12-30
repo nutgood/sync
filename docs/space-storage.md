@@ -219,6 +219,14 @@ rest wait too. Both copies stay as they are. Deletions, renames and changes from
 Drive continue. Sync tries again by itself, so freeing space or raising the
 quota is enough.
 
+Sync follows an outside rename by the file's identity on disk. Some NFS and SMB
+mounts don't report creation times, and can give the identity of a deleted
+file to a new one. There Sync only follows a file whose size, mode and
+modification time still match, and a folder that was empty or still holds one
+of its files. If you rename a file and edit it before the next scan, the
+earlier file goes to Trash with its history and the new name becomes a
+separate item.
+
 ### Share a mounted folder with everyone
 
 You can give everyone on a Sync server access to the same folder, including

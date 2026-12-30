@@ -17,6 +17,8 @@ use serde_json::Value;
 pub use crate::clock::OffsetClock;
 use crate::config::{Config, MeteringKey};
 use crate::error::{ApiError, ApiResult};
+#[cfg(target_os = "linux")]
+pub use crate::filesystem::emulated::{Emulated, emulate};
 use crate::mail::MemoryMailer;
 use crate::nsmanifest::{StaticManifestFetcher, manifest_url, parse_manifest};
 use crate::store::tables::{self, NsRow};

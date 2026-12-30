@@ -221,6 +221,12 @@ pub(crate) fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(parent, _)| parent))
 }
 
+/// What follows `folder` in the path of the folder itself or its contents.
+pub(crate) fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
+    path.strip_prefix(folder)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Everything one complete walk could establish. An entry that cannot be
 /// used is reported here, and never looks like a missing file.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -292,6 +298,24 @@ pub(crate) struct Revision {
     pub identity: String,
     pub tag: String,
     pub version: Option<String>,
+}
+
+impl Revision {
+    /// Whether this can be the item seen earlier under another name. Without
+    /// a creation time its inode number may have been reused since, so its
+    /// size, mode and modification time have to agree as well.
+    pub fn follows(&self, earlier: &Self) -> bool {
+        let contents = |tag: &str| {
+            let mut parts = tag.split(':').map(str::to_owned);
+            [parts.next(), parts.next(), parts.nth(2)]
+        };
+        self.folder == earlier.folder
+            && self.identity == earlier.identity
+            && (!self.identity.ends_with(":0:0")
+                || !self.folder
+                    && self.size == earlier.size
+                    && contents(&self.tag) == contents(&earlier.tag))
+    }
 }
 
 /// What a listing has found so far. An item left out counts under the rule

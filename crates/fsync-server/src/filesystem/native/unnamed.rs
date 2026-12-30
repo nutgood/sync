@@ -24,8 +24,7 @@ pub(super) fn identity(dir: &File, name: &OsStr) -> Option<String> {
         StatxFlags::BASIC_STATS | StatxFlags::BTIME,
     )
     .ok()?;
-    let birth = md.stx_btime;
-    Some(format!("{}:{}:{}", md.stx_ino, birth.tv_sec, birth.tv_nsec))
+    Some(paths::identity_of(&file, &md))
 }
 
 fn readable(name: &CStr) -> String {

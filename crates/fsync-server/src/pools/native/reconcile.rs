@@ -3,6 +3,8 @@
 //! deletion. Deletions from the projection come last, after new paths are
 //! readable. A path which cannot be handled is set aside with everything
 //! inside it, and no conclusion is drawn from it. The rest continues.
+mod renames;
+
 use super::*;
 use fsync_client::{
     Directory, Node, NodeId, NodeInfo, NodeKind, PutOptions, Space as Replica, VersionId,
@@ -402,34 +404,8 @@ impl Pass<'_> {
     /// Match only unambiguous moves. Several keys with identical contents
     /// are ordinary independent files. They are never folded into one ID.
     async fn moves(&mut self) -> Checked<()> {
-        let mut missing = BTreeMap::new();
-        let mut appeared = BTreeMap::new();
-        for (path, prior) in &self.previous {
-            if !self.disk.contains_key(path) && !prior.external.identity.is_empty() {
-                missing
-                    .entry((prior.external.folder, prior.external.identity.clone()))
-                    .or_insert_with(Vec::new)
-                    .push(path.clone());
-            }
-        }
-        for (path, ext) in &self.disk {
-            if !self.previous.contains_key(path) && !ext.identity.is_empty() {
-                appeared
-                    .entry((ext.folder, ext.identity.clone()))
-                    .or_insert_with(Vec::new)
-                    .push(path.clone());
-            }
-        }
-        let mut moves = vec![];
-        for (key, old) in missing {
-            if let [old] = old.as_slice()
-                && let Some([new]) = appeared.get(&key).map(Vec::as_slice)
-            {
-                moves.push((new.clone(), old.clone()));
-            }
-        }
         // Folders come before their contents, which move along with them.
-        moves.sort();
+        let moves = renames::matching(&self.previous, &self.disk);
         let mut moved = BTreeMap::new();
         for (new, old) in moves {
             let now = carried(&moved, &old);

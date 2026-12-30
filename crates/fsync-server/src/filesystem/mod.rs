@@ -6,6 +6,8 @@ mod capture;
 mod catalog;
 mod checks;
 pub(crate) mod config;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod emulated;
 mod error;
 mod journal;
 mod migration;

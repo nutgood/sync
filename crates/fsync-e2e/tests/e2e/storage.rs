@@ -1471,8 +1471,12 @@ fn identical_offline_files_survive_separate_upload_receipts() {
 }
 
 fn native_options(dir: &tempfile::TempDir) -> TestOptions {
+    native_options_on(dir, None)
+}
+
+fn native_options_on(dir: &tempfile::TempDir, mount: Option<&Mounted>) -> TestOptions {
     let mut opts = TestOptions::default();
-    pool_config(&mut opts, dir, "native", None);
+    pool_config(&mut opts, dir, "native", mount);
     let policy = &mut opts.config.as_mut().unwrap().spaces;
     policy.allow_plaintext = true;
     policy.home = Confidentiality::Plaintext;
@@ -3053,6 +3057,8 @@ fn interactive_reads_bypass_groups_and_bad_members_are_isolated() {
 #[cfg(target_os = "linux")]
 mod import_review;
 mod isolation;
+#[cfg(target_os = "linux")]
+mod renames;
 #[cfg(target_os = "linux")]
 mod server_sharing;
 

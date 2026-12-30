@@ -11,6 +11,13 @@ use fsync_proto::filesystem::{Kind, MAX_SIZE, valid_name};
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags, StatxFlags};
 use rustix::io::Errno;
 
+#[cfg(any(test, feature = "testing"))]
+use super::emulated::{has_birth, stored};
+#[cfg(not(any(test, feature = "testing")))]
+fn stored<'a>(_: &File, name: &'a str) -> std::borrow::Cow<'a, str> {
+    name.into()
+}
+
 const SAFE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -69,12 +76,11 @@ impl Stamp {
             }
             _ => return Ok(None),
         };
-        let birth = md.stx_btime;
         let mtime = md.stx_mtime;
         let ctime = md.stx_ctime;
         Ok(Some(Self {
             kind,
-            identity: format!("{}:{}:{}", md.stx_ino, birth.tv_sec, birth.tv_nsec),
+            identity: identity_of(file, &md),
             size: if kind == Kind::File { md.stx_size } else { 0 },
             modified: mtime
                 .tv_sec
@@ -132,7 +138,8 @@ pub(super) fn name(value: &str) -> Result<()> {
 
 fn within(parent: &File, path: &str, flags: OFlags) -> Result<File> {
     name(path)?;
-    Ok(fs::openat2(parent, path, flags | FLAGS, Mode::empty(), SAFE)?.into())
+    let path = stored(parent, path);
+    Ok(fs::openat2(parent, &*path, flags | FLAGS, Mode::empty(), SAFE)?.into())
 }
 pub(super) fn dir(parent: &File, path: &str) -> Result<File> {
     within(parent, path, OFlags::DIRECTORY | OFlags::RDONLY)
@@ -172,7 +179,7 @@ pub(super) fn regular(parent: &File, path: &str, expected: &Stamp) -> Result<Fil
 pub(super) fn exclusive(parent: &File, name: &str) -> Result<File> {
     Ok(fs::openat2(
         parent,
-        name,
+        &*stored(parent, name),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | FLAGS,
         Mode::RUSR | Mode::WUSR,
         SAFE,
@@ -354,7 +361,7 @@ pub(super) fn staged(work: &File, key: &str, write: bool) -> Result<File> {
 
 pub(super) fn create_dir(parent: &File, path: &str) -> Result<File> {
     name(path)?;
-    fs::mkdirat(parent, path, Mode::RWXU)?;
+    fs::mkdirat(parent, &*stored(parent, path), Mode::RWXU)?;
     parent.sync_all()?;
     dir(parent, path)
 }
@@ -389,6 +396,7 @@ pub(super) fn park(a: &File, old: &str, private: &File, key: &str) -> Result<()>
 pub(super) fn move_exclusive(a: &File, old: &str, b: &File, new: &str, want: &Stamp) -> Result<()> {
     name(old)?;
     name(new)?;
+    let new = &*stored(b, new);
     match fs::renameat_with(a, old, b, new, fs::RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         Err(e) if unsupported(e) => portable_move(a, old, b, new, want),
@@ -540,13 +548,19 @@ pub(super) fn release_link(dir: &File, key: &str, want: &Stamp) -> Result<()> {
 }
 
 fn identity(f: &File) -> Result<String> {
-    let birth = fs::statx(f, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME)?.stx_btime;
-    Ok(format!(
-        "{}:{}:{}",
-        f.metadata()?.ino(),
-        birth.tv_sec,
-        birth.tv_nsec
-    ))
+    let flags = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
+    let md = fs::statx(f, "", AtFlags::EMPTY_PATH, flags)?;
+    Ok(identity_of(f, &md))
+}
+
+/// An inode number and its creation time, or zeros if that is unknown.
+pub(super) fn identity_of(_file: &File, md: &fs::Statx) -> String {
+    let birth = md.stx_btime;
+    #[cfg(any(test, feature = "testing"))]
+    if !has_birth(_file) {
+        return format!("{}:0:0", md.stx_ino);
+    }
+    format!("{}:{}:{}", md.stx_ino, birth.tv_sec, birth.tv_nsec)
 }
 
 /// Work allowed while holding the library lock. Always admit a first batch
@@ -707,6 +721,7 @@ pub(super) fn put_back(private: &File, key: &str, dir: &File, original: &str) ->
     if !valid_token(key) {
         return Err(Fault::State("invalid private key"));
     }
+    let original = &*stored(dir, original);
     match fs::renameat_with(private, key, dir, original, fs::RenameFlags::NOREPLACE) {
         Ok(()) => {}
         Err(e) if unsupported(e) || e == Errno::EXIST => {

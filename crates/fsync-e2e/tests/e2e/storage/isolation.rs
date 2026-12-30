@@ -8,19 +8,24 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 
-struct Native {
+pub(super) struct Native {
     // Fields drop in order. Close the client before its server.
-    space: Space,
-    device: TestDevice,
-    env: TestEnv,
-    root: PathBuf,
+    pub space: Space,
+    pub device: TestDevice,
+    pub env: TestEnv,
+    pub root: PathBuf,
     _temp: tempfile::TempDir,
+    _mount: Option<Mounted>,
 }
 
 impl Native {
-    async fn start() -> Self {
+    pub async fn start() -> Self {
+        Self::start_on(None).await
+    }
+
+    pub async fn start_on(mount: Option<Mounted>) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let env = TestEnv::start(native_options(&temp)).await;
+        let env = TestEnv::start(native_options_on(&temp, mount.as_ref())).await;
         let person = env.person("isolation@example.org");
         let device = env.device(&person, "Drive", DeviceOpts::http_only()).await;
         device.sync.sign_in_plaintext().await.unwrap();
@@ -31,7 +36,7 @@ impl Native {
             .unwrap();
         space.enable_native().await.unwrap();
         published(&env, &space).await;
-        let root = disk_root(&temp, None)
+        let root = disk_root(&temp, mount.as_ref())
             .join("spaces")
             .join(space.id().to_hex())
             .join("files");
@@ -41,6 +46,7 @@ impl Native {
             env,
             root,
             _temp: temp,
+            _mount: mount,
         }
     }
 
@@ -58,6 +64,7 @@ impl Native {
             env,
             root: source.root,
             _temp: temp,
+            _mount: None,
         }
     }
 
@@ -100,28 +107,28 @@ impl Native {
             .collect()
     }
 
-    fn write(&self, path: &str, bytes: &[u8]) {
+    pub fn write(&self, path: &str, bytes: &[u8]) {
         let path = self.root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, bytes).unwrap();
     }
 
-    fn external(&self, path: &str) -> Option<Vec<u8>> {
+    pub fn external(&self, path: &str) -> Option<Vec<u8>> {
         fs::read(self.root.join(path)).ok()
     }
 
-    async fn drive(&self, path: &str) -> Option<Vec<u8>> {
+    pub async fn drive(&self, path: &str) -> Option<Vec<u8>> {
         read(&self.space, path).await
     }
 
-    async fn scan(&self) -> StorageStatus {
+    pub async fn scan(&self) -> StorageStatus {
         self.device.flush().await;
         let status = native_scan(&self.env, &self.space).await;
         self.device.flush().await;
         status
     }
 
-    async fn published(&self) -> StorageStatus {
+    pub async fn published(&self) -> StorageStatus {
         self.device.flush().await;
         let status = published(&self.env, &self.space).await;
         self.device.flush().await;
@@ -140,7 +147,7 @@ impl Native {
     }
 }
 
-fn paths(status: &StorageStatus) -> Vec<&str> {
+pub(super) fn paths(status: &StorageStatus) -> Vec<&str> {
     assert_eq!(status.issue_count, status.issues.len() as u64);
     assert!(status.issues.iter().all(|i| !i.reason.is_empty()));
     status.issues.iter().map(|i| i.path.as_str()).collect()
