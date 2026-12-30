@@ -36,7 +36,9 @@ jobs:
   mac:
     name: Build and test Drive.app
     runs-on: xcode-27
-    timeout-minutes: 60
+    # A cold build includes the release app, the test helper and the
+    # portable storage suite, each with its own Cargo dependency set.
+    timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
