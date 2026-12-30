@@ -119,7 +119,11 @@ The test script can also run alone with a debug helper. It starts a loopback ser
 
 Build and test scripts check the actual SDK recorded in the app, helper, File Provider and test executables against the SDK selected by Xcode. The minimum macOS version stays at 27.0. Window captures include the native title bar, toolbar and search field. Panels and menus use their content bounds. These captures run without showing a window or recording a desktop. macOS may flatten glass and keep some controls inactive when rendering offscreen.
 
-The regular tests exercise the extension through a restricted XPC connection and verify edited bytes from a second device. They never register a Finder location. To exercise macOS itself, run `./macOS/test-finder.sh --temporary-domain` after building in a disposable login session. This opt-in check briefly registers a separate test app and location, checks listing and on-demand reads, verifies a Finder write on the server and another made while Drive is paused, and removes only that test domain. It may require interactive extension approval.
+The regular tests exercise the extension through a restricted XPC connection and verify edited bytes from a second device. They never register a Finder location.
+
+To test Finder itself, build the app in a disposable Mac login session. Open **System Settings → General → Login Items & Extensions → File Providers**. Run `./macOS/test-finder.sh --temporary-domain` and watch the terminal. If macOS asks for approval, enable only the **Drive test** entry with the eight characters shown in the terminal. Each run creates a new identifier. The probe allows 48 seconds for approval and connection, including retries. If time runs out, it reports whether it still needs approval or the last connection error it saw.
+
+The probe checks that listing a folder leaves online files on the server. It opens a file, uses **Download Now**, and verifies edits made while Drive is running and while it is paused. When the test finishes or times out, it removes its own temporary location. Check for `Verified no temporary domain remains` in the terminal.
 
 Interactive release checks still include real Keychain prompts, system browser redirects, Quick Look, Finder permissions and login items. The [Mac workflow](../.github/workflows/macos.yml) builds ad hoc artifacts and exercises the bundled helper without release credentials.
 

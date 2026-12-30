@@ -19,11 +19,11 @@ struct Probe {
               bundle.hasPrefix("org.fsync.probe."),
               UUID(uuidString: String(bundle.dropFirst("org.fsync.probe.".count))) != nil,
               CommandLine.arguments.count == 2 else { exit(2) }
-        let name = "Drive test " + bundle.suffix(8)
+        let name = "Drive test " + String(bundle.suffix(8))
         let id = NSFileProviderDomainIdentifier(bundle)
         do {
             if CommandLine.arguments[1] == "--cleanup" {
-                try await cleanup(id, String(name))
+                try await cleanup(id, name)
                 return
             }
             let fixture = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -34,14 +34,14 @@ struct Probe {
             let worker = try Worker(
                 executable: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/drive-desktop"),
                 directory: base.appendingPathComponent("FinderProfile"))
-            let domain = FinderDomain(id: bundle, name: String(name), worker: worker)
+            let domain = FinderDomain(id: bundle, name: name, worker: worker)
             var failure: Error?
             do {
-                try await run(account, base, worker, domain)
+                try await run(account, base, worker, domain, name: name)
             } catch { failure = error }
             domain.stop()
             await worker.waitForExit()
-            try await cleanup(id, String(name))
+            try await cleanup(id, name)
             if let failure { throw failure }
         } catch {
             let info = error as NSError
@@ -61,16 +61,20 @@ struct Probe {
         print("Verified no temporary domain remains")
     }
 
-    static func wait(_ step: String, _ ready: () throws -> Bool) async throws {
+    static func wait(_ step: String, reason: () -> String? = { nil }, _ ready: () throws -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(48)
         while try !ready() {
-            if ContinuousClock.now >= deadline { throw DriveError.message("Timed out at " + step) }
+            if ContinuousClock.now >= deadline {
+                let detail = reason().map { " (\($0))" } ?? ""
+                throw DriveError.message("Timed out at " + step + detail)
+            }
             try await Task.sleep(for: .milliseconds(200))
         }
         print(step)
     }
 
-    static func run(_ account: Fixture, _ base: URL, _ worker: Worker, _ domain: FinderDomain) async throws {
+    static func run(_ account: Fixture, _ base: URL, _ worker: Worker, _ domain: FinderDomain,
+                    name: String) async throws {
         var library = Library()
         var ready = false
         worker.receive = { event in
@@ -94,9 +98,21 @@ struct Probe {
               let large = library.roots.first(where: { $0.name == "Reference.bin" }),
               !note.local, !large.local else { throw DriveError.protocolError }
         domain.connect()
-        try await wait("System File Provider connected") {
-            if domain.state.needsApproval { throw DriveError.message("Drive is disabled in File Providers") }
-            if let problem = domain.state.problem { throw DriveError.message(problem) }
+        var prompted = false
+        var lastProblem: String?
+        try await wait("System File Provider connected", reason: {
+            domain.state.needsApproval ? "Waiting for approval of \(name)" : lastProblem
+        }) {
+            // FinderDomain retries transient failures, including the first
+            // connection after approval. Keep the diagnosis if time runs out.
+            if let problem = domain.state.problem { lastProblem = problem }
+            // A fresh extension can start disabled. FinderDomain observes the
+            // system notification when the user enables it in Settings.
+            if domain.state.needsApproval && !prompted {
+                prompted = true
+                let message = "Waiting for you to enable \(name) under File Providers in System Settings.\n"
+                FileHandle.standardError.write(Data(message.utf8))
+            }
             return domain.state.connected
         }
         let root = try await domain.url(for: Item.root)

@@ -8,6 +8,7 @@ import XCTest
 @MainActor
 private final class FakeSystem {
     var registered: NSFileProviderDomain?
+    var userEnabled = true
     var opened = 0
     var removed: [String] = []
     var delays: [Duration] = []
@@ -23,7 +24,7 @@ private final class FakeSystem {
                     throw CocoaError(.xpcConnectionInterrupted)
                 }
                 guard let domain = self.registered, domain.identifier == id else { return nil }
-                return FinderSystem.Registration(domain: domain, userEnabled: true)
+                return FinderSystem.Registration(domain: domain, userEnabled: self.userEnabled)
             },
             add: { self.registered = $0 },
             remove: { domain in
@@ -114,6 +115,29 @@ final class FinderRecoveryTests: XCTestCase {
         XCTAssertEqual((0..<9).map { _ in retry.next() },
                        [2, 4, 8, 16, 32, 64, 128, 256, 300].map { Duration.seconds($0) })
         XCTAssertEqual(retry.next(), .seconds(300))
+    }
+
+    func testPendingLocationRetriesAfterApprovalWithoutReturningToDrive() async throws {
+        let system = FakeSystem()
+        system.userEnabled = false
+        let worker = try Worker(executable: URL(fileURLWithPath: "/usr/bin/true"),
+                                directory: FileManager.default.temporaryDirectory)
+        let domain = FinderDomain(id: "test", worker: worker, system: system.calls)
+        domain.connect()
+        try await wait("pending approval") { domain.state.needsApproval && !domain.state.busy }
+        XCTAssertFalse(domain.state.connected)
+        XCTAssertEqual(system.opened, 0)
+        XCTAssertTrue(system.delays.isEmpty)
+        system.elapsing = 1
+        system.userEnabled = true
+        NotificationCenter.default.post(name: .fileProviderDomainDidChange, object: nil)
+        // FakeSystem fails at the service boundary. It lets one retry run.
+        try await wait("retrying the approved location") { system.delays.count == 2 }
+        XCTAssertEqual(system.opened, 2)
+        XCTAssertEqual(system.delays, [.seconds(2), .seconds(4)])
+        XCTAssertFalse(domain.state.needsApproval)
+        domain.stop()
+        await worker.waitForExit()
     }
 
     func testReturningToDriveRetriesAFailedConnection() async throws {
