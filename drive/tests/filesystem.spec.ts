@@ -108,7 +108,7 @@ test("a server library reports unreadable drops and uploads the other files",asy
   }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });
 
-test("native folder, browser edits, outside changes and copy on conflict",async({page,drive})=>{
+test("native folder, browser edits, outside changes and copy on conflict", {tag:"@home-profile"}, async({page,drive})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{
     const root=await configure(page,drive,base);

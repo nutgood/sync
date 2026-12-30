@@ -21,6 +21,10 @@ WebKit needs an active network interface even when all traffic stays on loopback
 Run `FSYNC_TEST_PROFILE=plaintext ./drive.sh test` to repeat the browser
 tests with a server-readable home space. The default is end-to-end encryption.
 Tests that set their own space policy still use that policy.
+The image build repeats the sign-up, recovery, library and sharing checks
+tagged `@home-profile` with a server-readable home. To limit the browser
+tests to that group, run
+`FSYNC_TEST_PROFILE=plaintext ./drive.sh test --grep @home-profile`.
 
 On a Mac, [build and test Drive.app](../../macOS/README.md#build-and-test) to check SwiftUI, folder notifications and the packaged helper. On Linux or macOS, `./drive.sh test tests/desktop.spec.ts` exercises the helper with the bundled website and a disposable account.
 

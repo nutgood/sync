@@ -1,6 +1,6 @@
 import { credentials, expect, finishSetup, test } from "./fixtures";
 
-test("saved recovery groups start at FSMK1 and stay readable on a small screen", async ({ drive, page }) => {
+test("saved recovery groups start at FSMK1 and stay readable on a small screen", {tag:"@home-profile"}, async ({ drive, page }) => {
   await page.setViewportSize({ width: 340, height: 780 });
   await page.goto(drive.setup);
   await credentials(page, "field", true, "Home");

@@ -3,7 +3,7 @@ import { readableHome, inspectWorker, diagnose, expect, register, test, type Ins
 import { action, add, button, bytes, choose, createLink, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 import type { Browser, Page } from "@playwright/test";
 
-test("view-only folder links isolate the share, update and stop after revocation",async ({drive,page,browser}) => {
+test("view-only folder links isolate the share, update and stop after revocation", {tag:"@home-profile"}, async ({drive,page,browser}) => {
   diagnose(page);
   await register(page,drive.setup);
   await add(page,"private.txt","private sibling");
@@ -384,7 +384,7 @@ test("a stalled download cannot block a preview or mix the two files",async ({dr
   } finally { await viewer.close(); }
 });
 
-test("a photo link opens directly into a responsive reader and closes on revocation",async ({drive,page,browser}) => {
+test("a photo link opens directly into a responsive reader and closes on revocation", {tag:"@home-profile"}, async ({drive,page,browser}) => {
   await register(page,drive.setup,"avery");
   await button(page,"Add sample files").click();
   await expect(open(page,"Travel plans")).toBeVisible();

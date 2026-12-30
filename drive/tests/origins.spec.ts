@@ -180,7 +180,7 @@ test("trusted apps share protocol access but cannot call operator routes", async
   } finally { await cleanup(); }
 });
 
-test("operator and Drive OIDC callbacks return to their own origins", async ({ page, request }) => {
+test("operator and Drive OIDC callbacks return to their own origins", {tag:"@home-profile"}, async ({ page, request }) => {
   const provider = new Provider();
   const { api, app, notes, server, cleanup } = await split(provider);
   try {

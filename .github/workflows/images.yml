@@ -278,6 +278,8 @@ jobs:
           export DRIVE_BIN="$PWD/bin/drive" DRIVE_WEB_BIN="$PWD/bin/drive-web"
           export LD_LIBRARY_PATH="$PWD/bin" DRIVE_TEST_BUNDLE=1 DRIVE_SDK_TEST=1
           npm test -- --workers=2 --retries=1 --add-reporter=github
+          # These flows change when the server can read the home space.
+          FSYNC_TEST_PROFILE=plaintext npm test -- --grep @home-profile --workers=2 --retries=1 --add-reporter=github
 
   publish:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))

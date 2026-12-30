@@ -111,7 +111,7 @@ test("a used or damaged setup link only blocks sign-in when registration needs o
   }
 });
 
-test("OIDC enrollment, browser unlock, email change and new-device recovery survive restart",async({page,browser,context})=>{
+test("OIDC enrollment, browser unlock, email change and new-device recovery survive restart", {tag:"@home-profile"}, async({page,browser,context})=>{
   const {drive,provider,close}=await start({database:process.env.DRIVE_TEST_OIDC_URL_FILE});
   diagnose(page);
   let leaked=false;

@@ -38,7 +38,7 @@ test("pairing can switch directly to recovery without another sign-in",async ({d
   await other.close();
 });
 
-test("lost account and home replies replay the same request once", async ({drive, page, context}) => {
+test("lost account and home replies replay the same request once", {tag:"@home-profile"}, async ({drive, page, context}) => {
   const attempts: number[] = [];
   // The default host creates a space directly. The server-readable
   // fixture advertises space policies and binds the home in one request.
