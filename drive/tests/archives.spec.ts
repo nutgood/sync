@@ -100,7 +100,7 @@ test("directory bounds and ZIP64 offsets are checked before any extraction",asyn
   const {signal}=new AbortController();
   const read=(b:Buffer)=>openArchive(b.length,async(s,e)=>new Blob([new Uint8Array(b.subarray(s,e))]),signal);
   await expect(read(pack({"../file.txt":strToU8("x")}))).rejects.toThrow("can’t read");
-  const ordinary=pack({"a.txt":strToU8("hello")});
+  const ordinary=pack({"a.txt":[new Uint8Array(128*1024),{level:0}]});
   const start=ordinary.readUInt32LE(ordinary.length-6);
   const directory=Buffer.from(ordinary.subarray(start,-22));
   const entry=Buffer.from(ordinary.subarray(0,start));
@@ -122,6 +122,50 @@ test("directory bounds and ZIP64 offsets are checked before any extraction",asyn
   end.fill(255,8,20);
   const book=Buffer.concat([entry,directory,extra,records,end]);
   expect((await read(book)).members.get("a.txt")?.offset).toBe(0);
+  // Put the ZIP64 locator across the initial read boundary, then put the
+  // entire end record outside it with the longest legal ZIP comment.
+  for(const length of [16*1024-22-7,0xffff]){
+    const commented=Buffer.concat([book,Buffer.alloc(length)]);
+    commented.writeUInt16LE(length,book.length-2);
+    const ranges:number[][]=[];
+    const archive=await openArchive(commented.length,async(s,e)=>{
+      ranges.push([s,e]);
+      return new Blob([new Uint8Array(commented.subarray(s,e))]);
+    },signal);
+    expect(archive.members.get("a.txt")?.size).toBe(128*1024);
+    expect(ranges.length).toBeGreaterThan(1);
+    for(let i=1;i<ranges.length;i++)expect(ranges[i][1]).toBe(ranges[i-1][0]);
+  }
   book.writeBigUInt64LE(1n<<48n,book.length-22-76+40);
   await expect(read(book)).rejects.toThrow("too large");
+});
+
+test("opening a large ZIP with a small directory stays within budget after two short reads",async()=>{
+  const data=pack({"chapter.txt":strToU8(text),"unused.bin":[new Uint8Array(512*1024),{level:0}]});
+  const ranges:number[][]=[];
+  const archive=await openArchive(data.length,async(s,e)=>{
+    ranges.push([s,e]);
+    const stop=ranges.length<=2?s+1:e;
+    return new Blob([new Uint8Array(data.subarray(s,stop))]);
+  },new AbortController().signal);
+  expect(archive.members.get("chapter.txt")?.size).toBe(strToU8(text).length);
+  expect(ranges).toEqual([ranges[0],ranges[0],ranges[0]]);
+  expect(ranges[0][1]).toBe(data.length);
+  expect(ranges.reduce((sum,[s,e])=>sum+e-s,0)).toBeLessThan(128*1024);
+});
+
+test("a large ZIP directory reads only the bytes missing from the first range",async()=>{
+  const files:Zippable={"data.bin":[new Uint8Array(128*1024),{level:0}]};
+  for(let i=0;i<400;i++)files[`logs/record-${i}.txt`]=new Uint8Array(0);
+  const data=pack(files);
+  const directory=data.readUInt32LE(data.length-6);
+  const ranges:number[][]=[];
+  const archive=await openArchive(data.length,async(s,e)=>{
+    ranges.push([s,e]);
+    return new Blob([new Uint8Array(data.subarray(s,e))]);
+  },new AbortController().signal);
+  expect(archive.members.size).toBe(401);
+  expect(ranges).toHaveLength(2);
+  expect(ranges[0][1]).toBe(data.length);
+  expect(ranges[1]).toEqual([directory,ranges[0][0]]);
 });

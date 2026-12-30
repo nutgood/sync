@@ -112,15 +112,17 @@ function unpack(entry:Member,bytes:Uint8Array<ArrayBuffer>,signal:AbortSignal):P
 // its suffix for small books and entries stored next to the directory.
 export async function openArchive(size:number,read:ReadRange,signal:AbortSignal){
   check(Number.isSafeInteger(size) && size>=22);
-  const tailStart=Math.max(0,size-65557-76);
-  let tail:Uint8Array<ArrayBuffer>|undefined;
+  let tailStart=size;
+  let tail=new Uint8Array(0);
   async function get(start:number,end:number,life=signal,out?:Uint8Array<ArrayBuffer>){
     life.throwIfAborted();
     check(0<=start && start<=end && end<=size);
     const bytes=out??new Uint8Array(end-start);
-    if(tail && start>=tailStart){
-      bytes.set(tail.subarray(start-tailStart,end-tailStart));
-      return bytes;
+    // A long directory, comment or member may straddle the cached suffix.
+    if(end>tailStart){
+      const from=Math.max(start,tailStart);
+      bytes.set(tail.subarray(from-tailStart,end-tailStart),from-start);
+      end=from;
     }
     for(let i=start;i<end;){
       const n=Math.min(end,i+maxBlock);
@@ -131,10 +133,21 @@ export async function openArchive(size:number,read:ReadRange,signal:AbortSignal)
     life.throwIfAborted();
     return bytes;
   }
-  tail=await get(tailStart,size);
-  const end=new Fields(tail.buffer);
-  let at=tail.length-22;
-  while(at>=0 && (end.word(at)!==0x06054b50 || at+22+end.short(at+20)!==tail.length))at--;
+  async function readEnd(length:number){
+    const start=Math.max(0,size-length);
+    tail=await get(start,size);
+    tailStart=start;
+    const end=new Fields(tail.buffer);
+    let at=tail.length-22;
+    while(at>=0 && (end.word(at)!==0x06054b50 || at+22+end.short(at+20)!==tail.length))at--;
+    return {end,at};
+  }
+  // The usual directory fits in a short read, even if we have to retry it.
+  // Allow for a 65,535-byte comment, the end record and ZIP64 records.
+  const maxTail=0xffff+22+20+56;
+  let {end,at}=await readEnd(size<=maxTail?size:16*1024);
+  // Look for a ZIP64 locator in the 20 bytes before the end record too.
+  if(at<20 && tailStart>0)({end,at}=await readEnd(maxTail));
   check(at>=0);
   check(!end.word(at+4) && end.short(at+8)===end.short(at+10),split);
   let count=end.short(at+10), length=end.word(at+12), start=end.word(at+16), stop=at+tailStart;
