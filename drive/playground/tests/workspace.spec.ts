@@ -197,8 +197,19 @@ test("cancel a tour that is still starting when the reader opens the guide", asy
   await page.goto(offline + "#playground");
   await button(page, "API explorer").click();
   await button(page, "Apps · 7").click();
+  // Keep just this tour waiting for its first reply. On a fast worker the
+  // tour can otherwise finish starting between the two clicks.
+  await page.evaluate(() => {
+    Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+      apply(post, worker, args) {
+        if (args[0].commands?.[0]?.op !== "seed") return Reflect.apply(post, worker, args);
+        Worker.prototype.postMessage = post;
+      },
+    });
+  });
   await button(page, "Run all 7").click();
   await expect(page.getByText("Starting isolated tour…")).toBeVisible();
+  expect(await page.evaluate(() => window.audit.workers)).toBe(2);
   await button(page, "Guide").click();
   await expect(button(page, "Open both copies")).toBeEnabled();
   // One worker for the lesson and one for the workspace.
@@ -207,7 +218,15 @@ test("cancel a tour that is still starting when the reader opens the guide", asy
   await expect(button(page, "Send & sync")).toBeVisible();
   await expect(button(page, "Back to workspace")).toHaveCount(0);
   await button(page, "Run all 7").click();
-  await expect(page.getByText("7 of 7 calls verified", { exact: true })).toBeVisible({ timeout: 50_000 });
+  const result = page.getByText("7 of 7 calls verified", { exact: true });
+  await expect(result).toBeVisible({ timeout: 50_000 });
+  // Leaving a finished tour should preserve its results.
+  await button(page, "Guide").click();
+  await expect(button(page, "Open both copies")).toBeEnabled();
+  await button(page, "Playground").click();
+  await expect(result).toBeVisible();
+  await button(page, "Back to workspace").click();
+  expect(await page.evaluate(() => window.audit.workers)).toBe(2);
 });
 
 test("show the laptop write if the phone statement fails", async ({ page }) => {
