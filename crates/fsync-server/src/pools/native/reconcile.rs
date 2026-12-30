@@ -26,6 +26,9 @@ struct View {
     unplaced: BTreeSet<NodeId>,
     /// Names held by a document or a mounted space, which are not files.
     reserved: BTreeSet<String>,
+    /// Folders that directly contain such an item, whatever its name.
+    /// They can look empty on the volume while Drive still needs them.
+    holders: BTreeSet<String>,
 }
 
 impl View {
@@ -39,6 +42,7 @@ impl View {
             problems: Blocked::default(),
             unplaced: BTreeSet::new(),
             reserved: BTreeSet::new(),
+            holders: BTreeSet::new(),
         };
         let mut folders = vec![(root, Some(String::new()))];
         let mut seen = BTreeSet::from([root]);
@@ -92,6 +96,7 @@ impl View {
         // Never traverse mounts with a parent's credentials.
         // Collaborative data stays in its own Sync records.
         if matches!(row.kind, NodeKind::Mount | NodeKind::Document) {
+            self.holders.extend(prefix.map(str::to_owned));
             if let Some(Ok(path)) = path {
                 self.reserved.insert(path);
             }
@@ -134,8 +139,9 @@ impl View {
     fn relocate(&mut self, old: &str, new: &str) -> bool {
         let inside = format!("{old}/");
         if self.problems.below(old)
+            || self.holders.contains(old)
             || self
-                .reserved
+                .holders
                 .range(inside.clone()..)
                 .next()
                 .is_some_and(|p| p.starts_with(&inside))
@@ -762,7 +768,8 @@ impl Pass<'_> {
     }
 
     /// Drop only entries whose agreed versions are still current. A child
-    /// created or edited in Sync keeps its containing directory alive.
+    /// created or edited in Sync keeps its containing directory alive, and
+    /// so does a document or shared folder, which the volume never shows.
     /// Newly missing items wait for the next scan without holding up others.
     async fn deletions(&mut self) -> Checked<()> {
         let absent: Vec<_> = self
@@ -821,6 +828,13 @@ impl Pass<'_> {
         for path in held {
             candidates.remove(&path);
             self.blocked.insert(path, None);
+        }
+        // The export creates these again. Anything else in them that is
+        // missing was still deleted.
+        for holder in &self.view.holders {
+            for folder in tree::ancestors(holder) {
+                candidates.remove(folder);
+            }
         }
         let mut selected = vec![];
         for path in &candidates {

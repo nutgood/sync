@@ -194,7 +194,10 @@ same relative path. Sync tracks stable IDs and observed revisions, compares
 the last published state with both sides, and retains competing edits.
 A second complete scan and an independent absence check are required to
 move a missing file to Trash. Other changes don't wait for that second
-scan. A lost mount, a replaced root or a failed bucket listing stops
+scan. Drive documents and separately shared folders never appear in the
+tree. If someone removes a folder that still holds one, Sync moves the missing
+files to Trash and creates the folder again. A lost mount, a replaced root or
+a failed bucket listing stops
 publication. Restore the original storage and check the
 last published revision before resuming outside writers. Stop outside
 writers for backup or relocation. A legitimate bulk deletion by another

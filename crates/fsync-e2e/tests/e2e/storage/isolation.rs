@@ -221,6 +221,116 @@ fn bad_external_items_never_block_or_delete_their_neighbors() {
     });
 }
 
+/// Neither documents nor shared folders exist on the volume, so a folder
+/// with nothing else in it looks empty there and is easily cleaned up.
+#[test]
+fn a_folder_removed_outside_keeps_its_documents_and_shared_folders() {
+    run_local(async {
+        let n = Native::start().await;
+        let external = [
+            "Mixed/file.txt",
+            "Mixed/old/deep.txt",
+            "Plain/file.txt",
+            "Team/file.txt",
+            "Team/Shared/inside.txt",
+        ];
+        for path in external {
+            n.write(path, path.as_bytes());
+        }
+        n.published().await;
+        let documents = ["/Mixed/Plan", "/Notes/Weekly/Agenda", "/Odd/na\\me"];
+        for path in documents {
+            n.space.doc(path).await.unwrap();
+        }
+        n.device.flush().await;
+        let shared = n.space.node("/Team/Shared").await.unwrap().unwrap();
+        let options = crate::sharing::opts(
+            "colleague@example.org",
+            fsync_client::Role::Writer,
+            true,
+            fsync_client::Delivery::SelfDelivered,
+        );
+        shared.share(options).await.unwrap();
+        n.published().await;
+        assert!(!n.root.join("Team/Shared").exists());
+        let mut kept = Vec::new();
+        for path in documents.into_iter().chain([
+            "/Mixed",
+            "/Notes",
+            "/Notes/Weekly",
+            "/Odd",
+            "/Team",
+            "/Team/Shared",
+        ]) {
+            kept.push((path, n.space.node(path).await.unwrap().unwrap().id()));
+        }
+        for path in ["Mixed", "Notes", "Odd", "Plain", "Team"] {
+            fs::remove_dir_all(n.root.join(path)).unwrap();
+        }
+        // The second scan confirms the deletions. Later ones change nothing.
+        for pass in 0..4 {
+            n.scan().await;
+            for (path, id) in &kept {
+                let node = n.space.node(path).await.unwrap().expect(path);
+                assert_eq!(node.id(), *id, "{path} was replaced");
+            }
+            for path in ["/Mixed/file.txt", "/Mixed/old", "/Plain", "/Team/file.txt"] {
+                let live = n.space.node(path).await.unwrap().is_some();
+                assert_eq!(live, pass == 0, "{path}");
+            }
+        }
+        n.published().await;
+        for path in ["Mixed", "Notes/Weekly", "Odd", "Team"] {
+            let count = fs::read_dir(n.root.join(path)).unwrap().count();
+            assert_eq!(count, 0, "{path}");
+        }
+        assert!(!n.root.join("Plain").exists());
+        // The restored folder still syncs both ways.
+        n.write("Notes/Weekly/new.txt", b"from the NAS");
+        put(&n.space, "/Notes/reply.txt", b"from Drive").await;
+        n.published().await;
+        assert_eq!(
+            n.drive("/Notes/Weekly/new.txt").await.unwrap(),
+            b"from the NAS"
+        );
+        assert_eq!(n.external("Notes/reply.txt").unwrap(), b"from Drive");
+
+        // A folder that is deleted in Drive leaves the volume as before.
+        let notes = n.space.node("/Notes").await.unwrap().unwrap();
+        notes.delete().await.unwrap();
+        n.published().await;
+        assert!(!n.root.join("Notes").exists());
+    });
+}
+
+/// A rename on the volume takes the hidden items along.
+#[test]
+fn a_renamed_folder_keeps_its_hidden_items() {
+    run_local(async {
+        let n = Native::start().await;
+        for path in ["/In/Notes/Agenda", "/In/na\\me"] {
+            n.space.doc(path).await.unwrap();
+        }
+        put(&n.space, "/In/file.txt", b"contents").await;
+        n.published().await;
+        let folder = n.space.node("/In/Notes").await.unwrap().unwrap().id();
+        fs::rename(n.root.join("In"), n.root.join("Out")).unwrap();
+        n.published().await;
+        fs::remove_dir_all(n.root.join("Out")).unwrap();
+        for _ in 0..3 {
+            n.scan().await;
+        }
+        n.published().await;
+        for path in ["/Out/Notes/Agenda", "/Out/na\\me"] {
+            assert!(n.space.node(path).await.unwrap().is_some(), "{path}");
+        }
+        let after = n.space.node("/Out/Notes").await.unwrap().unwrap().id();
+        assert_eq!(after, folder);
+        assert!(n.space.node("/Out/file.txt").await.unwrap().is_none());
+        assert!(n.root.join("Out/Notes").is_dir());
+    });
+}
+
 #[test]
 fn a_file_that_never_holds_still_only_delays_itself() {
     use std::io::Write;
