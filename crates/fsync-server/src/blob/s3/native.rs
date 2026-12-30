@@ -5,7 +5,6 @@ use crate::pools::native::tree::{
     self, Checked, Digest, Failure, Known, Listing, Place, Revision, Staged, Watch,
 };
 use object_store::{
-    ObjectMeta,
     aws::AmazonS3,
     signer::{SignedUrlOptions, Signer},
 };
@@ -19,8 +18,12 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
+mod raw;
+use raw::Object;
+
 pub(super) struct Wire {
     objects: Arc<AmazonS3>,
+    region: String,
     client: reqwest::Client,
     qualified: OnceCell<()>,
     /// Whether a listing accepts every character of a prefix.
@@ -48,10 +51,19 @@ impl Wire {
             .map_err(|_| BlobError::Config("cannot initialize native S3"))?;
         Ok(Self {
             objects,
+            region: cfg.region.clone(),
             client,
             qualified: OnceCell::new(),
             exact_prefixes: OnceCell::new(),
         })
+    }
+}
+
+fn outcome(status: StatusCode) -> Checked<()> {
+    match status {
+        StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(Failure::Changed),
+        code if code.is_success() => Ok(()),
+        _ => Err(Failure::Unavailable),
     }
 }
 
@@ -94,11 +106,7 @@ impl Wire {
             request = request.header(CONTENT_LENGTH, bytes.size).body(file);
         }
         let response = request.send().await.map_err(|_| Failure::Unavailable)?;
-        match response.status() {
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(Failure::Changed),
-            code if code.is_success() => Ok(()),
-            _ => Err(Failure::Unavailable),
-        }
+        outcome(response.status())
     }
 
     /// Some S3 implementations disagree on escaping spaces and plus signs in
@@ -127,9 +135,9 @@ impl Wire {
                     .map_err(|_| Failure::Unavailable)?
                     .e_tag
                     .ok_or(Failure::Unsupported)?;
-                let mut rows = self.objects.list(Some(&folder));
-                let listed = matches!(rows.next().await, Some(Ok(row)) if row.location == key)
-                    && rows.next().await.is_none();
+                let mut rows = self.rows(&folder);
+                let listed = matches!(rows.next().await, Ok(Some(row)) if row.key == key.as_ref())
+                    && rows.next().await == Ok(None);
                 self.request(&key, Some(&tag), None).await?;
                 Ok(listed)
             })
@@ -201,14 +209,13 @@ pub(crate) struct Keys {
     pub identity: String,
 }
 
-fn file(meta: ObjectMeta) -> Checked<Revision> {
-    let tag = meta
-        .e_tag
+fn file(size: u64, tag: Option<String>) -> Checked<Revision> {
+    let tag = tag
         .filter(|t| t.starts_with('"') && t.ends_with('"'))
         .ok_or(Failure::Unsupported)?;
     Ok(Revision {
         folder: false,
-        size: meta.size,
+        size,
         identity: tag.clone(),
         tag,
         version: None,
@@ -238,35 +245,69 @@ fn ordinary(root: &Path, path: &str) -> Checked<Path> {
     Ok(key)
 }
 
+/// Storage consoles save a folder as an empty object whose key ends in a
+/// slash. Only that exact shape is a folder. The same key with contents, or
+/// one without a usable path, is reported and never changed.
 fn insert(
     listing: &mut Listing,
     prefix: &Path,
-    path: String,
-    meta: ObjectMeta,
+    object: Object,
     is_dir: bool,
     watch: Option<&Watch>,
 ) -> Checked<()> {
     if let Some(watch) = watch {
         watch.check()?;
     }
-    let usable = ordinary(prefix, &path).is_ok_and(|key| key == meta.location);
-    let revision = if is_dir { Ok(directory()) } else { file(meta) };
-    if !usable {
+    let Object { key, size, tag } = object;
+    let full = key
+        .strip_prefix(prefix.as_ref())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or(Failure::Incomplete)?;
+    if full.is_empty() && size == 0 {
+        // The marker of the root itself.
+        return Ok(());
+    }
+    let (path, slash) = match full.strip_suffix('/') {
+        Some(folder) => (folder, true),
+        None => (full, false),
+    };
+    let marker = slash && size == 0;
+    let usable = ordinary(prefix, path).is_ok();
+    let revision = if is_dir || marker {
+        Ok(directory())
+    } else {
+        file(size, tag)
+    };
+    if !usable || (slash && !marker) {
         // The same bytes under a tracked name were probably renamed.
         let identity = revision.map(|r| r.identity).unwrap_or_default();
         if !identity.is_empty() {
             listing.unnamed.insert(identity);
         }
-        let (parent, name) = path.rsplit_once('/').unwrap_or(("", &path));
+        // An unusable name can still be inside usable folders, and a slash
+        // at the end means that the whole path is one.
+        let parent = if slash {
+            path
+        } else {
+            path.rsplit_once('/').map_or("", |(parent, _)| parent)
+        };
         for folder in tree::ancestors(parent).filter(|p| ordinary(prefix, p).is_ok()) {
             listing
                 .files
                 .entry(folder.to_owned())
                 .or_insert_with(directory);
         }
-        listing.reject(tree::label(parent, name), Failure::Name);
+        // The complete path keeps its empty parts, so that it can never
+        // equal a usable one.
+        let (label, why) = match full {
+            "" => ("/".into(), Failure::Unsupported),
+            _ if usable => (tree::label("", full), Failure::Unsupported),
+            _ => (tree::label("", full), Failure::Name),
+        };
+        listing.reject(label, why);
         return Ok(());
     }
+    let (path, is_dir) = (path.to_owned(), is_dir || marker);
     // A bucket can hold both `a` and `a/b`. Neither can be placed.
     for parent in tree::ancestors(&path).skip(1) {
         let entry = match listing.files.entry(parent.to_owned()) {
@@ -301,16 +342,23 @@ fn insert(
     Ok(())
 }
 
-async fn vacant(store: &S3BlobStore, names: &[&str]) -> Checked<bool> {
+async fn vacant(store: &S3BlobStore, wire: &Wire, names: &[&str]) -> Checked<bool> {
     let _slot = store.permit().await.map_err(|_| Failure::Unavailable)?;
     for name in names {
-        let prefix = store.prefix.clone().join(*name);
-        if let Some(found) = store.objects.list(Some(&prefix)).next().await {
-            found.map_err(|_| Failure::Incomplete)?;
+        let folder = store.prefix.clone().join(*name);
+        if wire.rows(&folder).next().await?.is_some() {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// What a bucket holds below a folder's name.
+#[derive(Default)]
+struct Inside {
+    /// The folder's own marker, stored by another program.
+    marker: Option<Object>,
+    contents: bool,
 }
 
 impl Keys {
@@ -330,7 +378,7 @@ impl Keys {
                     Some(_) => &["directories"],
                     None => &["directories", "files"],
                 };
-                if vacant(&store, used).await? {
+                if vacant(&store, &wire, used).await? {
                     Place::ORIGINAL
                 } else {
                     Place::returned(placement)
@@ -384,17 +432,9 @@ impl Keys {
             .await
             .map_err(|_| Failure::Unavailable)?;
         for (prefix, is_dir) in [(&self.files, false), (&self.dirs, true)] {
-            let mut objects = self.store.objects.list(Some(prefix));
-            let start = format!("{prefix}/");
-            while let Some(next) = objects.next().await {
-                let meta = next.map_err(|_| Failure::Incomplete)?;
-                let path = meta
-                    .location
-                    .as_ref()
-                    .strip_prefix(&start)
-                    .ok_or(Failure::Incomplete)?
-                    .to_string();
-                insert(&mut listing, prefix, path, meta, is_dir, watch)?;
+            let mut rows = self.wire.rows(prefix);
+            while let Some(object) = rows.next().await? {
+                insert(&mut listing, prefix, object, is_dir, watch)?;
                 if watch.is_some() && !listing.problems.is_empty() {
                     return Err(listing
                         .problems
@@ -411,7 +451,7 @@ impl Keys {
     /// Never interpret an error or a misread prefix as an empty list. Without
     /// exact prefixes, list the closest folder with a plain name instead and
     /// compare path parts.
-    async fn has_children(&self, root: &Path, key: &Path) -> Checked<bool> {
+    async fn inside(&self, root: &Path, key: &Path) -> Checked<Inside> {
         let plain = |s: &str| {
             s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/._-~".contains(&b))
@@ -430,14 +470,18 @@ impl Keys {
             }
             Path::parse(folder).map_err(|_| Failure::Unsupported)?
         };
-        let mut rows = self.store.objects.list(Some(&prefix));
-        while let Some(row) = rows.next().await {
-            let other = row.map_err(|_| Failure::Incomplete)?.location;
-            if other != *key && other.prefix_matches(key) {
-                return Ok(true);
+        let start = format!("{key}/");
+        let mut found = Inside::default();
+        let mut rows = self.wire.rows(&prefix);
+        while let Some(object) = rows.next().await? {
+            if object.key == start {
+                found.marker = Some(object);
+            } else if object.key.starts_with(&start) {
+                found.contents = true;
+                break;
             }
         }
-        Ok(false)
+        Ok(found)
     }
 
     pub async fn confirm_missing(&self, path: &str) -> Checked<()> {
@@ -454,7 +498,8 @@ impl Keys {
                 Ok(_) => return Err(Failure::Changed),
                 Err(_) => return Err(Failure::Unavailable),
             }
-            if self.has_children(root, &key).await? {
+            let inside = self.inside(root, &key).await?;
+            if inside.contents || inside.marker.is_some() {
                 return Err(Failure::Collision);
             }
         }
@@ -475,7 +520,7 @@ impl Keys {
             .get_opts(&key, opts)
             .await
             .map_err(|_| Failure::Changed)?;
-        if file(result.meta.clone())? != *expected {
+        if file(result.meta.size, result.meta.e_tag.clone())? != *expected {
             return Err(Failure::Changed);
         }
         let mut stage = Staged::new(self.scratch.path())?;
@@ -527,10 +572,18 @@ impl Keys {
                 .await
                 .map_err(|_| Failure::Unavailable)?;
             let marker = ordinary(&self.dirs, path)?;
-            if self.has_children(&self.files, &key).await?
-                || self.has_children(&self.dirs, &marker).await?
-            {
-                return Err(Failure::Changed);
+            let mut foreign = vec![];
+            for (root, folder) in [(&self.files, &key), (&self.dirs, &marker)] {
+                let inside = self.inside(root, folder).await?;
+                if inside.contents {
+                    return Err(Failure::Changed);
+                }
+                if let Some(object) = inside.marker {
+                    if object.size != 0 {
+                        return Err(Failure::Changed);
+                    }
+                    foreign.push((folder, file(object.size, object.tag)?.tag));
+                }
             }
             // Virtual S3 directories only need a private marker when empty.
             match self.store.objects.head(&marker).await {
@@ -541,6 +594,10 @@ impl Keys {
                 }
                 Err(Error::NotFound { .. }) => {}
                 Err(_) => return Err(Failure::Unavailable),
+            }
+            // Otherwise the folder would come back with the next listing.
+            for (folder, tag) in foreign {
+                self.wire.remove_marker(folder, &tag).await?;
             }
             return Ok(None);
         }
@@ -557,7 +614,7 @@ impl Keys {
             self.wire.request(&key, tag, next).await?;
             match (next, self.store.objects.head(&key).await) {
                 (None, Err(Error::NotFound { .. })) => return Ok(None),
-                (Some(_), Ok(meta)) => file(meta)?,
+                (Some(_), Ok(meta)) => file(meta.size, meta.e_tag)?,
                 _ => return Err(Failure::Changed),
             }
         };

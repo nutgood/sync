@@ -18,15 +18,23 @@ use std::{
 #[derive(Default)]
 struct Bucket {
     objects: Mutex<BTreeMap<String, Body>>,
-    /// Reads the plus sign of an encoded space literally.
-    literal_plus: bool,
+    /// Looks for a plus sign in place of each space in a prefix.
+    misread_spaces: bool,
     listed: AtomicUsize,
+    /// Rows in one page of a listing, or all of them.
+    page: Option<usize>,
+    /// Listings to refuse before answering again.
+    outages: AtomicUsize,
+    /// Answer every listing with this document.
+    broken: Mutex<Option<&'static str>>,
 }
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\r', "&#13;")
 }
 
 fn tag(body: &Body) -> String {
@@ -39,38 +47,70 @@ impl Bucket {
         let mut objects = self.objects.lock().unwrap();
         let query = uri.query().unwrap_or_default();
         if query.contains("list-type=2") {
-            let query = if self.literal_plus {
-                query.replace('+', "%2B")
-            } else {
-                query.to_owned()
+            assert_eq!(uri.path(), "/sync-test");
+            assert!(headers.contains_key("authorization"));
+            // The lock on the objects makes this a single step.
+            let outages = self.outages.load(Ordering::SeqCst);
+            if outages > 0 {
+                self.outages.store(outages - 1, Ordering::SeqCst);
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if let Some(document) = *self.broken.lock().unwrap() {
+                return document.into_response();
+            }
+            let url = reqwest::Url::parse(&format!("http://bucket/?{query}")).unwrap();
+            let param = |name| {
+                url.query_pairs()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.into_owned())
             };
-            let prefix = reqwest::Url::parse(&format!("http://bucket/?{query}"))
-                .unwrap()
-                .query_pairs()
-                .find(|(k, _)| k == "prefix")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            let rows: Vec<_> = objects
+            let mut prefix = param("prefix").unwrap_or_default();
+            if self.misread_spaces {
+                prefix = prefix.replace(' ', "+");
+            }
+            let start = param("continuation-token")
+                .map(|t| t.strip_prefix("next+/ =").unwrap().parse().unwrap())
+                .unwrap_or(0);
+            let matching: Vec<_> = objects
                 .iter()
                 .filter(|(key, _)| key.starts_with(&prefix))
+                .collect();
+            let end = self
+                .page
+                .map_or(matching.len(), |n| matching.len().min(start + n));
+            let rows: Vec<_> = matching[start..end]
+                .iter()
                 .map(|(key, body)| {
                     format!(
                         "<Contents><Key>{}</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
                         escape(key),
-                        tag(body),
+                        escape(&tag(body)),
                         body.len()
                     )
                 })
                 .collect();
             self.listed.fetch_add(rows.len(), Ordering::SeqCst);
+            let more = if end < matching.len() {
+                format!(
+                    "<IsTruncated>true</IsTruncated><NextContinuationToken>next+/ ={end}</NextContinuationToken>"
+                )
+            } else {
+                "<IsTruncated>false</IsTruncated>".into()
+            };
             return format!(
-                "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>false</IsTruncated>{}</ListBucketResult>",
+                "<?xml version=\"1.0\"?>\n<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{more}{}</ListBucketResult>",
                 rows.concat()
             )
             .into_response();
         }
         let path = Path::from_url_path(uri.path()).unwrap();
-        let key = path.as_ref().strip_prefix("sync-test/").unwrap().to_owned();
+        let mut key = path.as_ref().strip_prefix("sync-test/").unwrap().to_owned();
+        if uri.path().ends_with('/') {
+            // The request names another object than the one without a slash.
+            key.push('/');
+            let signature = headers["authorization"].to_str().unwrap();
+            assert!(signature.contains("SignedHeaders=host;if-match;"));
+        }
         let current = objects.get(&key).cloned();
         let matches = |name| headers.get(name).map(|v| v.to_str().unwrap().to_owned());
         if (matches(IF_NONE_MATCH).is_some() && current.is_some())
@@ -98,6 +138,10 @@ impl Bucket {
 }
 
 async fn open(bucket: Arc<Bucket>) -> (tempfile::TempDir, Keys) {
+    open_at(bucket, None).await
+}
+
+async fn open_at(bucket: Arc<Bucket>, source: Option<&str>) -> (tempfile::TempDir, Keys) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let credentials = dir.path().join("dummy");
@@ -123,7 +167,8 @@ async fn open(bucket: Arc<Bucket>) -> (tempfile::TempDir, Keys) {
         .await
         .unwrap();
     let scratch = tempfile::tempdir_in(dir.path()).unwrap();
-    let keys = Keys::open(store.for_space(&[7; 16]), Known::First(0), None, scratch)
+    let space = store.for_space(&[7; 16]);
+    let keys = Keys::open(space, Known::First(0), source, scratch)
         .await
         .unwrap();
     (dir, keys)
@@ -131,9 +176,9 @@ async fn open(bucket: Arc<Bucket>) -> (tempfile::TempDir, Keys) {
 
 #[tokio::test]
 async fn child_checks_list_one_folder_and_never_misread_a_prefix() {
-    for literal_plus in [false, true] {
+    for misread_spaces in [false, true] {
         let bucket = Arc::new(Bucket {
-            literal_plus,
+            misread_spaces,
             ..Default::default()
         });
         let (_dir, keys) = open(bucket.clone()).await;
@@ -159,7 +204,7 @@ async fn child_checks_list_one_folder_and_never_misread_a_prefix() {
         let _ = count("first use").await;
         assert_eq!(count("missing").await, (Ok(()), 0));
         // An unreliable prefix falls back to the closest plain folder.
-        let (all, few) = if literal_plus { (107, 6) } else { (0, 0) };
+        let (all, few) = if misread_spaces { (107, 6) } else { (0, 0) };
         assert_eq!(count("not there").await, (Ok(()), all));
         assert_eq!(count("plain/not there").await, (Ok(()), few));
         for folder in ["My report + (é)", "plain/50% off", "plain"] {
@@ -168,7 +213,7 @@ async fn child_checks_list_one_folder_and_never_misread_a_prefix() {
         }
         assert_eq!(
             keys.wire.exact_prefixes.get().copied(),
-            Some(!literal_plus),
+            Some(!misread_spaces),
             "the probe decides"
         );
         assert!(
@@ -187,7 +232,7 @@ async fn child_checks_list_one_folder_and_never_misread_a_prefix() {
 fn unusable_keys_never_hide_or_remove_their_neighbors() {
     let prefix = Path::from("team");
     let mut listing = Listing::default();
-    for (path, tag, is_dir) in [
+    for (path, etag, is_dir) in [
         ("a", Some("\"1\""), false),
         ("a/b", Some("\"2\""), false),
         ("bad\\name/x", Some("\"3\""), false),
@@ -198,14 +243,12 @@ fn unusable_keys_never_hide_or_remove_their_neighbors() {
         ("docs", None, true),
         ("empty", None, true),
     ] {
-        let meta = ObjectMeta {
-            location: Path::parse(format!("team/{path}")).unwrap(),
-            last_modified: Default::default(),
+        let object = Object {
+            key: format!("team/{path}"),
             size: 1,
-            e_tag: tag.map(str::to_owned),
-            version: None,
+            tag: etag.map(str::to_owned),
         };
-        insert(&mut listing, &prefix, path.into(), meta, is_dir, None).unwrap();
+        insert(&mut listing, &prefix, object, is_dir, None).unwrap();
     }
     listing.prune();
     assert_eq!(
@@ -224,4 +267,251 @@ fn unusable_keys_never_hide_or_remove_their_neighbors() {
     );
     assert!(listing.unnamed.contains("\"4\""));
     assert!(listing.complete().is_err());
+}
+
+impl Bucket {
+    fn with(page: Option<usize>, keys: &[(&str, &'static str)]) -> Arc<Self> {
+        let objects = keys
+            .iter()
+            .map(|(key, body)| ((*key).to_owned(), Body::from_static(body.as_bytes())))
+            .collect();
+        Arc::new(Self {
+            objects: Mutex::new(objects),
+            page,
+            ..Default::default()
+        })
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.objects.lock().unwrap().contains_key(key)
+    }
+
+    fn put(&self, key: &str, body: &'static str) {
+        let mut objects = self.objects.lock().unwrap();
+        objects.insert(key.into(), Body::from_static(body.as_bytes()));
+    }
+}
+
+fn names(listing: &Listing) -> Vec<(&str, bool)> {
+    let files = listing.files.iter();
+    files.map(|(path, r)| (path.as_str(), r.folder)).collect()
+}
+
+#[tokio::test]
+async fn console_folders_import_as_folders() {
+    // Every page boundary has to give the same tree.
+    for page in [None, Some(1), Some(2)] {
+        let bucket = Bucket::with(
+            page,
+            &[
+                ("studio/archive/", ""),
+                ("studio/archive/Empty/", ""),
+                ("studio/archive/Reports/", ""),
+                ("studio/archive/Reports/2024 + (é) & co/", ""),
+                ("studio/archive/Reports/x.pdf", "report"),
+                ("studio/archive/none.txt", ""),
+                ("studio/archive-other/y", "outside"),
+            ],
+        );
+        let (_dir, keys) = open_at(bucket.clone(), Some("studio/archive")).await;
+        let watch = Watch::default();
+        bucket.outages.store(1, Ordering::SeqCst);
+        let listing = keys.list(Some(&watch)).await.unwrap();
+        assert!(listing.is_complete());
+        assert_eq!(
+            names(&listing),
+            [
+                ("Empty", true),
+                ("Reports", true),
+                ("Reports/2024 + (é) & co", true),
+                ("Reports/x.pdf", false),
+                // An empty file is not a folder without the slash.
+                ("none.txt", false),
+            ]
+        );
+        let tally = watch.tally();
+        assert_eq!((tally.files, tally.folders, tally.bytes), (2, 3, 6));
+        for path in ["Reports/x.pdf", "none.txt"] {
+            keys.read(path, &listing.files[path]).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn unusable_keys_are_reported_beside_a_usable_tree() {
+    let bucket = Bucket::with(
+        Some(3),
+        &[
+            ("team//x", "leading"),
+            ("team/x", "ordinary"),
+            ("team/docs//deep", "double"),
+            ("team/docs/../up", "relative"),
+            ("team/docs/ok", "fine"),
+            ("team/docs/line\rbreak", "control"),
+            ("team/gone//", ""),
+            ("team/payload/", "not a folder marker"),
+            ("team/payload/inside", "fine too"),
+            ("team/spaced/ ", ""),
+            ("team/both", "a file"),
+            ("team/both/", ""),
+        ],
+    );
+    let (_dir, keys) = open_at(bucket.clone(), Some("team")).await;
+    let listing = keys.list(None).await.unwrap();
+    assert_eq!(
+        names(&listing),
+        [
+            ("docs", true),
+            ("docs/ok", false),
+            ("gone", true),
+            ("payload", true),
+            ("payload/inside", false),
+            ("spaced", true),
+            // Trailing whitespace belongs to the name.
+            ("spaced/ ", false),
+            ("x", false),
+        ]
+    );
+    assert_eq!(
+        listing.problems.issues().collect::<Vec<_>>(),
+        [
+            ("/x", Failure::Name),
+            ("both", Failure::Collision),
+            ("docs/../up", Failure::Name),
+            ("docs//deep", Failure::Name),
+            ("docs/line\\rbreak", Failure::Name),
+            ("gone//", Failure::Name),
+            ("payload/", Failure::Unsupported),
+        ]
+    );
+    // Folders holding something unusable are never taken for empty ones.
+    for folder in ["docs", "gone", "payload"] {
+        assert!(listing.problems.below(folder), "{folder}");
+        assert!(!listing.problems.covers(folder), "{folder}");
+        let expected = (&listing.files[folder], [0; 32]);
+        let removed = keys.change(folder, Some(expected), None).await;
+        assert_eq!(removed, Err(Failure::Changed), "{folder}");
+    }
+    assert!(bucket.has("team/payload/"));
+    // A renamed file can be recognized, an empty marker says nothing.
+    assert!(listing.unnamed.contains(&tag(&"double".into())));
+    assert!(!listing.unnamed.contains(&tag(&Body::new())));
+    // An import needs the complete tree and names the reason.
+    let review = keys.list(Some(&Watch::default())).await;
+    assert_eq!(review, Err(Failure::Name));
+    // Contents in the marker of the root are not skipped in silence.
+    bucket.put("team/", "unexpected");
+    let listing = keys.list(None).await.unwrap();
+    let issues: Vec<_> = listing.problems.issues().collect();
+    assert_eq!(issues[0], ("/", Failure::Unsupported));
+}
+
+#[tokio::test]
+async fn removing_a_folder_removes_its_marker_and_nothing_else() {
+    let bucket = Bucket::with(
+        None,
+        &[
+            ("team/", ""),
+            ("team/Old files (1)/", ""),
+            ("team/Old files (1)-2/", ""),
+            ("team/full/", ""),
+            ("team/full/new", "just added"),
+        ],
+    );
+    let (_dir, keys) = open_at(bucket.clone(), Some("team")).await;
+    let folder = directory();
+    let remove = async |path| keys.change(path, Some((&folder, [0; 32])), None).await;
+    // The marker alone means that the name is in use.
+    for path in ["Old files (1)", "full"] {
+        assert_eq!(keys.confirm_missing(path).await, Err(Failure::Collision));
+        assert_eq!(keys.mkdir(path).await, Err(Failure::Collision));
+    }
+    assert_eq!(remove("full").await, Err(Failure::Changed));
+    assert_eq!(remove("Old files (1)").await, Ok(None));
+    assert_eq!(keys.confirm_missing("Old files (1)").await, Ok(()));
+    let listing = keys.list(None).await.unwrap();
+    assert_eq!(
+        names(&listing),
+        [
+            ("Old files (1)-2", true),
+            ("full", true),
+            ("full/new", false)
+        ]
+    );
+    assert!(bucket.has("team/") && bucket.has("team/full/"));
+
+    // Someone replaced the marker after it was listed.
+    let key = keys.files.clone().join("full");
+    let stale = tag(&Body::from_static(b"earlier"));
+    let removed = keys.wire.remove_marker(&key, &stale).await;
+    assert_eq!(removed, Err(Failure::Changed));
+    assert!(bucket.has("team/full/"));
+
+    // Sync's own marker and a foreign one can exist for the same folder.
+    keys.mkdir("mine").await.unwrap();
+    bucket.put("team/mine/", "");
+    assert_eq!(remove("mine").await, Ok(None));
+    assert!(!keys.list(None).await.unwrap().files.contains_key("mine"));
+}
+
+#[tokio::test]
+async fn an_incomplete_listing_is_never_an_empty_tree() {
+    let bucket = Bucket::with(None, &[("team/a", "1")]);
+    let (_dir, keys) = open_at(bucket.clone(), Some("team")).await;
+    const ROW: &str = "<ListBucketResult><Contents><Key>team/a</Key><Size>1</Size></Contents>";
+    for document in [
+        "",
+        "<html><body>Sign in</body></html>",
+        "<Error><Code>SlowDown</Code></Error>",
+        "<ListBucketResult>",
+        ROW,
+        "<ListBucketResult/><ListBucketResult/>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><Contents><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><Contents><Key>elsewhere/a</Key><Size>1</Size></Contents></ListBucketResult>",
+        // The same page over and over.
+        "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>1</NextContinuationToken></ListBucketResult>",
+    ] {
+        *bucket.broken.lock().unwrap() = Some(document);
+        assert_eq!(
+            keys.list(None).await,
+            Err(Failure::Incomplete),
+            "{document}"
+        );
+        let missing = keys.confirm_missing("b").await;
+        assert_eq!(missing, Err(Failure::Incomplete), "{document}");
+    }
+    *bucket.broken.lock().unwrap() = None;
+    assert_eq!(names(&keys.list(None).await.unwrap()), [("a", false)]);
+}
+
+#[test]
+fn listed_keys_are_read_exactly() {
+    let page = raw::parse(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<s3:ListBucketResult xmlns:s3=\"x\">
+          <s3:Prefix> a/ </s3:Prefix><s3:Extra><s3:Key>no</s3:Key></s3:Extra>
+          <s3:Contents>
+            <s3:Key> a/&amp;&#x20;&#8364;<![CDATA[<b>&amp;]]>/ </s3:Key>
+            <s3:Owner><s3:ID>me</s3:ID></s3:Owner><s3:Size> 7 </s3:Size>
+            <s3:ETag>&quot;1&quot;</s3:ETag>
+          </s3:Contents>
+          <s3:Contents><s3:Size>0</s3:Size><s3:Key>a/</s3:Key></s3:Contents>
+          <s3:NextContinuationToken/><s3:IsTruncated>false</s3:IsTruncated>
+        </s3:ListBucketResult>\n"
+            .as_bytes(),
+    )
+    .unwrap();
+    let object = |key: &str, size, tag: Option<&str>| Object {
+        key: key.into(),
+        size,
+        tag: tag.map(Into::into),
+    };
+    assert_eq!(
+        page.objects,
+        [
+            object(" a/& \u{20ac}<b>&amp;/ ", 7, Some("\"1\"")),
+            object("a/", 0, None),
+        ]
+    );
+    assert_eq!(page.next, None);
 }
