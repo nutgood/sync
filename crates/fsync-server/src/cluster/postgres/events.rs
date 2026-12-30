@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, interval, sleep, timeout};
 use tokio_postgres::{Client, Statement};
 
-use super::{TIMEOUT, disconnected};
+use super::{TIMEOUT, connect, disconnected};
 use crate::AppState;
 use crate::cluster::{events::decode, live};
 const MAX_LAG: Duration = Duration::from_secs(20);
@@ -149,16 +149,13 @@ pub(super) async fn relay(
     token: i64,
     heartbeat: impl Future<Output = io::Result<()>>,
 ) -> io::Result<()> {
-    let (mut options, tls) = state
+    let mut target = state
         .meta
         .postgres()
         .ok_or_else(|| disconnected(()))?
         .target();
-    options.application_name("fsync-events");
-    let (client, driver) = timeout(TIMEOUT, options.connect(tls))
-        .await
-        .map_err(disconnected)?
-        .map_err(disconnected)?;
+    target.0.application_name("fsync-events");
+    let (client, driver) = connect(&target, TIMEOUT).await.map_err(disconnected)?;
     let work = async {
         super::compatible(&client).await?;
         let (query, row) = timeout(TIMEOUT, async {

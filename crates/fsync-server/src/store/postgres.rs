@@ -5,6 +5,7 @@
 mod activity;
 pub use super::DatabaseActivity;
 mod batch;
+pub(crate) mod connect;
 mod layout;
 mod limits;
 mod locks;
@@ -157,16 +158,14 @@ impl DatabaseConfig {
     pub async fn wait_for_primary(&self, wait: Duration) -> Result<()> {
         use tokio::time::{sleep, timeout};
 
-        let (config, tls) = self.connection()?;
+        let target = self.connection()?;
         // Include DNS, TLS and authentication in the deadline, even if the
         // endpoint accepts a TCP connection and never sends a response.
         let ready = async {
-            loop {
-                if let Ok(Ok(_)) =
-                    timeout(Duration::from_secs(5), config.connect(tls.clone())).await
-                {
-                    break;
-                }
+            while connect::connect(&target, Duration::from_secs(5))
+                .await
+                .is_err()
+            {
                 sleep(Duration::from_secs(2)).await;
             }
         };
@@ -190,6 +189,14 @@ impl DatabaseConfig {
         let mut parsed: PgConfig = dsn.parse().map_err(|_| failure("invalid PostgreSQL URL"))?;
         if parsed.get_hosts().is_empty() {
             return Err(failure("PostgreSQL URL needs a host"));
+        }
+        let hosts = parsed.get_hosts().len();
+        if ![0, hosts].contains(&parsed.get_hostaddrs().len())
+            || ![0, 1, hosts].contains(&parsed.get_ports().len())
+        {
+            return Err(failure(
+                "PostgreSQL URL needs one hostaddr and port per host",
+            ));
         }
         if let Some(path) = &self.password_file {
             if parsed.get_password().is_some() {
@@ -388,13 +395,11 @@ impl PostgresStore {
     }
 
     fn open_with(options: &DatabaseConfig, io: Duration) -> Result<Self> {
-        let (config, tls) = options.connection()?;
-        let target = (config.clone(), tls.clone());
+        let target = options.connection()?;
         let epoch = tokio::sync::watch::channel(Admission::Standalone).0;
         let mut manager = Manager {
             partitions: 1,
-            config,
-            tls,
+            target: target.clone(),
             epoch: epoch.clone(),
             io,
         };
@@ -520,9 +525,7 @@ impl PostgresStore {
             self.get()?
         };
         if !read {
-            // An interrupted commit may have freed this connection. Do not stall the
-            // replacement as well. This write has not started, so it can be repeated.
-            self.check_replication().map_err(|_| StoreError::PoolBusy)?;
+            self.recheck(&mut conn)?;
         }
         let mut transaction = conn.store_transaction(read)?;
         let locks = if read {
@@ -1427,11 +1430,9 @@ mod tests {
             .unwrap();
         let lease = db.bind_session(token);
         db.verify_primary().unwrap();
-        let (config, tls) = db.target();
         let pool = Manager {
             io: pool::IO,
-            config,
-            tls,
+            target: db.target(),
             partitions: 1,
             epoch: db.epoch.clone(),
         };

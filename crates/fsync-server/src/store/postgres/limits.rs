@@ -93,6 +93,7 @@ impl PostgresStore {
     ) -> Result<Duration> {
         self.guarded_write(|| {
             let mut conn = self.get()?;
+            self.recheck(&mut conn)?;
             if let [(key, rate)] = buckets {
                 return take(&mut *conn, key, *rate, cost, budget);
             }
@@ -114,6 +115,7 @@ impl PostgresStore {
     pub(crate) fn sweep_limits(&self) -> Result<u64> {
         self.guarded_write(|| {
             let mut conn = self.get()?;
+            self.recheck(&mut conn)?;
             let mut total = 0;
             for budget in [Budget::Protected, Budget::Traffic] {
                 let table = budget.table();

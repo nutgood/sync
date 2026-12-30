@@ -5,29 +5,32 @@
 //! discard it immediately. TCP keepalives cannot detect a proxy which still
 //! acknowledges packets but cannot reach the primary.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use tokio::{runtime::Runtime, sync::watch, time::timeout};
+use tokio::{sync::watch, time::timeout};
 use tokio_postgres::{
     Client, IsolationLevel, Row, Statement,
     types::{ToSql, Type},
 };
 
+use super::connect::{Unreachable, connect};
 use super::standby::Verdict;
 use super::{Admission, MakeRustlsConnect, PgConfig, Result, StoreError, db_error, failure};
 
 const CONNECT: Duration = Duration::from_secs(8);
 pub(super) const PROBE: Duration = Duration::from_secs(3);
+/// Cancel an attempt whose own deadline did not end it.
+const GRACE: Duration = Duration::from_secs(1);
 // Leave time for the database's own 60s statement deadline to fire first.
 pub(super) const IO: Duration = Duration::from_secs(65);
 
 pub(super) struct Manager {
     pub partitions: u16,
-    pub config: PgConfig,
-    pub tls: MakeRustlsConnect,
+    pub target: (PgConfig, MakeRustlsConnect),
     pub epoch: watch::Sender<Admission>,
     /// Deadline of each exchange, [`IO`] outside tests.
     pub io: Duration,
@@ -49,13 +52,34 @@ pub(super) struct Driver {
     statements: LruCache<String, Statement>,
 }
 
+/// Name lookups run on a blocking thread, which nothing can interrupt. An ordinary drop
+/// waits for it, so a slow resolver would outlast every deadline of the driver.
+struct Runtime(Option<tokio::runtime::Runtime>);
+
+impl std::ops::Deref for Runtime {
+    type Target = tokio::runtime::Runtime;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("live runtime")
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 impl Driver {
     fn new(epoch: watch::Receiver<Admission>, io: Duration) -> Result<Self> {
         Ok(Self {
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| failure("PostgreSQL driver unavailable"))?,
+            runtime: Runtime(Some(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| failure("PostgreSQL driver unavailable"))?,
+            )),
             io,
             epoch,
             failed: false,
@@ -113,44 +137,73 @@ impl Driver {
     }
 }
 
-impl Manager {
-    pub(super) fn bootstrap(&self) -> Result<Connection> {
-        let mut driver = Driver::new(self.epoch.subscribe(), self.io)?;
-        let (client, wire) = driver.wait(CONNECT, self.config.connect(self.tls.clone()))?;
+impl Connection {
+    fn open(
+        target: &(PgConfig, MakeRustlsConnect),
+        epoch: watch::Receiver<Admission>,
+        limit: Duration,
+        io: Duration,
+    ) -> Result<Self, Unreachable> {
+        let lost = |_| Unreachable::default();
+        let mut driver = Driver::new(epoch, io).map_err(lost)?;
+        let session = driver.wait(limit + GRACE, async { Ok(connect(target, limit).await) });
+        let (client, wire) = session.map_err(lost)??;
         driver.runtime.spawn(async move {
             let _ = wire.await;
         });
-        Ok(Connection { driver, client })
+        Ok(Self { driver, client })
+    }
+}
+
+impl Manager {
+    pub(super) fn bootstrap(&self) -> Result<Connection> {
+        let epoch = self.epoch.subscribe();
+        Connection::open(&self.target, epoch, CONNECT, self.io)
+            .map_err(Unreachable::into_store_error)
     }
 }
 
 /// Ask for stalled commits on a connection outside the pool, since a stall can
-/// occupy the whole pool. `None` if the server has no connection to spare.
+/// occupy the whole pool.
 pub(super) fn probe(
-    (config, tls): &(PgConfig, MakeRustlsConnect),
+    target: &(PgConfig, MakeRustlsConnect),
     epoch: watch::Receiver<Admission>,
-) -> Result<Option<Verdict>> {
-    if *epoch.borrow() == Admission::Detached {
-        return Ok(Some(Verdict::Unknown));
+    until: Instant,
+) -> Result<Verdict, Unreachable> {
+    let left = || until.saturating_duration_since(Instant::now());
+    let mut conn = Connection::open(target, epoch, left(), PROBE)?;
+    conn.replication(left()).map_err(|_| Unreachable::default())
+}
+
+/// This primary does not hold the admission of the server, or no longer does. End that
+/// admission, unless a newer one has already replaced it.
+pub(super) fn revoke(epoch: &watch::Sender<Admission>, seen: Admission) {
+    epoch.send_if_modified(|current| {
+        let revoked = matches!(seen, Admission::Bound(_)) && *current == seen;
+        if revoked {
+            *current = Admission::Detached;
+        }
+        revoked
+    });
+}
+
+thread_local! {
+    /// r2d2 validates connections on the thread that asks for one, and tries every idle
+    /// connection in turn. A replication check has less time than that can take.
+    static VALIDATE_UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Run a checkout which does not validate connections beyond `until`.
+pub(super) fn validate_until<T>(until: Instant, checkout: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            VALIDATE_UNTIL.set(None);
+        }
     }
-    let started = std::time::Instant::now();
-    let mut driver = Driver::new(epoch, PROBE)?;
-    let mut full = false;
-    let connected = driver.wait(PROBE, async {
-        let result = config.connect(tls.clone()).await;
-        full =
-            matches!(&result, Err(e) if e.code() == Some(&super::SqlState::TOO_MANY_CONNECTIONS));
-        result
-    });
-    let Ok((client, wire)) = connected else {
-        return Ok((!full).then_some(Verdict::Unknown));
-    };
-    driver.runtime.spawn(async move {
-        let _ = wire.await;
-    });
-    let mut conn = Connection { driver, client };
-    conn.replication(PROBE.saturating_sub(started.elapsed()))
-        .map(Some)
+    let _reset = Reset;
+    VALIDATE_UNTIL.set(Some(until));
+    checkout()
 }
 
 impl r2d2::ManageConnection for Manager {
@@ -162,7 +215,8 @@ impl r2d2::ManageConnection for Manager {
             return Err(StoreError::PoolBusy);
         }
         let mut conn = self.bootstrap()?;
-        let token = match *conn.driver.epoch.borrow() {
+        let admission = *conn.driver.epoch.borrow();
+        let token = match admission {
             Admission::Standalone => None,
             Admission::Detached => return Err(StoreError::PoolBusy),
             Admission::Bound(token) => Some(token),
@@ -182,14 +236,7 @@ impl r2d2::ManageConnection for Manager {
         // probes never conflict with each other. On a promoted primary the
         // probe succeeds, so revoke this generation before returning a socket.
         if !row.try_get::<_, bool>(3).map_err(db_error)? {
-            self.epoch.send_if_modified(|v| {
-                if matches!(*v,Admission::Bound(t) if Some(t)==token) {
-                    *v = Admission::Detached;
-                    true
-                } else {
-                    false
-                }
-            });
+            revoke(&self.epoch, admission);
             return Err(StoreError::PoolBusy);
         }
         if row.try_get::<_, i32>(0).map_err(db_error)? != super::VERSION {
@@ -203,11 +250,14 @@ impl r2d2::ManageConnection for Manager {
     }
 
     fn is_valid(&self, conn: &mut Connection) -> Result<()> {
-        conn.driver.wait(PROBE, conn.client.batch_execute(""))
+        let limit = VALIDATE_UNTIL.get().map_or(PROBE, |until| {
+            until.saturating_duration_since(Instant::now()).min(PROBE)
+        });
+        conn.driver.wait(limit, conn.client.batch_execute(""))
     }
 
     fn has_broken(&self, conn: &mut Connection) -> bool {
-        conn.driver.transaction_open || conn.driver.stale() || conn.client.is_closed()
+        conn.broken()
     }
 }
 
@@ -217,6 +267,10 @@ pub(super) struct Transaction<'a> {
 }
 
 impl Connection {
+    pub(super) fn broken(&self) -> bool {
+        self.driver.transaction_open || self.driver.stale() || self.client.is_closed()
+    }
+
     // Inspect only this installation's sessions. A normal synchronous
     // commit can spend a few milliseconds in the same wait event.
     pub(super) fn replication(&mut self, limit: Duration) -> Result<Verdict> {
@@ -239,9 +293,7 @@ impl Connection {
             ),
         )?;
         Ok(if !row.try_get::<_, bool>(1).map_err(db_error)? {
-            // Another primary than the one that admitted this server. It says
-            // nothing about the commits that were interrupted here.
-            Verdict::Unknown
+            Verdict::Displaced
         } else if row.try_get(0).map_err(db_error)? {
             Verdict::Stalled
         } else {
@@ -299,7 +351,7 @@ impl Transaction<'_> {
     ) -> Result<()> {
         debug_assert!(!ordered.is_empty());
         debug_assert!(ordered.windows(2).all(|w| w[0].0 < w[1].0));
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let (keys, writes): (Vec<_>, Vec<_>) = ordered.iter().copied().unzip();
         let (driver, client) = self.parts();
         let budget = remaining
@@ -440,5 +492,38 @@ impl Query for Connection {
 impl Query for Transaction<'_> {
     fn parts(&mut self) -> (&mut Driver, &Client) {
         (self.driver, self.transaction.client())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blocked_name_lookup_does_not_outlast_the_deadline() {
+        let epoch = watch::channel(Admission::Standalone).0;
+        let mut driver = Driver::new(epoch.subscribe(), IO).unwrap();
+        let started = Instant::now();
+        // Like getaddrinfo with a resolver that does not answer.
+        let lookup = driver.wait(Duration::from_millis(50), async {
+            let blocked = || std::thread::sleep(Duration::from_secs(4));
+            tokio::task::spawn_blocking(blocked).await.unwrap();
+            Ok(())
+        });
+        assert!(matches!(lookup, Err(StoreError::Interrupted)));
+        drop(driver);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_the_observed_admission_is_revoked() {
+        let epoch = watch::channel(Admission::Bound(2)).0;
+        revoke(&epoch, Admission::Bound(1));
+        assert!(*epoch.borrow() == Admission::Bound(2));
+        revoke(&epoch, Admission::Bound(2));
+        assert!(*epoch.borrow() == Admission::Detached);
+        epoch.send_replace(Admission::Standalone);
+        revoke(&epoch, Admission::Standalone);
+        assert!(*epoch.borrow() == Admission::Standalone);
     }
 }

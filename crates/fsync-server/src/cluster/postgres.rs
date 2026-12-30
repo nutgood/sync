@@ -16,7 +16,7 @@ use super::{
 use crate::{
     AppState, PostgresStore, Replica, StoreError,
     ratelimit::{Budget, Charge, Rate},
-    store::{ClusterStore, DatabaseActivity},
+    store::{ClusterStore, DatabaseActivity, postgres::connect::connect},
 };
 use crate::{Table, ids};
 use std::{future::poll_fn, io, sync::atomic::Ordering, time::Duration};
@@ -83,16 +83,13 @@ pub(super) fn disconnected<E>(_: E) -> io::Error {
 }
 
 async fn session(state: &AppState, started: &mut Option<Startup>) -> io::Result<()> {
-    let (mut options, tls) = state
+    let mut target = state
         .meta
         .postgres()
         .ok_or_else(|| disconnected(()))?
         .target();
-    options.application_name("fsync-coordination");
-    let (client, mut connection) = timeout(TIMEOUT, options.connect(tls))
-        .await
-        .map_err(disconnected)?
-        .map_err(disconnected)?;
+    target.0.application_name("fsync-coordination");
+    let (client, mut connection) = connect(&target, TIMEOUT).await.map_err(disconnected)?;
     // Poll the driver in this future so cancellation always drops the
     // connection (and both advisory locks), even during a reconnect.
     let (tx, rx) = mpsc::channel(1024);

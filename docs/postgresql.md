@@ -26,11 +26,13 @@ Omit the CA setting for certificates issued by a public CA. In another terminal 
 | `FSYNC_DATABASE_PASSWORD_FILE` | Optional separate password. Supplying the password twice is an error. |
 | `FSYNC_DATABASE_CA_FILE` | PEM trust roots for a private CA. The hostname must match the certificate. |
 | `FSYNC_DATABASE_PARTITIONS` | Optional fixed count per metadata table. Default 1 on an empty database. See [sizing](#size-the-metadata-tables). |
-| `FSYNC_DATABASE_POOL_SIZE` | Pooled connections per API process, 1–128, default 12. Add one dedicated session per process and a second in cluster mode. After an interrupted write each process briefly opens one more to [check replication](#handle-a-missing-synchronous-standby). Leave spare capacity for reconnects, maintenance and operators. |
+| `FSYNC_DATABASE_POOL_SIZE` | Pooled connections per API process, 1–128, default 12. Add one dedicated session per process and a second in cluster mode. After an interrupted write each process can briefly open one more to [check replication](#handle-a-missing-synchronous-standby). Leave spare capacity for reconnects, maintenance and operators. |
 
 The default requires TLS with server identity verification. The Rust connector also verifies both chain and host for `sslmode=require`. Use `sslmode=disable` only on a trusted isolated network or local socket. A CA file and disabled TLS are incompatible. Changing a connection secret requires a process restart.
 
 Drive requires a writable database endpoint. For a newly provisioned primary you can pass `--wait-for-database 240` to allow up to four minutes for the initial connection. The driver checks that new connections accept writes, including replacements after a failover. Existing in-flight requests can still fail during an outage. Monitor readiness with `drive healthcheck --connect 127.0.0.1:8080`.
+
+The URL can list several hosts, for example `postgresql://sync@db1.example.org,db2.example.org/sync`, and a name can resolve to several addresses. Sync tries them in order and uses the first one that accepts writes. An address that has not answered after 250 ms stays in the race while the next one starts. A standby, a slow name lookup or a host that is down therefore does not hide the primary. An attempt can briefly open a connection to more than one member. With `load_balance_hosts=random` the order is random. If you set `hostaddr`, give one address per host. A list only finds the primary. It does not protect against two writable ones.
 
 **Fence the old primary before promoting a standby.** Prevent it from accepting database writes even through existing connections. Every PostgreSQL API, including a single process with local or NFS files, keeps an admission session on the primary. When it loses that session or a replacement connection reaches a different primary, the API discards the old pool and must regain admission. An application cannot ensure that only one database is writable.
 
@@ -124,7 +126,19 @@ Leave [`synchronous_commit`](https://www.postgresql.org/docs/19/runtime-config-w
 
 With [synchronous replication](https://www.postgresql.org/docs/19/warm-standby.html#SYNCHRONOUS-REPLICATION), a transaction can already be committed on the primary while the server is still waiting for a standby. Losing the application connection does not settle the outcome. PostgreSQL can keep that backend and its locks. A snapshot taken before the wait ends can miss an uploaded chunk.
 
-After an interrupted write, Sync checks for [IPC SyncRep waits](https://www.postgresql.org/docs/19/monitoring-stats.html) on this role and database. A wait on a Sync session older than one second pauses further application writes and fails the readiness check. The check uses its own short connection, because stalled commits can hold the whole pool. The process tests again on demand, at most once a second while stalled. If the server has no connection left and the pool has none free either, writes pause too. A database that cannot be reached does not count as a stall. Liveness is independent. Requests that already started can still wait, including up to 65 seconds for a driver operation. Leave database connections available for diagnosis, recovery and in-flight work from terminated pods. The check relies on session statistics and direct connections.
+After an interrupted write, Sync checks for [IPC SyncRep waits](https://www.postgresql.org/docs/19/monitoring-stats.html) on this role and database. A wait on a Sync session older than one second pauses further application writes and fails the readiness check. The process tests again on demand, at most once a second while stalled. Writes resume only after a check finds no such wait.
+
+The check asks on an idle pool connection first. Stalled commits can hold the whole pool, so it otherwise opens a short connection of its own, and then waits briefly for the pool. It takes about two seconds at most. A write that already has a connection asks on that one before it starts. The results mean:
+
+| Check | Writes |
+| --- | --- |
+| No wait older than a second | Continue, or resume after a pause. |
+| A wait older than a second | Pause. |
+| The server has no connection left and the pool has none free | Pause, unless another write got an answer in the meantime. Replication may be healthy. The log names this reason. |
+| No answer, for example because new connections are blocked | Continue as before. This neither starts nor ends a pause. |
+| The primary no longer holds this server's admission | Stop until the server is admitted again. |
+
+A commit that has waited for less than a second when the check runs goes unnoticed until the next interrupted write. Liveness is independent. Requests that already started can still wait, including up to 65 seconds for a driver operation. Leave database connections available for diagnosis, recovery and in-flight work from terminated pods. The check relies on session statistics and direct connections.
 
 ```sql
 SELECT pid, application_name, clock_timestamp() - query_start AS age
