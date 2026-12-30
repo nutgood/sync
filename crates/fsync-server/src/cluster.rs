@@ -287,7 +287,18 @@ pub(crate) async fn serve(
     tokio::select! {
         biased;
         () = drained => {}
-        () = expired => {}
+        () = expired => {
+            // Its client may be long gone, so nothing else would report this work.
+            let detached = Arc::strong_count(&coordination.detached) - 1;
+            if detached > 0 {
+                tracing::warn!(
+                    "commits or file operations still running {} seconds after the shutdown \
+                     signal: {detached}; their outcome is unknown, consider a longer shutdown \
+                     timeout",
+                    limit.as_secs()
+                );
+            }
+        }
     }
     coordination.stop();
     match result {

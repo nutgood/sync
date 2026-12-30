@@ -297,6 +297,67 @@ async fn shutdown_waits_for_a_commit_whose_client_disconnected() {
     }
 }
 
+/// Collects what the server logs on this thread.
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Log {
+    fn record(&self) -> tracing::subscriber::DefaultGuard {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::subscriber::set_default(subscriber)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// All connections are closed by then, so the HTTP server ends without a complaint.
+#[tokio::test]
+async fn the_drain_deadline_reports_a_commit_whose_client_disconnected() {
+    use tokio::io::AsyncWriteExt;
+    const REPORT: &str = "still running 1 seconds after the shutdown signal: 1;";
+    for coordinated in [true, false] {
+        let log = Log::default();
+        let _recording = log.record();
+        for finished in [true, false] {
+            let mut node = Node::start(coordinated, 1).await;
+            let addr = node.url.strip_prefix("http://").unwrap();
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"GET /commit HTTP/1.1\r\nhost: a\r\n\r\n")
+                .await
+                .unwrap();
+            node.entered.notified().await;
+            drop(client);
+            let release = node.release.clone();
+            if finished {
+                release.notify_one();
+            }
+            node.signal().await;
+            node.ended().await;
+            // Let the transaction end, or the test would wait for its thread.
+            release.notify_one();
+            let text = log.text();
+            assert_eq!(text.contains(REPORT), !finished, "{text}");
+            assert!(!text.contains("interrupting requests"), "{text}");
+        }
+    }
+}
+
 /// A single server has no heartbeat that would end its maintenance.
 #[tokio::test]
 async fn maintenance_stops_when_a_single_server_drains() {
