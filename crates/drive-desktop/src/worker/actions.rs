@@ -685,6 +685,7 @@ impl Worker {
         }
         self.done = true;
         self.phase = "disconnected";
+        self.unsaved = None;
         Ok(())
     }
 }

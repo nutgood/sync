@@ -731,6 +731,9 @@ impl Worker {
         } else {
             "folder"
         };
+        // A successful login can be visible before the next maintenance
+        // tick. The queue can be sent again, even if it is still blocked.
+        self.unsaved = None;
         self.detail = None;
         self.network.pause(profile.paused);
         if self.runner.is_none() {

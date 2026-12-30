@@ -533,6 +533,21 @@ impl Worker {
         self.removed || !matches!(self.phase, "ready" | "folder")
     }
 
+    /// A copy can finish after sign-in. Only report writes at risk if
+    /// this device still cannot send them.
+    pub(super) async fn refresh_unsaved(&mut self) {
+        self.unsaved = match &self.conn {
+            Some(sync) if !self.done && self.stranded() => {
+                if sync.status().pending_batches > 0 {
+                    self.unsaved().await.ok()
+                } else {
+                    Some(0)
+                }
+            }
+            _ => None,
+        };
+    }
+
     /// The queued writes that would be lost with this device's data.
     pub(super) async fn unsaved(&self) -> Result<usize> {
         let Some(sync) = &self.conn else {
@@ -578,7 +593,7 @@ impl Worker {
             Ok(out) => Ok(held(out.saved, out.failed, out.reason)),
             Err(e) => Ok(held(0, 0, Some(e.public()))),
         };
-        self.unsaved = self.unsaved().await.ok();
+        self.refresh_unsaved().await;
         self.next_export()?;
         self.emit_status(true)?;
         export.map_or(Ok(()), |export| self.answer(export, reply))

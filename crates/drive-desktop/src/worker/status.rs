@@ -68,17 +68,7 @@ impl Worker {
             self.revision += 1;
             self.library()?;
         }
-        // Warn about these before anyone disconnects.
-        self.unsaved = match &self.conn {
-            Some(sync) if self.stranded() => {
-                if sync.status().pending_batches > 0 {
-                    self.unsaved().await.ok()
-                } else {
-                    Some(0)
-                }
-            }
-            _ => None,
-        };
+        self.refresh_unsaved().await;
         if !matches!(self.phase, "folder" | "ready") {
             return Ok(());
         }

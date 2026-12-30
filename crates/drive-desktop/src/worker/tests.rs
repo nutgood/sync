@@ -1363,6 +1363,8 @@ fn an_expired_session_saves_its_queue_and_can_still_send_it() {
         desk.worker.creds.requested.set(false);
         desk.sign_in().await;
         assert_eq!(desk.worker.phase, "ready");
+        // The login reply can arrive before the next maintenance tick.
+        assert_eq!(desk.worker.unsaved, None);
         desk.ok(json!({"action":"retry"})).await;
         desk.drained().await;
         web.flush().await;
