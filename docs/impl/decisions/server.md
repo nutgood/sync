@@ -321,7 +321,9 @@ stores `e` in an `Option<E>` slot and returns `Err(StoreError::Aborted)` so the 
 back; afterwards the helper returns the slot's error. Domain errors (`ApiError`) therefore
 always roll the transaction back. `run_write` additionally retries the whole call up to 8
 times with 5·2^k ms jittered backoff when the store returns `Conflict`, then maps it to 503
-(S-7.9). "One transaction" in this document means one `run_write` call.
+(S-7.9). FoundationDB counter queues and subscription positions (S-11.4) can each
+use up to 32 retries under a time limit. An unknown commit outcome is never retried.
+"One transaction" in this document means one `run_write` call.
 
 ---
 
@@ -2292,8 +2294,14 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
   `REJECT` and no subscription changes. Validate the full message before recording any
   positions (S-9.7.1). Open receivers before the final head read and recheck the session,
   membership and head in each write of up to 256 positions. A commit conflict
-  halves the page on retry. A lock wait keeps the original page. A successful
-  full page doubles the next page up to 256.
+  reduces the next attempt to a quarter of the page, rounded down with a minimum
+  of one space. A busy first space can then use five of the nine normal attempts on its
+  own. A lock conflict before the callback finishes keeps the same width.
+  On FoundationDB, a confirmed conflict after the position callback completes can
+  extend the retry count from 8 to 32 per page. These extra retries use a jittered
+  160 ms delay and must start within four seconds of the start of the message.
+  All pages share that deadline. The deadline does not cancel a commit in progress.
+  A successful full page doubles the next page up to 256.
   If a later page fails, earlier positions are still valid observations. Discard all
   pending receivers. On success, reply `ACK {}` (SI-7, CL-2), install the subscriptions
   and send any

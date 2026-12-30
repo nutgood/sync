@@ -21,6 +21,7 @@ mod socket;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::runtime::JoinHandle;
@@ -60,7 +61,7 @@ use crate::hub::{
 use crate::ratelimit::live_rate;
 use crate::state::AppState;
 use crate::store::tables;
-use crate::store::{Dir, KeyRange, ReadTx, run_read, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, WriteBudget, run_read, run_write_retries};
 use budget::Share;
 pub use budget::{Realtime, RealtimeActivity};
 use events::{EventQueue, Forwarded, Queued};
@@ -381,14 +382,82 @@ struct PendingSub {
     start: StartPosition,
 }
 
+// Keep the storage cause until the last retry. Several distinct failures
+// map to the same 503. Never log space IDs, credentials or backend messages.
+struct SubscribeFailure {
+    cause: &'static str,
+    error: ApiError,
+}
+
+impl From<StoreError> for SubscribeFailure {
+    fn from(error: StoreError) -> Self {
+        let cause = match error {
+            StoreError::Conflict => "conflict",
+            StoreError::Interrupted => "interrupted",
+            StoreError::PoolBusy => "pool_busy",
+            StoreError::Superseded => "superseded",
+            _ => "store",
+        };
+        Self {
+            cause,
+            error: error.into(),
+        }
+    }
+}
+
+impl From<ApiError> for SubscribeFailure {
+    fn from(error: ApiError) -> Self {
+        Self {
+            cause: "callback",
+            error,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SubscriptionProgress {
+    callbacks: AtomicUsize,
+    width: AtomicUsize,
+}
+
+impl SubscriptionProgress {
+    fn attempt(&self, width: usize) {
+        self.callbacks.fetch_add(1, Relaxed);
+        self.width.store(width, Relaxed);
+    }
+
+    fn failed(
+        &self,
+        stage: &str,
+        start: crate::runtime::Instant,
+        failure: SubscribeFailure,
+    ) -> ApiError {
+        if failure.error.status().is_server_error() {
+            tracing::warn!(
+                stage,
+                cause = failure.cause,
+                callbacks = self.callbacks.load(Relaxed),
+                width = self.width.load(Relaxed),
+                elapsed_ms = start.elapsed().as_millis() as u64,
+                "SUBSCRIBE failed"
+            );
+        }
+        failure.error
+    }
+}
+
 const POSITION_PAGE: usize = 256;
 
 // Every head read during an optimistic write adds a possible conflict with
-// a concurrent append. Halve the prefix after a commit conflict. An
-// earlier conflict acquiring locks retries the original page, since the
-// store can queue for those same locks before the next callback.
+// a concurrent append. A hot first space stays in every prefix. Shrink
+// by four per commit conflict so five of the nine normal attempts can run with
+// just that space. A lock conflict before the callback finishes keeps
+// the current width so the store can queue for those same locks.
 fn position_prefix(len: usize, attempt: u32) -> usize {
-    len.checked_shr(attempt).unwrap_or_default().max(1).min(len)
+    len.checked_shr(attempt.saturating_mul(2))
+        .unwrap_or_default()
+        .max(1)
+        .min(len)
 }
 
 /// One subscribed space (S-11.5).
@@ -894,7 +963,7 @@ impl Conn {
         let caller = self.caller();
         // LIVE is best effort. Check authority against the same snapshot
         // that queues the frame, even before a removal reaches this node.
-        let result = crate::store::run_write_retries(
+        let result = run_write_retries(
             self.st.meta.clone(),
             move |tx| {
                 let now = st.now_ms();
@@ -903,7 +972,7 @@ impl Conn {
                 st.coordination.send_live(tx, space, from, &frame)?;
                 Ok::<_, ApiError>(())
             },
-            0,
+            WriteBudget::Once,
         )
         .await;
         if let Err(e) = result
@@ -1002,11 +1071,25 @@ impl Conn {
         let st = self.st.clone();
         let caller = self.caller();
         let list = spaces.to_vec();
+        let start = crate::runtime::Instant::now();
+        // Two replicas can keep changing the same head and device position
+        // for the entire normal retry window. Share one deadline across the
+        // message for extra retries of optimistic commits.
+        let budget = if self.st.cfg.foundationdb.enabled() {
+            WriteBudget::Reconnect(start + Duration::from_secs(4))
+        } else {
+            WriteBudget::Standard
+        };
+        let progress = Arc::new(SubscriptionProgress::default());
+        let validation = progress.clone();
         let turn = self.share.subscribe_turn().await;
         run_read(self.st.meta.clone(), move |tx| {
-            validate_positions(tx, &st, &caller, &list, st.now_ms()).map(|_| ())
+            validation.attempt(list.len());
+            validate_positions(tx, &st, &caller, &list, st.now_ms())?;
+            Ok::<_, SubscribeFailure>(())
         })
-        .await?;
+        .await
+        .map_err(|e| progress.failed("validation", start, e))?;
         drop(turn);
         let mut pending = Vec::with_capacity(spaces.len());
         let mut remaining = spaces;
@@ -1024,33 +1107,42 @@ impl Conn {
             let caller = self.caller();
             let group = part.to_vec();
             let mut commit_attempts = 0;
+            progress.callbacks.store(0, Relaxed);
+            progress.width.store(0, Relaxed);
+            let writing = progress.clone();
             let _turn = self.share.subscribe_turn().await;
-            let starts = run_write(self.st.meta.clone(), move |tx| {
-                let group = &group[..position_prefix(group.len(), commit_attempts)];
-                let now = st.now_ms();
-                let starts = validate_positions(tx, &st, &caller, group, now)?;
-                let session = caller.ctx()?;
-                tx.prefetch_for_update(&mut group.iter().map(|s| {
-                    (
-                        tables::position::TABLE,
-                        tables::position::key(&s.space_id.0, &session.device_id),
-                    )
-                }))?;
-                for s in group {
-                    record_position(
-                        tx,
-                        &s.space_id.0,
-                        &session.account_id,
-                        &session.device_id,
-                        s.seq,
-                        now,
-                    )
-                    .map_err(|e| ApiError::from(e).space_id(s.space_id.0))?;
-                }
-                commit_attempts += 1;
-                Ok::<_, ApiError>(starts)
-            })
-            .await?;
+            let starts = run_write_retries(
+                self.st.meta.clone(),
+                move |tx| {
+                    let group = &group[..position_prefix(group.len(), commit_attempts)];
+                    writing.attempt(group.len());
+                    let now = st.now_ms();
+                    let starts = validate_positions(tx, &st, &caller, group, now)?;
+                    let session = caller.ctx()?;
+                    tx.prefetch_for_update(&mut group.iter().map(|s| {
+                        (
+                            tables::position::TABLE,
+                            tables::position::key(&s.space_id.0, &session.device_id),
+                        )
+                    }))?;
+                    for s in group {
+                        record_position(
+                            tx,
+                            &s.space_id.0,
+                            &session.account_id,
+                            &session.device_id,
+                            s.seq,
+                            now,
+                        )
+                        .map_err(|e| ApiError::from(e).space_id(s.space_id.0))?;
+                    }
+                    commit_attempts += 1;
+                    Ok::<_, SubscribeFailure>(starts)
+                },
+                budget,
+            )
+            .await
+            .map_err(|e| progress.failed("positions", start, e))?;
             // Only the committed prefix can be installed. Drop the other
             // receivers and get a fresh snapshot for the next page. Grow
             // back toward the usual width after a page without conflict.
@@ -1671,13 +1763,13 @@ mod tests {
 
     #[test]
     fn conflicting_position_pages_converge_to_a_single_space() {
-        let sizes = (0..=8)
+        let sizes = (0..=crate::store::WRITE_RETRIES)
             .map(|attempt| position_prefix(POSITION_PAGE, attempt))
             .collect::<Vec<_>>();
-        assert_eq!(sizes, [256, 128, 64, 32, 16, 8, 4, 2, 1]);
+        assert_eq!(sizes, [256, 64, 16, 4, 1, 1, 1, 1, 1]);
         for len in 1..=POSITION_PAGE {
             assert_eq!(position_prefix(len, 0), len);
-            assert_eq!(position_prefix(len, 8), 1);
+            assert_eq!(position_prefix(len, 4), 1);
             assert_eq!(position_prefix(len, u32::MAX), 1);
         }
     }

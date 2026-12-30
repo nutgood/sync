@@ -173,7 +173,7 @@ mod tests {
                 .1
             {
                 WriteOutcome::Done(res) => res,
-                WriteOutcome::Conflict => Err(StoreError::Conflict),
+                WriteOutcome::Conflict { .. } => Err(StoreError::Conflict),
             }
         });
         let start = Instant::now();

@@ -35,6 +35,7 @@ pub use foundation::FoundationStore;
 pub use keys::{K, KeyReader};
 #[cfg(not(target_arch = "wasm32"))]
 pub use postgres::{DatabaseConfig, PostgresStore};
+pub(crate) use retry::WriteBudget;
 pub use retry::WriteRetry;
 pub use sqlite::{SqliteOptions, SqliteStore};
 
@@ -862,7 +863,7 @@ impl<X: WriteTx + ?Sized> WriteTx for ConflictSpy<'_, X> {
 
 enum WriteOutcome<T, E> {
     Done(Result<T, E>),
-    Conflict,
+    Conflict { prepared: bool },
 }
 
 // Keep the callback and its typed result together until the backend has
@@ -904,7 +905,9 @@ where
 
     fn outcome(self, r: Result<(), StoreError>) -> (F, WriteOutcome<T, E>) {
         let out = match r {
-            Err(StoreError::Conflict) => WriteOutcome::Conflict,
+            Err(StoreError::Conflict) => WriteOutcome::Conflict {
+                prepared: self.ok.is_some(),
+            },
             r => WriteOutcome::Done(finish(r, self.ok, self.err)),
         };
         (self.f, out)
@@ -925,14 +928,15 @@ where
     E: From<StoreError> + Send + 'static,
     F: FnMut(&mut dyn WriteTx) -> Result<T, E> + Send + 'static,
 {
-    run_write_retries(store, f, WRITE_RETRIES).await
+    run_write_retries(store, f, WriteBudget::Standard).await
 }
 
-/// Best-effort traffic can opt out of retries, even during contention.
+/// Best-effort traffic can opt out of retries. A reconnect can reserve
+/// extra time for confirmed conflicts on a busy position.
 pub(crate) async fn run_write_retries<T, E, F>(
     store: Arc<dyn MetaStore>,
     f: F,
-    retries: u32,
+    budget: WriteBudget,
 ) -> Result<T, E>
 where
     T: Send + 'static,
@@ -943,11 +947,21 @@ where
     let mut attempt: u32 = 0;
     let mut retry = WriteRetry::default();
     loop {
+        if budget.expired(attempt) {
+            return Err(E::from(StoreError::Conflict));
+        }
         let st = Arc::clone(&store);
         retry.enter().await.map_err(E::from)?;
         let permit = admit(st.as_ref(), Work::Write).await?;
         let res = crate::runtime::blocking(move || {
             let _permit = permit;
+            if budget.expired(attempt) {
+                return (
+                    f,
+                    WriteOutcome::Done(Err(E::from(StoreError::Conflict))),
+                    retry,
+                );
+            }
             #[cfg(feature = "foundationdb")]
             let start = crate::runtime::Instant::now();
             let mut call = WriteCall {
@@ -973,8 +987,8 @@ where
         .await;
         match res {
             Ok((_, WriteOutcome::Done(r), _)) => return r,
-            Ok((back, WriteOutcome::Conflict, plan)) => {
-                let Some(delay) = plan.delay(attempt, retries) else {
+            Ok((back, WriteOutcome::Conflict { prepared }, plan)) => {
+                let Some(delay) = plan.delay(attempt, budget, prepared) else {
                     return Err(E::from(StoreError::Conflict));
                 };
                 f = back;
@@ -1213,6 +1227,35 @@ mod tests {
         assert!(s.committed.lock().unwrap().is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_survives_nine_commit_conflicts_and_commits_once() {
+        let s = flaky(WRITE_RETRIES + 1);
+        let out: Result<(), DomErr> = run_write_retries(
+            s.clone(),
+            |tx| Ok(tx.add(Table::NsUsed, b"k", 1)?),
+            WriteBudget::Reconnect(crate::runtime::Instant::now() + Duration::from_secs(4)),
+        )
+        .await;
+        assert_eq!(out, Ok(()));
+        assert_eq!(s.calls.load(Ordering::SeqCst), WRITE_RETRIES + 2);
+        assert_eq!(*s.committed.lock().unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn reconnect_only_extends_confirmed_commit_conflicts_with_time_left() {
+        let plan = WriteRetry::default();
+        let now = crate::runtime::Instant::now();
+        let expired = WriteBudget::Reconnect(now);
+        let live = WriteBudget::Reconnect(now + Duration::from_secs(4));
+        assert!(plan.delay(WRITE_RETRIES, live, true).is_some());
+        assert!(plan.delay(WRITE_RETRIES, live, false).is_none());
+        assert!(plan.delay(WRITE_RETRIES, expired, true).is_none());
+        assert!(plan.delay(32, live, true).is_none());
+        assert!(!expired.expired(WRITE_RETRIES));
+        assert!(expired.expired(WRITE_RETRIES + 1));
+        assert!(plan.delay(0, WriteBudget::Once, true).is_none());
+    }
+
     /// server.md S-3.3: a domain error aborts (rolls back) and is returned verbatim, no
     /// retry.
     #[tokio::test]
@@ -1235,6 +1278,38 @@ mod tests {
         conflicts_left: AtomicU32,
         calls: AtomicU32,
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_does_not_extend_statement_conflicts() {
+        let s = Arc::new(MidTxConflictStore {
+            conflicts_left: AtomicU32::new(WRITE_RETRIES + 1),
+            calls: AtomicU32::new(0),
+        });
+        let out: Result<(), DomErr> = run_write_retries(
+            s.clone(),
+            |tx| {
+                // Even an accidentally swallowed conflict prevents commit.
+                let _ = tx.get(Table::Blob, b"k");
+                Ok(())
+            },
+            WriteBudget::Reconnect(crate::runtime::Instant::now() + Duration::from_secs(4)),
+        )
+        .await;
+        assert_eq!(out, Err(DomErr::Store("transaction conflict".into())));
+        assert_eq!(s.calls.load(Ordering::SeqCst), WRITE_RETRIES + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_reconnect_pages_keep_only_normal_retries_after_the_cutoff() {
+        let budget = WriteBudget::Reconnect(crate::runtime::Instant::now());
+        for conflicts in [WRITE_RETRIES, WRITE_RETRIES + 1] {
+            let s = flaky(conflicts);
+            let out: Result<(), DomErr> = run_write_retries(s.clone(), |_| Ok(()), budget).await;
+            assert_eq!(out.is_ok(), conflicts == WRITE_RETRIES);
+            assert_eq!(s.calls.load(Ordering::SeqCst), WRITE_RETRIES + 1);
+        }
+    }
+
     struct MidTx<'a>(&'a MidTxConflictStore, NullTx<'a>);
     impl ReadTx for MidTx<'_> {
         fn get(&mut self, t: Table, k: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {

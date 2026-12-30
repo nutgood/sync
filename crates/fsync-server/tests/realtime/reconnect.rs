@@ -1,27 +1,37 @@
 //! Time subscription recovery independently of authentication and log transfer.
 
 use super::*;
-use fsync_server::store::tables::position;
+use fsync_server::store::{DatabaseActivity, tables::position};
 use futures_util::future::join_all;
 use std::time::Instant;
 use storage_util::{NS, put_member, r, seed_space, w};
 
 // Include all metadata writers on the two replicas, even background work.
 // This is a transaction counter, not a count of client requests retried.
+fn activity(replica: &H) -> DatabaseActivity {
+    replica
+        .srv
+        .server()
+        .state()
+        .meta
+        .cluster_store()
+        .unwrap()
+        .activity()
+}
+
 fn conflicts(writer: &H, reader: &H) -> u64 {
-    [writer, reader]
-        .map(|h| {
-            h.srv
-                .server()
-                .state()
-                .meta
-                .cluster_store()
-                .unwrap()
-                .activity()
-                .conflicts
-        })
-        .iter()
-        .sum()
+    activity(writer).conflicts + activity(reader).conflicts
+}
+
+fn changes(replica: &H, before: &DatabaseActivity) -> String {
+    let after = activity(replica);
+    format!(
+        "attempts={} conflicts={} failures={} timeouts={}",
+        after.attempts - before.attempts,
+        after.conflicts - before.conflicts,
+        after.failures - before.failures,
+        after.timeouts - before.timeouts,
+    )
 }
 
 fn report_backend(writer: &H) {
@@ -71,7 +81,11 @@ async fn list_spaces_across_replicas() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "concurrent reconnects with disposable PostgreSQL or FoundationDB and S3"]
 async fn subscribe_while_appending_across_replicas() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .try_init();
     let (writer, reader) = H::cluster_pair().await;
+    report_backend(&writer);
     let (a, s) = person(&writer, "owner@example.org").await;
     let mut idle = Vec::new();
     for _ in 0..999 {
@@ -93,13 +107,21 @@ async fn subscribe_while_appending_across_replicas() {
                 keyring_n: hot.len() - 1,
             },
         );
-        let before = conflicts(&writer, &reader);
+        let writing = activity(&writer);
+        let reading = activity(&reader);
         let start = Instant::now();
         let (ack, expected) = tokio::join!(
             async {
                 socket.send(4, Frame::Subscribe(Subscribe { spaces })).await;
                 let reply = socket.recv().await;
-                assert!(is_ack(&reply, 4), "expected ACK, got {:?}", reply.frame);
+                assert!(
+                    is_ack(&reply, 4),
+                    "expected ACK, got {:?} at index {index} after {:?}, reader [{}], writer [{}]",
+                    reply.frame,
+                    start.elapsed(),
+                    changes(&reader, &reading),
+                    changes(&writer, &writing),
+                );
                 start.elapsed()
             },
             async {
@@ -110,7 +132,7 @@ async fn subscribe_while_appending_across_replicas() {
                 expected
             }
         );
-        let count = conflicts(&writer, &reader) - before;
+        let count = conflicts(&writer, &reader) - writing.conflicts - reading.conflicts;
         let mut received = Vec::new();
         while received.len() < expected.len() {
             let frame = socket.recv().await.frame;
