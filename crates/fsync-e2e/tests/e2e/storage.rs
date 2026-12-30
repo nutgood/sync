@@ -2216,9 +2216,6 @@ async fn empty_bucket_folder(
     published(env, space).await;
 }
 
-/// A storage service can lose the response after accepting our write.
-/// A later edit, rename or deletion must not resurrect the old path or
-/// introduce an extra head. Actual changes on the mount still import.
 #[cfg(target_os = "linux")]
 async fn check_native_rows(env: &TestEnv, id: SpaceId, writing: usize) {
     use fsync_server::store::{Dir, KeyRange, Table};
@@ -2252,6 +2249,10 @@ async fn check_native_rows(env: &TestEnv, id: SpaceId, writing: usize) {
     .unwrap();
 }
 
+/// A storage service can lose the response after accepting our write.
+/// A later edit, rename or deletion must not resurrect the old path or
+/// introduce an extra head. Actual changes on the mount still import.
+#[cfg(target_os = "linux")]
 async fn interrupted_exports(
     env: &TestEnv,
     space: &fsync_client::Space,
