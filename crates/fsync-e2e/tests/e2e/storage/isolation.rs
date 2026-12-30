@@ -892,6 +892,71 @@ fn constant_temporary_files_cannot_starve_edits_and_deletions() {
 }
 
 #[test]
+fn an_interrupted_export_follows_its_renamed_parent() {
+    run_local(async { moved_while_stopped(true).await });
+}
+
+#[test]
+fn an_interrupted_export_follows_its_renamed_file() {
+    run_local(async { moved_while_stopped(false).await });
+}
+
+async fn moved_while_stopped(parent: bool) {
+    let n = Native::start_on(test_mount()).await;
+    for existing in [false, true] {
+        // The same bytes also occur elsewhere. Only a file identity or a
+        // known parent may establish which path has the pending write.
+        let dir = if existing { "edit" } else { "new" };
+        let name = format!("{dir}/note");
+        let path = format!("/{name}");
+        n.write(&format!("{dir}/keep"), b"existing child");
+        if existing {
+            n.write(&name, b"original");
+        }
+        n.published().await;
+        let file = put(&n.space, &path, b"intermediate").await;
+        n.device.flush().await;
+        let (landed, lose_reply) = n.env.server.pause_native_write(n.space.id().0);
+        let stop = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), landed)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n.external(&name).unwrap(), b"intermediate");
+            drop(lose_reply);
+        };
+        tokio::join!(native_scan(&n.env, &n.space), stop);
+        let dest = if parent {
+            fs::rename(n.root.join(dir), n.root.join(format!("moved-{dir}"))).unwrap();
+            format!("moved-{dir}/note")
+        } else {
+            let new = format!("{dir}/renamed");
+            fs::rename(n.root.join(&name), n.root.join(&new)).unwrap();
+            new
+        };
+        let other = format!("also-{dir}.txt");
+        n.write(&other, b"intermediate");
+        put(&n.space, &path, b"latest").await;
+        n.published().await;
+        let moved = n.space.node(&format!("/{dest}")).await.unwrap().unwrap();
+        assert_eq!(moved.id(), file.id(), "{dest} retains its history");
+        assert_eq!(moved.conflicts().await.unwrap().len(), 1);
+        assert_eq!(n.external(&dest).unwrap(), b"latest");
+        assert!(n.space.node(&path).await.unwrap().is_none());
+        assert_eq!(
+            n.drive(&format!("/{other}")).await.unwrap(),
+            b"intermediate"
+        );
+        let folder = if parent {
+            format!("/moved-{dir}")
+        } else {
+            format!("/{dir}")
+        };
+        assert_eq!(n.space.list(&folder).await.unwrap().len(), 2);
+    }
+}
+
+#[test]
 fn renamed_folders_keep_changes_made_inside_them() {
     run_local(async {
         let n = Native::start().await;

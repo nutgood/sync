@@ -1032,56 +1032,58 @@ impl Pass<'_> {
     /// reply. Establish what landed before resolving names or importing
     /// changes, independently of the current Drive version and path.
     async fn recover_exports(&mut self, interrupted: Vec<Writing>) -> Checked<()> {
+        let moved = renames::moved_exports(&interrupted, &self.previous, &self.disk);
         for intent in interrupted {
-            let path = &intent.path;
-            if self.uncertain(path) {
+            let old = &intent.path;
+            let path = moved.get(old).unwrap_or(old);
+            if self.uncertain(path) || self.uncertain(old) {
                 self.blocked.insert(path, None);
+                self.blocked.insert(old, None);
                 self.recheck = true;
                 continue;
             }
-            let external = match self.disk.get(path) {
-                // A refusal or crash before the atomic switch. If the
-                // intended digest was already there, the version or node
-                // alone may have changed and still needs a receipt.
-                Some(ext)
-                    if self
-                        .previous
-                        .get(path)
-                        .is_some_and(|r| &r.external == ext && r.digest != intent.digest) =>
-                {
-                    Ok(None)
-                }
-                Some(ext) if !ext.folder => self
-                    .tree
-                    .read(path, ext)
-                    .await
-                    .map(|bytes| (bytes.digest == intent.digest).then(|| ext.clone())),
-                Some(_) => Ok(None),
-                None => self.tree.confirm_missing(path).await.map(|()| None),
-            };
+            let external = self.find_export(&intent, path).await;
             match external {
                 Ok(Some(external)) => {
-                    let receipt = Receipt {
-                        path: intent.path.clone(),
-                        node: intent.node,
-                        version: Some(intent.version),
-                        external,
-                        digest: intent.digest,
-                        missing: false,
-                    };
+                    // Establish the original path first. Ordinary rename
+                    // handling moves it, even if we stop again in between.
+                    let receipt = intent.receipt(external);
                     self.lease
                         .finish_exports(std::slice::from_ref(&receipt))
                         .await?;
                     self.previous.insert(intent.path, receipt);
                 }
-                Ok(None) => self.lease.abandon_export(path).await?,
+                Ok(None) => self.lease.abandon_export(old).await?,
                 Err(e) => {
                     self.isolate(path, e).await?;
+                    self.blocked.insert(old, None);
                     self.recheck = true;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn find_export(&self, intent: &Writing, path: &str) -> Checked<Option<Revision>> {
+        let Some(ext) = self.disk.get(path) else {
+            self.tree.confirm_missing(path).await?;
+            return Ok(None);
+        };
+        // A refusal or crash before the atomic switch. If the intended
+        // digest was already there, the version alone may have changed.
+        if ext.folder
+            || self
+                .previous
+                .get(path)
+                .is_some_and(|r| &r.external == ext && r.digest != intent.digest)
+        {
+            return Ok(None);
+        }
+        if path != intent.path {
+            self.tree.confirm_renamed(&intent.path, path).await?;
+        }
+        let bytes = self.tree.read(path, ext).await?;
+        Ok((bytes.digest == intent.digest).then(|| ext.clone()))
     }
 
     async fn export_file(&self, path: &str) -> Checked<Receipt> {
@@ -1099,27 +1101,17 @@ impl Pass<'_> {
             })
             .transpose()?;
         let bytes = content(&self.tree, &self.space, item).await?;
-        self.lease
-            .begin_export(Writing {
+        let version = item.version.ok_or(Failure::Changed)?;
+        let record = |staged| {
+            self.lease.begin_export(Writing {
                 path: path.into(),
                 node: item.id,
-                version: item.version.ok_or(Failure::Changed)?,
+                version,
                 digest: bytes.digest,
+                staged,
             })
-            .await?;
-        let external = match self.tree.change(path, expected, Some(&bytes)).await {
-            Ok(Some(revision)) => revision,
-            Ok(None) => return Err(Failure::Changed),
-            // These refusals occur while preparing the private stage,
-            // before changing the visible path. Other errors may have
-            // lost a reply and must retain the intent.
-            #[cfg(target_os = "linux")]
-            Err(why @ (Failure::Ownership | Failure::Permissions)) => {
-                self.lease.abandon_export(path).await?;
-                return Err(why);
-            }
-            Err(why) => return Err(why),
         };
+        let external = self.tree.export(path, expected, &bytes, record).await?;
         #[cfg(feature = "testing")]
         self.lease.after_write().await?;
         Ok(Receipt {

@@ -396,6 +396,7 @@ impl Watch {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub fn skipped(&self, rule: &str) -> Checked<()> {
         self.check()?;
         let mut tally = self.counters();
@@ -725,6 +726,25 @@ impl Tree {
             #[cfg(target_os = "linux")]
             Self::Disk(f) => f.read(path, expected),
             Self::S3(s) => s.read(path, expected).await,
+        }
+    }
+
+    pub async fn export<F: Future<Output = Checked<()>>>(
+        &self,
+        path: &str,
+        expected: Option<(&Revision, Digest)>,
+        bytes: &Staged,
+        record: impl FnOnce(Option<Revision>) -> F,
+    ) -> Checked<Revision> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.export(path, expected, bytes, |r| record(Some(r))).await,
+            Self::S3(s) => {
+                record(None).await?;
+                s.change(path, expected, Some(bytes))
+                    .await?
+                    .ok_or(Failure::Changed)
+            }
         }
     }
 

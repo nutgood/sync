@@ -32,6 +32,23 @@ pub(super) struct Writing {
     pub node: NodeId,
     pub version: VersionId,
     pub digest: Digest,
+    /// Disk stages keep their identity across a rename. Older records and
+    /// object stores can only be checked at the original path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged: Option<Revision>,
+}
+
+impl Writing {
+    pub(super) fn receipt(&self, external: Revision) -> Receipt {
+        Receipt {
+            path: self.path.clone(),
+            node: self.node,
+            version: Some(self.version),
+            external,
+            digest: self.digest,
+            missing: false,
+        }
+    }
 }
 
 pub(super) const WRITING: &[u8] = b"native/writing/1/";

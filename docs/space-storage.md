@@ -259,13 +259,18 @@ Drive can hold `Report.txt` beside `report.txt`, but such a volume can't. Sync
 publishes one of them and reports the other until you rename it. It never
 replaces one with the other.
 
-Sync follows an outside rename by the file's identity on disk. Some NFS and SMB
-mounts don't report creation times, and can give the identity of a deleted
+Sync follows an outside rename by the file's identity on disk. It records that
+identity before a new file becomes visible. If the server stops during a write
+and someone renames the file or its folder, Sync checks the identity and bytes
+before recovering the write. A second file with the same contents keeps its
+own history.
+
+Some NFS and SMB mounts don't report creation times and can give the identity of a deleted
 file to a new one. There Sync only follows a file whose size, mode and
 modification time still match, and a folder that was empty or still holds one
-of its files. If you rename a file and edit it before the next scan, the
-earlier file goes to Trash with its history and the new name becomes a
-separate item.
+of its files. On those mounts, if you rename a file and edit it before the
+next scan, the earlier file goes to Trash with its history and the new name
+becomes a separate item.
 
 ### Share a mounted folder with everyone
 

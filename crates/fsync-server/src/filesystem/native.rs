@@ -176,6 +176,15 @@ fn vacant(dir: &File, names: &[&str]) -> Checked<bool> {
     Ok(true)
 }
 
+/// A private stage can be identified before it takes its public name.
+/// Preserve the opened parent across the database commit.
+struct Change<'a> {
+    dir: File,
+    name: &'a str,
+    original: Option<(Stamp, Digest)>,
+    incoming: Option<(Stamp, Digest)>,
+}
+
 pub(crate) struct Files {
     pub scratch: tempfile::TempDir,
     disk: Disk,
@@ -185,6 +194,8 @@ pub(crate) struct Files {
     source: Option<PathBuf>,
     work: File,
     stage: File,
+    // Siblings can download in parallel but share one stage and journal.
+    exporting: tokio::sync::Mutex<()>,
     medium: Option<Mount>,
     names: names::Names,
     smb: Option<spelling::Smb>,
@@ -302,6 +313,7 @@ impl Files {
             untried: AtomicBool::new(initialize),
             attached: matches!(mode, Open::Attached(_)),
             stage,
+            exporting: tokio::sync::Mutex::new(()),
             medium,
             scratch,
             disk,
@@ -839,8 +851,50 @@ impl Files {
         expected: Option<(&Revision, Digest)>,
         next: Option<&Staged>,
     ) -> Checked<Option<Revision>> {
+        let Some(change) = self.prepare(path, expected, next)? else {
+            return Ok(None);
+        };
+        self.install(path, change)
+    }
+
+    /// Record the physical identity of the staged file in the existing
+    /// intent before making the file visible. If the mount is renamed
+    /// while we wait, don't apply a write to a different directory.
+    pub async fn export<F: Future<Output = Checked<()>>>(
+        &self,
+        path: &str,
+        expected: Option<(&Revision, Digest)>,
+        next: &Staged,
+        record: impl FnOnce(Revision) -> F,
+    ) -> Checked<Revision> {
+        let _slot = self.exporting.lock().await;
+        let result = async {
+            let change = self
+                .prepare(path, expected, Some(next))?
+                .ok_or(Failure::Changed)?;
+            let (stamp, _) = change.incoming.as_ref().ok_or(Failure::Changed)?;
+            record(revision(stamp)).await?;
+            let (parent, _) = self.parent(path)?;
+            if !Stamp::require(&change.dir)?.matches_identity(&Stamp::require(&parent)?) {
+                return Err(Failure::Changed);
+            }
+            self.install(path, change)?.ok_or(Failure::Changed)
+        }
+        .await;
+        result.or_else(|e| {
+            self.recover().map_err(|_| Failure::Interrupted)?;
+            Err(e)
+        })
+    }
+
+    fn prepare<'a>(
+        &self,
+        path: &'a str,
+        expected: Option<(&Revision, Digest)>,
+        next: Option<&Staged>,
+    ) -> Checked<Option<Change<'a>>> {
         let (dir, name) = self.parent(path)?;
-        let original = if let Some((want, _)) = expected {
+        let original = if let Some((want, digest)) = expected {
             let observed = paths::current(&dir, name)?.ok_or(Failure::Changed)?;
             if revision(&observed) != *want {
                 return Err(Failure::Changed);
@@ -864,7 +918,7 @@ impl Files {
                 }
                 return Ok(None);
             }
-            Some(observed)
+            Some((observed, digest))
         } else {
             self.claim(path, &dir, name)
                 .and_then(|()| Ok(paths::absent(&dir, name)?))
@@ -875,7 +929,7 @@ impl Files {
         let incoming = if let Some(data) = next {
             let existing = original
                 .as_ref()
-                .map(|stamp| paths::regular(&dir, name, stamp))
+                .map(|(stamp, _)| paths::regular(&dir, name, stamp))
                 .transpose()?;
             let mut stage = paths::exclusive(&self.stage, "incoming")?;
             if std::io::copy(&mut data.reader()?, &mut stage)? != data.size {
@@ -884,18 +938,34 @@ impl Files {
             access::inherit(&stage, &dir, existing.as_ref())?;
             stage.sync_all()?;
             self.stage.sync_all()?;
-            Some(Stamp::require(&stage)?)
+            Some((Stamp::require(&stage)?, data.digest))
         } else {
             None
         };
 
+        Ok(Some(Change {
+            dir,
+            name,
+            original,
+            incoming,
+        }))
+    }
+
+    fn install(&self, path: &str, change: Change<'_>) -> Checked<Option<Revision>> {
+        let Change {
+            dir,
+            name,
+            original,
+            incoming,
+        } = change;
         let displaced = token()?;
-        if let (Some((_, hash)), Some(original)) = (expected, original) {
+        let replacing = original.is_some();
+        if let Some((original, hash)) = original {
             self.journal(&Intent {
                 path: path.to_owned(),
                 displaced: displaced.clone(),
                 original: hash,
-                replacement: next.map(|f| f.digest),
+                replacement: incoming.as_ref().map(|(_, digest)| *digest),
                 parent: Some(Stamp::require(&dir)?.identity),
             })?;
             if paths::current(&dir, name)?.as_ref() != Some(&original) {
@@ -912,7 +982,7 @@ impl Files {
                 return Err(Failure::Changed);
             }
         }
-        let after = if let Some(stamp) = incoming {
+        let after = if let Some((stamp, expected)) = incoming {
             if let Err(e) = paths::move_exclusive(&self.stage, "incoming", &dir, name, &stamp) {
                 self.recover()?;
                 return Err(e.into());
@@ -921,7 +991,7 @@ impl Files {
             self.stage.sync_all()?;
             let actual = paths::current(&dir, name)?.ok_or(Failure::Changed)?;
             if !stamp.same_after_rename(&actual)
-                || Some(digest(&paths::regular(&dir, name, &actual)?)?) != next.map(|v| v.digest)
+                || digest(&paths::regular(&dir, name, &actual)?)? != expected
             {
                 self.recover()?;
                 return Err(Failure::Changed);
@@ -930,12 +1000,12 @@ impl Files {
         } else {
             None
         };
-        if expected.is_some() {
+        if replacing {
             paths::unlink(&self.stage, &displaced)?;
             self.stage.sync_all()?;
             self.clear()?;
         }
-        if next.is_none() {
+        if after.is_none() {
             self.names.forget(path)?;
         }
         self.mounted()?;

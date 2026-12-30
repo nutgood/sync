@@ -19,7 +19,9 @@ pub(super) fn matching(previous: &History, disk: &Snapshot) -> Vec<(String, Stri
         }
     }
     for (path, ext) in disk {
-        if !previous.contains_key(path) && !ext.identity.is_empty() {
+        if missing.contains_key(&(ext.folder, ext.identity.as_str()))
+            && !previous.contains_key(path)
+        {
             appeared
                 .entry((ext.folder, ext.identity.as_str()))
                 .or_insert_with(Vec::new)
@@ -58,6 +60,28 @@ pub(super) fn matching(previous: &History, disk: &Snapshot) -> Vec<(String, Stri
     }
     moves.sort();
     moves
+}
+
+/// Only a unique stage identity can follow a write to another name.
+/// The caller also verifies the digest before accepting its receipt.
+pub(super) fn moved_exports(
+    intents: &[Writing],
+    previous: &History,
+    disk: &Snapshot,
+) -> BTreeMap<String, String> {
+    let missing: History = intents
+        .iter()
+        .filter(|i| !disk.contains_key(&i.path))
+        .filter_map(|i| Some((i.path.clone(), i.receipt(i.staged.clone()?))))
+        .collect();
+    if missing.is_empty() {
+        return BTreeMap::new();
+    }
+    matching(&missing, disk)
+        .into_iter()
+        .filter(|(new, _)| !previous.contains_key(new))
+        .map(|(new, old)| (old, new))
+        .collect()
 }
 
 impl Pass<'_> {
