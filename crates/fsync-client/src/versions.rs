@@ -27,19 +27,32 @@ pub(crate) async fn record_of(
     s: &SpaceId,
     v: &VersionId,
 ) -> Result<Option<VersionRecord>, Error> {
-    let Some(loc) = inner
-        .db
-        .get(table::VERSION_IDX, &version_idx_key(s, v))
-        .await?
-    else {
-        return Ok(None);
-    };
-    let (node, seq, idx) = parse_version_idx_value(&loc)
-        .ok_or_else(|| Error::Store(crate::host::StoreError::Corrupt("version_idx".into())))?;
-    Ok(inner
-        .db
-        .get_rec::<VersionRecord>(table::VERSION, &version_key(s, &node, seq, idx))
-        .await?)
+    // A receipt can move a staged row to its log position between these
+    // two reads. The provisional tree has no wrapped file key to fall back
+    // to. Follow the move once, keeping the requested version fixed.
+    let key = version_idx_key(s, v);
+    let mut previous = None;
+    for _ in 0..2 {
+        let Some(loc) = inner.db.get(table::VERSION_IDX, &key).await? else {
+            break;
+        };
+        if previous.as_ref() == Some(&loc) {
+            break;
+        }
+        let (node, seq, idx) = parse_version_idx_value(&loc)
+            .ok_or_else(|| Error::Store(crate::host::StoreError::Corrupt("version_idx".into())))?;
+        if let Some(row) = inner
+            .db
+            .get_rec::<VersionRecord>(table::VERSION, &version_key(s, &node, seq, idx))
+            .await?
+            && row.node_id == node
+            && row.version_id == *v
+        {
+            return Ok(Some(row));
+        }
+        previous = Some(loc);
+    }
+    Ok(None)
 }
 
 /// Every version record of `node` (committed and local), as `(key seq, op index, record)`.
@@ -217,9 +230,8 @@ fn info_of_head(rec: &NodeRecord, h: &Head) -> VersionInfo {
     }
 }
 
-/// Point lookup for a version-bound read. The index covers both local and
-/// committed writes. Check both IDs because acknowledgement may move the
-/// local record between the index and record reads.
+/// Point lookup for a version-bound read. A version on another node is
+/// not part of this node's history.
 pub(crate) async fn at(
     inner: &Inner,
     space: &SpaceId,
@@ -229,7 +241,6 @@ pub(crate) async fn at(
 ) -> Result<VersionInfo, Error> {
     if let Some(r) = record_of(inner, space, &id).await?
         && r.node_id == node
-        && r.version_id == id
     {
         let current = state.record(node).await.map_err(terr)?;
         if current.as_ref().is_some_and(crate::trash::discarded) {

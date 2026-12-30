@@ -62,6 +62,72 @@ fn version_lookup_does_not_walk_the_file_history() {
 }
 
 #[test]
+fn a_preview_can_read_a_version_while_its_upload_is_confirmed() {
+    preview_during_confirmation("/empty.dot", b"graph {}");
+    preview_during_confirmation("/preview.webm", &data(13, 2_600_000));
+}
+
+fn preview_during_confirmation(path: &str, original: &[u8]) {
+    use futures::FutureExt;
+
+    let srv = server();
+    let store = crate::testing::CountingStore::default();
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(crate::testing::TestIdTokens::new("preview@example.org"));
+    let sync = block_on(Sync::open(crate::testing::config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let file = put(&space, path, original.to_vec());
+    let version = block_on(file.versions()).unwrap()[0].id;
+    let revision = block_on(file.at(version)).unwrap();
+    store.version_scans.set(0);
+    store.yield_version_index.set(true);
+    let mut stream = file.read_current_range(version, (0, 8));
+    let mut read = Box::pin(stream.read_to_end());
+    assert!(read.as_mut().now_or_never().is_none());
+    assert!(!store.yield_version_index.get());
+    store.yield_version_index.set(true);
+    let mut full = Box::pin(revision.read_all());
+    assert!(full.as_mut().now_or_never().is_none());
+    assert!(!store.yield_version_index.get());
+    // Both reads captured the local slot. Confirm the upload and make a
+    // different version current before resuming either of them.
+    block_on(sync.flush()).unwrap();
+    put(&space, path, b"replacement".to_vec());
+    assert_eq!(block_on(read).unwrap(), &original[..8]);
+    assert_eq!(block_on(full).unwrap(), original);
+    assert_eq!(store.version_scans.get(), 0);
+    assert_eq!(block_on(file.read_all()).unwrap(), b"replacement");
+}
+
+#[test]
+fn a_stale_index_cannot_substitute_another_revision_of_the_same_file() {
+    use crate::store::{table::VERSION_IDX, version_idx_key};
+
+    let (_, sync, space) = setup("stale@example.org");
+    let file = put(&space, "/note", b"original".to_vec());
+    let old = block_on(file.versions()).unwrap()[0].id;
+    put(&space, "/note", b"replacement".to_vec());
+    block_on(sync.flush()).unwrap();
+    let new = block_on(file.versions()).unwrap()[0].id;
+    assert_ne!(old, new);
+    let db = &sync.inner.db;
+    let slot = block_on(db.get(VERSION_IDX, &version_idx_key(&space.id(), &new)))
+        .unwrap()
+        .unwrap();
+    let mut batch = crate::host::WriteBatch::default();
+    batch.put(VERSION_IDX, version_idx_key(&space.id(), &old), slot);
+    block_on(db.commit(batch)).unwrap();
+    assert!(
+        block_on(crate::versions::record_of(&sync.inner, &space.id(), &old))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(block_on(file.read_all()).unwrap(), b"replacement");
+}
+
+#[test]
 fn a_sized_download_keeps_its_original_revision() {
     let (_, sync, space) = setup("snapshot@example.org");
     let node = put(&space, "/small", b"first".to_vec());

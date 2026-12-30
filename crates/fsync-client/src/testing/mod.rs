@@ -104,6 +104,8 @@ type Blob = (crate::host::BlobKind, [u8; 32]);
 #[derive(Clone, Default)]
 pub(crate) struct CountingStore {
     pub yield_intent_read: bool,
+    /// Pause once after fetching a version's location, before reading its row.
+    pub yield_version_index: Rc<Cell<bool>>,
     /// Model a durable IndexedDB commit whose completion callback is delayed.
     pub delay_log_reply: Rc<Cell<bool>>,
     pub delay_outbox_reply: Rc<Cell<bool>>,
@@ -147,6 +149,9 @@ impl crate::host::LocalStore for CountingStore {
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, crate::host::StoreError> {
         let result = self.inner.get(table, key).await;
+        if table == crate::store::table::VERSION_IDX && self.yield_version_index.replace(false) {
+            yield_now().await;
+        }
         if self.yield_intent_read
             && table == crate::store::table::META
             && key == crate::store::meta_key::NEXT_INTENT
