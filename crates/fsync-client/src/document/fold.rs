@@ -6,7 +6,7 @@ use fsync_document::Replica;
 use fsync_proto::op::{DOC_ENGINE, OpKind, PayloadBody, unpad_payload};
 use fsync_tree::{Input, NoEffect, OpPos, Outcome, TreeState, kind};
 
-use super::snapshot;
+use super::{Frontier, snapshot};
 use crate::inner::{Inner, SpaceCell};
 use crate::tree::{ClientPages, terr};
 use crate::{DeviceId, Error, Event, NodeId, SpaceId, WriteBatch};
@@ -16,12 +16,19 @@ pub(crate) struct Fold {
     changed: BTreeMap<NodeId, Replica>,
     archives: WriteBatch,
     epoch: u32,
+    /// What this device had written to a document whose content was copied
+    /// into a new history. The copy no longer names those operations.
+    copied: BTreeMap<NodeId, Frontier>,
 }
 
 impl Fold {
     /// The replica this fold produced, if it changed the document.
     pub(super) fn replica(&self, node: NodeId) -> Option<&Replica> {
         self.changed.get(&node)
+    }
+
+    pub(super) fn copied(&self, node: NodeId) -> Option<&Frontier> {
+        self.copied.get(&node)
     }
 
     pub(super) fn archives(&self) -> &WriteBatch {
@@ -71,6 +78,12 @@ impl Fold {
                 };
                 cut.archive(&mut self.archives, id, &record, &previous, live);
                 let replacement = if live && record.doc.is_some() {
+                    if let Ok(me) = inner.ready_identity() {
+                        self.copied
+                            .entry(id)
+                            .or_default()
+                            .extend(previous.frontier_of(me.device_id()));
+                    }
                     cut.copy(id, &previous)?
                 } else {
                     Replica::default()

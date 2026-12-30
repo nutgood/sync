@@ -730,8 +730,13 @@ async fn install(
     rec.tree_last = None;
     rec.pending_docs = Vec::new();
     let mut b = WriteBatch::default();
+    let mut receipts = Receipts::default();
     let folded = crate::document::fold::Fold::default();
     history::keep_replaced(inner, cell, &tree.state, &folded, Scope::Base, &mut b).await?;
+    if !rules::current(inner, cell).await? {
+        let (next, seq) = (&tree.state, rec.seq);
+        history::settle_restored(inner, cell, next, &folded, seq, &mut receipts, &mut b).await?;
+    }
     for t in [table::DEV_SEQ, table::TREE_OVERLAY, table::BATCH_LOG] {
         for (k, _) in inner.db.scan_prefix(t, &s.0).await? {
             b.delete(t, k);
@@ -758,7 +763,6 @@ async fn install(
             c.info.head.0.to_vec(),
         );
     }
-    let mut receipts = Receipts::default();
     if let Some(slot) = extension.orphan {
         b.delete(table::OWN_BATCH, crate::store::own_batch_key(&s, slot));
     }
@@ -1071,8 +1075,14 @@ async fn rebase(
     let base_seq = base.map_or(0, |b| b.seq);
     let documents = fold(inner, cell, &view, &mut t.state, base_seq, rec.seq).await?;
     let mut b = WriteBatch::default();
-    if !rules::current(inner, cell).await? || scope == Scope::Base {
+    let mut receipts = Receipts::default();
+    let upgrade = !rules::current(inner, cell).await?;
+    if upgrade || scope == Scope::Base {
         history::keep_replaced(inner, cell, &t.state, &documents, scope, &mut b).await?;
+    }
+    if upgrade {
+        let (next, seq) = (&t.state, rec.seq);
+        history::settle_restored(inner, cell, next, &documents, seq, &mut receipts, &mut b).await?;
     }
     documents.persist(&mut b, s);
     b.delete_range(
@@ -1098,7 +1108,7 @@ async fn rebase(
     crate::tree::invalidate(cell);
     rules::replayed(inner, cell);
     inner.pins.wake();
-    Ok(())
+    receipts.finish(inner, s).await
 }
 
 /// [`process`] after records were verified. The log and the tree are good even

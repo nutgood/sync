@@ -557,6 +557,19 @@ fn export_local(doc: &LoroDoc, mode: ExportMode<'_>) -> Result<Vec<u8>> {
     doc.export(mode).map_err(|_| Error::Engine)
 }
 
+/// The peer of one signed update and the exclusive end of its operations.
+pub fn update_end(update: &[u8]) -> Result<(u64, i32)> {
+    isolated(|| {
+        cost::measure(update, max_cost())?;
+        let meta = LoroDoc::decode_import_blob_meta(update, true).map_err(|_| Error::Invalid)?;
+        let mut ends = meta.partial_end_vv.iter();
+        match (ends.next(), ends.next()) {
+            (Some((&peer, &end)), None) => Ok((peer, end)),
+            _ => Err(Error::Invalid),
+        }
+    })
+}
+
 impl Replica {
     // These bytes have already passed verification. Only restore() judges
     // bytes supplied from outside this instance.
@@ -572,6 +585,16 @@ impl Replica {
     /// Current visible state.
     pub fn content(&self) -> &Content {
         &self.content
+    }
+
+    /// The part of the frontier that this author wrote.
+    pub fn frontier_of(&self, author: DeviceId) -> Frontier {
+        self.content
+            .frontier
+            .iter()
+            .filter(|(peer, _)| self.owners.get(peer) == Some(&author))
+            .map(|(&peer, &end)| (peer, end))
+            .collect()
     }
 
     /// Digest of canonical visible state and the ordered, owner-bound version vector.

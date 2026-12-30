@@ -561,6 +561,90 @@ fn an_old_copy_that_does_not_open_is_kept_and_does_not_block_the_rebuild() {
     assert_eq!(old.text(), long + "one");
 }
 
+/// The old build refused this device's own edits after they were sent, and
+/// kept them for recovery. One of them is in the document again.
+#[test]
+fn an_edit_that_is_valid_again_is_no_longer_listed_as_a_conflict() {
+    for cut in [false, true] {
+        let (srv, store, sync, space) = laptop();
+        for path in ["/plan", "/other", "/trashed"] {
+            type_text(&block_on(space.doc(path)).unwrap(), "one");
+        }
+        block_on(sync.flush()).unwrap();
+        let mut updates = Vec::new();
+        for path in ["/plan", "/other", "/trashed"] {
+            type_text(&block_on(space.doc(path)).unwrap(), "two ");
+            updates.extend(queued(&space));
+            // It is valid when it leaves. The reply gets lost, and what the
+            // old build finds in the log is too much for it by then.
+            let before = srv.log_len(&space.id());
+            let (log, id) = (srv.clone(), space.id());
+            srv.set_break_after(move |_| log.log_len(&id) > before);
+            assert!(matches!(block_on(sync.flush()), Err(Error::Offline)));
+            srv.set_break_after(|_| false);
+            test_reject(updates.clone());
+            block_on(sync.flush()).unwrap();
+            test_reject(Vec::new());
+        }
+        assert_eq!(text(&space, "/plan"), "one");
+        let held = block_on(space.pending()).unwrap();
+        assert_eq!(held.len(), 3);
+        for write in &held {
+            assert_eq!(write.blocked.as_ref().unwrap().as_str(), "write_conflict");
+        }
+        test_reject(updates.clone());
+        let trashed = block_on(space.node("/trashed")).unwrap().unwrap();
+        block_on(trashed.delete()).unwrap();
+        if cut {
+            // The content was copied into a history without this edit. Refuse
+            // the checkpoint after it, so that the replay starts before.
+            let refuse = |part: &'static str| {
+                srv.set_intercept(move |r| {
+                    r.url.contains(part).then(|| crate::HttpResponse {
+                        status: 503,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    })
+                });
+            };
+            refuse("/chunks/");
+            crate::document::verification_tests::grant_without_history(&srv, &sync, &space);
+            refuse("/v1/keyring");
+            block_on(space.mkdir("/after")).unwrap();
+        }
+        block_on(sync.flush()).unwrap();
+        srv.set_intercept(|_| None);
+        assert_eq!(position(&space).1, None);
+        as_older_build(&space);
+        drop((trashed, sync));
+
+        // These rules still refuse the edit of the second document.
+        test_reject(vec![updates[1].clone()]);
+        let sync = open(&srv, &store, USER, "laptop");
+        let space = block_on(sync.space_by_id(space.id())).unwrap();
+        let mut events = sync.events();
+        block_on(sync.flush()).unwrap();
+        assert_eq!((cut, text(&space, "/plan")), (cut, "two one".into()));
+        assert_eq!(text(&space, "/other"), "one");
+        let left = block_on(space.pending()).unwrap();
+        // Text in Trash is not in anyone's view, so its copy stays as well.
+        let ids: Vec<_> = left.iter().map(|w| w.intent).collect();
+        assert_eq!(ids, [held[1].intent, held[2].intent], "{cut}");
+        assert_eq!(sync.status().blocked.len(), 2);
+        let settled = std::iter::from_fn(|| events.try_next())
+            .filter(|e| matches!(e, crate::Event::WriteCommitted { intent, .. } if *intent == held[0].intent))
+            .count();
+        assert_eq!(settled, 1);
+        assert!(matches!(
+            block_on(sync.pending_document(space.id(), held[0].intent)),
+            Err(Error::NotFound)
+        ));
+        let draft = block_on(sync.pending_document(space.id(), held[1].intent)).unwrap();
+        assert_eq!(draft.text(), "two one");
+        test_reject(Vec::new());
+    }
+}
+
 /// A build without the cost limit let one history grow past anything this one
 /// writes, and it is the base now. New edits end there, not the whole sync.
 #[test]

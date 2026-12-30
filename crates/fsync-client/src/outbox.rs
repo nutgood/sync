@@ -647,6 +647,17 @@ fn recovery_only(i: &Intent) -> bool {
         )
 }
 
+/// Document edits that reached the log but had no effect there.
+pub(crate) async fn rejected_edits(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, Error> {
+    let mut rows = intents(inner, s).await?;
+    rows.retain(|i| {
+        recovery_only(i)
+            && i.blocked.as_deref() == Some(WRITE_CONFLICT)
+            && crate::document::has_draft(i)
+    });
+    Ok(rows)
+}
+
 pub(crate) async fn active_intents(inner: &Inner, s: &SpaceId) -> Result<Vec<Intent>, Error> {
     let mut rows = intents(inner, s).await?;
     rows.retain(|i| !recovery_only(i));

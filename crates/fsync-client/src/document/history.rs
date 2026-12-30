@@ -14,6 +14,7 @@ use super::{snapshot, tags};
 use crate::host::WriteOp;
 use crate::inner::{Inner, SpaceCell};
 use crate::keyring::keys::Deriver;
+use crate::log::receipts::Receipts;
 use crate::store::{PlainOp, decode_overlay_value, put_rec, table};
 use crate::tree::{ClientPages, terr};
 use crate::{DeviceId, Error, NodeId, SpaceId, StoreError, WriteBatch};
@@ -336,6 +337,47 @@ async fn keep_document(
     }
     if replica.is_none_or(|(replica, _)| !contains(&replica, old)) {
         keep(inner, out, cell.id, node, old).await?;
+    }
+    Ok(())
+}
+
+/// An earlier build set edits of this device aside as conflicts, but these
+/// rules accept them, so `next` contains them. Settle those entries, or they
+/// would ask someone to recover text that is already there. Others stay.
+pub(crate) async fn settle_restored(
+    inner: &Inner,
+    cell: &SpaceCell,
+    next: &TreeState<ClientPages>,
+    folded: &super::fold::Fold,
+    seq: u64,
+    receipts: &mut Receipts,
+    out: &mut WriteBatch,
+) -> Result<(), Error> {
+    let Ok(me) = inner.ready_identity() else {
+        return Ok(());
+    };
+    for intent in crate::outbox::rejected_edits(inner, &cell.id).await? {
+        let Some((node, update)) = super::pending::edit(&intent)? else {
+            continue;
+        };
+        // A hidden document is why the entry exists, or it still needs one.
+        if next.path(node).await.map_err(terr)?.is_none() {
+            continue;
+        }
+        let Some(record) = next.record(node).await.map_err(terr)? else {
+            continue;
+        };
+        let Ok((peer, end)) = fsync_document::update_end(&update) else {
+            continue;
+        };
+        let has = |f: &super::Frontier| f.get(&peer).is_some_and(|&n| n >= end);
+        if folded.copied(node).is_some_and(has)
+            || replica_in(inner, cell, node, &record, folded)
+                .await?
+                .is_some_and(|(replica, _)| has(&replica.frontier_of(me.device_id())))
+        {
+            receipts.confirm(inner, out, cell.id, &intent, seq).await?;
+        }
     }
     Ok(())
 }

@@ -264,6 +264,14 @@ impl Sync {
     }
 }
 
+/// Target and update of an intent that holds a single edit.
+pub(super) fn edit(intent: &Intent) -> Result<Option<(NodeId, Bytes)>, Error> {
+    match intent.ops.as_slice() {
+        [op] if has_draft(intent) => op.node_id.map(|id| Ok((id, update(op)?))).transpose(),
+        _ => Ok(None),
+    }
+}
+
 fn update(op: &PlainOp) -> Result<Bytes, Error> {
     from_slice(&op.body)
         .map_err(|_| Error::Store(StoreError::Corrupt("Invalid local document update".into())))
