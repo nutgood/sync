@@ -1547,16 +1547,48 @@ fn native_approval() {
             .await
             .unwrap();
         assert_eq!(a.storage_status().await.unwrap().writer, Some(id));
+        let replicas = env
+            .server
+            .data_dir
+            .path()
+            .join("native-replicas")
+            .join(a.id().to_hex());
+        let first = replicas.join(id.to_hex());
+        assert!(first.is_dir());
+        assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 0);
+        let other = replicas.join("ab".repeat(32));
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("unrelated"), b"untouched").unwrap();
+        let held = fsync_client_native::FileStore::open(&first).unwrap();
         device.sync.machines().revoke(id).await.unwrap();
         let revoked = a.storage_status().await.unwrap();
         assert_eq!(revoked.state, Publication::Paused);
         assert!(revoked.can_activate);
         assert!(revoked.writer.is_none());
+        assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 0);
+        assert!(first.is_dir());
+        drop(held);
+        assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 1);
+        assert!(!first.exists());
+        // A process stopped between moving a discarded store aside and
+        // deleting it. The next sweep removes only that private store.
+        let abandoned = first.with_extension("discarded");
+        drop(fsync_client_native::FileStore::open(&abandoned).unwrap());
+        assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 1);
+        assert!(!abandoned.exists());
+        assert_eq!(
+            std::fs::read(other.join("unrelated")).unwrap(),
+            b"untouched"
+        );
         let renewed = a.enable_native().await.unwrap().writer.unwrap();
         assert_ne!(id, renewed);
+        put(&a, "/After.txt", b"new service").await;
+        device.flush().await;
         let ready = published(&env, &a).await;
         assert_eq!(ready.writer, Some(renewed));
         assert_eq!(a.machine_members().unwrap()[0].account_id, renewed);
+        assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 0);
+        assert!(replicas.join(renewed.to_hex()).is_dir());
     });
 }
 
@@ -2431,6 +2463,8 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     let detached = b.storage_status().await.unwrap();
     assert_eq!(detached.state, fsync_client::Publication::Managed);
     assert!(detached.writer.is_none());
+    assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 1);
+    assert_eq!(env.server.sweep_native_replicas().await.unwrap(), 0);
     assert_eq!(std::fs::read(&archive).unwrap(), check);
     assert_eq!(fresh.read_all().await.unwrap(), check);
     // Back to the first pool, where another program kept using the old files.

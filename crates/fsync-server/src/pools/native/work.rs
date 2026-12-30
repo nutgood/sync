@@ -5,6 +5,7 @@
 //! Every pass owns a slot until its blocking thread returns, even if the
 //! loop that started it is gone. A hung mount can exhaust the slots of its
 //! own volume. Other volumes keep publishing.
+mod cleanup;
 use super::*;
 use moves::queue_key;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -819,12 +820,15 @@ pub(crate) async fn serve(st: AppState) {
     }
     let worker = crate::Worker::NativeFiles;
     let mut freed = st.pools.passes.active.subscribe();
+    let cleanup = cleanup::periodic(&st);
+    tokio::pin!(cleanup);
     let mut tick = tokio::time::interval(worker.interval());
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             biased;
             () = st.coordination.draining() => return,
+            () = &mut cleanup => return,
             _ = tick.tick() => {}
             () = st.kicks.wait(worker) => {}
             _ = freed.changed() => {}

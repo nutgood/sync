@@ -189,6 +189,13 @@ enter the signed log through this writer. Use **Service accounts** to
 revoke access. A replacement must be approved explicitly. An OIDC-only
 device can keep using normal files without receiving the primary key.
 
+Each API host keeps a private cache for this writer under
+`native-replicas` in its data directory. At startup and every six hours
+the native worker checks these caches in small batches. It removes idle
+copies after a space leaves native storage, the owner deletes the space
+or the writer is replaced or revoked. Busy caches wait for a later check.
+This cleanup never removes files from a pool or a shared mount.
+
 An upload to `Reports/April.pdf` publishes the original PDF bytes to the
 same relative path. Sync tracks stable IDs and observed revisions, compares
 the last published state with both sides, and retains competing edits.
