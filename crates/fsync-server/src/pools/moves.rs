@@ -37,6 +37,10 @@ pub struct Progress {
     pub stage: Stage,
     pub source: Option<Assignment>,
     pub destination: Option<Assignment>,
+    /// A return to installation storage has no named destination. The
+    /// original inventory is no longer an estimate for this direction.
+    #[serde(default)]
+    pub returning: bool,
     pub reviewed_bytes: u64,
     pub reviewed_objects: u64,
     pub inherited_bytes: u64,
@@ -51,7 +55,7 @@ pub struct Progress {
 pub(super) struct Job {
     pub progress: Progress,
     #[serde(with = "serde_bytes")]
-    owner: Account,
+    pub(super) owner: Account,
     #[serde(with = "serde_bytes")]
     after: Option<Chunk>,
     due: Option<Ms>,
@@ -95,6 +99,7 @@ impl Job {
                 stage: Stage::Reviewing,
                 source,
                 destination,
+                returning: false,
                 reviewed_bytes: 0,
                 reviewed_objects: 0,
                 inherited_bytes: 0,
@@ -114,6 +119,19 @@ impl Job {
     pub fn begin(&mut self) {
         self.progress.stage = Stage::Copying;
         self.after = None;
+    }
+
+    pub fn reverse(&mut self) {
+        let from = self.progress.destination.take();
+        let back = self.progress.source.take().map(|mut assignment| {
+            assignment.layout = Layout::Managed;
+            assignment
+        });
+        // Forget the old cursor and lease. A delayed copy must never
+        // publish on the other side of this change in direction.
+        *self = Self::new(self.owner, from, back, self.progress.updated_ms);
+        self.progress.returning = true;
+        self.begin();
     }
 
     pub fn runnable(&self) -> bool {
@@ -241,7 +259,9 @@ impl Job {
 struct CopyObject {
     chunk: Chunk,
     source: BlobRow,
-    intent: Intent,
+    // Installation files use the chunk ID and the striped deletion
+    // fence. Every other backend gets a fresh, independently reaped key.
+    intent: Option<Intent>,
 }
 
 struct Claim {
@@ -258,7 +278,7 @@ enum Step {
     Transfer(Claim),
 }
 
-fn prepare(tx: &mut dyn WriteTx, now: Ms) -> ApiResult<Step> {
+fn prepare(tx: &mut dyn WriteTx, now: Ms, shared: bool) -> ApiResult<Step> {
     let Some(key) = due_keys(tx, DUE, now, 1)?.pop() else {
         return Ok(Step::Idle);
     };
@@ -282,23 +302,29 @@ fn prepare(tx: &mut dyn WriteTx, now: Ms) -> ApiResult<Step> {
         job.review(tx, space, now)?;
         return Ok(Step::Scanned);
     }
-    let target = job
-        .progress
-        .destination
-        .as_ref()
-        .ok_or_else(ApiError::unavailable)?
-        .target(space);
+    let target = job.progress.destination.as_ref().map(|a| a.target(space));
+    if target.is_none() && !job.progress.returning {
+        return Err(ApiError::unavailable());
+    }
     let page = job.page(tx, &space, BATCH)?;
     let mut items = Vec::with_capacity(page.len());
     for id in &page {
         let source = t::blob::T
             .get(tx, &t::blob::key(id))?
             .ok_or_else(ApiError::unavailable)?;
-        if source.placement == Some(target) || !job.owns(tx, space, id, &source)? {
+        if source.placement == target || !job.owns(tx, space, id, &source)? {
             continue;
         }
-        let intent = Intent::new(now, Some(target))?;
-        intent.save(tx)?;
+        let intent = if target.is_some() || shared {
+            let intent = Intent::new(now, target)?;
+            intent.save(tx)?;
+            Some(intent)
+        } else {
+            // Journal before I/O, even for a crashed or superseded return.
+            // The same path may still belong to an earlier recovery point.
+            retire_file(tx, id, now)?;
+            None
+        };
         items.push(CopyObject {
             chunk: *id,
             source,
@@ -325,8 +351,8 @@ async fn transfer(st: &AppState, claim: &Claim) -> Result<(), &'static str> {
     let Some(first) = claim.items.first() else {
         return Ok(());
     };
-    let destination =
-        store(st, first.intent.placement).map_err(|_| "Destination pool unavailable.")?;
+    let destination = store(st, first.intent.and_then(|i| i.placement))
+        .map_err(|_| "Destination pool unavailable.")?;
     destination
         .check()
         .await
@@ -340,7 +366,7 @@ async fn transfer(st: &AppState, claim: &Claim) -> Result<(), &'static str> {
                 let source =
                     store(&st, item.source.placement).map_err(|_| "Source pool unavailable.")?;
                 let from = BlobKey(item.source.object.unwrap_or(item.chunk));
-                let to = BlobKey(item.intent.object);
+                let to = BlobKey(item.intent.map_or(item.chunk, |i| i.object));
                 let size = item.source.size;
                 let bytes = source
                     .get_range(from, 0, size)
@@ -409,16 +435,17 @@ fn finish(tx: &mut dyn WriteTx, claim: &Claim, now: Ms, failure: Option<&str>) -
             // A newer generation is always staged through the new binding.
             continue;
         }
-        let intent = item.intent;
-        let pending = t::object_reap::key(intent.deadline, &intent.object);
-        if now >= intent.deadline
-            || !t::object_reap::T
-                .get(tx, &pending)?
-                .is_some_and(|row| row.pending && row.placement == intent.placement)
-        {
-            return Err(ApiError::unavailable());
+        if let Some(intent) = item.intent {
+            let pending = t::object_reap::key(intent.deadline, &intent.object);
+            if now >= intent.deadline
+                || !t::object_reap::T
+                    .get(tx, &pending)?
+                    .is_some_and(|row| row.pending && row.placement == intent.placement)
+            {
+                return Err(ApiError::unavailable());
+            }
+            t::object_reap::T.delete(tx, &pending)?;
         }
-        t::object_reap::T.delete(tx, &pending)?;
         if let Some(old) = live.object {
             objects::retire_at(tx, &old, now, live.placement)?;
         } else {
@@ -434,8 +461,8 @@ fn finish(tx: &mut dyn WriteTx, claim: &Claim, now: Ms, failure: Option<&str>) -
                 &[1],
             )?;
         }
-        live.placement = intent.placement;
-        live.object = Some(intent.object);
+        live.placement = item.intent.and_then(|i| i.placement);
+        live.object = item.intent.map(|i| i.object);
         t::blob::T.put(tx, &key, &live)?;
         job.progress.copied_bytes += live.size;
         job.progress.copied_objects += 1;
@@ -489,10 +516,21 @@ pub(crate) async fn run(st: &AppState) -> ApiResult<u64> {
     let mut total = 0;
     for _ in 0..32 {
         let now = st.now_ms();
-        match run_write(st.meta.clone(), move |tx| prepare(tx, now)).await? {
+        let shared = st.blobs.shared();
+        match run_write(st.meta.clone(), move |tx| prepare(tx, now, shared)).await? {
             Step::Idle => return Ok(total),
             Step::Scanned => {}
             Step::Transfer(claim) => {
+                // Returning to local files can reuse a path that is due for
+                // cleanup. Hold the same stripes as uploads and the reaper
+                // until the new mapping commits. Random keys need no stripes.
+                let files: Vec<_> = claim
+                    .items
+                    .iter()
+                    .filter(|i| i.intent.is_none())
+                    .map(|i| i.chunk)
+                    .collect();
+                let _guards = st.chunk_locks.lock_many(&files).await;
                 let failure =
                     tokio::time::timeout(std::time::Duration::from_secs(180), transfer(st, &claim))
                         .await

@@ -594,8 +594,9 @@ records the operator and the affected account.
    log and keyring bytes. An inventory is a measurement taken over time.
 2. Select a pool and layout, then **Review move**. Check the estimate and that
    both pools have adequate headroom. The review copies no bytes.
-3. **Start move** changes the assignment for new uploads. Old objects
-   stay readable. Sync checks each source and reads back the entire new
+3. **Start move** checks the destination again before switching new
+   uploads. If the check fails, the current assignment stays in place.
+   Old objects stay readable while their pool is available. Sync checks each source and reads back the entire new
    generation before switching the reference in metadata. The same
    transaction records progress and schedules retirement of the old key.
    The signed profile, IDs and permissions stay the same. Referenced
@@ -603,8 +604,19 @@ records the operator and the affected account.
 4. **Pause move** stops background copying while new writes continue
    at the destination. **Resume move** retries a failed page after repair.
    After a crash another worker can take over an expired five-minute lease.
-   A failed check leaves the live generation alone. To reverse a completed
-   move, review a new move back to the original named pool.
+   A failed check leaves the live generation alone.
+5. If a move has paused or failed, choose **Move back** to review the
+   return, then **Confirm move back**. Sync checks the previous pool and
+   directs new uploads there immediately. It scans the space again to
+   copy back any objects that moved, including new uploads. Files that
+   depend on an offline pool stay unavailable until it returns. If the
+   return stops, restore that connection and choose **Resume move**.
+   For a completed move, review a new move to the original named pool.
+
+Moving back always uses managed storage. It cannot reconnect an external
+folder that someone may have changed. If the current layout is native,
+check the folder and confirm disconnection before moving back. To publish
+ordinary files again, review a separate move to the native layout.
 
 Switching layouts within a named pool transfers zero managed objects.
 Moving from native storage requires **Disconnect and move**. Check both

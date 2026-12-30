@@ -188,6 +188,10 @@ pub struct Pools {
     imports: native::sources::Catalog,
     #[cfg(not(target_arch = "wasm32"))]
     passes: native::Passes,
+    /// One check for a return to the installation volume, even if a hard
+    /// mount stops responding after the operator's request times out.
+    #[cfg(not(target_arch = "wasm32"))]
+    volume_probe: Arc<tokio::sync::Mutex<()>>,
     /// Directory rows loaded by native passes, to test how work scales.
     #[cfg(feature = "testing")]
     pub view_rows: std::sync::atomic::AtomicU64,

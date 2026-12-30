@@ -118,6 +118,8 @@ pub(super) async fn change(
             "Enable background workers before starting a storage operation.",
         ));
     }
+    st.check_storage_move(owner, id, request.revision.as_deref(), &request.change)
+        .await?;
     let sharing = matches!(request.change, Change::Sharing { .. });
     let sequencer = if sharing {
         Some(st.hub.lock_spaces(&[id]).await)

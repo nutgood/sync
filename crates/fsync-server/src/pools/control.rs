@@ -77,6 +77,12 @@ pub enum Change {
     },
     Pause,
     Resume,
+    /// Return new writes to the prior pool, then copy back verified objects.
+    /// Disconnecting a live native view also requires its reviewed revisions.
+    Reverse {
+        head: Option<u64>,
+        published: Option<u64>,
+    },
     Dismiss,
 }
 
@@ -93,7 +99,86 @@ fn check_account(tx: &mut dyn ReadTx, owner: &Account) -> Result<()> {
     Ok(())
 }
 
+const OFFLINE: ControlError = ControlError::Invalid(
+    "The destination is offline. Check the storage connection and try again.",
+);
+
+impl crate::AppState {
+    /// Check the destination immediately before changing placement, without
+    /// holding the account transaction open during disk or network I/O. The
+    /// write rechecks the same operation revision, placement and pool status.
+    pub async fn check_storage_move(
+        &self,
+        owner: Account,
+        space: Space,
+        revision: Option<&str>,
+        change: &Change,
+    ) -> Result<()> {
+        let reverse = match change {
+            Change::Start | Change::Disconnect { .. } | Change::Resume => false,
+            Change::Reverse { .. } => true,
+            _ => return Ok(()),
+        };
+        let revision = revision.ok_or(ControlError::Stale)?.to_owned();
+        let target = run_read(self.meta.clone(), move |tx| {
+            let job = get::<Job>(tx, moves::JOB, &space)?
+                .filter(|j| j.owner == owner && j.progress.revision == revision)
+                .ok_or(ControlError::Stale)?;
+            Ok::<_, ControlError>(if reverse {
+                job.progress.source
+            } else {
+                job.progress.destination
+            })
+        })
+        .await?;
+        if let Some(target) = target {
+            let slot = self
+                .pools
+                .backends
+                .get(&pool_id(&target.pool))
+                .ok_or(ControlError::Stale)?;
+            slot.probe().await.map_err(|_| OFFLINE)
+        } else {
+            let check = async {
+                if self.blobs.shared() {
+                    return self.blobs.check().await.map_err(|_| OFFLINE);
+                }
+                let guard = self
+                    .pools
+                    .volume_probe
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| OFFLINE)?;
+                let state = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    crate::store::verify_volume(&state.cfg, state.meta.as_ref())
+                })
+                .await
+                .map_err(|_| OFFLINE)?
+                .map_err(|_| OFFLINE)
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), check)
+                .await
+                .map_err(|_| OFFLINE)?
+        }
+    }
+}
+
 impl Pools {
+    fn online(&self, destination: Option<&Assignment>) -> Result<()> {
+        if let Some(assignment) = destination {
+            let slot = self
+                .backends
+                .get(&pool_id(&assignment.pool))
+                .ok_or(ControlError::Stale)?;
+            if !slot.available() {
+                return Err(OFFLINE);
+            }
+        }
+        Ok(())
+    }
+
     fn inherited(&self, policy: SpacePolicy, owner: &Account) -> Defaults {
         let mut inherited = self.defaults.clone();
         if let Some(user) = self.configured.get(owner) {
@@ -281,6 +366,7 @@ impl Pools {
                     if !self.names.contains_key(&dest.pool) {
                         return Err(ControlError::Invalid("Select a configured pool."));
                     }
+                    self.online(Some(dest))?;
                     if current.as_ref() == Some(dest) {
                         return Err(ControlError::Invalid("Select a different destination."));
                     }
@@ -306,9 +392,7 @@ impl Pools {
                     .destination
                     .as_ref()
                     .ok_or(ControlError::Stale)?;
-                if !self.names.contains_key(&dest.pool) {
-                    return Err(ControlError::Stale);
-                }
+                self.online(Some(dest))?;
                 let native_source = current.as_ref().is_some_and(|a| a.layout == Layout::Native);
                 match cmd {
                     Change::Disconnect { head, published } if native_source => {
@@ -339,9 +423,35 @@ impl Pools {
                 if matches!(status, Stage::Paused | Stage::Failed)
                     && current == job.progress.destination =>
             {
+                self.online(current.as_ref())?;
                 job.progress.stage = Stage::Copying;
                 job.progress.problem = None;
                 "Resume move"
+            }
+            Change::Reverse { head, published }
+                if matches!(status, Stage::Paused | Stage::Failed)
+                    && current == job.progress.destination =>
+            {
+                self.online(job.progress.source.as_ref())?;
+                if current.as_ref().is_some_and(|a| a.layout == Layout::Native) {
+                    native::detach(
+                        tx,
+                        &space,
+                        head.ok_or(ControlError::Stale)?,
+                        *published,
+                        now,
+                    )?;
+                } else if head.is_some() || published.is_some() {
+                    return Err(ControlError::Stale);
+                }
+                // Reversing a move never reattaches a disconnected external
+                // directory, whose contents and permissions may have changed.
+                job.reverse();
+                match &job.progress.destination {
+                    Some(back) => put(tx, BINDING, &space, back)?,
+                    None => tx.delete(Table::Host, &[BINDING, &space].concat())?,
+                }
+                "Reverse move"
             }
             Change::Dismiss
                 if matches!(status, Stage::Reviewing | Stage::Ready | Stage::Complete) =>
@@ -353,11 +463,14 @@ impl Pools {
         };
         job.progress.revision = stamp;
         job.progress.updated_ms = now;
-        let destination = job
-            .progress
-            .destination
-            .as_ref()
-            .map_or("usage only", |dest| dest.pool.as_str());
+        let destination = job.progress.destination.as_ref().map_or(
+            if job.progress.returning {
+                "installation storage"
+            } else {
+                "usage only"
+            },
+            |dest| dest.pool.as_str(),
+        );
         let description = format!("{description} · {id} · {destination}");
         job.save(tx, space, job.runnable().then_some(now))?;
         Ok(description)

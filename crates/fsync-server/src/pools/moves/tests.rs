@@ -123,6 +123,8 @@ async fn progress(st: &AppState) -> Progress {
 }
 
 async fn request(st: &AppState, revision: Option<String>, cmd: Change) -> Result<(), ControlError> {
+    st.check_storage_move(OWNER, ID, revision.as_deref(), &cmd)
+        .await?;
     let state = st.clone();
     run_write(st.meta.clone(), move |tx| {
         state
@@ -133,7 +135,7 @@ async fn request(st: &AppState, revision: Option<String>, cmd: Change) -> Result
     .await
 }
 
-async fn start(st: &AppState) -> Progress {
+async fn review(st: &AppState) -> Progress {
     let target = Assignment {
         pool: "archive".into(),
         layout: Layout::Managed,
@@ -152,6 +154,11 @@ async fn start(st: &AppState) -> Progress {
     assert_eq!(report.stage, Stage::Ready);
     assert!(report.source.is_none());
     assert_eq!(report.reviewed_bytes, report.planned_bytes);
+    report
+}
+
+async fn start(st: &AppState) -> Progress {
+    let report = review(st).await;
     request(st, Some(report.revision.clone()), Change::Start)
         .await
         .unwrap();
@@ -164,7 +171,8 @@ async fn start(st: &AppState) -> Progress {
 
 async fn claim(st: &AppState) -> Claim {
     let now = st.now_ms();
-    let Step::Transfer(page) = run_write(st.meta.clone(), move |tx| prepare(tx, now))
+    let shared = st.blobs.shared();
+    let Step::Transfer(page) = run_write(st.meta.clone(), move |tx| prepare(tx, now, shared))
         .await
         .unwrap()
     else {
@@ -266,5 +274,120 @@ async fn a_broken_source_is_reported_without_switching_the_live_generation() {
         .unwrap();
     assert_eq!(run(st).await.unwrap(), 1);
     assert_eq!(progress(st).await.stage, Stage::Complete);
+    server.shutdown().await;
+}
+
+async fn binding(st: &AppState) -> Option<Assignment> {
+    run_read(st.meta.clone(), |tx| get(tx, BINDING, &ID))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_pool_lost_after_review_does_not_receive_new_writes() {
+    let (server, _, dir) = setup(1, false).await;
+    let st = server.server().state();
+    let report = review(st).await;
+    let path = dir.path().join("pool");
+    let detached = dir.path().join("offline");
+    std::fs::rename(&path, &detached).unwrap();
+    // The periodic status still says available. Starting must check again.
+    assert!(st.pools.list().all(|pool| pool.available));
+    assert!(matches!(
+        request(st, Some(report.revision.clone()), Change::Start).await,
+        Err(ControlError::Invalid(_))
+    ));
+    assert_eq!(binding(st).await, None);
+    assert_eq!(progress(st).await.stage, Stage::Ready);
+    std::fs::rename(&detached, &path).unwrap();
+    request(st, Some(report.revision), Change::Start)
+        .await
+        .unwrap();
+    assert_eq!(binding(st).await, report.destination);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn reverse_a_partial_move_to_local_files_while_the_new_pool_is_offline() {
+    let (server, _, dir) = setup(15, false).await;
+    let st = server.server().state();
+    let active = start(st).await;
+    let first = claim(st).await;
+    transfer(st, &first).await.unwrap();
+    let chunks = first
+        .items
+        .iter()
+        .map(|item| item.chunk)
+        .collect::<Vec<_>>();
+    let now = st.now_ms();
+    assert_eq!(
+        run_write(st.meta.clone(), move |tx| finish(tx, &first, now, None))
+            .await
+            .unwrap(),
+        BATCH as u64
+    );
+    // Clean up the installation copies and require actual data movement back.
+    server
+        .clock
+        .advance(Duration::from_millis(objects::RECOVERY_WINDOW as u64 + 100));
+    server.workers.run(Worker::BlobDeletes).await.unwrap();
+    for &id in &chunks {
+        assert_eq!(st.blobs.len(BlobKey(id)).await.unwrap(), None);
+    }
+    let late = claim(st).await;
+    transfer(st, &late).await.unwrap();
+    request(st, Some(active.revision), Change::Pause)
+        .await
+        .unwrap();
+    let paused = progress(st).await;
+    let path = dir.path().join("pool");
+    let detached = dir.path().join("offline");
+    std::fs::rename(&path, &detached).unwrap();
+    let reverse = Change::Reverse {
+        head: None,
+        published: None,
+    };
+    request(st, Some(paused.revision.clone()), reverse.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        request(st, Some(paused.revision), reverse).await,
+        Err(ControlError::Stale)
+    ));
+    assert_eq!(binding(st).await, None);
+    let now = st.now_ms();
+    assert_eq!(
+        run_write(st.meta.clone(), move |tx| finish(tx, &late, now, None))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(run(st).await.unwrap(), 0);
+    let failed = progress(st).await;
+    assert!(failed.returning);
+    assert_eq!(failed.stage, Stage::Failed);
+    assert_eq!(binding(st).await, None);
+    std::fs::rename(&detached, &path).unwrap();
+    request(st, Some(failed.revision), Change::Resume)
+        .await
+        .unwrap();
+    assert_eq!(run(st).await.unwrap(), BATCH as u64);
+    assert_eq!(progress(st).await.stage, Stage::Complete);
+    // The retirement queue must spare the now-live content-addressed files.
+    server.clock.advance(Duration::from_millis(
+        (objects::RECOVERY_WINDOW + crate::DAY) as u64 + 100,
+    ));
+    server.workers.run(Worker::BlobDeletes).await.unwrap();
+    for id in chunks {
+        let row = run_read(st.meta.clone(), move |tx| {
+            t::blob::T.get(tx, &t::blob::key(&id))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(row.placement.is_none() && row.object.is_none());
+        let bytes = st.blobs.get_range(BlobKey(id), 0, 10).await.unwrap();
+        assert_eq!(fsync_crypto::chunk::chunk_id(&bytes), id);
+    }
     server.shutdown().await;
 }
