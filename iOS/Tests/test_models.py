@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -66,6 +67,70 @@ class Selection(unittest.TestCase):
             result = select(runtimes)
             self.assertNotEqual(result.returncode, 0, runtimes)
             self.assertNotIn("iphone", result.stdout)
+
+
+class Devices(unittest.TestCase):
+    """Use the real runner with disposable stand-ins for Cargo and simctl."""
+
+    def run_all(self, problem):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ios = root / "iOS"
+            (ios / "Scripts").mkdir(parents=True)
+            shutil.copy(SCRIPT.parents[1] / "test.sh", ios)
+
+            def stub(name, commands):
+                tool = root / name
+                tool.write_text("#!/usr/bin/env bash\nset -eu\n" + commands)
+                tool.chmod(0o700)
+
+            stub("iOS/Scripts/models.sh", SCRIPT.read_text())
+            stub("iOS/build.sh", "echo build >> events")
+            stub("uuidgen", "echo test")
+            stub("cargo", """echo '{"target":{"name":"drive_desktop"},"profile":{"test":true},"executable":"./fixture"}'""")
+            stub("fixture", """
+if [[ "$4" == --list ]]; then
+    echo "$3: test"
+else
+    echo "test $DRIVE_PHONE" >> events
+    if [[ "$PROBLEM" == "$DRIVE_PHONE" ]]; then exit 17; fi
+fi
+""")
+            stub("xcrun", """
+case "$2 $3" in
+    'list runtimes') echo "$RUNTIMES" ;;
+    'list devicetypes') echo 'iPad mini (A17 Pro) (com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro)' ;;
+    'create '*) echo 57A23DDE-B1AA-4F3F-BC96-427D36622A34 ;;
+    'boot '*) if [[ "$PROBLEM" == boot && "$DRIVE_PHONE" == duo ]]; then exit 18; fi ;;
+    'shutdown '*|'delete '*) echo "$2 $DRIVE_PHONE" >> events ;;
+    'bootstatus '*|'install '*|'macosx swift') ;;
+    *) exit 19 ;;
+esac
+""")
+            result = subprocess.run(
+                ["bash", ios / "test.sh", "all"], capture_output=True, text=True, timeout=20,
+                env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
+                     "RUNTIMES": installed(phone=True, duo=True), "PROBLEM": problem,
+                     "GITHUB_STEP_SUMMARY": str(root / "summary")},
+            )
+            self.assertTrue((root / "events").exists(), result.stderr)
+            summary = root / "summary"
+            return result, (root / "events").read_text().splitlines(), summary.read_text() if summary.exists() else ""
+
+    def test_later_devices_run_after_a_failure_without_hiding_it(self):
+        for problem, status in [("duo", 17), ("boot", 18), ("none", 0)]:
+            with self.subTest(problem=problem):
+                result, events, summary = self.run_all(problem)
+                self.assertEqual(result.returncode, status, result.stderr)
+                expected = ["build"]
+                for model in ("duo", "iphone", "tablet"):
+                    if model != "duo" or problem != "boot":
+                        expected.append("test " + model)
+                    expected.extend(["shutdown " + model, "delete " + model])
+                    passed = model != "duo" or problem == "none"
+                    self.assertEqual(f"Passed {model} on" in summary, passed, summary)
+                    self.assertEqual(f"Failed {model}" in summary, not passed, summary)
+                self.assertEqual(events, expected)
 
 
 if __name__ == "__main__":

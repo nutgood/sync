@@ -38,7 +38,9 @@ export DRIVE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/drive"
 export DRIVE_IOS_SCREENSHOTS="${DRIVE_IOS_SCREENSHOTS:-$PWD/iOS/build/screenshots}"
 mkdir -p "$DRIVE_IOS_SCREENSHOTS"
 runtimes=$(xcrun simctl list runtimes --json)
-for phone in "${phones[@]}"; do
+run_model() (
+    set -e
+    local phone=$1 runtime
     runtime=$(./iOS/Scripts/models.sh - "$phone" <<< "$runtimes")
     echo "Testing $phone with $runtime"
     (
@@ -79,4 +81,20 @@ for phone in "${phones[@]}"; do
         xcrun --sdk macosx swift iOS/Tests/headers.swift "$DRIVE_IOS_SCREENSHOTS"
     fi
     printf 'Passed %s on %s\n' "$phone" "${runtime##*.}" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+)
+
+# A Duo failure must not skip the other devices. Don't put run_model in
+# an if or || list, as Bash would then ignore errexit inside the function.
+result=0
+for phone in "${phones[@]}"; do
+    set +e
+    run_model "$phone"
+    status=$?
+    set -e
+    if (( status >= 128 )); then exit "$status"; fi
+    if (( status != 0 )); then
+        printf 'Failed %s (exit %s)\n' "$phone" "$status" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
+        if (( result == 0 )); then result=$status; fi
+    fi
 done
+exit "$result"
