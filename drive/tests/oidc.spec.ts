@@ -432,7 +432,8 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
     await signOut(page);
 
     // Signing in for an invitation uses a separate window.
-    await page.goto(drive.origin+"/join/test#key");
+    const invitation=drive.origin+"/join/test#key";
+    await page.goto(invitation);
     const separate=async()=>{
       await expect(authButton(page)).toBeEnabled();
       failures=1;
@@ -442,9 +443,16 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
       await expect(heading(page,"Continue signing in")).toBeVisible();
       return popup;
     };
-    const cancelled=await separate();
-    await button(cancelled,"Cancel sign-in").click();
-    await expect(page.getByRole("alert")).toContainText("cancelled");
+    // Firefox can close the popup before Playwright acknowledges the click.
+    // Require the close and check the result in the original tab.
+    const finishPopup=async(label:string)=>{
+      const popup=await separate();
+      const closing=popup.waitForEvent("close");
+      await Promise.race([closing,button(popup,label).click()]);
+      await closing;
+    };
+    await finishPopup("Cancel sign-in");
+    await expect(page.getByRole("alert")).toHaveText("Sign-in was cancelled. Try again.");
     const closed=await separate();
     // A browser close can discard the last pagehide message. Deliberately
     // suppress it so a working window-lifetime check is required.
@@ -455,10 +463,14 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
     await lost.close();
     await expect(page.getByRole("alert")).toContainText("cancelled");
     expect(provider.exchanges).toBe(1);
-    const retried=await separate();
-    await button(retried,"Try again").click();
+    await finishPopup("Try again");
     await expect(heading(page,"Continue signing in")).toHaveCount(0);
     await expect.poll(()=>provider.exchanges).toBe(2);
+    // The placeholder link raises its own alert once Drive opens it.
+    // Confirm the handoff before checking for any remaining sign-in error.
+    await expect(heading(page,"Open an invitation")).toBeVisible();
+    await expect(field(page,"Invitation link")).toHaveValue(invitation);
+    await button(page,"Close").click();
     await expect(page.getByRole("alert")).toHaveCount(0);
   } finally {await close();}
 });
