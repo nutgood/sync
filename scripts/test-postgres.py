@@ -56,7 +56,7 @@ def check(tests, groups, create, storage):
         started = time.monotonic()
         try:
             result = subprocess.run(
-                [executable, "--ignored", "--exact", case], env=scoped, cwd=ROOT, text=True,
+                [executable, "--ignored", "--exact", case, "--nocapture"], env=scoped, cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
             )
             output = result.stdout

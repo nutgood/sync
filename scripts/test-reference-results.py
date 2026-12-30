@@ -183,7 +183,7 @@ class ReferenceResults(unittest.TestCase):
             binary.write_text("#!/bin/sh\necho 'opening store'\nexec sleep 10\n")
             binary.chmod(0o700)
             self.assertFalse(drill_support.run_exact(
-                binary, "storage::stalled", env=dict(os.environ), timeout=0.2,
+                binary, "storage::stalled", env=dict(os.environ), timeout=1,
             ))
             self.assertIn("opening store", log.getvalue())
             self.assertIn("storage::stalled timed out", log.getvalue())

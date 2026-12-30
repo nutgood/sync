@@ -99,7 +99,7 @@ class Inventory(unittest.TestCase):
                 check(tests, groups, lambda name: name, {"FSYNC_TEST_S3_BUCKET": "bucket"})
         single, shared = run.call_args_list
         for call, (exe, name) in zip([single, shared], tests.values(), strict=True):
-            self.assertEqual(call.args[0], [exe, "--ignored", "--exact", name])
+            self.assertEqual(call.args[0], [exe, "--ignored", "--exact", name, "--nocapture"])
             self.assertEqual(call.kwargs["cwd"], ROOT)
             self.assertIn("FSYNC_TEST_DATABASE_URL_FILE", call.kwargs["env"])
         self.assertNotIn("FSYNC_TEST_S3_PREFIX", single.kwargs["env"])
