@@ -264,6 +264,63 @@ fn adapter_verification_can_fall_back_and_preserves_offline_cache() {
     assert_eq!(slice, data[309..10_000_001]);
 }
 
+#[test]
+fn rate_limited_preview_waits_only_for_short_delays_and_can_be_cancelled() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let email = "limited-preview@example.org";
+    let (srv, a, s) = setup(email);
+    let bytes = data(4, 260_000);
+    put(&s, "/letter", bytes.clone());
+    block_on(a.flush()).unwrap();
+    let b = crate::testing::flows::second_device(&srv, &a, email);
+    let bs = block_on(b.space("files")).unwrap();
+    let node = block_on(bs.node("/letter")).unwrap().unwrap();
+
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    let (cancel, cancelled) = futures::channel::oneshot::channel();
+    let cancel = Cell::new(Some(cancel));
+    srv.set_intercept(move |req| {
+        if !req.url.ends_with("/chunks/read") {
+            return None;
+        }
+        count.set(count.get() + 1);
+        let seconds = match count.get() {
+            1 => 42,
+            2 => {
+                cancel.take().unwrap().send(()).unwrap();
+                5
+            }
+            3 => 2,
+            _ => return None,
+        };
+        Some(crate::HttpResponse {
+            status: 429,
+            headers: vec![("retry-after".into(), seconds.to_string())],
+            body: Vec::new(),
+        })
+    });
+
+    let start = srv.clock.now.get();
+    let error = block_on(node.read_all()).unwrap_err();
+    assert_eq!(error.code(), Some(&crate::ProtoErrorCode::RateLimited));
+    assert_eq!(error.problem().unwrap().retry_after, Some(42));
+    assert_eq!(calls.get(), 1);
+    assert_eq!(srv.clock.now.get(), start);
+    let closed = block_on(
+        b.inner
+            .host
+            .with_cancellable_reads(async move { cancelled.await.unwrap() }, node.read_all()),
+    );
+    assert!(matches!(closed, Err(Error::Host(HostError::Cancelled))));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(srv.clock.now.get(), start);
+    assert_eq!(block_on(node.read_all()).unwrap(), bytes);
+    assert_eq!(srv.clock.now.get() - start, 2_000);
+}
+
 /// Cancelling a data fetch leaves a completed manifest in the cache and
 /// doesn't cancel a later download or a read served entirely from disk.
 #[test]

@@ -49,6 +49,14 @@ pub(crate) enum Auth {
     Link(String),
 }
 
+/// A shared batch belongs to all its readers. A reference fetch can also
+/// be refused temporarily while the server is busy checking access.
+pub(crate) enum ContentRead {
+    Chunks,
+    Batch,
+    Reference,
+}
+
 /// One request before authentication.
 #[derive(Clone, Debug)]
 pub(crate) struct Req {
@@ -1046,6 +1054,49 @@ impl Api {
         .await
     }
 
+    /// Keep the original request together across a short rate limit.
+    /// Each attempt goes through session handling and authorization again.
+    pub(crate) async fn read_content(
+        &self,
+        mut req: Req,
+        kind: ContentRead,
+    ) -> Result<Vec<u8>, Error> {
+        let shared = matches!(kind, ContentRead::Batch);
+        if !shared {
+            req = req.cancellable_read();
+        }
+        let mut backoff = crate::retry::Backoff::new();
+        for _ in 0..2 {
+            let error = match self.send_ref(&mut req).await {
+                Ok(response) => return Ok(response.body),
+                Err(e) => e,
+            };
+            let limit = match error.code() {
+                // Match the filesystem transfer budget. Leave longer waits
+                // to the caller with the original Retry-After intact.
+                Some(ErrorCode::RateLimited) => crate::config::TRANSFER_RETRY_AFTER_MS,
+                Some(ErrorCode::Unavailable) if matches!(kind, ContentRead::Reference) => {
+                    crate::config::BACKOFF_CAP_MS
+                }
+                _ => return Err(error),
+            };
+            let delay = error
+                .problem()
+                .and_then(|p| p.retry_after)
+                .map_or_else(|| backoff.next_delay(), |s| s.saturating_mul(1000));
+            if delay > limit {
+                return Err(error);
+            }
+            if shared {
+                // Window::wait lets each reader leave independently.
+                self.host.clock.sleep_ms(delay).await;
+            } else {
+                self.host.read_delay(delay).await?;
+            }
+        }
+        Ok(self.send_ref(&mut req).await?.body)
+    }
+
     /// The shared request is owned by all live readers. Each waits on its
     /// own cancellation signal, so no individual caller owns the transport.
     pub(crate) async fn chunks_read_batch(
@@ -1060,7 +1111,7 @@ impl Api {
         )
         .json(body)?
         .base(base);
-        Ok(self.send(req).await?.body)
+        self.read_content(req, ContentRead::Batch).await
     }
 
     /// `POST .../chunks/read` → raw CBOR sequence of `ChunkRead`.
@@ -1070,14 +1121,13 @@ impl Api {
         body: &ReadRequest,
         base: Option<String>,
     ) -> Result<Vec<u8>, Error> {
-        let mut req = Req::new(
+        let req = Req::new(
             Method::Post,
             format!("/v1/spaces/{}/chunks/read", s.to_hex()),
         )
         .json(body)?
         .base(base);
-        req.chunk_read = true;
-        Ok(self.send(req).await?.body)
+        self.read_content(req, ContentRead::Chunks).await
     }
 }
 

@@ -18,6 +18,8 @@ pub const RT_DEAD_AFTER_MS: u64 = 90_000;
 pub const BACKOFF_BASE_MS: u64 = 500;
 /// Backoff cap (C-17.2).
 pub const BACKOFF_CAP_MS: u64 = 60_000;
+/// Longest rate-limit delay to wait for one interactive transfer retry.
+pub(crate) const TRANSFER_RETRY_AFTER_MS: u64 = 10_000;
 /// Session refresh margin cap (C-7.3).
 pub const SESSION_REFRESH_MARGIN_MS: u64 = 5 * 60_000;
 /// Enrollment poll interval (C-18.2).

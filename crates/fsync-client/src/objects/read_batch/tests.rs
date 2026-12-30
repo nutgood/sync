@@ -167,6 +167,63 @@ fn cancellation_while_fetching_releases_only_the_cancelled_caller() {
 }
 
 #[test]
+fn cancelling_one_preview_during_a_rate_limit_keeps_its_sibling_alive() {
+    let (server, sync, space) = setup("limited-batch@example.org");
+    let api = &sync.inner.api;
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let sent = bodies.clone();
+    server.set_intercept(move |req| {
+        if !req.url.ends_with("/chunks/read-batch") {
+            return None;
+        }
+        sent.borrow_mut().push(req.body.clone());
+        Some(if sent.borrow().len() == 1 {
+            HttpResponse {
+                status: 429,
+                headers: vec![("retry-after".into(), "1".into())],
+                body: Vec::new(),
+            }
+        } else {
+            HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: [frame(1, 1), frame(2, 1)].concat(),
+            }
+        })
+    });
+    let get = |i| {
+        sync.inner
+            .small_reads
+            .get(api, space.id(), None, request(i), 24)
+    };
+    block_on(async {
+        let (stop, signal) = oneshot::channel();
+        let mut first = Box::pin(
+            api.host
+                .with_cancellable_reads(async { signal.await.unwrap() }, get(1)),
+        );
+        let mut second = Box::pin(get(2));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        // The first preview polls the shared future into the delay.
+        // A signal captured here would cancel both readers on resumption.
+        let sent_at = server.clock.now.get();
+        assert!(futures::poll!(&mut first).is_pending());
+        assert_eq!(server.clock.now.get() - sent_at, 1_000);
+        assert_eq!(bodies.borrow().len(), 1);
+        stop.send(()).unwrap();
+        assert!(matches!(
+            first.await,
+            Err(Error::Host(HostError::Cancelled))
+        ));
+        assert!(matches!(second.await.unwrap(), Transfer::Ready(v) if v == [2]));
+        let sent = bodies.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1]);
+    });
+}
+
+#[test]
 fn a_transport_or_member_failure_isolated_without_retrying_policy_errors() {
     let (server, sync, space) = setup("fallback@example.org");
     let api = &sync.inner.api;
@@ -180,7 +237,6 @@ fn a_transport_or_member_failure_isolated_without_retrying_policy_errors() {
         (ErrorCode::BatchTooLarge, true),
         (ErrorCode::Unavailable, true),
         (ErrorCode::Internal, true),
-        (ErrorCode::RateLimited, false),
         (ErrorCode::InvalidRequest, false),
     ] {
         let groups = record(&server, Some(code.clone()));
@@ -193,6 +249,14 @@ fn a_transport_or_member_failure_isolated_without_retrying_policy_errors() {
         }
         assert_eq!(*groups.borrow(), [vec![1, 2]]);
     }
+    // A rate limit applies to the entire group. Keep it together even
+    // if the caller will ultimately have to try again later.
+    let groups = record(&server, Some(ErrorCode::RateLimited));
+    for result in block_on(join_all([get(1), get(2)])) {
+        assert_eq!(result.unwrap_err().code(), Some(&ErrorCode::RateLimited));
+    }
+    assert_eq!(*groups.borrow(), vec![vec![1, 2]; 3]);
+
     // The first member appears complete. No part of a truncated group
     // should escape the window before the full response has validated.
     server.set_intercept(|req| {

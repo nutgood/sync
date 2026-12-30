@@ -749,6 +749,20 @@ impl Host {
         self.read_cancel.borrow().clone()
     }
 
+    /// A closed preview can interrupt a delay before its next HTTP read.
+    pub(crate) async fn read_delay(&self, ms: u64) -> Result<(), HostError> {
+        let wait = self.clock.sleep_ms(ms);
+        if let Some(cancel) = self.read_cancel() {
+            use futures::future::{Either, select};
+            if let Either::Left(_) = select(cancel, wait).await {
+                return Err(HostError::Cancelled);
+            }
+        } else {
+            wait.await;
+        }
+        Ok(())
+    }
+
     /// The clock's current time.
     pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_unix_ms()

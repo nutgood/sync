@@ -3073,15 +3073,15 @@ fn a_busy_reference_read_retries_only_temporary_refusals() {
             })
         };
         let requests = crate::util::capture(&owner.net, fetch.clone());
-        temporary(503);
-        assert_eq!(lib.read_range(&item, 0..8).await.unwrap(), &data[..8]);
-        {
-            let sent = requests.borrow();
+        for status in [503, 429] {
+            temporary(status);
+            assert_eq!(lib.read_range(&item, 0..8).await.unwrap(), &data[..8]);
+            let mut sent = requests.borrow_mut();
             assert!(sent.len() >= 2);
             assert_eq!(sent[0].body, sent[1].body);
+            sent.clear();
         }
-        requests.borrow_mut().clear();
-        temporary(503);
+        temporary(429);
         temporary(403);
         assert_eq!(
             lib.read_range(&item, 0..8).await.unwrap_err().code(),
@@ -3089,9 +3089,11 @@ fn a_busy_reference_read_retries_only_temporary_refusals() {
         );
         assert_eq!(requests.borrow().len(), 2);
         requests.borrow_mut().clear();
-        for _ in 0..3 {
-            temporary(503);
-        }
+        // The two refusals share one budget. Alternating between them
+        // must not start a fresh retry loop.
+        temporary(503);
+        temporary(429);
+        temporary(503);
         assert_eq!(
             lib.read_range(&item, 0..8).await.unwrap_err().code(),
             Some(&ProtoErrorCode::Unavailable)

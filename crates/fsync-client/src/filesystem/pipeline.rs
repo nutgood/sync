@@ -100,21 +100,15 @@ fn cooldown(e: &Error) -> Option<u64> {
 }
 
 fn retryable(e: &Error) -> bool {
-    transient(e) && cooldown(e).is_none_or(|ms| ms <= 10_000)
+    transient(e) && cooldown(e).is_none_or(|ms| ms <= crate::config::TRANSFER_RETRY_AFTER_MS)
 }
 
 impl Filesystem<'_> {
     async fn delay(&self, method: Method, ms: u64) -> Result<(), Error> {
-        let wait = self.api.host.clock.sleep_ms(ms);
-        if method == Method::Post
-            && let Some(cancel) = self.api.host.read_cancel()
-        {
-            use futures::future::{Either, select};
-            if let Either::Left(_) = select(cancel, wait).await {
-                return Err(crate::HostError::Cancelled.into());
-            }
+        if method == Method::Post {
+            self.api.host.read_delay(ms).await?;
         } else {
-            wait.await;
+            self.api.host.clock.sleep_ms(ms).await;
         }
         Ok(())
     }

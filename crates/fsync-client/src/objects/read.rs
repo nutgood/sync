@@ -648,16 +648,7 @@ impl Reader {
         // Use the minimum window until a fresh sample arrives.
         self.source.pace.set(ReadPace::REPROBE);
         inner.recent_read.reset();
-        let backoff = inner.host.clock.sleep_ms(RESUME_MS);
-        if let Some(cancel) = inner.host.read_cancel() {
-            use futures::future::{Either, select};
-            futures::pin_mut!(backoff);
-            if let Either::Left(_) = select(cancel, backoff).await {
-                return Err(crate::host::HostError::Cancelled.into());
-            }
-        } else {
-            backoff.await;
-        }
+        inner.host.read_delay(RESUME_MS).await?;
         Ok(())
     }
 

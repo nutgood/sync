@@ -492,6 +492,14 @@ stay in the outbox until confirmed.
 Workers scan and seal batches within a memory budget. Uploads probe the
 link, group short writes, and persist the contiguous acknowledged prefix.
 After interruption the outbox rechecks which chunks the server holds.
+
+If the server rate-limits a chunk read or a shared media fetch, the SDK
+tries the same request up to two more times. It keeps a batch together.
+Closing one preview leaves the other readers in the batch running.
+Each retry waits for the server's `Retry-After` delay, or uses a short
+backoff if the server gave no delay. A requested wait over ten seconds
+returns the error to the app. Honor the delay before trying again.
+
 Reads fetch ahead within a bounded window and deliver verified bytes to
 the sink in order. A temporary network interruption can resume at an
 undelivered range of the same version. If the read ultimately fails,
