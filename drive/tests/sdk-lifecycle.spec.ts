@@ -437,7 +437,8 @@ test("a removed device exports pending writes, refuses enrollment and starts ove
       ]);
       await sync.close();
     });
-    // The server no longer knows this device or, after a reset, its account.
+    // A missing chain alone is inconclusive. Keep the local device and drafts
+    // until Sync confirms the reset. The next attempt must still be able to export.
     await context.route("**/v1/me", route => route.fulfill({
       status: 401, headers: {"access-control-allow-origin": link.web}, body: "",
     }));
@@ -447,6 +448,13 @@ test("a removed device exports pending writes, refuses enrollment and starts ove
     link.online(true);
     const removed = (tab: Page) => tab.evaluate(async () => (await window.example.open(
       "sample", {token: "unused", lifetime: 900_000}, "Second")).phase);
+    expect(await peer.evaluate(() => window.example.open("sample", {token: "unused", lifetime: 900_000}, "Second")
+      .then(() => "opened", error => error.name))).toBe("SignInRequiredError");
+    await peer.evaluate(() => window.example.sync.close());
+    await context.route("**/v1/accounts/*/chain**", route => route.fulfill({
+      status: 401, contentType: "application/problem+json", headers: {"access-control-allow-origin": link.web},
+      json: {type: "urn:fsync:error:unauthorized:account_reset", code: "unauthorized", status: 401, title: "Account reset"},
+    }));
     expect(await removed(peer)).toBe("removed");
     const recovery = await peer.evaluate(async () => {
       const {sync} = window.example;
