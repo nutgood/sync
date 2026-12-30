@@ -4497,6 +4497,13 @@ not cause an objection.
 A device that can read the retained log suffix can still need pages of a
 released tree base. The [checkpoint reader](../../../crates/fsync-client/src/checkpoint.rs)
 checks the retained checkpoints and replaces a missing base before replay.
+A returning member may lack access to changes between two grants. The
+client still verifies each retained batch from the pinned head through
+the replacement checkpoint. It can skip an unreadable payload only before
+a verified history break (C-9.7), while it has the current key and a
+matching grant. It must decode its own pending writes to settle them.
+A missing batch stops replacement and leaves the old position intact.
+
 An idle replica may reuse a positive retention result in memory for up to
 30 seconds, keyed by the base, head, first retained sequence and keyring
 length. A remote page fetch invalidates the result. Run `./drive.sh proof`

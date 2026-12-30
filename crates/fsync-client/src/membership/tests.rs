@@ -33,6 +33,15 @@ fn account_of(s: &Sync) -> crate::AccountId {
 /// A returning writer must still cross the gap between their two grants.
 #[test]
 fn a_returning_writer_catches_up_with_a_limited_admins_history() {
+    rejoin_through_limited_admin(false);
+}
+
+#[test]
+fn a_returning_writer_replaces_a_released_base_across_a_history_break() {
+    rejoin_through_limited_admin(true);
+}
+
+fn rejoin_through_limited_admin(release_base: bool) {
     let (server, owner, space) = setup("owner@example.org");
     let write = |path: &str, bytes: &[u8]| {
         let node = block_on(space.put(
@@ -45,8 +54,17 @@ fn a_returning_writer_catches_up_with_a_limited_admins_history() {
         node
     };
     write("/before", b"original");
+    if release_base {
+        block_on(space.checkpoint_now()).unwrap();
+    }
     let (writer, copy) = join(&server, &owner, &space, "writer@example.org");
     assert!(block_on(copy.node("/before")).unwrap().is_some());
+    let cell = writer.inner.space_cell(&space.id()).unwrap();
+    if release_base {
+        write("/shared", b"both have this");
+        block_on(writer.flush()).unwrap();
+        assert!(cell.rec().tree_base.unwrap().seq < cell.rec().seq);
+    }
     let member = held(&owner, &space, account_of(&writer)).unwrap();
     block_on(space.remove_member(account_of(&writer))).unwrap();
     let file = write("/report", b"private draft");
@@ -71,6 +89,35 @@ fn a_returning_writer_catches_up_with_a_limited_admins_history() {
     ))
     .unwrap();
     block_on(admin.flush()).unwrap();
+    if release_base {
+        // The server kept the log after this device's last read, but no
+        // longer serves the checkpoint on which the device built its tree.
+        let pinned = cell.rec();
+        let base = pinned.tree_base.unwrap();
+        server.truncate(&space.id(), pinned.seq + 1);
+        let omit_log_once = std::cell::Cell::new(true);
+        server.set_tamper(move |req, resp| {
+            if req.url.contains("/log?after=") && omit_log_once.replace(false) {
+                resp.body.clear();
+            }
+            if req.url.ends_with("/checkpoints") {
+                let mut list: fsync_proto::api::Checkpoints =
+                    serde_json::from_slice(&resp.body).unwrap();
+                list.checkpoints.retain(|c| c.manifest_id != base.cp_id);
+                resp.body = serde_json::to_vec(&list).unwrap();
+            }
+        });
+        // The post-break checkpoint cannot stand in for the missing log.
+        let pull = || block_on(crate::sync_loop::catch_up_covered(&writer.inner, &cell));
+        assert!(matches!(pull(), Err(Error::Protocol(message))
+            if message.contains("missing checkpoint log extension")));
+        let unchanged = cell.rec();
+        assert_eq!((unchanged.seq, unchanged.head), (pinned.seq, pinned.head));
+        assert_eq!(unchanged.tree_base, Some(base));
+        assert!(pull().unwrap());
+        assert!(cell.rec().tree_base.unwrap().seq > pinned.seq);
+        assert!(block_on(copy.node("/shared")).unwrap().is_some());
+    }
     block_on(writer.flush()).unwrap();
 
     let current = block_on(copy.node("/report")).unwrap().unwrap();

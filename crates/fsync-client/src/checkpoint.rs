@@ -442,7 +442,7 @@ async fn adopt(
             Err(e) => return Err(e),
         };
         let extension = if pinned.is_some() {
-            verify_replacement_head(inner, cell, &view, c).await?
+            verify_replacement_head(inner, cell, &view, c, f).await?
         } else {
             skipped_prefix(inner, cell, &view, c.info.seq).await?
         };
@@ -672,6 +672,28 @@ fn decode_extension(
         })
 }
 
+/// A returning member may lack the history between two grants. Only cross
+/// that gap if the current key is available and the verified keyring shows
+/// a break at the first obtainable epoch. Even a direct grant can have
+/// first_epoch zero when the granting admin has limited history.
+pub(crate) fn can_rejoin(inner: &Inner, cell: &SpaceCell, f: u32) -> Result<bool, Error> {
+    let Some(view) = cell.view() else {
+        return Ok(false);
+    };
+    if f == 0 || !view.state.is_history_break(f) {
+        return Ok(false);
+    }
+    let me = MemberId::from(inner.ready_identity()?.account_id());
+    Ok(view
+        .state
+        .member_at(view.state.len(), &me)
+        .is_some_and(|record| f >= record.first_epoch)
+        && view
+            .state
+            .current_epoch()
+            .is_some_and(|epoch| Deriver::new(inner).epoch_keys(&cell.id, epoch).is_some()))
+}
+
 /// Unlike a cold bootstrap, the log still extends our verified position. Check
 /// that extension in scratch space without reading any pages from the old tree.
 async fn verify_replacement_head(
@@ -679,9 +701,11 @@ async fn verify_replacement_head(
     cell: &SpaceCell,
     view: &KeyringView,
     c: &Candidate,
+    f: u32,
 ) -> Result<Extension, Error> {
     use crate::log::verify::{GroupCtx, Outcome, verify_record};
     let s = cell.id;
+    let returning = can_rejoin(inner, cell, f)?;
     let me = inner.identity.borrow().as_ref().map(|i| i.device_id());
     let mut ctx = GroupCtx::new(s, cell.rec(), me);
     let mut own = None;
@@ -694,14 +718,25 @@ async fn verify_replacement_head(
         for (seq, head, bytes) in crate::sync_loop::parse_log(&s, &body)? {
             match verify_record(inner, &mut ctx, view, seq, head, &bytes).await? {
                 Outcome::Verified(record) => {
-                    let ops = decode_extension(inner, &s, view, &record)?;
-                    if let Some(id) = record.own_intent {
-                        own = Some(OwnWrite {
-                            id,
-                            device_seq: record.batch.device_seq,
-                            seq,
-                            ops,
-                        });
+                    // Preserve the entire verified chain through the new
+                    // checkpoint, including batches from the gap. Only
+                    // their payloads may be unavailable. Own writes still
+                    // need their exact decoded operations for receipts.
+                    let decoded = decode_extension(inner, &s, view, &record);
+                    match (record.own_intent, decoded) {
+                        (Some(id), Ok(ops)) => {
+                            own = Some(OwnWrite {
+                                id,
+                                device_seq: record.batch.device_seq,
+                                seq,
+                                ops,
+                            });
+                        }
+                        (None, Ok(_)) => {}
+                        (None, Err(Error::KeyUnavailable))
+                            if returning
+                                && record.batch.ops.first().is_some_and(|op| op.epoch < f) => {}
+                        (_, Err(e)) => return Err(e),
                     }
                     ctx.advance(&record);
                 }
