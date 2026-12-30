@@ -17,6 +17,18 @@ export function tabLease(name: string) {
   return /^sync-tab-(?:[0-9a-f]{64}\/[0-9a-f-]{36}\/)?[0-9a-f-]{36}$/.test(name);
 }
 
+// A second session can win the storage lock while a slow worker script
+// is still loading. Only a worker watching another tab's lease counts.
+// A waiting or suspended tab alone is no reason to try opening again.
+export async function hasOtherWorker(lease: string) {
+  const [replica, session] = lease.split("/");
+  if (!session) return false;
+  const {held, pending} = await navigator.locks.query();
+  const watched = new Set(pending?.map(lock => lock.name));
+  return held?.some(({mode, name}) => mode === "exclusive" && name?.startsWith(replica + "/")
+    && tabLease(name) && name.split("/")[1] !== session && watched.has(name)) ?? false;
+}
+
 export async function shareWorker(id: string, signal: AbortSignal, silent: ReadonlySet<string> = new Set()) {
   const tab = crypto.randomUUID();
   if (!navigator.locks.query) {

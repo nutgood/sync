@@ -322,7 +322,11 @@ async function end(fatal?: Failure) {
   self.close();
 }
 async function disconnect(peer: Peer, fatal?: Failure) {
-  if (!peers.delete(peer)) return;
+  if (!peers.delete(peer)) {
+    // A port can close or send a bad greeting before it has a lease.
+    if (!peer.closed && !leaving.has(peer)) peer.close(fatal);
+    return;
+  }
   leaving.set(peer, fatal);
   for (const cancel of peer.jobs.values()) cancel();
   if (upload?.peer === peer) host.releaseSlots();
@@ -339,7 +343,6 @@ async function disconnect(peer: Peer, fatal?: Failure) {
 // The page cannot tell which request was lost, so none may stay pending.
 const unusable = {name: "SyncError", message: "Sync could not read a request from this page. Open Sync again."};
 listen(peer => {
-  peers.add(peer);
   peer.receive(data => {
     if ("close" in data) return void disconnect(peer);
     if ("init" in data) {
@@ -350,11 +353,14 @@ listen(peer => {
         return;
       }
       try {
-        if (peer.joined || (shared && data.init.password))
+        if (peers.has(peer) || (shared && data.init.password))
           throw new Error("Could not join this Sync worker.");
         const name = replicaName(data.init);
         if (initialized && name !== identity) throw new Error("Different Sync replica.");
+        // A tab can give up while the worker script is loading. Until it
+        // sends init, its port cannot help unlock or keep this worker alive.
         peer.watch(data.lease, () => void disconnect(peer, unusable));
+        peers.add(peer);
         identity = name;
         peer.send({joined: true});
         initialized ??= initialize(data.init, data.wasm);

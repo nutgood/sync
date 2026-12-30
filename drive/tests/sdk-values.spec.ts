@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { executeSql } from "../../crates/fsync-web/browser/sqlite-worker";
-import { shareWorker, tabLease } from "../../crates/fsync-web/browser/lease";
+import { hasOtherWorker, shareWorker, tabLease } from "../../crates/fsync-web/browser/lease";
 import { join } from "../../crates/fsync-web/browser/tabs";
 import type { SqlParameter } from "../../crates/fsync-web/browser/sqlite";
 import type { ToWorker } from "../../crates/fsync-web/browser/wire";
@@ -77,6 +77,7 @@ test("reopening avoids a silent session and later tabs prefer the connected work
     const replacement = await shareWorker(id, life.signal, new Set([closed.name]));
     expect(stale.name).toBe(closed.name);
     expect(replacement.name).not.toBe(closed.name);
+    expect(await hasOtherWorker(closed.lease)).toBe(false);
     // Model the worker waiting for its document to disconnect (Peer.watch).
     const watch = navigator.locks.request(replacement.lease, () => {});
     await expect.poll(async () => (await navigator.locks.query()).pending!
@@ -84,6 +85,9 @@ test("reopening avoids a silent session and later tabs prefer the connected work
     replacement.started?.();
     const peer = await shareWorker(id, life.signal);
     expect(peer.name).toBe(replacement.name);
+    expect(await hasOtherWorker(closed.lease)).toBe(true);
+    expect(await hasOtherWorker(peer.lease)).toBe(false);
+    expect(await hasOtherWorker(closed.lease.replace(id, "c".repeat(64)))).toBe(false);
     life.abort();
     await watch;
   } finally { life.abort(); }

@@ -1,4 +1,5 @@
 import { join } from "./tabs.js";
+import { hasOtherWorker } from "./lease.js";
 import { compileModule, Helpers } from "./helpers.js";
 import { apiOrigin } from "./origin.js";
 import { passwordKey } from "./password.js";
@@ -53,13 +54,19 @@ function notify<T>(fn: ((value: T) => void) | undefined, value: T) {
 }
 
 export async function connect(options: Options) {
-  const {account, clientId, label, namespace, getToken, onTokenError, onEvent, onActivity, onError} = options;
+  const {account, clientId, label, namespace, getToken} = options;
   const origin = apiOrigin(options.origin);
   if (![account, clientId, label, namespace].every(part => typeof part === "string" && part.trim()) ||
       typeof getToken !== "function") throw new TypeError("Missing Sync identity or token provider.");
   if (options.password === "") throw new TypeError("A browser password cannot be empty.");
   const password = options.password === undefined ? undefined : await passwordKey(options.password);
-  const config = {origin, namespace, clientId, account, label, password};
+  return attach({origin, namespace, clientId, account, label, password}, options, true);
+}
+
+type Connection = {invoke: Invoke; close(): Promise<void>; detach(): void};
+
+async function attach(config: DeviceConfig, options: Options, mayRejoin: boolean): Promise<Connection> {
+  const {getToken, onTokenError, onEvent, onActivity, onError} = options;
   // Shared workers cannot always spawn other workers. Lend each operation
   // its own ports. No file bodies pass through the UI during preparation.
   const helpers = new Map<number, Helpers>();
@@ -101,10 +108,14 @@ export async function connect(options: Options) {
     for (const p of pending.values()) p.reject(p.saves ? unknown : error);
     pending.clear();
   }
+  let busyLease: string | undefined;
   function fail(error: Error) {
     if (stopped) return;
+    // A fatal callback ends the app's watches. Defer it only for a busy
+    // shared replica during the initial open, before any app request.
+    if (mayRejoin && !closing && pending.has(0) && error.name === "DeviceBusyError") busyLease = link?.lease;
     stop(error);
-    if (!closing) notify(onError, error);
+    if (!closing && !busyLease) notify(onError, error);
   }
   async function authenticate({auth, fresh}: {auth: MessagePort; fresh: boolean}) {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -178,6 +189,12 @@ export async function connect(options: Options) {
     await ready;
   } catch (error) {
     stop(error as Error);
+    if (busyLease) {
+      // A late original worker and its replacement may both have answered.
+      // Rejoin the winner once, after disposing the losing port and lease.
+      if (await hasOtherWorker(busyLease).catch(() => false)) return attach(config, options, false);
+      notify(onError, error as Error);
+    }
     throw error;
   } finally { clearTimeout(slow); }
 

@@ -86,23 +86,35 @@ test("a tab can take over while the previous one is opening or closing", async (
   } finally { await cleanup(); }
 });
 
-test("a replica in use elsewhere reports a distinct error and opens once released", async ({devices}) => {
-  const {page, peer} = devices;
-  await page.context().addInitScript(() => Object.defineProperty(window, "SharedWorker", {value: undefined}));
-  const {app, cleanup} = await openDevices(page, peer);
-  try {
-    const tab = await page.context().newPage();
-    await tab.goto(app);
-    expect(await failure(tab)).toBe("DeviceBusyError");
-    // The owner is unaffected, and can also leave during the wait.
-    await page.evaluate(() => window.example.space.put("/kept", new Blob(["kept"])));
-    const waiting = resume(tab);
-    await tab.waitForTimeout(500);
-    await page.close();
-    expect(await waiting).toBe("ready");
-    expect(await tab.evaluate(async () => (await window.example.space.read("/kept")).text())).toBe("kept");
-  } finally { await cleanup(); }
-});
+for (const mode of ["dedicated", "shared"]) {
+  test("a " + mode + " worker reports a busy device and opens once released", async ({devices}) => {
+    const {page, peer} = devices;
+    await inspectWorker(page);
+    const {app, cleanup} = await openDevices(page, peer);
+    try {
+      const tab = await page.context().newPage();
+      if (mode === "dedicated") await inspectWorker(tab);
+      await tab.goto(app);
+      test.skip(mode === "shared" && !await tab.evaluate(() => typeof SharedWorker === "function"),
+        "Requires worker sharing");
+      const errors = await tab.evaluate(async () => {
+        const reported: string[] = [];
+        const outcome = await window.example.open("sample", null, "First", Date.now(), {
+          onError: error => reported.push(error.name),
+        }).then(state => state.phase, error => error.name);
+        return {outcome, reported};
+      });
+      expect(errors).toEqual({outcome: "DeviceBusyError", reported: ["DeviceBusyError"]});
+      // The owner is unaffected, and can also leave during the wait.
+      await page.evaluate(() => window.example.space.put("/kept", new Blob(["kept"])));
+      const waiting = resume(tab);
+      await tab.waitForTimeout(500);
+      await page.close();
+      expect(await waiting).toBe("ready");
+      expect(await tab.evaluate(async () => (await window.example.space.read("/kept")).text())).toBe("kept");
+    } finally { await cleanup(); }
+  });
+}
 
 test("a password protects a replica and hands over after a reload", async ({devices}) => {
   const {page, peer} = devices;
@@ -188,54 +200,86 @@ test("a save that outlasts the shutdown limit has an unknown outcome instead of 
   } finally { await cleanup(); }
 });
 
-test("two tabs opening while the shared worker loads get one replica", async ({devices}) => {
-  const {page} = devices;
-  const {app, cleanup} = await openAccount(page);
-  try {
-    test.skip(!await page.evaluate(() => typeof SharedWorker === "function" && !!navigator.locks.query),
-      "Requires worker sharing and lock inspection");
-    await page.evaluate(() => window.example.sync.close());
-    const other = await page.context().newPage();
-    await Promise.all([page.goto(app), other.goto(app)]);
-    // Hold each connection's first message. The worker hasn't started
-    // watching either lease yet, as when its script is still downloading.
-    const hold = (tab: Page) => tab.evaluateHandle(() => {
-      const waiting: (() => void)[] = [];
-      window.SharedWorker = class extends SharedWorker {
-        constructor(url: string | URL, options?: string | WorkerOptions) {
-          super(url, options);
-          const port = this.port;
-          const send = port.postMessage;
-          port.postMessage = message => {
-            port.postMessage = send;
-            waiting.push(() => port.postMessage(message));
-          };
-        }
-      };
-      return waiting;
-    });
-    await page.clock.install();
-    const a = await hold(page);
-    const b = await hold(other);
-    const first = failure(page);
-    await expect.poll(() => a.evaluate(messages => messages.length)).toBe(1);
-    // Cross the short timeout used for stalled sessions. A new worker
-    // should still have its original ports, even on a slow connection.
-    await page.clock.fastForward(2000);
-    const second = failure(other);
-    await expect.poll(() => b.evaluate(messages => messages.length)).toBe(1);
-    await page.clock.fastForward(4100);
-    expect(await a.evaluate(messages => messages.length)).toBe(1);
-    await Promise.all([a, b].map(h => h.evaluate(messages => messages.forEach(send => send()))));
-    expect(await Promise.all([first, second])).toEqual(["ready", "ready"]);
-    const sessions = await page.evaluate(async () => (await navigator.locks.query()).held!
-      .filter(lock => lock.name?.startsWith("sync-tab-")).map(lock => lock.name!.split("/")[1]));
-    expect(sessions).toHaveLength(2);
-    expect(sessions[0]).toBe(sessions[1]);
-    await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held!
-      .filter(lock => lock.name?.startsWith("sync-load-")))).toHaveLength(0);
-  } finally { await cleanup(); }
-});
+for (const order of ["together", "original first", "replacement first"]) {
+  test("two tabs opening while the shared worker loads get one replica, " + order, async ({devices}) => {
+    const {page} = devices;
+    const {app, cleanup} = await openAccount(page);
+    try {
+      test.skip(!await page.evaluate(() => typeof SharedWorker === "function" && !!navigator.locks.query),
+        "Requires worker sharing and lock inspection");
+      await page.evaluate(() => window.example.sync.close());
+      const other = await page.context().newPage();
+      await Promise.all([page.goto(app), other.goto(app)]);
+      // Hold each connection's first message. The worker hasn't started
+      // watching either lease yet, as when its script is still downloading.
+      const hold = (tab: Page) => tab.evaluateHandle(() => {
+        const waiting: (() => void)[] = [];
+        let released = false;
+        window.SharedWorker = class extends SharedWorker {
+          constructor(url: string | URL, options?: string | WorkerOptions) {
+            super(url, options);
+            if (released) return;
+            const port = this.port;
+            const send = port.postMessage;
+            port.postMessage = message => {
+              port.postMessage = send;
+              waiting.push(() => port.postMessage(message));
+            };
+          }
+        };
+        return {
+          waiting,
+          release() {
+            released = true;
+            // A replaced port is already closed. Only its successor can send.
+            waiting.at(-1)!();
+          },
+        };
+      });
+      await page.clock.install();
+      const a = await hold(page);
+      const b = await hold(other);
+      const first = failure(page);
+      await expect.poll(() => a.evaluate(h => h.waiting.length)).toBe(1);
+      await page.clock.fastForward(order === "together" ? 2000 : 16_000);
+      const second = failure(other);
+      await expect.poll(() => b.evaluate(h => h.waiting.length)).toBe(1);
+      if (order === "together") {
+        // A slow download still has both original ports after four seconds.
+        await page.clock.fastForward(4100);
+        expect(await a.evaluate(h => h.waiting.length)).toBe(1);
+        await Promise.all([a, b].map(tab => tab.evaluate(h => h.release())));
+      } else {
+        // Only the first tab has reached 28 seconds. Its replacement and
+        // the second tab's original worker can now finish in either order.
+        await page.clock.fastForward(13_000);
+        await expect.poll(() => a.evaluate(h => h.waiting.length)).toBe(2);
+        expect(await b.evaluate(h => h.waiting.length)).toBe(1);
+        const original = order === "original first";
+        await (original ? b : a).evaluate(h => h.release());
+        expect(await (original ? second : first)).toBe("ready");
+        await (original ? a : b).evaluate(h => h.release());
+      }
+      expect(await Promise.all([first, second])).toEqual(["ready", "ready"]);
+      for (const tab of [page, other]) {
+        expect(await tab.evaluate(() => window.example.error?.name)).toBeUndefined();
+        await tab.evaluate(() => window.example.select());
+      }
+      await page.evaluate(() => window.example.space.put("/shared", new Blob(["one replica"])));
+      expect(await other.evaluate(async () => (await window.example.space.read("/shared")).text())).toBe("one replica");
+      const sessions = await page.evaluate(async () => (await navigator.locks.query()).held!
+        .filter(lock => lock.name?.startsWith("sync-tab-")).map(lock => lock.name!.split("/")[1]));
+      expect(sessions).toHaveLength(2);
+      expect(sessions[0]).toBe(sessions[1]);
+      await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held!
+        .filter(lock => lock.name?.startsWith("sync-load-")))).toHaveLength(0);
+      // A port abandoned before sending its first message must not keep
+      // the storage writer alive after both real tabs have closed.
+      await Promise.all([page, other].map(tab => tab.evaluate(() => window.example.sync.close())));
+      expect(await resume(page)).toBe("ready");
+    } finally { await cleanup(); }
+  });
+}
 
 test("a stalled tab cannot keep the replica on a dead worker after a crash", async ({devices}) => {
   const {page, peer} = devices;
