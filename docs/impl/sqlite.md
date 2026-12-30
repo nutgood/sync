@@ -156,7 +156,8 @@ to an explicit delete and reinsert in one transaction, including when a
 cascade and its triggers delete the row or put it back.
 
 A `BEFORE UPDATE` trigger can make room at the new key, with or without
-`REPLACE`. Do not let it delete or move the row being updated itself.
+`REPLACE`. Keep the row being updated intact. A second trigger or a
+foreign key cascade can also change that row indirectly.
 [SQLite leaves the result undefined](https://www.sqlite.org/lang_createtrigger.html),
 so the adapter cannot tell which identity that row should keep.
 
