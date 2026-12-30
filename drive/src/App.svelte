@@ -108,6 +108,8 @@
 
   async function signedIn(...args:Parameters<typeof ready>) {
     await ready(...args);
+    // The account choice applies only until this sign-in succeeds.
+    separate = false;
     announceOpen();
   }
 

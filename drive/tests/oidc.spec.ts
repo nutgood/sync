@@ -982,12 +982,20 @@ test("Use another account asks the provider again in both entry points, even aft
     await authButton(third).click();
     await finishSetup(third);
     expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
-    await expect(third.getByRole("button",{name:"Account menu for "+provider.email})).toBeVisible();
+    const current=third.getByRole("button",{name:"Account menu for "+provider.email});
+    await expect(current).toBeVisible();
     await expect(menu).toBeVisible();
+
+    // A successful switch consumes the explicit choice, even without a reload.
+    await current.click();
+    await third.getByRole("menuitem",{name:"Sign out",exact:true}).click();
+    await authButton(third).click();
+    await expect(current).toBeVisible();
+    expect(provider.lastAuthorization!.has("prompt")).toBe(false);
   } finally {await close();}
 });
 
-test("a canceled account switch still asks for a choice after pasting a setup link",async({page})=>{
+test("a canceled account switch still asks for a choice after pasting a setup link",async({page,context})=>{
   const {drive,provider,close}=await start();
   try {
     await page.goto(drive.origin+"/?signin");
@@ -1003,5 +1011,19 @@ test("a canceled account switch still asks for a choice after pasting a setup li
     await authButton(page).click();
     await finishSetup(page);
     expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
+
+    // Sign out of both tabs. A fresh sign-in on the other tab can now
+    // reopen the same account here, without another provider round trip.
+    const other=await context.newPage();
+    await other.goto(drive.origin);
+    const menu=(tab:Page)=>tab.getByRole("button",{name:"Account menu for "+provider.email});
+    await expect(menu(other)).toBeVisible();
+    await signOut(page);
+    await expect(authButton(other)).toBeVisible();
+    const exchanges=provider.exchanges;
+    await authButton(other).click();
+    await expect(menu(other)).toBeVisible();
+    await expect(menu(page)).toBeVisible();
+    expect(provider.exchanges).toBe(exchanges+1);
   } finally {await close();}
 });
