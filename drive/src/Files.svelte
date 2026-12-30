@@ -784,7 +784,7 @@
     {#if Office}
       <Office bind:this={workspace} {spaces} {session} {status} {canEdit} {canShare}
         history={file=>show({kind:"versions",file})} share={file=>show({kind:"share",file})}
-        change={act.changed} notify={success}/>
+        change={save=>{if(save) drive.saved(save.before,save.file);act.changed();}} notify={success}/>
     {/if}
     {#if dropping}<div class="drag-overlay"><div><Upload size={36}/><h2>Drop to upload to {here.name}</h2></div></div>{/if}
     <TransferTray {job} saves={offlineSaves.items} cancelSave={cancelOffline} {uploadEncrypted} {privateTransfers} file={drive.staging.file} {queued} {saving} progress={drive.progress}

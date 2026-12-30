@@ -329,6 +329,21 @@ export class DriveState {
   }
   changed() { this.tick++; }
 
+  // A user can reopen a file before the next listing arrives. Only replace
+  // the version we edited. Keep the row's current label, star and other flags.
+  saved(before:Item,file:Item) {
+    const entries=this.entries;
+    if(!entries || !file.version || !before.version || file.space!==before.space ||
+      file.id!==before.id || file.mount!==before.mount)return;
+    const index=entries.findIndex(f=>f.space===before.space && f.id===before.id &&
+      f.mount===before.mount && f.version===before.version && !f.deleted && !f.moved);
+    if(index<0)return;
+    const next=entries.slice();
+    const {version,size,modified,media}=file;
+    next[index]={...entries[index],version,size,modified,media};
+    this.entries=next;
+  }
+
   async sync(trigger: "manual" | "background" = "manual") {
     if (this.checking || this.paused) return;
     this.checking = true;

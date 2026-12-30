@@ -8,6 +8,7 @@ import { blank, type NewFormat } from "../src/office/new";
 import { formats } from "../src/office/formats";
 import type { Page, Request as PlaywrightRequest } from "@playwright/test";
 import { expectOfficeDownload } from "./office-download";
+import { holdListings } from "./preview-reads";
 
 // The ordinary suite must work without contacting a distribution server.
 // The first-use cases below run their own hosts with controlled assets.
@@ -1118,4 +1119,22 @@ test("late download progress cannot hide Retry Office or interrupt Quick edit",a
   await expect(button(page,"Retry Office")).toBeVisible();
   await expect(page.getByRole("progressbar",{name:"Office download"})).toHaveCount(0);
   await expect(field(page,"Paragraph 1")).toHaveValue("Still editing");
+});
+
+test("reopening a saved presentation reads the new version before the folder refresh finishes",async({page,drive})=>{
+  await register(page,drive.setup);
+  await create(page,"Presentation","Routes");
+  await expect(page.locator('[aria-label="Open Routes.odp"]')).toBeAttached();
+  const resume=await holdListings(page);
+  try {
+    await field(page,"Text 1").fill("Follow the river");
+    await button(page,"Save").click();
+    await expect(page.getByText(/^(Saved locally|Saved)$/)).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute("data-listing","waiting");
+    await button(page,"Close file").click();
+    await open(page,"Routes.odp").click();
+    await expect(page.getByText("Follow the river",{exact:true})).toBeVisible();
+    const saved=await bytes(page,()=>button(page,"Download original").click());
+    expect(content(saved.data)).toContain("Follow the river");
+  } finally {await resume();}
 });

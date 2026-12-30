@@ -17,7 +17,7 @@ import type { Pages } from "./pdf";
 import { readDraft } from "./recovery";
 import type { Runtime } from "./runtime.svelte";
 
-export type OpenOptions={server?:ServerDocuments;edit:boolean;engine:()=>Runtime;change:()=>void;copied:(file:Item)=>void};
+export type OpenOptions={server?:ServerDocuments;edit:boolean;engine:()=>Runtime;change:(save?:{before:Item;file:Item})=>void;copied:(file:Item)=>void};
 
 export class View {
   file=$state.raw<Item>()!;
@@ -331,8 +331,9 @@ export class View {
         version:(file,blob)=>{
           this.publishOnClose=true;
           this.source=Promise.resolve(blob);
+          const before=this.file;
           this.file=file;
-          this.options.change();
+          this.options.change({before,file});
         },
         copy:this.options.copied,server:this.server,
       },latest);

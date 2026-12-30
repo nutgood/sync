@@ -21,11 +21,11 @@
   import Toolbar from "./Toolbar.svelte";
   import { Runtime } from "./runtime.svelte";
   import { supported } from "./formats";
-  import { View } from "./view.svelte";
+  import { View, type OpenOptions } from "./view.svelte";
 
   let {session,spaces,status,canEdit,canShare,history,share,change,notify}:{
     session:Session;spaces:Map<string,Space>;status?:SyncStatus|null;canEdit:(file:Item)=>boolean;canShare:(file:Item)=>boolean;
-    history:(file:Item)=>void;share:(file:Item)=>void;change:()=>void;notify:(msg:string)=>void;
+    history:(file:Item)=>void;share:(file:Item)=>void;change:OpenOptions["change"];notify:(msg:string)=>void;
   }=$props();
   const {viewer,bridge}=untrack(()=>session);
   let desk:HTMLDialogElement;

@@ -1,7 +1,7 @@
 import { unzipSync } from "fflate";
 import { blank } from "../src/office/new";
 import { randomBytes } from "node:crypto";
-import { observe, play } from "./preview-reads";
+import { holdListings, observe, play } from "./preview-reads";
 import { writeDocument } from "./pdf-fixture";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -650,21 +650,37 @@ test("a native save whose reply was lost is confirmed before the next one",async
     const name="Lock log.odt";
     await createNativeOffice(page,"Document",name);
     await expect(button(page,"Save")).toBeEnabled();
+    const listedSize=page.locator('.line:has([aria-label="Open Lock log.odt"]) .size');
+    await expect(listedSize).toBeAttached();
+    const initialSize=await listedSize.textContent();
     lose=true;
-    await field(page,"Paragraph 1").fill("First reading");
+    // Make the first version large enough to change the rounded size in the list.
+    await field(page,"Paragraph 1").fill("First reading "+Array.from({length:800},(_,i)=>i).join(" "));
     await button(page,"Save").click();
     const alert=dialog(page).getByRole("alert");
     await expect(alert).toContainText("Couldn’t confirm the save");
     // The server has the file, but this tab can't know that yet.
     expect(nativeXml(await readFile(join(root,name)))).toContain("First reading");
     expect(finished).toBeGreaterThanOrEqual(3);
-    lose=false;
-    await field(page,"Paragraph 1").fill("Second reading");
-    await button(page,"Save").click();
-    await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
-    await expect(alert).toHaveCount(0);
-    expect(nativeXml(await readFile(join(root,name)))).toContain("Second reading");
-    expect(cancels).toBe(0);
+    // Let the listing learn about the unconfirmed save. The editor still
+    // has the original version, and the next listing may arrive much later.
+    await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+    await expect.poll(()=>listedSize.textContent()).not.toBe(initialSize);
+    const resume=await holdListings(page);
+    try{
+      lose=false;
+      await field(page,"Paragraph 1").fill("Second reading");
+      await button(page,"Save").click();
+      await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+      await expect(alert).toHaveCount(0);
+      expect(nativeXml(await readFile(join(root,name)))).toContain("Second reading");
+      expect(cancels).toBe(0);
+      await expect(page.locator("html")).toHaveAttribute("data-listing","waiting");
+      await button(page,"Close file").click();
+      await open(page,name).click();
+      await expect(dialog(page).getByText("Second reading",{exact:true})).toBeVisible();
+    }finally{await resume();}
+    await button(page,"Edit").click();
     // A change by someone else after a lost reply is still a conflict.
     lose=true;
     await field(page,"Paragraph 1").fill("Third reading");
@@ -1428,4 +1444,27 @@ test("a long migration check reports its progress until it completes",async({pag
     await expect(check).toContainText("No migration blockers found");
     expect(requests).toBe(2);
   }finally{release();await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("a saved Office file reopens while the native folder is still refreshing",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try {
+    drive.environment.DRIVE_OFFICE="ask";
+    const root=await configure(page,drive,base);
+    const name="Routes.odp";
+    await createNativeOffice(page,"Presentation",name);
+    await expect(button(page,"Save")).toBeEnabled();
+    await expect(page.locator('[aria-label="Open Routes.odp"]')).toBeAttached();
+    const resume=await holdListings(page);
+    try {
+      await field(page,"Text 1").fill("Follow the river");
+      await button(page,"Save").click();
+      await expect(dialog(page).getByText("Saved",{exact:true})).toBeVisible();
+      await expect(page.locator("html")).toHaveAttribute("data-listing","waiting");
+      expect(nativeXml(await readFile(join(root,name)))).toContain("Follow the river");
+      await button(page,"Close file").click();
+      await open(page,name).click();
+      await expect(dialog(page).getByText("Follow the river",{exact:true})).toBeVisible();
+    } finally {await resume();}
+  }finally{await drive.stop();await rm(base,{recursive:true,force:true});}
 });

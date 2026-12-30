@@ -46,6 +46,7 @@ export class ServerDocuments {
     this.saves.set(key,saves);
     try{
       const file=await saves.write(await name(saves),data,{parent:Number(this.folder.node),old,signal,copyOf});
+      if(old)this.browser.saved(this.api,old,file);
       return this.item(file);
     }catch(e){
       if(conflict(e)){

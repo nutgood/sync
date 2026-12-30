@@ -57,3 +57,23 @@ export async function play(page: Page, size: number, pause=0) {
   expect(total(ranges)).toBeLessThan(size);
   console.log(JSON.stringify({size,firstFrameBytes:total(first),throughSeekBytes:total(ranges),requests:ranges.length}));
 }
+
+// Keep the old row clickable while a real save completes in the worker.
+export async function holdListings(page:Page) {
+  await page.evaluate(()=>{
+    for(const proto of [Worker.prototype,MessagePort.prototype]){
+      const send=proto.postMessage;
+      proto.postMessage=new Proxy(send,{apply(fn,port,args){
+        const request=args[0]?.request;
+        if(request?.op==="list" || (request?.op==="filesystem" && request.action?.op==="list")){
+          document.documentElement.dataset.listing="waiting";
+          window.addEventListener("resume-list",()=>{Reflect.apply(fn,port,args);},{once:true});
+          return;
+        }
+        return Reflect.apply(fn,port,args);
+      }});
+      window.addEventListener("resume-list",()=>{proto.postMessage=send;},{once:true});
+    }
+  });
+  return ()=>page.evaluate(()=>window.dispatchEvent(new Event("resume-list")));
+}

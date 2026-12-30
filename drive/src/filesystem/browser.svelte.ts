@@ -177,6 +177,23 @@ export class Browser {
     if(await saves?.forget())void this.refresh();
   }
 
+  // The next listing may still be in flight when an editor closes. Use the
+  // server's receipt for this exact row without advancing the change cursor.
+  saved(api:LibraryClient,old:NativeEntry,file:NativeEntry){
+    const page=this.snapshot;
+    if(this.closed || this.api!==api || !page || this.location.trash ||
+      old.node!==file.node || file.parent!==this.parent || file.deleted!==null)return;
+    // Polling may already have seen an intermediate save whose reply was
+    // lost. The library assigns increasing revisions, including outside edits.
+    const index=page.entries.findIndex(e=>e.node===file.node && e.revision<file.revision);
+    if(index<0)return;
+    this.pending?.abort();
+    this.loading=false;
+    const entries=page.entries.slice();
+    entries[index]=file;
+    this.snapshot={...page,entries};
+  }
+
   async write(name:string,data:Blob,old?:NativeEntry){
     this.check();
     const {api,parent}=this;
@@ -191,6 +208,7 @@ export class Browser {
       return this.edits.saves.write(name,data,{parent,old,signal,progress,resolve:this.resolve});
     });
     this.edits=undefined;
+    if(old)this.saved(api,old,file);
     this.success(file.name===name?"Saved to "+this.library().name:"Saved as "+file.name);
     void this.refresh();
     return file;
