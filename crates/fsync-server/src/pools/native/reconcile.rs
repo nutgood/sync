@@ -10,7 +10,7 @@ use fsync_client::{
     Directory, Node, NodeId, NodeInfo, NodeKind, PutOptions, Space as Replica, VersionId,
 };
 use fsync_proto::ErrorCode;
-use receipts::{History, Receipt};
+use receipts::{History, Receipt, Writing};
 use std::collections::BTreeSet;
 use tree::{Blocked, Checked, Digest, Failure, Listing, Revision, Snapshot, Staged, Tree};
 use work::Lease;
@@ -951,6 +951,51 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// An external write can succeed even if the server never sees its
+    /// reply. Establish what landed before resolving names or importing
+    /// changes, independently of the current Drive version and path.
+    async fn recover_exports(&mut self, interrupted: Vec<Writing>) -> Checked<()> {
+        for intent in interrupted {
+            let path = &intent.path;
+            if self.uncertain(path) {
+                self.blocked.insert(path, None);
+                self.recheck = true;
+                continue;
+            }
+            let external = match self.disk.get(path) {
+                Some(ext) if !ext.folder => self
+                    .tree
+                    .read(path, ext)
+                    .await
+                    .map(|bytes| (bytes.digest == intent.digest).then(|| ext.clone())),
+                Some(_) => Ok(None),
+                None => self.tree.confirm_missing(path).await.map(|()| None),
+            };
+            match external {
+                Ok(Some(external)) => {
+                    let receipt = Receipt {
+                        path: intent.path.clone(),
+                        node: intent.node,
+                        version: Some(intent.version),
+                        external,
+                        digest: intent.digest,
+                        missing: false,
+                    };
+                    self.lease
+                        .finish_exports(std::slice::from_ref(&receipt))
+                        .await?;
+                    self.previous.insert(intent.path, receipt);
+                }
+                Ok(None) => self.lease.abandon_export(path).await?,
+                Err(e) => {
+                    self.isolate(path, e).await?;
+                    self.recheck = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn export_file(&self, path: &str) -> Checked<Receipt> {
         let item = &self.view.live[path];
         let expected = self
@@ -966,12 +1011,21 @@ impl Pass<'_> {
             })
             .transpose()?;
         let bytes = content(&self.tree, &self.space, item).await?;
-        self.lease.fence().await?;
+        self.lease
+            .begin_export(Writing {
+                path: path.into(),
+                node: item.id,
+                version: item.version.ok_or(Failure::Changed)?,
+                digest: bytes.digest,
+            })
+            .await?;
         let external = self
             .tree
             .change(path, expected, Some(&bytes))
             .await?
             .ok_or(Failure::Changed)?;
+        #[cfg(feature = "testing")]
+        self.lease.after_write().await?;
         Ok(Receipt {
             path: path.into(),
             node: item.id,
@@ -1053,7 +1107,7 @@ impl Pass<'_> {
                 }
             }
             if !receipts.is_empty() {
-                self.lease.record_group(&receipts).await?;
+                self.lease.finish_exports(&receipts).await?;
                 for receipt in receipts {
                     self.disk
                         .insert(receipt.path.clone(), receipt.external.clone());
@@ -1189,7 +1243,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
             ..Scan::untracked(Some(seq))
         });
     }
-    let previous = lease.history().await?;
+    let (previous, interrupted) = lease.history().await?;
     let space = replica::resume(lease).await?;
     let view = View::load(&space, lease).await?;
     let mut pass = Pass {
@@ -1205,6 +1259,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         previous,
         view,
     };
+    pass.recover_exports(interrupted).await?;
     pass.moves().await?;
     if pass.respell().await? {
         // The new names may match items which were renamed on both sides.

@@ -192,6 +192,11 @@ device can keep using normal files without receiving the primary key.
 An upload to `Reports/April.pdf` publishes the original PDF bytes to the
 same relative path. Sync tracks stable IDs and observed revisions, compares
 the last published state with both sides, and retains competing edits.
+Before writing a file it records the planned version and a fingerprint of
+the bytes. If it loses the reply, it checks the file on the next scan.
+A match lets Sync finish the write even if someone has since renamed or
+deleted it in Drive. If the bytes differ, Sync uses the last confirmed
+version to check for competing edits and keeps both versions when needed.
 A second complete scan and an independent absence check are required to
 move a missing file to Trash. Other changes don't wait for that second
 scan. Drive documents and separately shared folders never appear in the

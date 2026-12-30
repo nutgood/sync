@@ -2055,6 +2055,88 @@ mod native_peer {
     }
 }
 
+/// A storage service can lose the response after accepting our write.
+/// A later edit, rename or deletion must not resurrect the old path or
+/// introduce an extra head. Actual changes on the mount still import.
+#[cfg(target_os = "linux")]
+async fn interrupted_exports(
+    env: &TestEnv,
+    space: &fsync_client::Space,
+    device: &fsync_e2e::TestDevice,
+    volume: &native_peer::Volume,
+) {
+    let id = space.id();
+    let count = space.list("/").await.unwrap().len();
+    for change in ["delete", "rename", "edit", "outside"] {
+        let name = format!("lost-{change}.txt");
+        let path = format!("/{name}");
+        if matches!(change, "edit" | "outside") {
+            put(space, &path, b"base").await;
+            device.flush().await;
+            published(env, space).await;
+        }
+        let file = put(space, &path, b"intermediate").await;
+        device.flush().await;
+        let (landed, lose_reply) = env.server.pause_native_write(id.0);
+        let interrupt = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), landed)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(volume.read(id, &name).await.unwrap(), b"intermediate");
+            drop(lose_reply);
+        };
+        tokio::join!(native_scan(env, space), interrupt);
+        assert!(restored_tree(env, id, None).await.is_err());
+        match change {
+            "delete" => file.delete().await.unwrap(),
+            "rename" => file.rename("renamed.txt").await.unwrap(),
+            "edit" => {
+                put(space, &path, b"latest").await;
+            }
+            _ => volume.write(id, &name, Some(b"outside".to_vec())).await,
+        }
+        device.flush().await;
+        published(env, space).await;
+        device.flush().await;
+        if matches!(change, "delete" | "rename") {
+            assert!(volume.read(id, &name).await.is_none(), "{change}");
+            assert!(space.node(&path).await.unwrap().is_none(), "{change}");
+        }
+        if change != "delete" {
+            let heads = file.conflicts().await.unwrap();
+            if change == "outside" {
+                // Both versions descend from the last acknowledged copy.
+                // There is no evidence that the outside edit saw our write.
+                let mut copies = Vec::new();
+                for head in heads {
+                    copies.push(file.at(head.id).await.unwrap().read_all().await.unwrap());
+                }
+                copies.sort();
+                assert_eq!(copies, [b"intermediate".to_vec(), b"outside".to_vec()]);
+                assert_eq!(
+                    volume.read(id, &name).await.unwrap(),
+                    file.read_all().await.unwrap()
+                );
+            } else {
+                let (target, expected): (&str, &[u8]) = if change == "rename" {
+                    ("renamed.txt", b"intermediate")
+                } else {
+                    (&name, b"latest")
+                };
+                assert_eq!(volume.read(id, target).await.unwrap(), expected);
+                assert_eq!(file.read_all().await.unwrap(), expected);
+                assert_eq!(heads.len(), 1, "{change}");
+            }
+            file.delete().await.unwrap();
+            device.flush().await;
+            published(env, space).await;
+        }
+        assert_eq!(space.list("/").await.unwrap().len(), count, "{change}");
+        restored_tree(env, id, None).await.unwrap();
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     let temp = tempfile::tempdir().unwrap();
@@ -2176,6 +2258,7 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     published(&env, &b).await;
     peer.flush().await;
     assert!(b.node(&format!("/{moved}")).await.unwrap().is_none());
+    interrupted_exports(&env, &b, &peer, &external).await;
     let check = b"visible only after approving the new destination";
     let fresh = put(&b, "/Keep.txt", check).await;
     peer.flush().await;

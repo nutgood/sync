@@ -197,6 +197,9 @@ async fn review(
                 let (path, digest) = protected::issued(&space, base.revision, &k, &value)?;
                 (path, false, digest)
             } else {
+                if receipts::is_writing(&k) {
+                    return Err(invalid("unfinished native write"));
+                }
                 let r: receipts::Receipt = decode_row(Table::Host, &value)?;
                 if r.missing || k != receipts::key(&space, &r.path) {
                     return Err(invalid("unsettled or mismatched native receipt"));
