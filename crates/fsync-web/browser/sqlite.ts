@@ -92,9 +92,11 @@ export function sqlite(invoke: Invoke, space: string) {
 
   return {
     catalogue: () => send("catalogue", {}),
-    /** Extract a file's DDL for review, or validate a trusted schema locally. */
-    inspect: (input: Schema | Blob) =>
-      input instanceof Blob ? send("inspect", {}, input) : send("inspect", {schema: input}),
+    /** Extract a file's DDL for review, or validate a trusted schema locally.
+     * A trigger that cannot run is an error for a new database. For an
+     * existing one, it is returned as a warning and open still works. */
+    inspect: (input: Schema | Blob, {existing = false}: {existing?: boolean} = {}) =>
+      input instanceof Blob ? send("inspect", {}, input) : send("inspect", {schema: input, existing}),
     unpin: (name: string, version: number) => send("unpin", {name, version}),
     /** Open the application's schema without executing any discovered DDL. */
     open: async (name: string, schema: Schema) =>

@@ -93,11 +93,26 @@ impl Schema {
     /// Compile in a private in-memory SQLite database, validate merge policies
     /// and enumerate the replicated tables. This never opens a remote schema.
     ///
-    /// Also compile an INSERT, UPDATE and DELETE for each table, including
-    /// its triggers. [crate::Database::open] skips this, so that a database
-    /// with a broken trigger remains available for reading and migration.
+    /// Use this before creating a database. It also returns an error if
+    /// [Self::problem] finds one. To review the schema of an existing
+    /// database, use [Self::tables] and show the problem as a warning.
     pub fn inspect(&self) -> Result<Vec<Table>> {
-        let tables = Layout::compile(self)?.tables;
+        let tables = self.tables()?;
+        match self.problem()? {
+            Some(problem) => Err(Error::Schema(problem)),
+            None => Ok(tables),
+        }
+    }
+    /// Validate the schema and enumerate the replicated tables, with the same
+    /// checks as [crate::Database::open]. A trigger may still fail to run.
+    pub fn tables(&self) -> Result<Vec<Table>> {
+        Ok(Layout::compile(self)?.tables)
+    }
+    /// Describe the first INSERT, UPDATE or DELETE that a trigger prevents.
+    /// Such a schema cannot start a new database or version, but an existing
+    /// database remains available for reading, other edits and migration.
+    pub fn problem(&self) -> Result<Option<String>> {
+        let tables = self.tables()?;
         let db = Engine::new(&self.ddl)?;
         // Attribute a trigger to its own table rather than to a parent.
         db.conn
@@ -112,19 +127,21 @@ impl Schema {
                 .join(",");
             for (action, sql) in [
                 ("INSERT", table.insert_sql()),
-                // Setting every column compiles each UPDATE OF trigger.
+                // Setting every column compiles each UPDATE OF trigger. An
+                // update of other columns can still work.
                 ("UPDATE", format!("UPDATE {name} SET {columns}")),
                 ("DELETE", format!("DELETE FROM {name}")),
             ] {
-                db.compile(&sql).map_err(|e| {
-                    Error::Schema(format!(
-                        "Every {action} on {} would fail. Check its triggers. {e}",
+                if let Err(e) = db.compile(&sql) {
+                    let scope = if action == "UPDATE" { "Some" } else { "All" };
+                    return Ok(Some(format!(
+                        "{scope} {action} statements on {} would fail. Check its triggers. {e}",
                         table.name
-                    ))
-                })?;
+                    )));
+                }
             }
         }
-        Ok(tables)
+        Ok(None)
     }
 }
 
@@ -631,11 +648,12 @@ mod tests {
             let schema = Schema::new(format!("{tables} CREATE TRIGGER t {trigger};"));
             let error = schema.inspect().unwrap_err().to_string();
             assert!(
-                error.contains(&format!("Every {action} on {table} would fail"))
+                error.contains(&format!(" {action} statements on {table} would fail"))
                     && error.contains(detail),
                 "{trigger}: {error}"
             );
-            Layout::compile(&schema).unwrap();
+            assert!(error.contains(&schema.problem().unwrap().unwrap()));
+            assert_eq!(schema.tables().unwrap().len(), 2);
         }
         let valid = "CREATE TRIGGER t AFTER UPDATE OF v ON a BEGIN UPDATE a SET s='done'; END;
              CREATE TRIGGER u AFTER DELETE ON child BEGIN DELETE FROM a WHERE id=OLD.a; END;

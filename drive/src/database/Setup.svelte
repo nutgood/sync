@@ -16,6 +16,7 @@
   let rules=$state.raw<Rule[]>(untrack(()=>descriptor.schema.rules));
   let tables=$state.raw<Table[]>();
   let error=$state("");
+  let warning=$state("");
   let checking=$state(false);
   const schema=$derived({ddl,version,rules});
 
@@ -23,7 +24,8 @@
     checking=true;
     error="";
     try {
-      const valid=await api.send("inspect",{schema});
+      const valid=await api.send("inspect",{schema,existing:!create});
+      warning=valid.warning ?? "";
       tables=valid.tables;
     }catch(e){error=message(e);}finally{checking=false;}
   }
@@ -70,6 +72,13 @@
   <p>{create?"Every column starts as a register. Choose how simultaneous changes should combine.":"Review how concurrent edits combine. These rules must match on every device."}</p>
   <SchemaView {schema} {tables} change={create?change:undefined} showSql={false}/>
 {/if}
+{#if tables && warning}
+  <div class="notice warning" role="status">
+    <strong>Some changes won’t work in this version.</strong>
+    <p>{warning}</p>
+    <p>You can still open the database. Anyone who can edit it can correct the trigger under <b>Schema → New schema version</b>.</p>
+  </div>
+{/if}
 {#if error}<div class="notice error" role="alert">{error}</div>{/if}
 <div class="footer">
   <small>{file?"Only the table data and approved schema sync.":create?"The schema and merge rules will sync with this space.":"Shared with this space"}</small>
@@ -85,6 +94,7 @@
 <style>
   .heading{gap:12px}.identity{display:grid;grid-template-columns:1fr 105px;gap:12px}
   .identity label{min-width:0}.notice :global(svg){margin-right:5px}
+  .notice.warning{display:grid;gap:8px;background:#fff7e2}.notice p{margin:0}
   textarea.code{font:13px/1.65 ui-monospace,monospace;min-height:180px;max-height:45dvh;tab-size:2;background:#f8faff;color:#20395e}
   .footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
   .footer small{max-width:390px;color:var(--muted)}

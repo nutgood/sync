@@ -32,7 +32,8 @@ export type Snapshot = {
   pin: DatabasePin | null;
 };
 export type Opened = Snapshot & {tables: Table[]; recovered:boolean};
-export type Loaded = {schema: Schema; tables: Table[]};
+/** The warning describes writes that a trigger prevents in an existing database. */
+export type Loaded = {schema: Schema; tables: Table[]; warning?: string | null};
 export type Execution = {query: Query; state: Snapshot};
 
 export type MigrationPreview = {token:string;conflicts:number;rejected:number; rows:number; bytes:number; tables:{name:string;rows:number}[]; example?:{table:string;query:Query}|null};
@@ -40,7 +41,7 @@ export type Active = {descriptor:Descriptor;db:Opened};
 
 export type Requests = {
   catalogue: [object, Descriptor[]];
-  inspect: [{schema?: Schema}, Loaded];
+  inspect: [{schema?: Schema; existing?: boolean}, Loaded];
   open: [Descriptor & {create:boolean; seed?:string; import?:boolean}, Opened];
   close: [{handle:number}, void];
   pin: [{handle:number; offline:boolean}, Snapshot];

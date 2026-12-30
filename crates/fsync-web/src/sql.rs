@@ -28,6 +28,8 @@ pub(super) enum Action {
     Catalogue,
     Inspect {
         schema: Option<Schema>,
+        /// Report a broken trigger as a warning instead of an error.
+        existing: Option<bool>,
     },
     Open {
         name: String,
@@ -496,7 +498,7 @@ impl Databases {
                     json!({"name":d.name,"schema":d.schema,"fingerprint":hex::encode(&d.schema.fingerprint()[..5])})
                 }).collect()));
             }
-            Action::Inspect { schema } => {
+            Action::Inspect { schema, existing } => {
                 let schema = if let Some(schema) = schema {
                     schema.clone()
                 } else {
@@ -505,6 +507,11 @@ impl Databases {
                     let schema = Schema::from_sqlite(&bytes).map_err(error)?;
                     return Ok(json!({"schema":schema,"tables":[]}));
                 };
+                if existing.unwrap_or(false) {
+                    let tables = schema.tables().map_err(error)?;
+                    let warning = schema.problem().map_err(error)?;
+                    return Ok(json!({"schema":schema,"tables":tables,"warning":warning}));
+                }
                 let tables = schema.inspect().map_err(error)?;
                 return Ok(json!({"schema":schema,"tables":tables}));
             }
