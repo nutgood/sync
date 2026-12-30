@@ -7,10 +7,29 @@ async function script(url:string) {
   // Firefox and WebKit can remember a failed import or modulepreload for
   // the life of the document. Check every new script before letting it
   // enter the module map. Drive serves these hashed assets as immutable.
-  const response=await fetch(url,{redirect:"error",signal:AbortSignal.timeout(30_000)});
-  if (!response.ok || !/(java|ecma)script/i.test(response.headers.get("content-type")??""))
-    throw new Error("Couldn’t load a Drive script.");
-  await response.blob();
+  // Give a large viewer time to arrive on a slow link. Only give up if
+  // the server stops sending bytes, including while we wait for headers.
+  const request=new AbortController();
+  const timeout=()=>setTimeout(()=>request.abort(),30_000);
+  let timer=timeout();
+  try {
+    const response=await fetch(url,{redirect:"error",signal:request.signal});
+    if (!response.ok || !response.body || !/(java|ecma)script/i.test(response.headers.get("content-type")??"")) {
+      request.abort();
+      throw new Error("Couldn’t load a Drive script.");
+    }
+    const reader=response.body.getReader();
+    while (true) {
+      const {done,value}=await reader.read();
+      if (done) return;
+      if (value.byteLength) {
+        clearTimeout(timer);
+        timer=timeout();
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function link(url:string,style:boolean) {
