@@ -324,6 +324,8 @@ including groups outside the reader's view.
 The server may have to send a fresh snapshot. This can briefly hide an
 album even if the reader has a complete copy. Common reasons include
 
+- The publisher had to certify the group before sharing a photo. This
+  can happen on the first link to an encrypted album.
 - The owner removed a link, changed access or added the same photo to two
   albums before the next poll.
 - A new link arrived with another change, such as an edit to a private
