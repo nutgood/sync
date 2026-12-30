@@ -618,6 +618,43 @@ pub(crate) async fn visit_children(
     Ok(())
 }
 
+const WALK_BATCH: usize = 256;
+
+/// A listing starts at a key that no entry can equal. Looking up several
+/// such keys together warms the first page of each range, even for empty
+/// folders. The normal scan still merges the overlay and checks the entries.
+async fn prefetch_listings<S: PageStore>(
+    state: &TreeState<S>,
+    parents: impl Iterator<Item = NodeId>,
+) -> Result<(), Error> {
+    let prefixes: Vec<_> = parents.map(fsync_tree::keys::listing_prefix).collect();
+    if prefixes.len() > 1 {
+        state
+            .reader()
+            .get_many(&prefixes)
+            .await
+            .map_err(|e| tree_err(e.into()))?;
+    }
+    Ok(())
+}
+
+/// Fetch a bounded prefix of a breadth-first queue, in order. Offline
+/// selections and Trash descend into folders only. Only keep one batch of
+/// records in memory, even when a single folder has thousands of children.
+pub(crate) async fn walk_records<S: PageStore>(
+    state: &TreeState<S>,
+    queue: impl Iterator<Item = NodeId>,
+) -> Result<Vec<Option<fsync_tree::NodeRecord>>, Error> {
+    let ids: Vec<_> = queue.take(WALK_BATCH).collect();
+    let records = state.records_by_id(&ids).await.map_err(tree_err)?;
+    let folders = ids.into_iter().zip(&records).filter_map(|(id, rec)| {
+        let rec = rec.as_ref()?;
+        (rec.kind == fsync_tree::kind::FOLDER && rec.mount.is_none()).then_some(id)
+    });
+    prefetch_listings(state, folders).await?;
+    Ok(records)
+}
+
 /// Every live node below (and excluding) `root`, parents before children.
 pub(crate) async fn live_descendants(
     state: &TreeState<ClientPages>,
@@ -625,16 +662,20 @@ pub(crate) async fn live_descendants(
 ) -> Result<Vec<(NodeId, fsync_tree::NodeRecord)>, Error> {
     let mut out = Vec::new();
     let mut queue = std::collections::VecDeque::from([root]);
-    while let Some(parent) = queue.pop_front() {
-        visit_children(state, parent, None, usize::MAX, |_, id, record| {
-            // Only a mount stops traversal. The reducer can list children
-            // under opaque kinds and even under files (PT-7.2).
-            if record.kind != fsync_tree::kind::MOUNT {
-                queue.push_back(id);
-            }
-            out.push((id, record));
-        })
-        .await?;
+    while !queue.is_empty() {
+        let parents: Vec<_> = queue.drain(..queue.len().min(WALK_BATCH)).collect();
+        prefetch_listings(state, parents.iter().copied()).await?;
+        for parent in parents {
+            visit_children(state, parent, None, usize::MAX, |_, id, record| {
+                // Only a mount stops traversal. The reducer can list children
+                // under opaque kinds and even under files (PT-7.2).
+                if record.kind != fsync_tree::kind::MOUNT {
+                    queue.push_back(id);
+                }
+                out.push((id, record));
+            })
+            .await?;
+        }
     }
     Ok(out)
 }

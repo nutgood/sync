@@ -11,7 +11,7 @@ pub(crate) use work::discard_damaged;
 use work::{Owner, Retry, Slot, Stamp, Ticket, Work, discard, enter, give_up};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::task::Poll;
 
@@ -1111,10 +1111,12 @@ async fn capture(
     // Walk the whole selection before downloading any file or document.
     let mut files = Vec::new();
     let mut pending_docs = Vec::new();
-    let mut queue = vec![(root, None)];
+    // Append children behind the unprocessed records in the current batch.
+    let mut queue = VecDeque::from([(root, None)]);
+    let mut records = Vec::new().into_iter();
     let mut seen = BTreeSet::new();
     let mut logical = 0u64;
-    while let Some((node, listing)) = queue.pop() {
+    while let Some((node, listing)) = queue.pop_front() {
         if !seen.insert(node) {
             return Err(Error::Protocol("repeated node in offline folder".into()));
         }
@@ -1122,11 +1124,11 @@ async fn capture(
         if budget.entries.get() > MAX_ENTRIES {
             return Err(too_many());
         }
-        let rec = state
-            .record(node)
-            .await
-            .map_err(terr)?
-            .ok_or(Error::NotFound)?;
+        if records.len() == 0 {
+            let ids = std::iter::once(node).chain(queue.iter().map(|(id, _)| *id));
+            records = crate::tree::walk_records(&state, ids).await?.into_iter();
+        }
+        let rec = records.next().flatten().ok_or(Error::NotFound)?;
         if rec.deleted
             || rec.moved_to.is_some()
             || listing.is_some_and(|(parent, name)| {

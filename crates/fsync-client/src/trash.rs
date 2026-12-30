@@ -322,16 +322,18 @@ impl Space {
         let mut seen = HashSet::new();
         let mut mounts = 0;
         let mut at = 0;
+        let mut records = Vec::new().into_iter();
         while at < nodes.len() {
             let id = nodes[at];
             if id == ROOT || !seen.insert(id) {
                 return Err(changed());
             }
-            let rec = snapshot
-                .record(id)
-                .await
-                .map_err(terr)?
-                .ok_or_else(changed)?;
+            if records.len() == 0 {
+                records = crate::tree::walk_records(&snapshot, nodes[at..].iter().copied())
+                    .await?
+                    .into_iter();
+            }
+            let rec = records.next().flatten().ok_or_else(changed)?;
             let root = at < roots.len();
             if rec.moved_to.is_some()
                 || discarded(&rec)

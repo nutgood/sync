@@ -376,9 +376,6 @@ fn released_base_preserves_verified_tail() {
     }
 }
 
-/// A device that starts from a checkpoint lists a folder and builds the native inventory
-/// without one request per file. The result is the same as looking up each entry, also
-/// after an interrupted listing.
 #[test]
 fn an_unlimited_listing_keeps_the_cursor_across_record_batches() {
     let (_srv, _device, s) = setup("listing@example.org");
@@ -405,6 +402,9 @@ fn an_unlimited_listing_keeps_the_cursor_across_record_batches() {
     }
 }
 
+/// A device that starts from a checkpoint lists a folder and builds the native inventory
+/// without one request per file. The result is the same as looking up each entry, also
+/// after an interrupted listing.
 #[test]
 fn cold_listings_read_records_together() {
     use fsync_tree::ROOT;
@@ -578,5 +578,118 @@ fn cold_listings_read_records_together() {
     assert_eq!(
         files.iter().map(|f| f.version).collect::<BTreeSet<_>>(),
         versions
+    );
+}
+
+/// Folder listings are keyed by parent ID. Give many unrelated parents a
+/// listing so that even empty folders need to seek to different pages.
+#[test]
+fn cold_subtree_walks_batch_both_records_and_listing_seeks() {
+    use fsync_tree::{Input, NodeId, OpPos, Outcome, TreeOp, kind};
+    const CHILDREN: usize = 257;
+    let email = "walks@example.org";
+    let (srv, a, s) = setup(email);
+    let padding = "x".repeat(360);
+    for start in (0..1024).step_by(128) {
+        let mut tx = s.tx();
+        for i in start..start + 128 {
+            block_on(tx.mkdir(&format!("/other-{i}/{padding}"))).unwrap();
+        }
+        block_on(tx.commit()).unwrap();
+    }
+    let mut tx = s.tx();
+    for i in 0..CHILDREN {
+        block_on(tx.mkdir(&format!("/data/f{i:03}"))).unwrap();
+    }
+    block_on(tx.commit()).unwrap();
+    block_on(a.flush()).unwrap();
+    let cp = block_on(s.checkpoint_now()).unwrap();
+    srv.truncate(&s.id(), cp.seq + 1);
+    let folder = block_on(s.node("/data")).unwrap().unwrap();
+    let fresh = || {
+        let b = crate::testing::flows::second_device(&srv, &a, email);
+        let space = block_on(b.space("files")).unwrap();
+        (b, space)
+    };
+    let reads = || {
+        srv.state
+            .borrow()
+            .log
+            .iter()
+            .filter(|(_, p)| p.ends_with("/chunks/read"))
+            .count()
+    };
+
+    // Page boundaries depend on random node IDs. Compare with the actual
+    // number of single seeks required for this same checkpoint.
+    let (_baseline, space) = fresh();
+    let single = block_on(crate::tree::prov(&space.inner, &space.cell().unwrap())).unwrap();
+    let names = block_on(single.state.children(folder.id(), None, usize::MAX)).unwrap();
+    let start = reads();
+    for (_, id) in &names {
+        assert!(
+            block_on(single.state.children(*id, None, 1))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let seeks = reads() - start;
+    for (_, id) in &names {
+        block_on(single.state.record(*id)).unwrap().unwrap();
+    }
+    let singles = reads() - start;
+
+    let (_b, share) = fresh();
+    let snapshot = block_on(crate::tree::prov(&share.inner, &share.cell().unwrap())).unwrap();
+    let mut state = snapshot.state.fork();
+    // PT-7.2 permits a child of a file. An optimization that skips files
+    // altogether would leave the child out of the promoted tree.
+    let file = NodeId([73; 16]);
+    let child = NodeId([74; 16]);
+    for (idx, node, parent) in [(0, file, folder.id()), (1, child, file)] {
+        let op = Input::Tree(TreeOp::Create {
+            node,
+            parent,
+            name: "nested".into(),
+            kind: kind::FILE,
+        });
+        assert_eq!(
+            block_on(state.apply(
+                OpPos {
+                    seq: cp.seq + 1,
+                    idx
+                },
+                op
+            ))
+            .unwrap(),
+            Outcome::Applied
+        );
+    }
+    let start = reads();
+    let nodes = block_on(crate::tree::live_descendants(&state, folder.id())).unwrap();
+    let share = reads() - start;
+    assert_eq!(nodes.len(), CHILDREN + 2);
+    assert_eq!(nodes[CHILDREN].0, file);
+    assert_eq!(nodes[CHILDREN + 1].0, child);
+
+    let (_c, offline) = fresh();
+    let start = reads();
+    let pin = block_on(offline.pin_node(folder.id(), true))
+        .unwrap()
+        .unwrap();
+    let offline = reads() - start;
+    assert_eq!(pin.state, crate::PinState::Ready);
+
+    block_on(folder.delete()).unwrap();
+    block_on(a.flush()).unwrap();
+    let (_d, trash) = fresh();
+    let start = reads();
+    let plan = block_on(trash.preview_trash(&[folder.id()])).unwrap();
+    let trash = reads() - start;
+    assert_eq!(plan.items(), CHILDREN + 1);
+
+    assert!(
+        share * 4 < seeks * 3 && offline * 2 < singles && trash * 2 < singles,
+        "share {share}, pin {offline}, trash {trash}, separate listings {seeks}, with records {singles}"
     );
 }
