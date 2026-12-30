@@ -968,3 +968,123 @@ fn imports_renames_and_deletions_read_a_linear_number_of_rows() {
         }
     });
 }
+
+/// A multipart upload can charge the account one group at a time. An
+/// oversized external file must not drain the quota on every scan.
+#[test]
+fn oversized_multipart_import_leaves_room_for_other_writes() {
+    run_local(async {
+        let n = Native::start().await;
+        let large = data("multipart", 40 << 20);
+        n.quota(20 << 20).await;
+        let before = n.device.sync.usage().await.unwrap().account;
+        n.write("a-large.bin", &large);
+        for _ in 0..3 {
+            let status = n.scan().await;
+            assert_eq!(paths(&status), ["a-large.bin"], "{status:?}");
+            assert!(status.issues[0].reason.contains("quota"));
+            let after = n.device.sync.usage().await.unwrap().account;
+            assert!(
+                after.used <= before.used + 65536,
+                "charged {} bytes",
+                after.used.saturating_sub(before.used)
+            );
+            assert_eq!(after.reserved, before.reserved);
+        }
+
+        let small = data("smaller", 5 << 20);
+        n.write("b-small.bin", &small);
+        let status = n.scan().await;
+        assert_eq!(paths(&status), ["a-large.bin"], "{status:?}");
+        assert!(n.drive("/b-small.bin").await.unwrap() == small);
+        let from_drive = data("from drive", 5 << 20);
+        put(&n.space, "/c-drive.bin", &from_drive).await;
+        n.device.flush().await;
+        n.scan().await;
+        assert!(n.external("c-drive.bin").unwrap() == from_drive);
+
+        n.quota(64 << 20).await;
+        n.published().await;
+        assert!(n.drive("/a-large.bin").await.unwrap() == large);
+    });
+}
+
+/// A second writer has reserved some of the remaining bytes. Those
+/// bytes are committed to the upload even before its first chunk lands.
+#[test]
+fn import_counts_pending_uploads_against_quota() {
+    use fsync_e2e::{Matcher, calls};
+    run_local(async {
+        let n = Native::start().await;
+        let mut gate = n.device.net.hold(Matcher::call(calls::CHUNKS_PUT));
+        let upload = async {
+            put(&n.space, "/drive.bin", &data("other writer", 3 << 20)).await;
+            n.device.flush().await;
+        };
+        let while_reserved = async {
+            gate.arrived().await;
+            let before = n.device.sync.usage().await.unwrap().account;
+            assert!(before.reserved > 0);
+            let bytes = data("fits without reservations", 12 << 20);
+            n.quota(bytes.len() as u64 + before.reserved / 2).await;
+            n.write("external.bin", &bytes);
+            let status = native_scan(&n.env, &n.space).await;
+            assert_eq!(paths(&status), ["external.bin"], "{status:?}");
+            assert!(status.issues[0].reason.contains("quota"));
+            let after = n.device.sync.usage().await.unwrap().account;
+            assert!(after.used <= before.used + 65536);
+            assert_eq!(after.reserved, before.reserved);
+            gate.release();
+        };
+        tokio::join!(upload, while_reserved);
+        n.quota(16 << 20).await;
+        n.published().await;
+        assert!(
+            n.drive("/external.bin").await.unwrap() == data("fits without reservations", 12 << 20)
+        );
+    });
+}
+
+/// Containers have headers and the manifest also needs a reservation.
+/// A raw file that exactly fills the quota must not leave a charged prefix.
+#[test]
+fn native_quota_includes_the_manifest_before_sending_the_first_group() {
+    run_local(async {
+        let n = Native::start().await;
+        let size = 15 << 20;
+        n.quota(size).await;
+        let before = n.device.sync.usage().await.unwrap().account;
+        n.write("exact.bin", &data("exact fit", size as usize));
+        let status = n.scan().await;
+        assert_eq!(paths(&status), ["exact.bin"], "{status:?}");
+        assert!(status.issues[0].reason.contains("quota"));
+        let after = n.device.sync.usage().await.unwrap().account;
+        assert!(
+            after.used <= before.used + 65536,
+            "charged {} bytes",
+            after.used.saturating_sub(before.used)
+        );
+        assert_eq!(after.reserved, before.reserved);
+        n.quota(size + (1 << 20)).await;
+        n.published().await;
+        assert!(n.drive("/exact.bin").await.unwrap() == data("exact fit", size as usize));
+    });
+}
+
+/// Replacing one byte should reuse the unchanged chunks, even when the
+/// remaining quota wouldn't allow a second copy of the entire file.
+#[test]
+fn native_quota_allows_an_edit_that_reuses_large_file_chunks() {
+    run_local(async {
+        let n = Native::start().await;
+        let mut bytes = data("reused on edit", 18 << 20);
+        n.write("large.bin", &bytes);
+        n.published().await;
+        n.quota(7 << 20).await;
+        bytes[532] ^= 1;
+        n.write("large.bin", &bytes);
+        let status = n.scan().await;
+        assert!(status.issues.is_empty(), "{status:?}");
+        assert!(n.drive("/large.bin").await.unwrap() == bytes);
+    });
+}

@@ -214,10 +214,17 @@ members only see that something needs attention. A first import still needs a
 complete listing, so fix these items before you review it.
 
 An outside change that doesn't fit in the owner's quota is listed the same
-way. After a refusal, Sync only tries much smaller items in that check, and the
-rest wait too. Both copies stay as they are. Deletions, renames and changes from
-Drive continue. Sync tries again by itself, so freeing space or raising the
-quota is enough.
+way. Before reading a new file of 1 MiB or more, Sync compares its size with
+the space left after reservations. This first check assumes the whole file
+is new. For edits, Sync can reuse unchanged chunks even when there isn't
+room for a second copy. Before sending a large upload, Sync checks how many
+bytes are missing, including its manifest.
+
+Both copies stay as they are after a refusal. Smaller files, deletions,
+renames and changes from Drive can still sync. Free up space or raise the
+quota and Sync will try again. If another writer takes the remaining space
+during an upload, chunks already sent may count against the quota until
+Sync reuses them or collects them after seven days.
 
 On storage that ignores case, a new spelling of a name keeps the item and its
 history, whichever side changed it. To apply a spelling from Drive, Sync moves

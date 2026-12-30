@@ -44,6 +44,70 @@ fn quota_exceeded(what: &str) -> ApiError {
     ApiError::with_detail(ErrorCode::QuotaExceeded, what.to_string())
 }
 
+/// Quotas shared by the native importer and the reservation path. The
+/// importer can check a whole file here. The per-writer outstanding cap
+/// applies only to reservations, not the total size of a streamed file.
+pub(crate) struct Upload<'a> {
+    pub owner: [u8; 32],
+    pub ns: &'a str,
+    pub space: [u8; 16],
+    pub writer: [u8; 32],
+    pub limit: Option<u64>,
+}
+
+impl Upload<'_> {
+    /// Return the writer's outstanding reservations if the upload fits.
+    pub(crate) fn check(
+        self,
+        state: &AppState,
+        tx: &mut (impl ReadTx + ?Sized),
+        bytes: u64,
+        now: Ms,
+    ) -> ApiResult<u64> {
+        let Self {
+            owner,
+            ns,
+            space,
+            writer,
+            limit,
+        } = self;
+        let acct = tables::account::T
+            .get(tx, &tables::account::key(&owner))?
+            .ok_or_else(|| quota_exceeded("the space owner has no account"))?;
+        let pol = policy(&state.metering, tx, ns, now)?;
+        // 1. Owner's account quota (metered namespaces only, spec 14.5).
+        if metered(&pol) {
+            let used = account_used(&state.metering, tx, &owner, now)?;
+            let reserved = account_reserved(&state.metering, tx, &owner, now)?;
+            if used.saturating_add(reserved).saturating_add(bytes) > quota_of(&state.cfg, &acct) {
+                return Err(quota_exceeded("the owner's account quota is exhausted"));
+            }
+        }
+        // 2. Namespace cap (spec 14.5 "A manifest quota adds a per-namespace cap").
+        if let Some(cap) = ns_cap(plan_of(&state.cfg, &acct), ns, &pol) {
+            let used = counter_u64(tables::ns_used::T.get(tx, &tables::ns_used::key(&owner, ns))?);
+            let reserved =
+                counter_u64(tables::ns_reserved::T.get(tx, &tables::ns_reserved::key(&owner, ns))?);
+            if used.saturating_add(reserved).saturating_add(bytes) > cap {
+                return Err(quota_exceeded("the namespace quota is exhausted"));
+            }
+        }
+        // 3. Writer limit (spec 11.3).
+        let w_used = counter_u64(
+            tables::writer_used::T.get(tx, &tables::writer_used::key(&space, &writer))?,
+        );
+        let w_reserved = counter_u64(
+            tables::writer_reserved::T.get(tx, &tables::writer_reserved::key(&space, &writer))?,
+        );
+        if let Some(l) = limit
+            && w_used.saturating_add(w_reserved).saturating_add(bytes) > l
+        {
+            return Err(quota_exceeded("the writer limit is exhausted"));
+        }
+        Ok(w_reserved)
+    }
+}
+
 /// The S-9.5.2 checks and inserts, in one transaction. `id` is minted by the caller
 /// (closures may be retried, S-2.3).
 pub fn reserve_tx(
@@ -90,39 +154,14 @@ pub fn reserve_tx(
         ]
         .into_iter(),
     )?;
-    let acct = tables::account::T
-        .get(tx, &tables::account::key(&owner))?
-        .ok_or_else(|| quota_exceeded("the space owner has no account"))?;
-    let pol = policy(&state.metering, tx, &ns, now)?;
-    // 1. Owner's account quota (metered namespaces only, spec 14.5).
-    if metered(&pol) {
-        let used = account_used(&state.metering, tx, &owner, now)?;
-        let reserved = account_reserved(&state.metering, tx, &owner, now)?;
-        if used.saturating_add(reserved).saturating_add(bytes) > quota_of(&state.cfg, &acct) {
-            return Err(quota_exceeded("the owner's account quota is exhausted"));
-        }
+    let w_reserved = Upload {
+        owner,
+        ns: &ns,
+        space,
+        writer,
+        limit: auth.member.as_ref().and_then(|m| m.writer_limit),
     }
-    // 2. Namespace cap (spec 14.5 "A manifest quota adds a per-namespace cap").
-    if let Some(cap) = ns_cap(plan_of(&state.cfg, &acct), &ns, &pol) {
-        let used = counter_u64(tables::ns_used::T.get(tx, &tables::ns_used::key(&owner, &ns))?);
-        let reserved =
-            counter_u64(tables::ns_reserved::T.get(tx, &tables::ns_reserved::key(&owner, &ns))?);
-        if used.saturating_add(reserved).saturating_add(bytes) > cap {
-            return Err(quota_exceeded("the namespace quota is exhausted"));
-        }
-    }
-    // 3. Writer limit (spec 11.3).
-    let limit = auth.member.as_ref().and_then(|m| m.writer_limit);
-    let w_used =
-        counter_u64(tables::writer_used::T.get(tx, &tables::writer_used::key(&space, &writer))?);
-    let w_reserved = counter_u64(
-        tables::writer_reserved::T.get(tx, &tables::writer_reserved::key(&space, &writer))?,
-    );
-    if let Some(l) = limit
-        && w_used.saturating_add(w_reserved).saturating_add(bytes) > l
-    {
-        return Err(quota_exceeded("the writer limit is exhausted"));
-    }
+    .check(state, tx, bytes, now)?;
     // 4. Outstanding reservations ≤ 1 GiB (spec 11.2 step 3). Step 3 enforced a lower
     // remaining limit. The request itself fits, so this passes without any change by the
     // client: interrupted uploads hold their bytes until they expire.

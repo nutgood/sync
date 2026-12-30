@@ -138,11 +138,36 @@ async fn open(
     // every exported file twice and consume up to 1 GiB per active space.
     cfg.policy.cache_limit_bytes = 0;
     let transport = Local {
-        lease,
+        lease: lease.clone(),
         origin,
         api: crate::http::router(st.clone()),
     };
-    Sync::open(cfg, Host::new(transport, store, LocalClock(st.clone()))).await
+    let mut host = Host::new(transport, store, LocalClock(st.clone()));
+    if let Some(lease) = lease {
+        // Recheck the exact charge after deduplication, before the
+        // first group. A small edit to a large file can still fit.
+        host = host.with_upload_preflight(move |id, bytes| {
+            let lease = lease.clone();
+            async move {
+                if id.0 != lease.space {
+                    return Err(ApiError::unavailable().into_problem());
+                }
+                if bytes < reconcile::CHECK_QUOTA_FROM {
+                    return Ok(());
+                }
+                lease.check_import(bytes).await.map_err(|why| {
+                    match why {
+                        tree::Failure::Quota => {
+                            ApiError::new(fsync_proto::ErrorCode::QuotaExceeded)
+                        }
+                        _ => ApiError::unavailable(),
+                    }
+                    .into_problem()
+                })
+            }
+        });
+    }
+    Sync::open(cfg, host).await
 }
 
 pub(super) async fn generate(

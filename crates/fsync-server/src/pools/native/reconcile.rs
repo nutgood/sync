@@ -219,6 +219,10 @@ fn carried(moved: &BTreeMap<String, String>, path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
+// A transfer can need multiple reservations once it reaches the
+// smallest upload window. Small files can use the ordinary inline path.
+pub(super) const CHECK_QUOTA_FROM: u64 = 1 << 20;
+
 struct Pass<'a> {
     lease: &'a Lease,
     tree: Tree,
@@ -595,7 +599,21 @@ impl Pass<'_> {
     }
 
     async fn import_siblings(&mut self, paths: &[String]) -> Checked<()> {
-        self.lease.fence().await?;
+        let total = paths.iter().map(|p| self.disk[p].size).sum();
+        if total >= CHECK_QUOTA_FROM {
+            match self.lease.check_import(total).await {
+                Ok(()) => {}
+                Err(Failure::Quota) => {
+                    for path in paths {
+                        self.import_or_isolate(path).await?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.lease.fence().await?;
+        }
         let folder = tree::parts(&paths[0])?.0;
         let parent = match self.ensure_parent(folder).await {
             Ok(parent) => parent,
@@ -702,6 +720,20 @@ impl Pass<'_> {
         }
     }
 
+    async fn can_import(&mut self, path: &str, size: u64) -> Checked<bool> {
+        match self.lease.check_import(size).await {
+            Ok(()) => Ok(true),
+            Err(Failure::Quota) => {
+                // No upload has started. Don't halve the attempted size
+                // for the next item, which might fit by a single byte.
+                self.blocked.insert(path, Some(Failure::Quota));
+                self.recheck = true;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn import_item(&mut self, path: &str) -> Checked<()> {
         let ext = self.disk[path].clone();
         let prior = self.previous.get(path).cloned();
@@ -732,6 +764,14 @@ impl Pass<'_> {
         }
         if ext.folder {
             self.ensure_parent(path).await?;
+            return Ok(());
+        }
+        // For a new file, avoid even copying it to scratch if it is
+        // too large. An existing file may simply have a new timestamp,
+        // or we may have committed it and lost the reply. Check those
+        // digests first, even when no bytes remain in the quota.
+        let check_new = ext.size >= CHECK_QUOTA_FROM && prior.is_none() && remote.is_none();
+        if check_new && !self.can_import(path, ext.size).await? {
             return Ok(());
         }
         let bytes = self.tree.read(path, &ext).await?;

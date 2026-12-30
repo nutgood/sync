@@ -527,6 +527,35 @@ impl Lease {
         self.prepare(|_| Ok(())).await
     }
 
+    /// A native import uses a series of ordinary reservations. Refuse a
+    /// file that cannot fit before any of its chunks become chargeable.
+    /// The real reservations still enforce all limits if another client
+    /// writes or the quota changes while we read the file.
+    pub(super) async fn check_import(&self, bytes: u64) -> Checked<()> {
+        let lease = self.clone();
+        self.prepare(move |tx| {
+            let writer = lease.writer.ok_or(Failure::Identity)?.0;
+            let limit = t::member::T
+                .get(tx, &t::member::key(&lease.space, &writer))?
+                .ok_or(Failure::Lease)?
+                .writer_limit;
+            crate::domain::quota::Upload {
+                owner: lease.owner,
+                ns: &lease.ns,
+                space: lease.space,
+                writer,
+                limit,
+            }
+            .check(&lease.st, tx, bytes, lease.st.now_ms())
+            .map(|_| ())
+            .map_err(|e| match e.code() {
+                fsync_proto::ErrorCode::QuotaExceeded => Failure::Quota,
+                _ => Failure::Database,
+            })
+        })
+        .await
+    }
+
     /// Record the intended external write in the existing lease check.
     pub(super) async fn prepare(
         &self,
