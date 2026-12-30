@@ -1065,3 +1065,36 @@ test("the history list can recover on refresh or retry without a new transaction
   await expect(error).toHaveCount(0);
   await expect(grid(page)).toContainText("Lago di Braies");
 });
+
+test("a refresh between pressing and releasing New schema version keeps the draft open",async ({page,drive})=>{
+  await controlRefresh(page);
+  await register(page,drive.setup,"darya");
+  await sample(page);
+  await button(page,"Schema").click();
+  const refresh=button(page,"Refresh database");
+  const create=button(page,"New schema version");
+  await expect(refresh).toBeEnabled();
+  await create.hover();
+  await page.mouse.down();
+  try {
+    // Start the same read as the refresh timer while the pointer is down.
+    await expect.poll(()=>refresh.evaluate(el=>{
+      const control=el as HTMLButtonElement;
+      if(control.disabled)return false;
+      document.documentElement.dataset.refresh="delay";
+      control.click();
+      return true;
+    })).toBe(true);
+    await expect(page.locator("html")).toHaveAttribute("data-refresh","held");
+  } finally {await page.mouse.up();}
+  const draft=field(page,"New schema SQL");
+  try {
+    await expect(draft).toBeVisible();
+    await draft.fill("CREATE TABLE places(id TEXT PRIMARY KEY);");
+  } finally {await page.evaluate(()=>window.dispatchEvent(new Event("finish-refresh")));}
+  await expect(dialog(page).getByText(/A refresh is waiting/)).toBeVisible();
+  await expect(draft).toHaveValue("CREATE TABLE places(id TEXT PRIMARY KEY);");
+  await button(page,"Cancel migration").click();
+  await expect(create).toBeEnabled();
+  await expect(refresh).toBeEnabled();
+});

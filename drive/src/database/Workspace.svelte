@@ -318,7 +318,9 @@
     {#if !readOnly}
       <div class="tools migrate">
         <div><h3>Schema v{descriptor.schema.version}</h3><p>Copy these rows to a new schema while keeping this version available.</p></div>
-        <Button class="small" icon={Braces} disabled={busy||refreshing} onclick={()=>{edited=true;migrating=true;}}>New schema version</Button>
+        <!-- Opening a draft is local. A refresh that starts during the click
+             must leave the button enabled. Its reply will see edited above. -->
+        <Button class="small" icon={Braces} disabled={busy} onclick={()=>{edited=true;migrating=true;}}>New schema version</Button>
       </div>
     {/if}
     <SchemaView schema={descriptor.schema} tables={start.tables}/>
