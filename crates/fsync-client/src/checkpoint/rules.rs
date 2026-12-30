@@ -7,7 +7,7 @@
 
 use super::{base_state, rebase};
 use crate::document::history::Scope;
-use crate::error::Error;
+use crate::error::{Error, TamperCheck, TamperReport};
 use crate::events::Event;
 use crate::host::{StoreError, WriteBatch};
 use crate::inner::{Inner, SpaceCell, SpaceState, Wake};
@@ -125,6 +125,11 @@ pub(crate) async fn refresh(
 ) -> Result<bool, Error> {
     crate::log::settle_commit(inner, cell, st).await?;
     if current(inner, cell).await? {
+        // A caller can stop waiting after the repair committed and
+        // before it cleared the warning in memory.
+        if cell.rebuild_failed.get().is_some() {
+            replayed(inner, cell);
+        }
         return Ok(true);
     }
     let mut failed = Failed::now(inner, cell);
@@ -198,7 +203,12 @@ async fn rebuild(inner: &Inner, cell: &SpaceCell, st: &mut SpaceState) -> Result
 /// Most spaces hold no documents. Reading their log once is enough. This also
 /// finds a gap before the replay starts.
 async fn affected(inner: &Inner, cell: &SpaceCell, rec: &SpaceRecord) -> Result<bool, Error> {
-    let mut log = Retained::new(cell, rec.tree_base.map_or(0, |b| b.seq), rec.seq);
+    let mut log = Retained::new(
+        cell,
+        rec.tree_base.map_or(0, |b| b.seq),
+        rec.seq,
+        Scope::Suffix,
+    );
     let mut found = false;
     while let Some(rows) = log.next(inner).await? {
         for (seq, batch) in rows {
@@ -220,11 +230,19 @@ pub(super) struct Retained<'a> {
     cell: &'a SpaceCell,
     at: u64,
     to: u64,
+    scope: Scope,
 }
 
 impl<'a> Retained<'a> {
-    pub(super) fn new(cell: &'a SpaceCell, from: u64, to: u64) -> Self {
-        Retained { cell, at: from, to }
+    const PAGE: usize = 64;
+
+    pub(super) fn new(cell: &'a SpaceCell, from: u64, to: u64, scope: Scope) -> Self {
+        Retained {
+            cell,
+            at: from,
+            to,
+            scope,
+        }
     }
 
     pub(super) async fn next(&mut self, inner: &Inner) -> Result<Option<Vec<(u64, Batch)>>, Error> {
@@ -238,7 +256,7 @@ impl<'a> Retained<'a> {
                 table::BATCH_LOG,
                 &seq_key(&cell.id, self.at + 1),
                 Some(&seq_key(&cell.id, self.to.saturating_add(1))),
-                64,
+                Self::PAGE,
             )
             .await?;
         if let Some(page) = self.decode(rows) {
@@ -249,13 +267,22 @@ impl<'a> Retained<'a> {
         // upgrade. Keep the old tree and require a successful replay
         // before this device can verify or write another checkpoint.
         // Drop the marker on disk too, so reopening cannot skip repair.
-        if cell.rules_current.get() {
-            let mut b = WriteBatch::default();
-            b.delete(table::META, key(&cell.id));
-            crate::log::commit_tree(inner, cell, b).await?;
-            cell.rules_current.set(false);
+        // Replacement of a released base can precede the first rules
+        // check after a restart. In that case read the marker now.
+        if cell.rules_current.get() || self.scope == Scope::Base {
+            if current(inner, cell).await? {
+                let mut b = WriteBatch::default();
+                b.delete(table::META, key(&cell.id));
+                crate::log::commit_tree(inner, cell, b).await?;
+                cell.rules_current.set(false);
+            }
             cell.rebuild_failed.set(Some(Failed::now(inner, cell)));
             inner.checkpoint_wait(cell, None);
+        }
+        if self.scope == Scope::Base {
+            // We can no longer continue from the old base. The server
+            // still has the log following its replacement.
+            return self.restore_page(inner).await.map(Some);
         }
         Err(Error::Protocol(format!(
             "batch_log does not hold ({}, {}]",
@@ -268,13 +295,89 @@ impl<'a> Retained<'a> {
     fn decode(&mut self, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Option<Vec<(u64, Batch)>> {
         let mut out = Vec::with_capacity(rows.len());
         for (k, raw) in rows {
-            let (seq, _, batch) = fsync_proto::log::split_log_record(&raw).ok()?;
+            let Ok((seq, _, batch)) = fsync_proto::log::split_log_record(&raw) else {
+                break;
+            };
             if seq != self.at + 1 || k != seq_key(&self.cell.id, seq) {
-                return None;
+                break;
             }
-            out.push((seq, from_slice(batch).ok()?));
+            let Ok(batch) = from_slice(batch) else { break };
+            out.push((seq, batch));
             self.at = seq;
         }
+        // Hand back the valid prefix first. The next read starts at
+        // the damaged row, including when it is the last one on a page.
         (!out.is_empty()).then_some(out)
+    }
+
+    /// Recover only bytes this device has already verified. Check the
+    /// entire page against its two stored heads before persisting any of
+    /// it. Never move a pin, apply a new write or settle an intent here.
+    async fn restore_page(&mut self, inner: &Inner) -> Result<Vec<(u64, Batch)>, Error> {
+        use crate::keyring::verified_head;
+        use fsync_proto::log::{log_head, log_record_bytes};
+
+        let s = self.cell.id;
+        let rec = self.cell.rec();
+        let Some(mut head) = verified_head(inner, &s, &rec, self.at).await? else {
+            return Err(Error::Protocol(
+                "missing head before damaged history".into(),
+            ));
+        };
+        let limit = (self.to - self.at).min(Self::PAGE as u64) as u32;
+        let body = inner
+            .api
+            .log_get(&s, self.at, limit, None, self.cell.base())
+            .await?;
+        let page = crate::sync_loop::parse_log(&s, &body)?;
+        if page.is_empty() || page.len() > limit as usize {
+            return Err(Error::Protocol("unexpected history page size".into()));
+        }
+        let mut last = self.at;
+        for (seq, next, raw) in &page {
+            if *seq != last + 1 {
+                return Err(Error::Protocol("unexpected history range".into()));
+            }
+            if log_head(&head, raw) != *next {
+                return Err(Error::tamper(
+                    TamperReport::space(
+                        s,
+                        TamperCheck::HeadChain,
+                        "recovered history does not extend the verified head",
+                    )
+                    .at_seq(*seq),
+                ));
+            }
+            head = *next;
+            last = *seq;
+        }
+        let Some(expected) = verified_head(inner, &s, &rec, last).await? else {
+            return Err(Error::Protocol("missing head after damaged history".into()));
+        };
+        if expected != head {
+            return Err(Error::tamper(
+                TamperReport::space(
+                    s,
+                    TamperCheck::HeadChain,
+                    "recovered history differs from the verified log",
+                )
+                .at_seq(last),
+            ));
+        }
+        let mut rows = Vec::with_capacity(page.len());
+        let mut b = WriteBatch::default();
+        for (seq, next, raw) in page {
+            let batch = from_slice(&raw)
+                .map_err(|_| Error::Protocol("unreadable batch in recovered history".into()))?;
+            rows.push((seq, batch));
+            b.put(
+                table::BATCH_LOG,
+                seq_key(&s, seq),
+                log_record_bytes(seq, &next, &raw),
+            );
+        }
+        inner.db.commit(b).await?;
+        self.at = last;
+        Ok(rows)
     }
 }

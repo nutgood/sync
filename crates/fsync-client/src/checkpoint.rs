@@ -970,20 +970,21 @@ async fn open_entry(
 
 /// Folds the retained verified log `(from, to]` from `batch_log` onto `state` (C-11.2
 /// "Rebase", C-12.4 step 2): the same op decoding as live verification (C-9.3).
-pub(crate) async fn fold(
+async fn fold(
     inner: &Inner,
     cell: &SpaceCell,
     view: &KeyringView,
     state: &mut TreeState<ClientPages>,
     from: u64,
     to: u64,
+    scope: Scope,
 ) -> Result<crate::document::fold::Fold, Error> {
     let mut documents = crate::document::fold::Fold::default();
     let s = cell.id;
     if to <= from {
         return Ok(documents);
     }
-    let mut log = rules::Retained::new(cell, from, to);
+    let mut log = rules::Retained::new(cell, from, to, scope);
     while let Some(rows) = log.next(inner).await? {
         for (seq, batch) in rows {
             let epoch = batch.ops.first().map(|o| o.epoch).unwrap_or(0);
@@ -1055,7 +1056,17 @@ async fn verify_entry(
         Err(Error::KeyUnavailable) => return Ok(Verdict::Skip),
         Err(e) => return Err(e),
     };
-    match fold(inner, cell, &view, &mut scratch, base_seq, body.seq).await {
+    match fold(
+        inner,
+        cell,
+        &view,
+        &mut scratch,
+        base_seq,
+        body.seq,
+        Scope::Suffix,
+    )
+    .await
+    {
         Ok(_) => {}
         Err(Error::KeyUnavailable) | Err(Error::Protocol(_)) => return Ok(Verdict::Skip),
         Err(e) => return Err(e),
@@ -1143,7 +1154,7 @@ async fn rebase(
     let mut rec = cell.rec();
     let view = cell.view().ok_or(Error::KeyUnavailable)?;
     let base_seq = base.map_or(0, |b| b.seq);
-    let documents = fold(inner, cell, &view, &mut t.state, base_seq, rec.seq).await?;
+    let documents = fold(inner, cell, &view, &mut t.state, base_seq, rec.seq, scope).await?;
     let mut b = WriteBatch::default();
     let mut receipts = Receipts::default();
     let upgrade = !rules::current(inner, cell).await?;

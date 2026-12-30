@@ -475,6 +475,121 @@ fn retain_only(srv: &FakeServer, space: &Space, cp: &crate::CheckpointInfo) {
     srv.truncate(&space.id(), cp.seq + 1);
 }
 
+#[test]
+fn a_released_base_recovers_the_damaged_tail_after_restart() {
+    enum Reply {
+        Complete,
+        Empty,
+        WrongBatch,
+    }
+    for reply in [Reply::Complete, Reply::Empty, Reply::WrongBatch] {
+        let (srv, disk, sync, space) = laptop();
+        let id = space.id();
+        block_on(space.mkdir("/first")).unwrap();
+        block_on(sync.flush()).unwrap();
+        let old = block_on(space.checkpoint_now()).unwrap();
+        let phone = second_device(&srv, &sync, USER);
+        let there = block_on(phone.space_by_id(id)).unwrap();
+        block_on(there.mkdir("/second")).unwrap();
+        block_on(phone.flush()).unwrap();
+        let kept = block_on(there.checkpoint_now()).unwrap();
+        sync.inner
+            .ckpt_seen
+            .borrow_mut()
+            .insert((id, kept.keyring_n));
+        block_on(there.mkdir("/third")).unwrap();
+        block_on(phone.flush()).unwrap();
+        block_on(there.mkdir("/fourth")).unwrap();
+        block_on(phone.flush()).unwrap();
+        block_on(sync.flush()).unwrap();
+        let (seq, base, _) = position(&space);
+        assert_eq!(base, Some(old.seq));
+        assert!(seq >= kept.seq + 2);
+        assert!(is_current(&space));
+
+        // The old checkpoint and log prefix are gone. Only the tail
+        // after its replacement is still available from the server.
+        let key = crate::store::seq_key(&id, seq);
+        let original = block_on(sync.inner.db.get(table::BATCH_LOG, &key))
+            .unwrap()
+            .unwrap();
+        let mut b = WriteBatch::default();
+        b.put(table::BATCH_LOG, key.clone(), vec![0]);
+        block_on(sync.inner.db.commit(b)).unwrap();
+        retain_only(&srv, &space, &kept);
+        drop((sync, space));
+        block_on(there.mkdir("/fifth")).unwrap();
+        block_on(phone.flush()).unwrap();
+        let sync = open(&srv, &disk, USER, "laptop");
+        let space = block_on(sync.space_by_id(id)).unwrap();
+        block_on(space.mkdir("/local")).unwrap();
+
+        if matches!(reply, Reply::WrongBatch) {
+            // Even a well-formed page chained from the right starting
+            // point has to end at this device's verified head.
+            let prev = crate::store::seq_key(&id, seq - 1);
+            let row = block_on(sync.inner.db.get(table::BATCH_LOG, &prev))
+                .unwrap()
+                .unwrap();
+            let (_, head, bytes) = fsync_proto::log::split_log_record(&row).unwrap();
+            let end = fsync_proto::log::log_head(&head, bytes);
+            let wrong = fsync_proto::log::log_record_bytes(seq, &end, bytes);
+            srv.set_intercept(move |r| {
+                r.url
+                    .contains(&format!("/log?after={}&", seq - 1))
+                    .then(|| crate::host::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: wrong.clone(),
+                    })
+            });
+            let cell = space.cell().unwrap();
+            let before = cell.rec();
+            let result = block_on(crate::sync_loop::catch_up(&sync.inner, &cell));
+            assert!(matches!(result, Err(Error::Tamper(_))), "{result:?}");
+            assert_eq!(cell.rec().head, before.head);
+            assert_eq!(position(&space), (seq, Some(old.seq), vec![]));
+            assert_eq!(
+                block_on(sync.inner.db.get(table::BATCH_LOG, &key)).unwrap(),
+                Some(vec![0])
+            );
+            continue;
+        }
+        if matches!(reply, Reply::Empty) {
+            // A successful response with no records is not a repair.
+            srv.set_intercept(move |r| {
+                r.url
+                    .contains(&format!("/log?after={}&", seq - 1))
+                    .then(|| crate::host::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    })
+            });
+            let _ = block_on(sync.flush());
+            assert!(sync.status().history_incomplete.contains(&id));
+            assert_eq!(position(&space), (seq, Some(old.seq), vec![]));
+            assert!(!block_on(space.pending()).unwrap().is_empty());
+            srv.set_intercept(|_| None);
+        }
+
+        block_on(sync.flush()).unwrap();
+        assert_eq!(position(&space).1, Some(kept.seq));
+        assert_eq!(
+            block_on(sync.inner.db.get(table::BATCH_LOG, &key)).unwrap(),
+            Some(original)
+        );
+        assert!(is_current(&space));
+        assert!(sync.status().history_incomplete.is_empty());
+        assert!(block_on(space.pending()).unwrap().is_empty());
+        assert!(block_on(space.node("/fourth")).unwrap().is_some());
+        assert!(block_on(space.node("/fifth")).unwrap().is_some());
+        block_on(phone.flush()).unwrap();
+        assert!(block_on(there.node("/local")).unwrap().is_some());
+        assert_eq!(state_hash(&space), state_hash(&there));
+    }
+}
+
 /// Another device judged an edit differently and wrote its own checkpoint.
 /// The edit is below the base here, so no replay ever looks at it again.
 #[test]
@@ -944,6 +1059,32 @@ fn a_cancelled_verification_rechecks_the_checkpoint_after_repair() {
     b.put(table::BATCH_LOG, key, original);
     block_on(sync.inner.db.commit(b)).unwrap();
     srv.clock.advance(60 * 60_000);
+
+    // Now drop the completion of the successful repair. The next
+    // refresh must clear the warning before any checkpoint is applied.
+    store.delay_tree_reply.set(true);
+    block_on(async {
+        let cell = space.cell().unwrap();
+        let mut st = cell.state.lock().await;
+        let mut repair = Box::pin(super::rules::refresh(&sync.inner, &cell, &mut st, false));
+        assert!(futures::poll!(&mut repair).is_pending());
+        drop(repair);
+        assert!(
+            sync.inner
+                .db
+                .get(table::META, &marker)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store.delay_tree_reply.set(false);
+        assert!(
+            super::rules::refresh(&sync.inner, &cell, &mut st, false)
+                .await
+                .unwrap()
+        );
+    });
+    assert!(sync.status().history_incomplete.is_empty());
     block_on(sync.flush()).unwrap();
     assert_eq!(position(&space).1, Some(cp.seq));
     assert!(sync.status().history_incomplete.is_empty());

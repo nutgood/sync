@@ -2176,6 +2176,15 @@ needs to replay onto it. The device removes that space’s `document-rules` row,
 the old tree and follows the same retry schedule. Restarting the app cannot skip the
 check. A database read or write error still reaches the host.
 
+If the server has released the old base, the device has to switch to a retained
+checkpoint before it can sync again. A local gap after the replacement can block this
+step. The device requests up to 64 records at a time, starting at the gap. It checks
+that each record extends the last head and that the page ends at the head this device
+already verified for that position. Only then does it repair `batch_log`. This repair
+cannot move the verified position or confirm a queued edit. The device keeps the old
+tree and the queue if the server has no records to give it. A different chain raises
+a fault under C-9.4.
+
 Every commit that moves the tree goes through `log::commit_tree`. If the caller is dropped
 while it waits, the next holder of the space mutex reloads `SpaceRecord` and the tree from
 the store. This never clears a fault or moves its pinned position (C-9.4).
