@@ -1517,7 +1517,8 @@ impl RecoveryApi {
     /// Issues a new master key (`master-key` entry + `PUT master-blob`). After an error
     /// the replacement may still finish with the next sync, or when this is called again:
     /// the account status then asks for the ceremony of the new key. Until that ceremony
-    /// appears, keep the old key.
+    /// appears, keep the old key. Finish any pending primary pairing on this device
+    /// before requesting a replacement.
     pub async fn replace_master_key(&self) -> Result<MasterKeyCeremony, Error> {
         account::onboard::replace_master_key(&self.inner).await
     }

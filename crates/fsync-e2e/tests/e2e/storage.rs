@@ -1190,6 +1190,13 @@ fn the_first_readable_browser_can_resume_removing_another_device() {
         a.net.remove(lost);
         a.net.set_offline(false);
         assert!(devices.revocation_pending().await.unwrap());
+        drop(devices);
+        let a = a.stop().await.start(&env).await;
+        let devices = a.sync.devices();
+        assert!(a.sync.plaintext_only());
+        assert!(a.sync.master_key_ceremony().is_some());
+        assert!(devices.can_remove());
+        assert!(devices.revocation_pending().await.unwrap());
         a.flush().await;
         assert!(!devices.revocation_pending().await.unwrap());
         assert!(
@@ -1267,6 +1274,14 @@ fn a_pending_upgrade_cannot_replay_a_refused_removal() {
                 assert!(listed.iter().any(|d| d.device_id == target));
             }
             assert!(!devices.can_remove());
+            // The chain already shows approval. Replacing the recovery key
+            // must not take the browser past its unfinished pairing.
+            assert!(matches!(
+                browser.sync.recovery().replace_master_key().await,
+                Err(fsync_client::Error::InvalidArgument(_))
+            ));
+            assert!(browser.sync.master_key_ceremony().is_none());
+            assert!(browser.sync.plaintext_only());
             assert!(matches!(
                 devices.revoke(target).await,
                 Err(fsync_client::Error::InvalidArgument(_))
@@ -1279,6 +1294,8 @@ fn a_pending_upgrade_cannot_replay_a_refused_removal() {
             );
             assert!(devices.can_remove());
             assert!(!devices.revocation_pending().await.unwrap());
+            browser.sync.recovery().replace_master_key().await.unwrap();
+            fsync_e2e::env::confirm_ceremony(&browser.sync).await;
             browser.flush().await;
             let listed = devices.list().await.unwrap();
             assert!(listed.iter().any(|d| d.device_id == target));

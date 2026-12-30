@@ -1255,6 +1255,11 @@ pub(crate) async fn prepare_master_key(
     inner: &Inner,
     id: &Identity,
 ) -> Result<MasterReplacement, Error> {
+    if inner.needs_primary_pairing() {
+        return Err(Error::InvalidArgument(
+            "Finish pairing this device before replacing the master key.".into(),
+        ));
+    }
     let chain = fetch_chain(inner, &id.account_id(), Auth::Session).await?;
     if let Some(task) = load_replacement(inner).await?
         && issued(&chain, &task)? != Issued::Superseded
@@ -1406,6 +1411,11 @@ pub(crate) async fn resume_master_key(inner: &Inner) -> Result<(), Error> {
     let Ok(id) = inner.ready_identity() else {
         return Ok(());
     };
+    // A previous build could start a replacement before pairing finished.
+    // Keep the saved key, but let enrollment settle the local duties first.
+    if inner.needs_primary_pairing() {
+        return Ok(());
+    }
     let Some(task) = load_replacement(inner).await? else {
         return Ok(());
     };

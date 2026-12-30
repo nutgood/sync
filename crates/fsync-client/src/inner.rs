@@ -508,6 +508,13 @@ impl Inner {
             .is_some_and(|rec| rec.state == crate::store::IdentityState::Plaintext)
     }
 
+    /// A pairing approval can appear in the chain before local enrollment
+    /// finishes. The browser that created a server-readable account already
+    /// has its grant and a pending recovery ceremony.
+    pub(crate) fn needs_primary_pairing(&self) -> bool {
+        self.plaintext_only() && self.master_pending.borrow().is_none()
+    }
+
     pub(crate) fn wake(&self, w: Wake) {
         if matches!(w, Wake::Outbox(_)) {
             self.pins.wake();

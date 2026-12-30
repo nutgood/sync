@@ -366,6 +366,33 @@ fn self_enrollment() {
     assert_eq!(block_on(a.devices().list()).unwrap().len(), 2);
 }
 
+#[test]
+fn a_saved_master_key_replacement_waits_for_local_pairing() {
+    use crate::account::onboard::{load_replacement, prepare_master_key, resume_master_key};
+    use crate::store::IdentityState;
+
+    let srv = server();
+    let a = open(&srv, &MemoryStore::new(), "pair@example.org", "laptop");
+    signed_up(&a);
+    let b = second_device(&srv, &a, "pair@example.org");
+    let inner = &b.inner;
+    let id = inner.ready_identity().unwrap();
+    let saved = block_on(prepare_master_key(inner, &id)).unwrap();
+
+    // Recreate an older client's interrupted upgrade. The chain has the
+    // primary grant, but the local enrollment commit has not run yet.
+    inner.identity_rec.borrow_mut().as_mut().unwrap().state = IdentityState::Plaintext;
+    block_on(resume_master_key(inner)).unwrap();
+    assert!(b.plaintext_only());
+    assert!(b.master_key_ceremony().is_none());
+    assert!(block_on(load_replacement(inner)).unwrap().as_ref() == Some(&saved));
+
+    inner.identity_rec.borrow_mut().as_mut().unwrap().state = IdentityState::Ready;
+    block_on(resume_master_key(inner)).unwrap();
+    assert!(b.master_key_ceremony().unwrap().text == saved.master);
+    assert!(block_on(load_replacement(inner)).unwrap().is_none());
+}
+
 /// C-18.4 / spec 4.6: recovery with the master key enrolls a new device holding the
 /// primary key; a wrong key is refused; after `replace_master_key` only the new one works.
 #[test]

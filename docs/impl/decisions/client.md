@@ -4702,8 +4702,12 @@ primary key. The enrollment row and `pending-enrollment` stay until the granted
 key is unwrapped, or the device's own key is in the chain. An own key whose
 `add-key` reply was lost comes back from its grant in the chain.
 
-**Master key replacement (C-3.4, C-18.4 step 7).** Secret
-`"master-replacement"` holds the new FSMK1 text and the `master_public` it
+**Master key replacement (C-3.4, C-18.4 step 7).** A browser upgrading
+from server-readable access must finish pairing locally before it can
+replace the master key. If an older client saved a replacement during
+pairing, sync waits for pairing to finish before resuming that work.
+
+The secret `"master-replacement"` holds the new FSMK1 text and the `master_public` it
 replaces. It is written before the `master-key` entry is sent. The chain then
 gives the state:
 
