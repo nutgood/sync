@@ -344,8 +344,8 @@ async fn catch_up_locked(
             Applied::Done | Applied::Gap => {}
             Applied::Stopped(crate::log::verify::Stop::KeyUnavailable) => {
                 // A returning member can have an older verified prefix, a
-                // gap without keys and a current no-history grant. Treat the
-                // gap like a cold join only when the verified keyring confirms
+                // gap without keys and a new grant. Treat the gap like a
+                // cold join only when the verified keyring confirms
                 // the break. Bootstrap still verifies the signed checkpoint,
                 // skipped prefix and pinned head before advancing.
                 let me = fsync_proto::ids::MemberId::from(inner.ready_identity()?.account_id());
@@ -353,13 +353,11 @@ async fn catch_up_locked(
                     && f > 0
                     && let Some(view) = cell.view()
                     && let Some(record) = view.state.member_at(view.state.len(), &me)
-                    // Inherited records always have first_epoch zero. Their
-                    // history boundary is in this child's verified epoch log.
-                    && (if record.inherited {
-                        view.state.is_history_break(f)
-                    } else {
-                        record.first_epoch > 0 && f >= record.first_epoch
-                    })
+                    // Even a direct grant with history may only cover the
+                    // history its admin has. In that case, as with inherited
+                    // grants, first_epoch is zero despite a later break.
+                    && f >= record.first_epoch
+                    && view.state.is_history_break(f)
                     && crate::checkpoint::bootstrap(inner, cell, st, f).await?
                     && cell.rec().seq > rec.seq
                 {

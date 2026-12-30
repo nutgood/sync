@@ -29,6 +29,61 @@ fn account_of(s: &Sync) -> crate::AccountId {
     }
 }
 
+/// An admin who joined without history can pass on the history they have.
+/// A returning writer must still cross the gap between their two grants.
+#[test]
+fn a_returning_writer_catches_up_with_a_limited_admins_history() {
+    let (server, owner, space) = setup("owner@example.org");
+    let write = |path: &str, bytes: &[u8]| {
+        let node = block_on(space.put(
+            path,
+            PutSource::Bytes(bytes.to_vec()),
+            PutOptions::default(),
+        ))
+        .unwrap();
+        block_on(owner.flush()).unwrap();
+        node
+    };
+    write("/before", b"original");
+    let (writer, copy) = join(&server, &owner, &space, "writer@example.org");
+    assert!(block_on(copy.node("/before")).unwrap().is_some());
+    let member = held(&owner, &space, account_of(&writer)).unwrap();
+    block_on(space.remove_member(account_of(&writer))).unwrap();
+    let file = write("/report", b"private draft");
+    let version = block_on(file.versions()).unwrap()[0].id;
+
+    let admin = invitee(&server, "admin@example.org", false);
+    let mut options = opts("admin@example.org", false, Delivery::SelfDelivered);
+    options.role = Role::Admin;
+    let invite = block_on(space.share("/", options)).unwrap();
+    block_on(admin.accept_invite(&invite.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&owner.inner)).unwrap();
+    block_on(owner.flush()).unwrap();
+    block_on(file.write(PutSource::Bytes(b"published".to_vec()), Default::default())).unwrap();
+    block_on(owner.flush()).unwrap();
+    block_on(admin.flush()).unwrap();
+    block_on(super::add_member(
+        &admin.inner,
+        space.id(),
+        member,
+        true,
+        None,
+    ))
+    .unwrap();
+    block_on(admin.flush()).unwrap();
+    block_on(writer.flush()).unwrap();
+
+    let current = block_on(copy.node("/report")).unwrap().unwrap();
+    assert_eq!(block_on(current.read_all()).unwrap(), b"published");
+    assert!(matches!(
+        block_on(current.at(version)),
+        Err(Error::KeyUnavailable | Error::NotFound)
+    ));
+    write("/after", b"after");
+    block_on(writer.flush()).unwrap();
+    assert!(block_on(copy.node("/after")).unwrap().is_some());
+}
+
 /// client.md C-14.3 / C-18.9: removal entry plus one epoch with a new SEK, DK and mount
 /// key; the removed member loses the space (not listed, reads refused) but keeps what it
 /// had; the remaining members write under the new epoch.

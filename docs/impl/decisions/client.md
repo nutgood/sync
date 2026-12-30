@@ -1777,8 +1777,11 @@ Used in three cases:
 2. a new member of a space whose `oldest_seq > 1`;
 3. **key-limited replay**: the log is not truncated, but this device's first obtainable
    epoch `f` (C-8.4) is above 0, so some retained ops are under epochs it cannot decrypt
-   (a member granted access without history, spec 4.4). Replaying from genesis would build
-   a different tree from everyone else's. The client MUST instead start from the newest
+   (spec 4.4). This includes returning members who missed a history break.
+   An admin can only share the history they hold. A direct grant with
+   history can therefore have a positive `f` even with `first_epoch` set to zero.
+   Replaying from genesis would build a different tree from everyone else's.
+   The client MUST instead start from the newest
    checkpoint whose `CheckpointRoot` it can open, i.e. one signed with newest epoch `>= f`
    (the post-break checkpoint the granting admin writes, C-14.1, prolly-tree.md PT-8.8),
    even though older batches are retained. Until such a checkpoint exists in the verified
