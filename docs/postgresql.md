@@ -169,7 +169,7 @@ The Compose and Helm helpers omit the contents of unlogged tables in the dedicat
 
 ## Integration tests
 
-To run every live PostgreSQL test, use Docker and Python with `boto3`. [The script](../scripts/test-postgres.py) starts a temporary PostgreSQL 19 and object store, and gives each test its own database. CI runs the same command. A new ignored test needs an entry in the script, or it stops with the test's name.
+To run every live PostgreSQL test, use Docker and Python with `boto3`. [The script](../scripts/test-postgres.py) starts a temporary PostgreSQL 19 and object store, and gives each test its own database. CI runs the same command. Run `python3 scripts/test-postgres.py --list` to check the compiled workspace and print the selection without starting containers. Register new ignored tests in [the shared inventory](../scripts/drill_inventory.py). The check names any test it cannot place.
 
 ```sh
 python3 scripts/test-postgres.py

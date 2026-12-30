@@ -180,11 +180,12 @@ class ReferenceResults(unittest.TestCase):
     def test_stalled_test_reports_the_case(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as log:
             binary = Path(tmp) / "test"
-            binary.write_text("#!/bin/sh\nexec sleep 10\n")
+            binary.write_text("#!/bin/sh\necho 'opening store'\nexec sleep 10\n")
             binary.chmod(0o700)
             self.assertFalse(drill_support.run_exact(
                 binary, "storage::stalled", env=dict(os.environ), timeout=0.2,
             ))
+            self.assertIn("opening store", log.getvalue())
             self.assertIn("storage::stalled timed out", log.getvalue())
 
     def test_failed_container_start_is_cleaned_up(self):

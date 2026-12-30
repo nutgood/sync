@@ -62,6 +62,8 @@ jobs:
             cargo test --locked --workspace --example "$example" | tee "$log"
             grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$log"
           done
+      - name: Check the inventory of ignored Rust tests
+        run: python3 scripts/test-postgres.py --list
       - name: Test shared objects and small writes with readable spaces
         shell: bash
         run: |

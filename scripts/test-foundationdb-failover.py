@@ -190,32 +190,25 @@ def restore(root, source, binary, env, cleanup):
 def build_checks(release):
     tests = ignored(foundationdb=True, release=release)
     names = select(tests, foundationdb=True)["foundationdb"]
-    checks = {}
-    for name in names:
-        binary, case = tests[name]
-        checks.setdefault(binary, []).append(case)
-    return list(checks.items())
+    return {name: tests[name] for name in names}
 
 
 def conformance(checks, env, root):
-    count = 0
-    for binary, names in checks:
-        for name in names:
-            scoped = dict(
-                env, FSYNC_TEST_FDB_PREFIX=secrets.token_hex(8),
-                FSYNC_TEST_S3_PREFIX=f"check/{secrets.token_hex(12)}",
-            )
-            subprocess.run(
-                [binary, "--ignored", "--exact", name],
-                check=True, timeout=180, cwd=root, env=scoped,
-            )
-            count += 1
-    return count
+    for binary, case in checks.values():
+        scoped = dict(
+            env, FSYNC_TEST_FDB_PREFIX=secrets.token_hex(8),
+            FSYNC_TEST_S3_PREFIX=f"check/{secrets.token_hex(12)}",
+        )
+        subprocess.run(
+            [binary, "--ignored", "--exact", case],
+            check=True, timeout=180, cwd=root, env=scoped,
+        )
+    return len(checks)
 
 
 def run(args):
     binary = args.test_bin or test_binary("--features", "foundationdb")
-    checks = build_checks(args.test_bin is None) if args.conformance else []
+    checks = build_checks(args.test_bin is None) if args.conformance else {}
     with (
         tempfile.TemporaryDirectory(prefix="sync-fdb-") as directory,
         contextlib.ExitStack() as cleanup,
@@ -250,6 +243,8 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--list", action="store_true",
+                       help="check and print the conformance selection, then exit")
     modes.add_argument("--failover-only", action="store_true")
     modes.add_argument("--restore-only", action="store_true")
     parser.add_argument(
@@ -258,4 +253,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--test-bin", type=Path, help="compiled failover integration test")
     parser.add_argument("--output", type=Path, help="new JSON result file")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.list:
+        if args.conformance or args.test_bin or args.output:
+            parser.error("--list cannot be combined with drill options")
+        print(json.dumps({"foundationdb": list(build_checks(release=False))}, indent=2))
+    else:
+        run(args)

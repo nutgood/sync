@@ -38,6 +38,7 @@ ELSEWHERE = {
     "drive::browser_proof::checkpoint_host": "drive.sh proof-host",
     "drive_desktop::auth::interop::native_*": "macOS/test.sh and iOS/test.sh",
     "drive_desktop::auth::interop::storage::native_desktop_s3": "scripts/demo-space-storage.py",
+    "drive_desktop::finder::catalog::patch_tests::benchmark_finder_refresh": "benchmark",
     "e2e::references::scale::overlapping_albums": "scripts/benchmark-references.py",
     "e2e::references::scale::adding_photos": "benchmark",
     "e2e::storage::*_external": "scripts/test-storage.py",

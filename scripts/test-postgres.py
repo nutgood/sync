@@ -19,7 +19,7 @@ import tempfile
 import time
 
 from drill_inventory import ignored, select
-from drill_support import ROOT, containers, docker, provision_s3, wait_for
+from drill_support import ROOT, containers, docker, provision_s3, timeout_output, wait_for
 
 
 def start_database(tmp, container):
@@ -62,7 +62,7 @@ def check(tests, groups, create, storage):
             output = result.stdout
             passed = result.returncode == 0 and "1 passed;" in output
         except subprocess.TimeoutExpired as error:
-            passed, output = False, f"{error}\n{error.stdout or ''}"
+            passed, output = False, f"{error}\n{timeout_output(error)}"
         print(f"{'ok' if passed else 'FAILED'} {name} ({time.monotonic() - started:.1f}s)", flush=True)
         if not passed:
             print(output, flush=True)

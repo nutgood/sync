@@ -128,6 +128,8 @@ Use [the traffic counters](monitoring.md) to distinguish time spent on shared bu
 3. Restore into an isolated database and a paired recovery bucket prefix. Keep the original installation prefix. Ensure the restored database version is at least the source recovery point. Sync refuses a regressed version watermark. A raw key copy can leave the restored clock behind. Use the native restore path and verify versions before admitting an API.
 4. Start one API in the intended mode behind a closed ingress. Check admission, leadership, a known upload and its decrypted checksum on another device. Review revocations, account state, sessions and administrative access since the recovery point. Reopen traffic only after validation. Keep the old writer fenced and preserve the rollback pair until recovery is accepted.
 
+Run `python3 scripts/test-foundationdb-failover.py --list` to check [the shared inventory](../scripts/drill_inventory.py) and print the selected conformance tests. This builds test binaries with the native FoundationDB client. It needs no running database or containers.
+
 The [disposable recovery test](../scripts/test-foundationdb-failover.py) uses independent processes on one machine, a local S3-compatible store and test credentials. Install the 7.4.8 client, server, CLI and backup tools, Docker, Rust and Python with `boto3`. Run the following in a clean test environment with a new output path.
 
 ```sh

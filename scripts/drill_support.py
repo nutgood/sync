@@ -29,6 +29,12 @@ def e2e_binary(foundationdb):
     )
 
 
+def timeout_output(error):
+    # TimeoutExpired can hold bytes even in text mode, cut off mid-character.
+    output = error.stdout or ""
+    return output.decode(errors="replace") if isinstance(output, bytes) else output
+
+
 def run_exact(executable, case, *args, env, timeout=180):
     """Run one test by its full name. A renamed test matches nothing and exits successfully."""
     try:
@@ -36,7 +42,9 @@ def run_exact(executable, case, *args, env, timeout=180):
             [executable, *args, "--exact", case, "--nocapture"],
             env=env, stdout=subprocess.PIPE, text=True, timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        if output := timeout_output(error):
+            print(output)
         print(f"{case} timed out after {timeout} seconds", flush=True)
         return False
     print(proc.stdout, flush=True)
