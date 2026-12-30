@@ -25,6 +25,11 @@ import SwiftUI
 
     static func exercise(_ app: DriveStore) async {
         guard ProcessInfo.processInfo.environment["DRIVE_SIMULATION"] == "1" else { return }
+        // The script edits the store without touch events. Keep the test
+        // display awake while the host is reading and checking screenshots.
+        let previous = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = previous }
         do {
             if let error = app.startError { throw DriveError.message(error) }
             let test = cache.appendingPathComponent("loopback.json")
@@ -97,6 +102,14 @@ import SwiftUI
 
     private static func first(_ app: DriveStore, _ f: Fixture) async throws {
         try await wait("welcome") { app.status?.phase == "server" }
+        if ProcessInfo.processInfo.environment["DRIVE_PHONE"] == "duo" {
+            try record("display")
+            // The host has 120 seconds to confirm the display, plus time
+            // for starting the script and sending the acknowledgement.
+            try await wait("duo display", timeout: .seconds(130)) {
+                fm.fileExists(atPath: cache.appendingPathComponent("display-ready").path)
+            }
+        }
         try await shot("welcome")
         stage = "inspect"
         _ = try await app.request("inspect", ["drive": f.drive])

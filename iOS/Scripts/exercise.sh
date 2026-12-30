@@ -26,7 +26,7 @@ data=$(sim get_app_container "$id" data)
 cache="$data/Library/Caches"
 mkdir -p "$cache"
 install -m 600 "$1" "$cache/loopback.json"
-launch() { SIMCTL_CHILD_DRIVE_SIMULATION=1 sim launch "$id"; }
+launch() { SIMCTL_CHILD_DRIVE_SIMULATION=1 SIMCTL_CHILD_DRIVE_PHONE="$DRIVE_PHONE" sim launch "$id"; }
 step=launch
 launch
 last=
@@ -35,6 +35,18 @@ while (( SECONDS < end )); do
     progress=
     if [[ -f "$cache/progress" ]]; then progress=$(cat "$cache/progress"); fi
     case "$progress" in
+        display)
+            # The test app is now awake. The first devicectl query can be
+            # slow on a new simulator, so finish it before the first shot.
+            step="wait for display"
+            [[ "$DRIVE_PHONE" == duo ]] || exit 1
+            if [[ ! -f "$cache/display-ready" ]]; then
+                started=$SECONDS
+                python3 -B "$(dirname "$0")/duo.py" --wait-active
+                touch "$cache/display-ready"
+                end=$((end + SECONDS - started))
+            fi
+            ;;
         "capture "*)
             name=${progress#capture }
             [[ "$name" =~ ^[a-z-]+$ ]] || exit 1

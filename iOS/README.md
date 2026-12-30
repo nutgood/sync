@@ -146,8 +146,13 @@ Each test creates a temporary simulator and removes it on exit. The test
 uses an isolated local server and a second SDK
 client. It checks sign-in, subfolders, collaborative edits, a move, a copy
 across confidentiality modes, relaunch and offline reading. The test driver
-is compiled only for the test configuration on Simulator. The unattended
-Duo run uses the simulator's initial posture and captures the active panel.
+is compiled only for the test configuration on Simulator. It keeps that
+simulator awake during the exercise and restores its idle setting on exit.
+
+The unattended Duo run leaves the simulator in its initial posture.
+Once Drive shows the welcome screen, the runner waits up to two minutes
+for two display checks to agree on the same lit panel. Each screenshot
+then has 80 seconds for both display checks, capture and validation.
 If the active panel changes during capture, the test discards that frame
 and tries again. Run `python3 -B iOS/Tests/test_duo.py` to check these
 rules and the time limits without a simulator.

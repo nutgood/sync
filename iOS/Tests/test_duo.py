@@ -107,6 +107,26 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.image.read_bytes(), frame(3))
         self.assertLess(self.seconds, 80)
 
+    def test_cold_start_waits_for_a_stable_lit_panel_before_the_first_shot(self):
+        # The first query times out. Then the backlight comes on and
+        # the simulator switches displays before it settles.
+        dark = report(1).replace("activeOn", "inactive")
+        self.panels = iter([1, dark, 1, 3])
+        self.default = 3
+        self.query_times = iter([100, 28, 2, 2])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.capture(wait=True)
+        self.assertIn("active display 3", out.getvalue())
+        self.assertIn("backlight", self.stderr.getvalue())
+        self.assertIn("active display changed", self.stderr.getvalue())
+        self.assertGreater(self.seconds, 80)
+        self.assertLess(self.seconds, 120)
+        self.assertFalse(self.image.exists())
+        self.assertEqual(self.frames, [])
+        self.capture()
+        self.assertEqual(self.frames, [3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+
     def test_fold_while_capturing_discards_first_frame(self):
         self.panels = iter([1, 3])
         self.default = 3

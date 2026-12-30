@@ -10,7 +10,7 @@ EXERCISE = Path(__file__).resolve().parents[1] / "Scripts" / "exercise.sh"
 
 
 class Exercise(unittest.TestCase):
-    def exercise(self, progress, *, hosted=True):
+    def exercise(self, progress, *, hosted=True, phone="iphone", display_status=0):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             simulator = "57A23DDE-B1AA-4F3F-BC96-427D36622A34"
@@ -27,13 +27,20 @@ case "$2" in
     get_app_container) echo "$APP_DATA" ;;
     launch)
         cache="$APP_DATA/Library/Caches"
+        if [ "$RESULT" = display ]; then
+            test "$SIMCTL_CHILD_DRIVE_PHONE" = duo
+            test "$SIMCTL_CHILD_DRIVE_SIMULATION" = 1
+        fi
         if [ -f "$cache/loopback.json" ]; then
             rm "$cache/loopback.json"
             printf %s "$RESULT" > "$cache/progress"
         else
             echo done > "$cache/progress"
         fi ;;
-    terminate) ;;
+    terminate)
+        if [ "$RESULT" = display ]; then
+            test -f "$APP_DATA/Library/Caches/display-ready"
+        fi ;;
     io)
         if [ "$RESULT" = 'capture truncated' ]; then exit 0; fi
         if [ "$RESULT" = 'capture unconfirmed' ]; then
@@ -47,13 +54,38 @@ case "$2" in
 esac
 """)
             xcrun.chmod(0o700)
+            if progress == "display":
+                # Stand in for the display check. The app must already have
+                # started, and no screenshot may be requested yet.
+                query = root / "python3"
+                query.write_text("""#!/bin/sh
+set -eu
+test "$1" = -B
+test "${2##*/}" = duo.py
+test "$3" = --wait-active
+cache="$APP_DATA/Library/Caches"
+test "$(cat "$cache/progress")" = display
+test ! -e "$cache/display-ready"
+if [ "$DISPLAY_STATUS" != 0 ]; then exit "$DISPLAY_STATUS"; fi
+echo done > "$cache/progress"
+""")
+                query.chmod(0o700)
             return subprocess.run(
                 ["bash", EXERCISE, fixture], capture_output=True, text=True, timeout=10,
                 env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
-                     "DRIVE_SIMULATOR": simulator, "DRIVE_PHONE": "iphone",
+                     "DRIVE_SIMULATOR": simulator, "DRIVE_PHONE": phone, "DISPLAY_STATUS": str(display_status),
                      "DRIVE_IOS_SCREENSHOTS": str(root), "APP_DATA": str(data),
                      "RESULT": progress, "GITHUB_ACTIONS": "true" if hosted else "false"},
             )
+
+    def test_duo_checks_the_display_after_launch_and_reports_failures(self):
+        result = self.exercise("display", phone="duo")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Verified duo", result.stdout)
+        result = self.exercise("display", phone="duo", display_status=21)
+        self.assertEqual(result.returncode, 21, result.stderr)
+        self.assertIn("duo - wait for display", result.stderr)
+        self.assertNotIn("Verified", result.stdout)
 
     def test_hosted_failure_includes_the_stage_but_no_fixture_details(self):
         result = self.exercise("failed timeout waiting for sync\nready test-file-name")

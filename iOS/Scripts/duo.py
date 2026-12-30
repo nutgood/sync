@@ -23,8 +23,10 @@ def panel(report, inner):
     if len(displays) != 2 or any(not isinstance(d.get("active"), bool) for d in displays):
         raise Retry("expected two integrated displays with active flags")
     live = [d for d in displays if d["active"]]
-    if len(live) != 1 or live[0].get("backlightState") != "activeOn":
-        raise Retry("expected one active display with its backlight on")
+    if len(live) != 1:
+        raise Retry("expected one active display")
+    if live[0].get("backlightState") != "activeOn":
+        raise Retry("the active display's backlight is not on")
     # Both backlights can be on at launch. Only the active display has content.
     screen = live[0]
     size = tuple(sorted(screen["nativeSize"]))
@@ -96,7 +98,7 @@ def run(udid, inner, output):
         while deadline - time.monotonic() >= 1:
             attempts += 1
             try:
-                stage = "before capture"
+                stage = "waiting for display" if wait else "before capture"
                 display, size = check(udid, report, inner, deadline)
                 if wait:
                     time.sleep(0.5)
@@ -125,7 +127,8 @@ def run(udid, inner, output):
                 time.sleep(min(0.35, max(0, deadline - time.monotonic())))
                 continue
             if wait:
-                print(f"Duo inner display {display} active at {size[0]} × {size[1]}")
+                label = f"inner display {display} active" if inner else f"active display {display}"
+                print(f"Duo {label} at {size[0]} × {size[1]}")
             else:
                 shot.replace(output)
             return
@@ -142,6 +145,6 @@ def run(udid, inner, output):
 
 if __name__ == "__main__":
     target = str(uuid.UUID(os.environ["DRIVE_SIMULATOR"])).upper()
-    wait_inner = sys.argv[1] == "--wait-inner"
-    run(target, wait_inner or os.environ["DRIVE_PHONE"] == "duo-inner",
-        None if wait_inner else Path(sys.argv[1]))
+    arg = sys.argv[1]
+    run(target, arg == "--wait-inner" or os.environ["DRIVE_PHONE"] == "duo-inner",
+        None if arg in ("--wait-inner", "--wait-active") else Path(arg))
