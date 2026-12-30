@@ -155,6 +155,24 @@ async fn lock_is_exclusive() {
     s2.commit(put(T1, b"k", b"v")).await.unwrap();
 }
 
+#[test]
+fn a_duplicated_handle_does_not_extend_the_store_lock() {
+    let d = tmp();
+    let store = FileStore::open(d.path()).unwrap();
+    // A blocking blob write still owns the store. A child process between
+    // fork and exec can hold a copy of the descriptor, but owns no work.
+    let writer = Arc::clone(&store._lock);
+    let inherited = writer.0.try_clone().unwrap();
+    drop(store);
+    assert!(matches!(FileStore::open(d.path()), Err(StoreError::Locked)));
+
+    drop(writer);
+    let reopened = FileStore::open(d.path()).unwrap();
+    drop(inherited);
+    assert!(matches!(FileStore::open(d.path()), Err(StoreError::Locked)));
+    drop(reopened);
+}
+
 /// client.md C-19.3: one record per commit, `u32le(len) || payload || check`, payload the
 /// deterministic CBOR list of changes; DeleteRange is expanded into explicit deletes.
 #[tokio::test]

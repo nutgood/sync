@@ -3033,7 +3033,7 @@ impl Transport for ReqwestTransport { type Realtime = WsConnection; /* ... */ }
 Directory layout under the host's data directory:
 
 ```
-LOCK                      exclusive File::try_lock for the process lifetime (else StoreError::Locked)
+LOCK                      exclusive File::try_lock while in use (else StoreError::Locked)
 kv.log                    KV log (below)
 kv.log.tmp                compaction output (deleted at open if present)
 blobs/c/<hh>/<hex id>     BlobKind::Cache    (<hh> = first two hex digits of the id)
@@ -3042,6 +3042,11 @@ blobs/t/<hh>/<hex id>     BlobKind::Page
 blobs/o/<hh>/<hex id>     BlobKind::Pinned
 blobs/tmp/<random hex>    blob writes in progress (deleted at open)
 ```
+
+The store shares its lock with blocking blob writes. These can finish after
+the caller cancels a write and drops the store. The last owner explicitly
+releases the lock so an unrelated child process that inherited a copy of
+the file handle cannot delay reopening the store.
 
 `kv.log` format:
 

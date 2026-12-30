@@ -201,6 +201,18 @@ impl BlobDirs {
     }
 }
 
+/// Shared only with blocking blob writes that can outlive the store.
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // A concurrently spawned process can still have a duplicate until
+        // exec. Closing our file alone would leave the next open locked.
+        // On failure, closing the last descriptor still releases the lock.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The file-backed durable store (client.md C-19.3). `Send + Sync`; methods may be
 /// called from any thread, but the store is normally used from one client thread.
 pub struct FileStore {
@@ -211,8 +223,7 @@ pub struct FileStore {
     blob_writer: tokio::sync::Mutex<()>,
     /// Directory durability, accessed only during planning and publication.
     blobs: Mutex<BlobDirs>,
-    /// Held for the store's lifetime; the OS releases the lock when it is closed.
-    _lock: Arc<File>,
+    _lock: Arc<StoreLock>,
 }
 
 impl core::fmt::Debug for FileStore {
@@ -282,6 +293,8 @@ impl FileStore {
             Err(TryLockError::WouldBlock) => return Err(StoreError::Locked),
             Err(TryLockError::Error(e)) => return Err(io_err("lock", &lock_path, e)),
         }
+
+        let lock = StoreLock(lock);
 
         // Leftovers of an interrupted compaction and of interrupted blob writes.
         let tmp_log = dir.join(KV_LOG_TMP);
