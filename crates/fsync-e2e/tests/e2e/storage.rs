@@ -2483,21 +2483,33 @@ async fn check_native_rows(env: &TestEnv, id: SpaceId, writing: usize) {
     .unwrap();
 }
 
-/// Lose the next response after the bytes reach the volume. The worker
-/// signals that point before it checks the response channel. Let the scan
-/// finish, then verify both the signal and the unfinished journal entry.
+/// Run an edit or check after the file lands but before the worker gets its
+/// receipt. A scan that ends without reaching the hook must fail the test.
+/// Only the worker's own pause has a deadline, independent of setup time.
 #[cfg(target_os = "linux")]
-async fn interrupt_export(env: &TestEnv, space: &fsync_client::Space) {
-    let id = space.id();
-    let (mut landed, lose_reply) = env.server.pause_native_write(id.0);
-    drop(lose_reply);
-    let status = native_scan(env, space).await;
-    assert_eq!(
-        landed.try_recv(),
-        Ok(()),
-        "expected a file write: {status:?}"
-    );
-    check_native_rows(env, id, 1).await;
+async fn during_export<T>(
+    env: &TestEnv,
+    space: &fsync_client::Space,
+    lose_reply: bool,
+    change: impl Future<Output = T>,
+) -> T {
+    let (landed, reply) = env.server.pause_native_write(space.id().0);
+    let mut scan = std::pin::pin!(native_scan(env, space));
+    let result = tokio::select! {
+        status = &mut scan => panic!("scan finished before the change: {status:?}"),
+        result = async {
+            landed.await.expect("worker dropped the write notification");
+            change.await
+        } => result,
+    };
+    assert!(!reply.is_closed(), "worker stopped waiting for the reply");
+    if lose_reply {
+        drop(reply);
+    } else {
+        reply.send(()).unwrap();
+    }
+    scan.await;
+    result
 }
 
 /// A storage service can lose the response after accepting our write.
@@ -2522,8 +2534,11 @@ async fn interrupted_exports(
         }
         let file = put(space, &path, b"intermediate").await;
         device.flush().await;
-        interrupt_export(env, space).await;
-        assert_eq!(volume.read(id, &name).await.unwrap(), b"intermediate");
+        during_export(env, space, true, async {
+            assert_eq!(volume.read(id, &name).await.unwrap(), b"intermediate");
+        })
+        .await;
+        check_native_rows(env, id, 1).await;
         if change == "edit" {
             // Simulate a crash under the first journal format.
             use fsync_server::{
@@ -3235,12 +3250,7 @@ fn native_sealed_save_overlaps_another_change() {
 
             let file = put(&space, &path, b"intermediate").await;
             owner.flush().await;
-            let (landed, release) = env.server.pause_native_write(id.0);
-            let change = async {
-                tokio::time::timeout(std::time::Duration::from_secs(15), landed)
-                    .await
-                    .unwrap()
-                    .unwrap();
+            during_export(&env, &space, lost, async {
                 assert_ne!(disk.read(id, &name).await.unwrap(), old);
                 if remove {
                     file.delete().await.unwrap();
@@ -3249,13 +3259,8 @@ fn native_sealed_save_overlaps_another_change() {
                 }
                 owner.flush().await;
                 space.storage_status().await.unwrap();
-                if lost {
-                    drop(release);
-                } else {
-                    release.send(()).unwrap();
-                }
-            };
-            tokio::join!(native_scan(&env, &space), change);
+            })
+            .await;
             let status = published(&env, &space).await;
             assert_eq!(status.issue_count, 0);
             let current = disk.read(id, &name).await;
@@ -3276,20 +3281,14 @@ fn native_sealed_save_overlaps_another_change() {
         let file = put(&space, path, b"initial").await;
         owner.flush().await;
         let name = file.protected_filename().unwrap();
-        let (landed, release) = env.server.pause_native_write(id.0);
-        let change = async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), landed)
-                .await
-                .unwrap()
-                .unwrap();
+        let original = during_export(&env, &space, true, async {
             let original = disk.read(id, &name).await.unwrap();
             put(&space, path, b"new").await;
             owner.flush().await;
             space.storage_status().await.unwrap();
-            drop(release);
             original
-        };
-        let (_, original) = tokio::join!(native_scan(&env, &space), change);
+        })
+        .await;
         let foreign = b"changed outside Sync".to_vec();
         disk.write(id, &name, Some(foreign.clone())).await;
         let damaged = native_scan(&env, &space).await;

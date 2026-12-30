@@ -974,8 +974,11 @@ async fn moved_while_stopped(parent: bool) {
         n.published().await;
         let file = put(&n.space, &path, b"intermediate").await;
         n.device.flush().await;
-        interrupt_export(&n.env, &n.space).await;
-        assert_eq!(n.external(&name).unwrap(), b"intermediate");
+        during_export(&n.env, &n.space, true, async {
+            assert_eq!(n.external(&name).unwrap(), b"intermediate");
+        })
+        .await;
+        check_native_rows(&n.env, n.space.id(), 1).await;
         let dest = if parent {
             fs::rename(n.root.join(dir), n.root.join(format!("moved-{dir}"))).unwrap();
             format!("moved-{dir}/note")
