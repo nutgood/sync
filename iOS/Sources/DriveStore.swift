@@ -232,7 +232,16 @@ final class DriveStore {
     }
 
     #if DRIVE_TEST && targetEnvironment(simulator)
-    func simulate(_ event: Event) { receive(event) }
+    /// Hold the simulated session through view updates and captures. A
+    /// worker heartbeat must not replace it with the real session mid-test.
+    func withSimulatedStatus(_ value: Status, perform: () async throws -> Void) async rethrows {
+        let live = worker
+        let receiveLive = live?.receive
+        live?.receive = nil
+        defer { live?.receive = receiveLive }
+        receive(.status(value))
+        try await perform()
+    }
     #endif
 
     /// Saving a large file first can take a while. Returns what kept Drive

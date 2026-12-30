@@ -313,9 +313,12 @@ import SwiftUI
          "busy":false,"paused":false,"askBeforeDelete":false,"realtime":false,"online":false,"uploadRate":0,
          "downloadRate":0,"pendingBytes":9,"verified":0,"pending":2,"unsaved":2,"issues":[],"queue":[]}
         """#
-        app.simulate(.status(try JSONDecoder().decode(Status.self, from: Data(removed.utf8))))
-        guard app.status?.unsavedWarning?.contains("2 changes") == true else { throw Failure.check }
-        try await shot("removed")
+        let status = try JSONDecoder().decode(Status.self, from: Data(removed.utf8))
+        try await app.withSimulatedStatus(status) {
+            guard app.status?.unsavedWarning?.contains("2 changes") == true else { throw Failure.check }
+            try await shot("removed")
+            guard app.status?.phase == "removed" else { throw Failure.check }
+        }
         // Every reply is preceded by the worker's real status.
         _ = try await app.request("library")
         try await wait("return after removal") { app.status?.ready == true && !app.library.items.isEmpty }
@@ -437,13 +440,15 @@ import SwiftUI
         app.drafts.store()
         let file = try draftFile(app)
         guard fm.fileExists(atPath: file.path) else { throw Failure.check }
-        app.simulate(.status(try JSONDecoder().decode(Status.self, from: Data(signedOut.utf8))))
-        stage = "draft after sign-out"
-        guard app.presentation != nil, app.library.items.isEmpty, app.draft?.attached == false,
-              app.draft?.text == text + "\nNight train" else { throw Failure.check }
-        app.presentation = nil
-        try await Task.sleep(for: .milliseconds(650))
-        guard app.draft?.edited == true else { throw Failure.check }
+        let status = try JSONDecoder().decode(Status.self, from: Data(signedOut.utf8))
+        try await app.withSimulatedStatus(status) {
+            stage = "draft after sign-out"
+            guard app.presentation != nil, app.library.items.isEmpty, app.draft?.attached == false,
+                  app.draft?.text == text + "\nNight train" else { throw Failure.check }
+            app.presentation = nil
+            try await Task.sleep(for: .milliseconds(650))
+            guard app.draft?.edited == true, app.status?.phase == status.phase else { throw Failure.check }
+        }
         // Every reply is preceded by the worker's real status.
         _ = try await app.request("library")
         try await wait("restore draft") { app.presentation != nil && app.draft?.attached == true }
