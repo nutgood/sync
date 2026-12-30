@@ -74,7 +74,7 @@ ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$name.zip"
 rm -rf "$out/Drive.app"
 mv "$app" "$out/Drive.app"
 mv "$stage/$name.dmg" "$stage/$name.zip" "$out/"
-(cd "$out" && shasum -a 256 "$name.dmg" "$name.zip" | tee "$name.sha256")
+(cd "$out" && shasum -a 256 "$name.dmg" "$name.zip" | tee "$name.sha256") || exit "$?"
 if [[ "${DRIVE_SIGN_IDENTITY:--}" == "-" ]]; then
     printf '%s\n' "Ad hoc local build. This app has not been notarized."
 else

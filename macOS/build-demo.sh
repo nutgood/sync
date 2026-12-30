@@ -54,5 +54,5 @@ codesign --verify --strict "$dir/drive"
 name="Drive-Demo-$(uname -m)"
 ditto -c -k --sequesterRsrc --keepParent "$dir" "$stage/$name.zip"
 mv "$stage/$name.zip" "$out/"
-(cd "$out" && shasum -a 256 "$name.zip" | tee "$name.sha256")
+(cd "$out" && shasum -a 256 "$name.zip" | tee "$name.sha256") || exit "$?"
 printf 'Built %s/%s.zip\n' "$out" "$name"

@@ -19,7 +19,7 @@ ditto -x -k "$stage/$name" "$stage/verify"
 checked="$stage/verify/Drive-Simulator"
 codesign --verify --strict "$checked/Drive.app"
 diff -r "$bundle" "$checked"
-(cd "$stage" && shasum -a 256 "$name" > "$name.sha256")
+(cd "$stage" && shasum -a 256 "$name" > "$name.sha256") || exit "$?"
 mv "$stage/$name" "$stage/$name.sha256" iOS/build/
-(cd iOS/build && shasum -a 256 -c "$name.sha256")
+(cd iOS/build && shasum -a 256 -c "$name.sha256") || exit "$?"
 echo "iOS/build/$name"
