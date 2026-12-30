@@ -229,10 +229,16 @@ final class FinderRecoveryTests: XCTestCase {
             }
             try await wait("large group") { releases == round + 1 }
         }
+        XCTAssertEqual(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map { .seconds($0) })
+        // Every file eventually arrives without a connection reset.
+        for i in 0..<128 { held.succeeded(FinderRetryKey("fetch", item: String(i))) }
+        for i in 128..<256 { held.refused(FinderRetryKey("fetch", item: String(i))) }
+        try await wait("new group after recovery") { releases == 11 }
+        XCTAssertEqual(delays.last, .seconds(2))
         // A single new failure isn't part of the repeated large group.
         held.refused(FinderRetryKey("fetch", item: "other"))
-        try await wait("unrelated") { releases == 11 }
-        XCTAssertEqual(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 2].map { .seconds($0) })
+        try await wait("unrelated") { releases == 12 }
+        XCTAssertEqual(delays.last, .seconds(2))
     }
 
     func testUnsentChangesAreAssumedUnlessTheSystemAnswers() async throws {

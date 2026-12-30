@@ -163,6 +163,9 @@ package final class FinderRelease {
     package func succeeded(_ key: FinderRetryKey) {
         pending.remove(key)
         recent.removeAll { $0.key == key }
+        // All remembered requests can recover without another release.
+        // Don't make a later group inherit the delay from this outage.
+        if recent.isEmpty { overflow = FinderRetry() }
     }
 
     package func reset() {
