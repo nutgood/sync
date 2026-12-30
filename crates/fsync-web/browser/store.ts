@@ -1,3 +1,5 @@
+import { BrowserPasswordError } from "./password";
+
 // The Rust host uses lowercase hex(table byte || key). A hex range has exactly
 // the same order as its byte range. Seal rows here and keep the keys for
 // private tables in memory only. Non-hex prefixes are reserved for application tables.
@@ -150,7 +152,6 @@ export function storage(domain: string, syncOrigin: string,
   );
 
   const damaged = () => new Error("This browser’s unlock data is incomplete. Keep its data and use another browser to recover.");
-  const wrong = () => new Error("Couldn’t unlock this browser. Check your browser password. You can also recover on a different browser with your recovery key.");
 
   function lockType(envelope:Envelope|undefined,check:Bytes|undefined):BrowserLock {
     if (envelope===undefined) return check===undefined?"new":"legacy";
@@ -172,7 +173,7 @@ export function storage(domain: string, syncOrigin: string,
   const wrapContext = (d:Device) => JSON.stringify([domain + "-unlock-v1",location.origin,syncOrigin,d.instance,d.user,d.salt]);
 
   async function passwordWrap(password: CryptoKey | undefined, d:Device) {
-    if (!password) throw wrong();
+    if (!password) throw new BrowserPasswordError();
     return crypto.subtle.deriveKey(derivation("local-wrap",d.instance,d.user,d.salt),
       password,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
   }
@@ -182,7 +183,7 @@ export function storage(domain: string, syncOrigin: string,
     if (mode==="new") return crypto.getRandomValues(new Uint8Array(32));
     if (!envelope) {
       // Releases before local envelopes derived the data key from the password.
-      if (!source.password) throw wrong();
+      if (!source.password) throw new BrowserPasswordError();
       return new Uint8Array(await crypto.subtle.deriveBits(derivation("device",d.instance,d.user,d.salt),source.password,256));
     }
     const key=envelope.mode==="automatic"?envelope.key:await passwordWrap(source.password,d);
@@ -190,7 +191,7 @@ export function storage(domain: string, syncOrigin: string,
       const raw=await unseal(key,wrapContext(d),envelope.box);
       if (raw.length!==32) { raw.fill(0); throw damaged(); }
       return raw;
-    } catch { throw envelope.mode==="password"?wrong():damaged(); }
+    } catch { throw envelope.mode==="password"?new BrowserPasswordError():damaged(); }
   }
 
   async function protect(d:Device, raw:Bytes, source:ProviderUnlock):Promise<Envelope> {
@@ -253,7 +254,7 @@ export function storage(domain: string, syncOrigin: string,
         const key=await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
         if (check) {
           try { await unseal(key,"browser-unlock",check); }
-          catch { throw login?.password ? wrong() : damaged(); }
+          catch { throw login?.password ? new BrowserPasswordError() : damaged(); }
         }
 
         // Authenticate the previous record and encrypted index *before* changing

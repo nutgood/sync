@@ -1,3 +1,4 @@
+import { BrowserPasswordError } from "./password";
 import type { BrowserClient } from "./wasm/sync";
 import { tokenLimit, type Failure, type FromWorker, type ToWorker } from "./wire";
 
@@ -66,6 +67,7 @@ export class Peer {
         port1.close();
         if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer && value.byteLength === 32)
           resolve(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        else if (value === "password") reject(new BrowserPasswordError());
         else reject(new Error("Could not unlock the local Sync device."));
       };
       const fail = () => finish();
