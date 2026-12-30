@@ -315,6 +315,7 @@ impl Database {
     /// Seed a new database with local SQL. Two independent devices creating
     /// the exact same initial state produce one logical baseline, so subsequent
     /// offline edits already have common ancestors. Empty seeds are allowed.
+    /// Fails without saving anything if [crate::Schema::inspect] would.
     pub async fn initialize(&mut self, sql: &str) -> Result<()> {
         self.recover().await?;
         if !self.model.seen.is_empty() {
@@ -341,6 +342,7 @@ impl Database {
         if !self.model.seen.is_empty() {
             return Err(Error::AlreadyInitialized);
         }
+        self.schema().inspect()?;
         let bytes = baseline::encode(&self.layout, self.current, rows, sequences)?;
         self.start(&bytes).await
     }

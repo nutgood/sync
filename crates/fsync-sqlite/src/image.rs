@@ -83,7 +83,8 @@ fn read_source(layout: &Layout, bytes: &[u8]) -> Result<(Rows, crate::sequence::
 impl Database {
     /// Import into a new, empty generation. The entire image's logical contents
     /// must fit one event. A failed import leaves the projection untouched.
-    /// Incoming triggers are never invoked during row import.
+    /// Incoming triggers are never invoked during row import. Fails without
+    /// saving anything if [Schema::inspect] would.
     pub async fn import_sqlite(&mut self, bytes: &[u8]) -> Result<usize> {
         self.recover().await?;
         if !self.model.seen.is_empty() {

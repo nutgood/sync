@@ -622,6 +622,7 @@ impl Databases {
                     ));
                 }
                 let plan = db.prepare_migration(schema.clone(), sql).map_err(error)?;
+                plan.check().await.map_err(error)?;
                 let mut tables = Vec::new();
                 let mut example = None;
                 for t in plan.tables() {

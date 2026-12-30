@@ -39,6 +39,8 @@ impl Database {
 
     /// Publish a copy of this schema inside an encrypted catalogue. Explicitly
     /// opt in only for applications that want interactive schema discovery.
+    /// A database that has no data and was never listed must also pass
+    /// [Schema::inspect]. An existing one can always be listed again.
     pub async fn publish_schema(&self) -> Result<()> {
         let space = self.log.space();
         let desc = Descriptor {
@@ -61,6 +63,15 @@ impl Database {
         }
         if collision {
             return Err(Error::SchemaMismatch);
+        }
+        if self.model.seen.is_empty()
+            && self.blocked.is_empty()
+            && !catalogue(space, &reader, 0)
+                .await?
+                .iter()
+                .any(|d| d.name == self.name && d.schema.fingerprint() == self.layout.hash)
+        {
+            self.schema().inspect()?;
         }
         let bytes = serde_json::to_vec(&desc).map_err(|_| Error::InvalidChange)?;
         reader.guarded().append(&bytes).await?;

@@ -1,5 +1,6 @@
 //! Application databases on independently keyed devices with a real Sync server.
 mod failures;
+mod triggers;
 
 use std::time::Duration;
 

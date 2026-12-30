@@ -117,8 +117,20 @@ Write strings in single quotes. Some SQLite builds accept `"done"` as a
 string if no column has that name. The adapter treats it as a name.
 `inspect` also compiles an insert, update and delete for each table, so it
 reports a trigger in an imported schema that could not run. It does not
-compile views. `Database::open` skips these statements to keep an existing
-database available. Correcting its trigger requires a new schema version.
+compile views.
+
+The adapter runs the same check before it seeds, imports or migrates to a
+new database, and before it lists one that is still empty. A refusal saves
+nothing. `Database::open` skips it, because an existing database may have
+such a trigger. Its rows remain available, and only the writes that need the
+trigger fail. If an app starts with ordinary inserts instead of a seed, call
+`inspect` first. Opening an empty database looks the same whether it is new
+or still waiting for data from another device.
+
+To review an existing schema, use `schema.tables()?` with
+`schema.problem()?`, or `inspect(schema, {existing: true})` in the browser
+SDK. Both return the tables and describe a broken trigger without failing.
+Correcting the trigger requires a new schema version.
 
 The [schema fingerprint](../../crates/fsync-sqlite/src/schema.rs) covers
 the version, trimmed DDL and rules sorted by table and column. Even a change
@@ -692,8 +704,11 @@ passes through a UI. Drop the plan to cancel with no sync write.
 `plan.commit().await?` persists that exact copy as one
 initial transaction and returns the new handle. It can resume the same
 migration. A different, already initialized target raises
-`Error::AlreadyInitialized`. Use `db.migrate(target, script).await?` for
-a one-step copy. Publish the new schema if appropriate. In Drive, use
+`Error::AlreadyInitialized`. A new target whose triggers cannot run is
+refused. Call `plan.check().await?` to find out before asking for approval.
+A version that an earlier client already saved can still be resumed. Use
+`db.migrate(target, script).await?` for a one-step copy. Publish the new
+schema if appropriate. In Drive, use
 [Schema → New schema version](../../drive/src/database/Migration.svelte),
 then **Check new schema → Preview migration → Save version**.
 

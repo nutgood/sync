@@ -20,6 +20,7 @@ pub struct Migration {
     view: Projection,
     bytes: Vec<u8>,
     revision: Revision,
+    problem: Option<String>,
 }
 
 impl Database {
@@ -30,6 +31,9 @@ impl Database {
     /// Foreign keys are validated after the complete mapping succeeds.
     /// Existing clients may continue to work in the older generation. Any
     /// later changes there are independent of this frozen copy.
+    ///
+    /// The copy can still be queried if a target trigger cannot run, but
+    /// [Migration::commit] refuses to start a new version with it.
     pub fn prepare_migration(&self, schema: Schema, script: &str) -> Result<Migration> {
         if schema.version <= self.schema().version {
             return Err(Error::Schema("Choose a higher schema version".into()));
@@ -38,6 +42,7 @@ impl Database {
             return Err(Error::NewMembers);
         }
         let layout = Layout::compile(&schema)?;
+        let problem = schema.problem()?;
         let image = self.export_sqlite()?;
         let engine = transform(&layout, &image, script)?;
         let rows = engine.read_all(&layout)?;
@@ -55,6 +60,7 @@ impl Database {
             view,
             bytes,
             revision,
+            problem,
         })
     }
 
@@ -111,8 +117,23 @@ impl Migration {
     pub fn query(&self, sql: &str, params: impl Params) -> Result<Query> {
         self.view.db.one(sql, params, true)
     }
+    /// Fail early if [Self::commit] would refuse to start a new version
+    /// because a trigger cannot run. An earlier client may already have
+    /// saved this version, which stays available to resume.
+    pub async fn check(&self) -> Result<()> {
+        let Some(problem) = &self.problem else {
+            return Ok(());
+        };
+        let db = Database::open(&self.source, &self.name, self.schema.clone()).await?;
+        if db.model.seen.is_empty() {
+            return Err(Error::Schema(problem.clone()));
+        }
+        Ok(())
+    }
     /// Persist once or resume the same migration after an interrupted launch.
     /// An already initialized target with a different baseline is untouched.
+    /// A new target must pass [Schema::inspect]. One that an earlier client
+    /// saved without this check still opens.
     pub async fn commit(self) -> Result<Database> {
         let mut db = Database::open(&self.source, &self.name, self.schema).await?;
         if db.history_generation() != self.generation || db.needs_publication() {
@@ -123,6 +144,9 @@ impl Migration {
         }
         if !db.model.seen.is_empty() {
             return Err(Error::AlreadyInitialized);
+        }
+        if let Some(problem) = self.problem {
+            return Err(Error::Schema(problem));
         }
         db.start(&self.bytes).await?;
         Ok(db)
