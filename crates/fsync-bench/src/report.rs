@@ -611,7 +611,9 @@ pub fn render_results(r: &Results, extra: &str) -> Result<String, BenchError> {
         };
         let opens = |cache: &str| read(cache).map_or("–".into(), |x| int(x.ops));
         let rd = |cache: &str| read(cache).map(|x| (x.pages.mean, x.bytes.mean, x.pages.p50));
-        let cp = cps.iter().find(|c| c.key == *k && c.k == 10_000);
+        // M3 sorts by warm-up and K series. This table has one slot per
+        // page size, so use the last recorded measurement at K = 10,000.
+        let cp = r.checkpoint.iter().rfind(|c| c.key == *k && c.k == 10_000);
         let _ = writeln!(
             s,
             "| {}{} | {} | {} | {} | {} · {} | {} · {} · {} | {} | {} | {} | {} | {} |",
@@ -907,39 +909,63 @@ mod tests {
         assert!(matches!(err, BenchError::Usage(reason) if reason.contains("root hashes")));
     }
 
+    fn checkpoint(target: u32, warmup: Option<u64>, ks: Vec<u64>) -> Measured<CheckpointRec> {
+        measured(
+            "a",
+            CheckpointRec {
+                key: build("a", target).rec.key,
+                k: 10_000,
+                warmup,
+                ks,
+                inputs: 10_000,
+                mutations: 9_000,
+                pages_per_level: vec![120, 3, 1],
+                bytes: 32_000,
+                edges: 24,
+                manifests: 4,
+                hash_secs: 0.5,
+                seal_secs: 0.75,
+                verify_pages: 12,
+                verify_bytes: 2000,
+                verify_secs: 0.25,
+            },
+        )
+    }
+
+    #[test]
+    fn page_sizes_use_the_last_checkpoint_at_ten_thousand_inputs() {
+        let old = checkpoint(8192, None, vec![]);
+        let warm = checkpoint(8192, Some(100), vec![100, 10_000]);
+        let mut last = checkpoint(8192, Some(1), vec![10_000]);
+        last.rec.bytes = 120_000;
+        last.rec.edges = 15_000;
+        let mut other = checkpoint(8192, Some(1), vec![100]);
+        other.rec.k = 100;
+        let r = Results {
+            env: vec![env("a", "2026-12-17 01:00 UTC", "abc1234")],
+            build: vec![build("a", 8192)],
+            checkpoint: vec![old, warm, last, other],
+            ..Results::default()
+        };
+        let md = render_results(&r, "").unwrap();
+        let row = md
+            .lines()
+            .find(|line| line.starts_with("| drive | 8,192 |"))
+            .unwrap();
+        assert!(row.contains("| 12.0 B | 1.50 |"), "{row}");
+    }
+
     #[test]
     fn checkpoint_rows_distinguish_warmup_and_earlier_points() {
-        let point = |warmup, ks| {
-            measured(
-                "a",
-                CheckpointRec {
-                    key: build("a", 4096).rec.key,
-                    k: 10_000,
-                    warmup,
-                    ks,
-                    inputs: 10_000,
-                    mutations: 9_000,
-                    pages_per_level: vec![120, 3, 1],
-                    bytes: 32_000,
-                    edges: 24,
-                    manifests: 4,
-                    hash_secs: 0.5,
-                    seal_secs: 0.75,
-                    verify_pages: 12,
-                    verify_bytes: 2000,
-                    verify_secs: 0.25,
-                },
-            )
-        };
-        let full = point(Some(100), vec![100, 10_000]);
+        let full = checkpoint(4096, Some(100), vec![100, 10_000]);
         let r = Results {
             env: vec![env("a", "2026-12-17 01:00 UTC", "abc1234")],
             checkpoint: vec![
                 full.clone(),
-                point(Some(0), vec![10_000]),
+                checkpoint(4096, Some(0), vec![10_000]),
                 full,
-                point(Some(100), vec![10_000]),
-                point(None, vec![]),
+                checkpoint(4096, Some(100), vec![10_000]),
+                checkpoint(4096, None, vec![]),
             ],
             ..Results::default()
         };
