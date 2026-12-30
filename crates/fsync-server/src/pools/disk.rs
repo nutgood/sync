@@ -198,6 +198,29 @@ fn read_file(dir: &File, name: &str) -> io::Result<File> {
     Ok(f)
 }
 
+/// Create an object, or return false if it exists. Until this succeeds nothing
+/// can refer to the new file, so do not leave a partial one for the reaper. A
+/// full pool needs the space now. The pending intent covers a failed unlink.
+fn create(
+    dir: &File,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<bool> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = match fs::openat(dir, name, flags, Mode::RUSR | Mode::WUSR) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::EXIST) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let written = write(&mut file)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| dir.sync_all());
+    if written.is_err() {
+        let _ = fs::unlinkat(dir, name, fs::AtFlags::empty());
+    }
+    written.map(|()| true)
+}
+
 impl BlobStore for Scoped {
     fn shared(&self) -> bool {
         true
@@ -208,28 +231,16 @@ impl BlobStore for Scoped {
     fn put(&self, key: BlobKey, data: Bytes) -> BoxFut<'_, Result<(), BlobError>> {
         Box::pin(async move {
             self.object(key, true, move |dir, name| {
-                let flags = OFlags::WRONLY
-                    | OFlags::CREATE
-                    | OFlags::EXCL
-                    | OFlags::NOFOLLOW
-                    | OFlags::CLOEXEC;
-                match fs::openat(&dir, name, flags, Mode::RUSR | Mode::WUSR) {
-                    Ok(fd) => {
-                        let mut file = File::from(fd);
-                        file.write_all(&data)?;
-                        file.sync_all()?;
-                    }
-                    Err(rustix::io::Errno::EXIST) => {
-                        let file = read_file(&dir, name)?;
-                        let mut buf = vec![0; data.len()];
-                        file.read_exact_at(&mut buf, 0)?;
-                        if file.metadata()?.len() != data.len() as u64 || buf != data {
-                            return Err(io::Error::other("conflicting object generation"));
-                        }
-                        file.sync_all()?;
-                    }
-                    Err(e) => return Err(e.into()),
+                if create(&dir, name, |file| file.write_all(&data))? {
+                    return Ok(());
                 }
+                let file = read_file(&dir, name)?;
+                let mut buf = vec![0; data.len()];
+                file.read_exact_at(&mut buf, 0)?;
+                if file.metadata()?.len() != data.len() as u64 || buf != data {
+                    return Err(io::Error::other("conflicting object generation"));
+                }
+                file.sync_all()?;
                 dir.sync_all()
             })
             .await?;
@@ -285,5 +296,48 @@ impl BlobStore for Scoped {
                 result => result,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disk() -> (tempfile::TempDir, Disk) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pool");
+        std::fs::create_dir(&root).unwrap();
+        (dir, Disk::disposable(root))
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_partial_object() {
+        let (_dir, disk) = disk();
+        let root = disk.native_root(&[1; 16], true).unwrap();
+        let full = |file: &mut File| {
+            file.write_all(b"par")?;
+            Err(rustix::io::Errno::NOSPC.into())
+        };
+        let e = create(&root, "object", full).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+        assert!(read_file(&root, "object").is_err());
+        assert!(create(&root, "object", |f| f.write_all(b"whole")).unwrap());
+        // Someone else's object is never opened for writing or removed.
+        assert!(!create(&root, "object", full).unwrap());
+        let file = read_file(&root, "object").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_conflicting_object_is_kept() {
+        let (_dir, disk) = disk();
+        let store = disk.for_space(&[1; 16]);
+        let key = BlobKey([7; 32]);
+        store.put(key, Bytes::from_static(b"first")).await.unwrap();
+        store.put(key, Bytes::from_static(b"first")).await.unwrap();
+        for other in [&b"other"[..], b"longer than the first"] {
+            assert!(store.put(key, Bytes::from_static(other)).await.is_err());
+        }
+        assert_eq!(&store.get_range(key, 0, 5).await.unwrap()[..], b"first");
     }
 }
