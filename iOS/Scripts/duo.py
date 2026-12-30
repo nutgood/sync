@@ -38,12 +38,15 @@ def xcrun(deadline, *args):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise Retry(f"no time left for {args[0]}")
-    # Some hosted Macs take 30s just to write a PNG. Leave time to retry
-    # a disconnected device, but never give a retry a new overall budget.
-    limit = min(30 if args[0] == "devicectl" else 55, remaining)
+    # On hosted Macs even a display query can take over 30s. Give it the
+    # same headroom as the PNG, but charge both to the original deadline.
+    limit = min(55, remaining)
     try:
         subprocess.run(["xcrun", *args], check=True, timeout=limit,
                        stdout=subprocess.DEVNULL)
+        # The subprocess timeout can exclude time spent creating the process.
+        if time.monotonic() > deadline:
+            raise Retry(f"{args[0]} finished after the deadline")
     except subprocess.CalledProcessError as error:
         raise Retry(f"{args[0]} exited with {error.returncode}") from error
     except subprocess.TimeoutExpired as error:
@@ -54,7 +57,7 @@ def check(udid, report, inner, deadline):
     # A brief disconnect can leave a failed or stale report during a fold.
     # The caller retries within the same deadline, including after capture.
     report.unlink(missing_ok=True)
-    xcrun(deadline, "devicectl", "--timeout", "25", "device", "info", "displays",
+    xcrun(deadline, "devicectl", "--timeout", "50", "device", "info", "displays",
           "--device", udid, "--json-output", str(report))
     try:
         return panel(json.loads(report.read_bytes()), inner)
@@ -82,13 +85,16 @@ def run(udid, inner, output):
     wait = output is None
     # Simulation.shot waits up to 90s, including Python startup and the
     # shell's acknowledgement. Both display checks and the PNG share 80s.
-    deadline = time.monotonic() + (120 if wait else 80)
+    start = time.monotonic()
+    deadline = start + (120 if wait else 80)
+    attempts = 0
     first = last = None
     with tempfile.TemporaryDirectory(dir=None if wait else output.parent) as directory:
         report = Path(directory) / "displays.json"
         shot = Path(directory) / "frame.png"
         # A final sub-second xcrun would only obscure the previous failure.
         while deadline - time.monotonic() >= 1:
+            attempts += 1
             try:
                 stage = "before capture"
                 display, size = check(udid, report, inner, deadline)
@@ -122,6 +128,7 @@ def run(udid, inner, output):
             return
     # A final retry with little time left may report just a timeout.
     detail = last if first == last else f"{first}, last attempt: {last}"
+    detail += f" (attempts: {attempts}, elapsed: {time.monotonic() - start:.1f}s)"
     if os.environ.get("GITHUB_ACTIONS") == "true":
         # Retry messages include only fixed stages, command names,
         # error types and timings, never the report or the app data.

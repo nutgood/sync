@@ -48,6 +48,8 @@ class Capture(unittest.TestCase):
         self.overrides = iter(())
         self.stderr = io.StringIO()
         self.image_override = None
+        self.query_times = iter(())
+        self.start_times = iter(())
         self.query_time = 1
         self.capture_time = 1
 
@@ -56,10 +58,11 @@ class Capture(unittest.TestCase):
 
     def xcrun(self, cmd, *, timeout, **kwargs):
         self.assertFalse(self.image.exists(), "published a frame before confirmation")
+        self.advance(next(self.start_times, 0))
         path = Path(cmd[-1])
         self.assertFalse(path.exists(), "reused a stale report or screenshot")
         if cmd[1] == "devicectl":
-            delay = self.query_time
+            delay = next(self.query_times, self.query_time)
             timeout = min(timeout, int(cmd[cmd.index("--timeout") + 1]))
             panel = next(self.panels, self.default)
             if panel is None:
@@ -88,6 +91,21 @@ class Capture(unittest.TestCase):
         self.capture()
         self.assertEqual(self.seconds, 68)
         self.assertEqual(self.image.read_bytes(), frame(1))
+
+    def test_slow_display_tool_can_finish_within_the_capture_budget(self):
+        self.query_time, self.capture_time = 34, 8
+        self.capture()
+        self.assertEqual(self.seconds, 76)
+        self.assertEqual(self.frames, [1])
+        self.assertEqual(self.image.read_bytes(), frame(1))
+
+    def test_timed_out_query_must_not_supply_the_display(self):
+        self.panels = iter([1, 3, 3])
+        self.query_times = iter([100, 4, 4])
+        self.capture()
+        self.assertEqual(self.frames, [3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+        self.assertLess(self.seconds, 80)
 
     def test_fold_while_capturing_discards_first_frame(self):
         self.panels = iter([1, 3])
@@ -132,6 +150,7 @@ class Capture(unittest.TestCase):
         self.assertIn("::error file=iOS/Scripts/duo.py", self.stderr.getvalue())
         self.assertIn("::before capture: incomplete display report", self.stderr.getvalue())
         self.assertNotIn("fixture", self.stderr.getvalue())
+        self.assertRegex(self.stderr.getvalue(), r"attempts: [1-9][0-9]*, elapsed: [0-9.]+s")
         self.assertLessEqual(self.seconds, 80)
 
     def test_wrong_or_truncated_frame_is_rejected(self):
@@ -143,6 +162,13 @@ class Capture(unittest.TestCase):
                     self.capture()
                 self.assertFalse(self.image.exists())
                 self.assertLessEqual(self.seconds, 80)
+
+    def test_late_confirmation_after_a_slow_spawn_cannot_publish(self):
+        # Process startup can fall outside subprocess.run's own timeout.
+        self.start_times = iter([0, 0, 78])
+        with self.assertRaisesRegex(SystemExit, "confirming display"):
+            self.capture()
+        self.assertFalse(self.image.exists())
 
     def test_slow_confirmation_cannot_publish_or_extend_deadline(self):
         self.query_time, self.capture_time = 20, 50
