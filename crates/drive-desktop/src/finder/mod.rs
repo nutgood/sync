@@ -816,7 +816,10 @@ impl Finder {
                     name,
                     ..current
                 };
-                return Ok(Reply::new(self.committed(node, known.version, known).await));
+                // The name was current. The contents may be from an earlier
+                // version all the same.
+                let held = version.or(known.version);
+                return Ok(Reply::new(self.committed(node, held, known).await));
             }
             Delete { node, metadata } => {
                 let Some(current) = catalog.entry(node)? else {

@@ -597,6 +597,64 @@ fn describing_a_newer_version_requires_a_download() {
     })
 }
 
+/// Finder can know the current name and date of a file, and still show the
+/// contents of an earlier version.
+#[test]
+fn a_rename_never_vouches_for_contents_finder_has_not_downloaded() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        s.remote("/plan.md", "one").await;
+        let old = s.item("plan.md").await;
+        s.remote("/plan.md", "from the web").await;
+        let current = s.item("plan.md").await;
+        let rename = json!({"op":"move","node":old["id"],"parent":ROOT,"name":"Plans.md",
+            "metadata":current["metadata"],"version":old["version"]});
+        let moved = s.call(rename, None).await;
+        assert_eq!(moved["item"]["name"], "Plans.md", "{moved}");
+        assert_eq!(moved["item"]["version"], current["version"]);
+        assert_eq!(moved["refetch"], true, "{moved}");
+        s.restart();
+        let edited = s.file("edited", "one and two");
+        let refused = s.call(write(&moved["item"]), Some(edited.clone())).await;
+        assert_eq!(refused["fault"], "stale");
+        assert_eq!(s.stored("/Plans.md").await, "from the web");
+        assert_eq!(s.fetch(&moved["item"], "got").await, "from the web");
+
+        // With the current contents, or none, there is nothing to download.
+        let item = s.item("Plans.md").await;
+        let mut rename = json!({"op":"move","node":item["id"],"parent":ROOT,"name":"Plan.md",
+            "metadata":item["metadata"],"version":item["version"]});
+        let moved = s.call(rename.clone(), None).await;
+        assert_eq!(moved["refetch"], false, "{moved}");
+        rename.as_object_mut().unwrap().remove("version");
+        rename["name"] = "Plans.md".into();
+        rename["metadata"] = moved["item"]["metadata"].clone();
+        assert_eq!(s.call(rename, None).await["refetch"], false);
+        let item = s.item("Plans.md").await;
+        let saved = s.call(write(&item), Some(edited)).await;
+        assert_eq!(saved["refetch"], false, "{saved}");
+
+        // A document merges from the text that Finder holds.
+        let doc = s.other.doc("/Journal").await.unwrap();
+        doc.edit(&insert("Monday.")).await.unwrap();
+        s.settle().await;
+        let old = s.item("Journal.txt").await;
+        s.fetch(&old, "opened").await;
+        doc.edit(&insert("Week 1. ")).await.unwrap();
+        s.settle().await;
+        let current = s.item("Journal.txt").await;
+        let rename = json!({"op":"move","node":old["id"],"parent":ROOT,"name":"Diary.txt",
+            "metadata":current["metadata"],"version":old["version"]});
+        let moved = s.call(rename, None).await;
+        assert_eq!(moved["refetch"], true, "{moved}");
+        let edited = s.file("edited", "Monday. Tuesday.");
+        let saved = s.call(write(&moved["item"]), Some(edited)).await;
+        assert!(saved["fault"].is_null(), "{saved}");
+        s.settle().await;
+        assert_eq!(doc.read().await.unwrap().text(), "Week 1. Monday. Tuesday.");
+    })
+}
+
 #[test]
 fn identical_requests_at_the_same_moment_have_one_effect() {
     run_local(async {
