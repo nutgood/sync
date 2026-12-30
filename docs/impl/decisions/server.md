@@ -2399,7 +2399,12 @@ pub enum Worker { Reservations, Resets, Purge, Retention, Truncation, PendingMan
 ```
 
 With `workers.enabled`, each worker has its own interval and uses the configured
-clock. Shared object installations elect one maintenance process. `run_all_once`
+clock. The scheduler starts a pass immediately. To spread database work over
+the first minute, the next manifest drop check is due after 3 seconds. The
+next reservation, reset and blob deletion checks are due after 7, 27 and
+47 seconds respectively. Each then repeats at the interval in the table.
+An explicit kick can still wake a worker early without moving its timer.
+Shared object installations elect one maintenance process. `run_all_once`
 follows enum order, attempts later workers after failures and reports the failure.
 Each worker checks current state during a transaction before applying a due item.
 Skip unreadable records for this pass and report them. Retain the records for repair.

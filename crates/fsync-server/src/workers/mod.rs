@@ -78,6 +78,23 @@ impl Worker {
         }
     }
 
+    // The initial pass runs immediately. Spread subsequent checks across
+    // the minute so the minute, ten-second and fifteen-second workers do
+    // not all open database transactions together. Kicks keep their place.
+    fn timer(self) -> tokio::time::Interval {
+        let delay = match self {
+            Worker::Reservations => Duration::from_secs(7),
+            Worker::Resets => Duration::from_secs(27),
+            Worker::BlobDeletes => Duration::from_secs(47),
+            Worker::ManifestDrops => Duration::from_secs(3),
+            _ => self.interval(),
+        };
+        let mut timer =
+            tokio::time::interval_at(tokio::time::Instant::now() + delay, self.interval());
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        timer
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Worker::Reservations => "reservations",
@@ -196,15 +213,14 @@ impl Workers {
                     return tokio::spawn(crate::pools::native::serve(me.state));
                 }
                 tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(w.interval());
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut tick = w.timer();
                     loop {
+                        if let Err(e) = me.run(w).await {
+                            tracing::warn!(worker = w.name(), "worker failed: {e}");
+                        }
                         tokio::select! {
                             _ = tick.tick() => {}
                             _ = me.state.kicks.wait(w) => {}
-                        }
-                        if let Err(e) = me.run(w).await {
-                            tracing::warn!(worker = w.name(), "worker failed: {e}");
                         }
                     }
                 })
@@ -270,4 +286,42 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
 /// `true` when `at + ttl <= now` (shared expiry rule).
 pub fn expired(at: Ms, ttl: Ms, now: Ms) -> bool {
     at.saturating_add(ttl) <= now
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn frequent_sweeps_keep_their_period_without_waking_together() {
+        use tokio::time::Instant;
+        let mut wakes = std::collections::BTreeMap::new();
+        for worker in [
+            Worker::Reservations,
+            Worker::Resets,
+            Worker::BlobDeletes,
+            Worker::ManifestDrops,
+            Worker::StorageMoves,
+        ] {
+            let start = Instant::now();
+            let mut timer = worker.timer();
+            let mut previous = start;
+            for i in 0..120 / worker.interval().as_secs() {
+                let wake = timer.tick().await;
+                let gap = wake - previous;
+                if i == 0 {
+                    assert!(!gap.is_zero() && gap <= worker.interval());
+                } else {
+                    assert_eq!(gap, worker.interval());
+                }
+                let second = (wake - start).as_secs();
+                assert_eq!(
+                    wakes.insert(second, worker),
+                    None,
+                    "{worker:?} at {second}s"
+                );
+                previous = wake;
+            }
+        }
+    }
 }
