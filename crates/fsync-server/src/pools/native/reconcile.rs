@@ -219,6 +219,31 @@ fn carried(moved: &BTreeMap<String, String>, path: &str) -> String {
         .unwrap_or_else(|| path.to_owned())
 }
 
+// Preserve the file type for editors. Include the original name in the
+// tag, since two long names can shorten to the same stem and even have
+// identical contents. A retry must find the same copy.
+fn conflict_name(path: &str, digest: &Digest) -> Checked<String> {
+    let (_, name) = tree::parts(path)?;
+    let mut hash = blake3::Hasher::new_derive_key("sync external conflict name 1");
+    hash.update(digest);
+    hash.update(name.as_bytes());
+    let tag = hex::encode(&hash.finalize().as_bytes()[..8]);
+    let note = format!(" (external copy {tag})");
+    let (stem, ext) = name
+        .rfind('.')
+        .filter(|&at| at != 0 && (2..=32).contains(&(name.len() - at)))
+        .map_or((name, ""), |at| name.split_at(at));
+    let room = (4096 - (path.len() - name.len())).min(255);
+    let mut cut = room.saturating_sub(note.len() + ext.len()).min(stem.len());
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if cut == 0 {
+        return Err(Failure::Name);
+    }
+    Ok(format!("{}{note}{ext}", &stem[..cut]))
+}
+
 // A transfer can need multiple reservations once it reaches the
 // smallest upload window. Small files can use the ordinary inline path.
 pub(super) const CHECK_QUOTA_FROM: u64 = 1 << 20;
@@ -545,7 +570,7 @@ impl Pass<'_> {
     /// the Sync item over the shared name.
     async fn conflict_copy(&mut self, path: &str, bytes: &Staged) -> Checked<()> {
         let (parent, _) = tree::parts(path)?;
-        let name = format!("External copy {}", hex::encode(&bytes.digest[..12]));
+        let name = conflict_name(path, &bytes.digest)?;
         let dest = tree::child(parent, &name)?;
         if let Some(other) = self.view.live.get(&dest) {
             if other.kind != NodeKind::File

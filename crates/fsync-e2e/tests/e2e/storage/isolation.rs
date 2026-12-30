@@ -1189,3 +1189,51 @@ fn drive_type_replacements_keep_independent_mount_changes() {
         }
     });
 }
+
+#[test]
+fn independent_creations_keep_distinct_external_names_and_extensions() {
+    run_local(async {
+        let n = Native::start().await;
+        let long = "雪".repeat(80);
+        for name in [
+            "April.pdf",
+            "May.pdf",
+            &format!("{long}1.txt"),
+            &format!("{long}2.txt"),
+        ] {
+            put(&n.space, &format!("/{name}"), b"Drive").await;
+            // Even identical outside bytes belong to distinct files.
+            n.write(name, b"outside");
+        }
+        for _ in 0..2 {
+            n.published().await;
+            let entries = n.space.list("/").await.unwrap();
+            assert_eq!(entries.len(), 8);
+            let mut copies = vec![];
+            for entry in entries {
+                let name = entry.name;
+                let bytes = n.external(&name).unwrap();
+                assert_eq!(n.drive(&format!("/{name}")).await.unwrap(), bytes);
+                if bytes == b"outside" {
+                    assert!(name.len() <= 255);
+                    copies.push(name);
+                }
+            }
+            assert_eq!(copies.len(), 4);
+            for month in ["April", "May"] {
+                assert!(
+                    copies
+                        .iter()
+                        .any(|n| n.starts_with(month) && n.ends_with(".pdf"))
+                );
+            }
+            assert_eq!(
+                copies
+                    .iter()
+                    .filter(|n| n.starts_with('雪') && n.ends_with(".txt"))
+                    .count(),
+                2
+            );
+        }
+    });
+}

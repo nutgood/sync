@@ -197,6 +197,10 @@ the bytes. If it loses the reply, it checks the file on the next scan.
 A match lets Sync finish the write even if someone has since renamed or
 deleted it in Drive. If the bytes differ, Sync uses the last confirmed
 version to check for competing edits and keeps both versions when needed.
+If two people independently create different files at the same path,
+the Drive file keeps its name. Sync adds `(external copy …)` to the
+outside copy, before its extension. Long names may be shortened.
+
 Sync checks twice before moving a missing item to Trash. It needs two
 complete scans and a separate check at the original path. This also
 applies when an outside application replaces a file with a folder or a
