@@ -2281,6 +2281,12 @@ wrap and cannot complete it (C-13.4 step 3).
 Triggered by `NOTIFY invite_accepted`, by `GET /v1/spaces/{id}/invites` on each space-list
 refresh for spaces where this client is admin, or by `complete_invite`.
 
+Between refreshes the one-minute retry visits only followed admin spaces with
+an open, unexpired invitation in the local keyring. A notification or a full
+refresh also checks spaces where the invitation has yet to arrive. If a device
+misses both the invitation and its notification, it may wait for the next
+space-list refresh (normally within five minutes while online).
+
 1. For each `InviteAdmin` with `status = "accepted"`: decode `acceptance.raw`; it MUST
    match the listed `account_id`, `account_key_id` and the path's `space_id`/`invite_id`;
    the invite entry MUST be in the verified keyring, not cancelled, not expired by the

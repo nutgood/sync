@@ -466,7 +466,7 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
             .await
             .map(|_| ()),
     )?;
-    keep(crate::invites::complete_pending(inner).await)?;
+    keep(crate::invites::retry_pending(inner).await)?;
     // Last: once a new master key is issued, spaces wait for its ceremony.
     keep(crate::account::onboard::resume_master_key(inner).await)?;
     inner.pins.wake();

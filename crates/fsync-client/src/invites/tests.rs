@@ -883,3 +883,68 @@ fn inherited_member_is_told_when_accepting() {
     assert!(why.contains("through a parent folder"), "{why}");
     block_on(docs.cancel_invite(child.invite_id)).unwrap();
 }
+
+/// A quiet administrator can follow thousands of spaces. The minute tick retries
+/// work it can do, while notifications and full refreshes still check every space.
+#[test]
+fn periodic_invitation_checks_only_visit_spaces_with_open_invites() {
+    let (srv, owner, files) = setup("owner@example.org");
+    let other = block_on(owner.create_space("other")).unwrap();
+    block_on(owner.flush()).unwrap();
+    let polls = || {
+        std::mem::take(&mut srv.state.borrow_mut().log)
+            .into_iter()
+            .filter(|(m, p)| {
+                *m == crate::host::Method::Get
+                    && p.starts_with("/v1/spaces/")
+                    && p.ends_with("/invites")
+            })
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>()
+    };
+    let tick = || {
+        polls();
+        block_on(crate::sync_loop::periodic(&owner.inner)).unwrap();
+        polls()
+    };
+    assert!(tick().is_empty());
+
+    let link = block_on(files.share(
+        "/",
+        opts("reader@example.org", true, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let cancelled = block_on(other.share(
+        "/",
+        opts("unused@example.org", true, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    block_on(other.cancel_invite(cancelled.invite_id)).unwrap();
+    let path = [format!("/v1/spaces/{}/invites", files.id().to_hex())];
+    assert_eq!(tick(), path);
+
+    // No notification. The regular tick still completes the acceptance.
+    let reader = invitee(&srv, "reader@example.org", false);
+    block_on(reader.accept_invite(&link.link, None)).unwrap();
+    assert_eq!(tick(), path);
+    assert_eq!(block_on(files.members()).unwrap().len(), 2);
+    assert!(tick().is_empty());
+
+    let mut short = opts("later@example.org", true, Delivery::SelfDelivered);
+    short.expires_in_ms = Some(10_000);
+    block_on(other.share("/", short)).unwrap();
+    assert_eq!(tick().len(), 1);
+    srv.clock.advance(11_000);
+    assert!(tick().is_empty());
+
+    // A notification may arrive before a new invitation is in the local view.
+    block_on(crate::sync_loop::handle_notify(
+        &owner.inner,
+        "invite_accepted",
+        "",
+    ))
+    .unwrap();
+    assert_eq!(polls().len(), 2);
+    block_on(crate::invites::complete_pending(&owner.inner)).unwrap();
+    assert_eq!(polls().len(), 2);
+}

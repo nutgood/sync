@@ -1458,6 +1458,12 @@ impl KeyringState {
         self.invites.get(id).filter(|i| i.n < k).map(|i| i.at(k))
     }
 
+    /// Invitations still open at the current head. Check expiry against the
+    /// caller's clock. Borrow the records so a periodic check need not copy wraps.
+    pub fn open_invites(&self) -> impl Iterator<Item = &InviteInfo> {
+        self.invites.values().filter(|info| info.is_open())
+    }
+
     /// Every invitation as of prefix `k`.
     pub fn invites_at(&self, k: u32) -> impl Iterator<Item = InviteInfo> + '_ {
         self.invites

@@ -693,6 +693,22 @@ async fn finish(
 /// `NOTIFY invite_accepted`, the space-list refresh): completed per policy, else
 /// `InviteAwaitingConfirmation` once per invitation.
 pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
+    poll_invites(inner, Poll::All).await
+}
+
+/// Between full refreshes, retry invitations that may still need our signature.
+/// A notification or a space-list refresh always checks the server, even if the
+/// local keyring has not caught up with another administrator's invitation.
+pub(crate) async fn retry_pending(inner: &Inner) -> Result<(), Error> {
+    poll_invites(inner, Poll::KnownOpen).await
+}
+
+enum Poll {
+    All,
+    KnownOpen,
+}
+
+async fn poll_invites(inner: &Inner, poll: Poll) -> Result<(), Error> {
     let Ok(id) = inner.ready_identity() else {
         return Ok(());
     };
@@ -702,11 +718,20 @@ pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
         if cell.is_faulted() || !cell.rec.borrow().followed {
             continue;
         }
-        let admin = cell.view().is_some_and(|v| {
+        let needs_check = cell.view().is_some_and(|v| {
             v.local_member(inner, &me)
                 .is_some_and(|m| m.role.is_admin())
+                && match poll {
+                    Poll::All => true,
+                    Poll::KnownOpen => {
+                        let now = inner.now_ms();
+                        v.state
+                            .open_invites()
+                            .any(|info| info.invite.expires.saturating_mul(1000) > now)
+                    }
+                }
         });
-        if !admin {
+        if !needs_check {
             continue;
         }
         let list = match inner.api.invites_admin(&cell.id).await {
