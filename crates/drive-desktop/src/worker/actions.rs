@@ -165,10 +165,8 @@ impl Worker {
                     .take()
                     .ok_or_else(|| message("Start sign-in from this device."))?;
                 let login = attempt.complete(self.site()?, &callback).await;
-                match &login {
-                    Ok(_) => self.refused = false,
-                    Err(Error::Refused) => self.refused = true,
-                    Err(_) => {}
+                if matches!(login, Err(Error::Refused)) {
+                    self.refused = true;
                 }
                 self.authenticated(login?).await?;
             }

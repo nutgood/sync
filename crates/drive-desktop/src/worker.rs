@@ -533,9 +533,12 @@ impl Worker {
         if let Some(p) = self.db.profile()?
             && (p.identity != login.identity || p.site != site)
         {
+            // The provider may otherwise silently pick this account again.
+            self.refused = true;
             site.logout(Zeroizing::new(login.token)).await;
             return Err(message("Choose the same account to reopen this Drive."));
         }
+        self.refused = false;
         self.creds.set(login.token, login.lifetime);
         self.open().await?;
         let mut p = self.db.profile()?.unwrap_or_else(|| Profile {

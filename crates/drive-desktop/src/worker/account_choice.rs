@@ -147,3 +147,44 @@ fn another_server_starts_without_the_refusal() {
         assert!(!f.asks().await);
     });
 }
+
+#[test]
+fn provider_must_match_the_saved_profile_before_silent_sign_in_resumes() {
+    fsync_e2e::run_local(async {
+        let mut f = Fixture::new(false).await;
+        let mut other = Profile {
+            site: f.worker.site().unwrap().clone(),
+            identity: "another-profile".into(),
+            name: "Taylor".into(),
+            unverified: false,
+            label: "Phone".into(),
+            space: None,
+            binding: None,
+            locations: vec![],
+            selection: Selection::default(),
+            paused: false,
+            has_primary: false,
+            readable_home: false,
+            ask_before_delete: false,
+        };
+        f.worker.db.configure(&other).unwrap();
+
+        assert!(!f.asks().await);
+        let error = f.finish(StatusCode::OK).await.unwrap_err();
+        assert!(error.public().contains("Choose the same account"));
+        assert_eq!(f.worker.profile().unwrap().identity, other.identity);
+        assert!(f.asks().await);
+        // A cancelled attempt and a network error both leave the choice open.
+        assert!(f.asks().await);
+        assert!(matches!(
+            f.finish(StatusCode::SERVICE_UNAVAILABLE).await,
+            Err(Error::Network)
+        ));
+        assert!(f.asks().await);
+        // Match the fixture's grant. The Sync API itself is still absent.
+        other.identity = "oidc:1".into();
+        f.worker.db.configure(&other).unwrap();
+        let _ = f.finish(StatusCode::OK).await;
+        assert!(!f.asks().await);
+    });
+}
