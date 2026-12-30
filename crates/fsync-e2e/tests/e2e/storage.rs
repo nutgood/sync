@@ -3806,6 +3806,15 @@ fn late_plaintext_upgrade_is_completed() {
 /// primary grant. An invitation can reach it before the recovery check.
 #[test]
 fn confirming_recovery_opens_an_idle_invited_vault() {
+    confirm_invited_vault(false);
+}
+
+#[test]
+fn confirming_a_replacement_opens_an_idle_invited_vault() {
+    confirm_invited_vault(true);
+}
+
+fn confirm_invited_vault(replace: bool) {
     use crate::sharing::opts;
     use fsync_client::{Delivery, Role};
     use fsync_e2e::{Action, env::confirm_ceremony};
@@ -3884,10 +3893,23 @@ fn confirming_recovery_opens_an_idle_invited_vault() {
             (delivered.get() && position() == Some(0)).then_some(())
         })
         .await;
-        assert!(matches!(
-            reader.sync.space_by_id(id).await,
-            Err(fsync_client::Error::KeyUnavailable)
-        ));
+        let ceremony = if replace {
+            reader.sync.recovery().replace_master_key().await.unwrap()
+        } else {
+            reader.sync.master_key_ceremony().unwrap()
+        };
+        let mut wrong = fsync_e2e::env::ceremony_answers(&ceremony);
+        wrong[0].1.clear();
+        assert!(reader.sync.confirm_master_key(&wrong).await.is_err());
+        let blocked = reader.sync.space_by_id(id).await;
+        if replace {
+            assert!(matches!(
+                blocked,
+                Err(fsync_client::Error::MasterKeyNotConfirmed)
+            ));
+        } else {
+            assert!(matches!(blocked, Err(fsync_client::Error::KeyUnavailable)));
+        }
         confirm_ceremony(&reader.sync).await;
         let head = space.verified_info().unwrap().seq;
         eventually(&[], "invited vault after recovery check", || async {

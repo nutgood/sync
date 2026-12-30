@@ -728,16 +728,17 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
     Ok(())
 }
 
-/// Both the creator's recovery check and approval on another device can
-/// unlock a running session. Publish the committed state before waking it.
+/// A running session can already follow encrypted spaces, even if a
+/// replacement key took it through Unconfirmed. When the loop doesn't
+/// own the receiver yet, its initial pull will see the new keys.
 fn publish_enrollment(inner: &Inner, rec: IdentityRecord) {
-    let unlocked = inner.plaintext_only() && rec.state == IdentityState::Ready;
-    *inner.identity_rec.borrow_mut() = Some(rec);
-    inner.wake(if unlocked {
+    let wake = if rec.state == IdentityState::Ready && inner.wake_rx.borrow().is_none() {
         Wake::Unlocked
     } else {
         Wake::Refresh
-    });
+    };
+    *inner.identity_rec.borrow_mut() = Some(rec);
+    inner.wake(wake);
 }
 
 /// Unwraps what the chain grants this device and adds a key of its own when there is

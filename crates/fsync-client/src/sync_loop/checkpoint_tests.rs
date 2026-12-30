@@ -483,3 +483,62 @@ fn an_active_document_still_gets_its_checkpoint() {
         }
     });
 }
+
+/// Polling a timer and a long poll in the same turn must not advance time
+/// twice. Let the editor set the pace, even while an unlock forces a pull.
+#[test]
+fn unlock_during_edits_does_not_starve_a_checkpoint() {
+    use crate::host::{Clock, Host};
+    use crate::store::memory::MemoryStore;
+    use crate::testing::flows::{server, signed_up};
+    use crate::testing::{TestClock, TestIdTokens, config, yield_now};
+
+    struct Stepped(TestClock);
+    impl Clock for Stepped {
+        fn now_unix_ms(&self) -> u64 {
+            self.0.now_unix_ms()
+        }
+        async fn sleep_ms(&self, ms: u64) {
+            let until = self.now_unix_ms() + ms;
+            while self.now_unix_ms() < until {
+                yield_now().await;
+            }
+        }
+    }
+
+    let srv = server();
+    let host = Host::new(srv.clone(), MemoryStore::new(), Stepped(srv.clock.clone()))
+        .with_id_tokens(TestIdTokens::new("ckpt-unlock@example.org"));
+    let sync = block_on(crate::Sync::open(config("laptop"), host)).unwrap();
+    signed_up(&sync);
+    let space = block_on(sync.create_space("files")).unwrap();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "start");
+    worker_pass(&sync);
+    let cell = overdue(&srv, &sync, &space);
+    // An idle poll stays open. The fake server would otherwise add 25s
+    // to the clock each time it replies with an empty log.
+    srv.set_stall(|req| req.url.contains("&wait="));
+    let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
+    let mut backoff = Backoff::new();
+    let start = srv.clock.now.get();
+    block_on(async {
+        let mut task = Box::pin(long_poll(&sync.inner, &mut rx, &mut backoff, false));
+        for step in 0..10 {
+            if step == 1 {
+                sync.inner.wake(Wake::Unlocked);
+            }
+            type_text(&doc, "x");
+            for _ in 0..100 {
+                assert!(futures::poll!(&mut task).is_pending());
+            }
+            assert_eq!(srv.clock.now.get(), start + step * 30_000);
+            if !due(&sync, &cell) {
+                assert!(step >= 2);
+                return;
+            }
+            srv.clock.advance(30_000);
+        }
+        panic!("no checkpoint in five minutes");
+    });
+}
