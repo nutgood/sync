@@ -15,7 +15,7 @@
   import ReloadDrive from "./ReloadDrive.svelte";
   import { Bridge, WorkerStartError, message } from "./bridge";
   import { saveBlob } from "./common";
-  import { load, OutdatedError, reload } from "./release";
+  import { load, OutdatedError, reload, warnBeforeLeaving } from "./release";
   import { provideDraft, type Draft, type ReadDraft } from "./draft";
   import type { Phase } from "./types";
   import type { Session } from "./session";
@@ -345,7 +345,7 @@
   }
 </script>
 
-<svelte:window onbeforeunload={e => {if (rescued) { e.preventDefault(); e.returnValue = true; }}}/>
+<svelte:window onbeforeunload={e => {if (rescued) warnBeforeLeaving(e);}}/>
 {#if !secure}
   <AuthFrame><ShieldAlert size={28}/><h1>Use a secure connection</h1>
     <p>Open Drive in a current browser over HTTPS or on localhost. It needs Web Crypto, Web Locks and WebAssembly.</p>

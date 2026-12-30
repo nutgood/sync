@@ -11,7 +11,7 @@
   } from "@lucide/svelte";
   import { canShareTabs } from "./tabs";
   import { message } from "./bridge";
-  import { load, outdated, OutdatedError } from "./release";
+  import { load, outdated, OutdatedError, warnBeforeLeaving } from "./release";
   import Outdated from "./Outdated.svelte";
   import { date, short } from "./common";
   import { canText, download, downloadZip, samples } from "./content";
@@ -410,7 +410,7 @@
   }
 </script>
 
-<svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || offlineSaves.items.length || ($tabs===1 && (queued || status?.pending))) { e.preventDefault(); e.returnValue = true; }}}
+<svelte:window onkeydown={key} onbeforeunload={e => {if (job || gathering || offlineSaves.items.length || ($tabs===1 && (queued || status?.pending))) warnBeforeLeaving(e);}}
   ondragenter={dragEnter} ondragleave={() => {drag = Math.max(0,drag - 1); if (!drag) dropping = false;}}
   ondragover={e => {e.preventDefault(); if (!library && e.dataTransfer) e.dataTransfer.dropEffect = canDrop && carriesFiles(e) ? "copy" : "none";}}
   ondrop={drop}/>

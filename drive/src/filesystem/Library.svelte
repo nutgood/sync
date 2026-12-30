@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { warnBeforeLeaving } from "../release";
   import { onDestroy,onMount,untrack } from "svelte";
   import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Download, Ellipsis, FilePenLine,
     FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, HardDrive, History, Info, LockKeyholeOpen,
@@ -149,7 +150,7 @@
 <svelte:window ondragenter={e=>{if(canDrop&&e.dataTransfer?.types.includes("Files")){e.preventDefault();drag++;}}}
   ondragover={e=>{e.preventDefault();if(e.dataTransfer)e.dataTransfer.dropEffect=canDrop?"copy":"none";}}
   ondragleave={()=>drag=Math.max(0,drag-1)} ondrop={drop}
-  onbeforeunload={e=>{if(busy){e.preventDefault();e.returnValue=true;}}}/>
+  onbeforeunload={e=>{if(busy) warnBeforeLeaving(e);}}/>
 
 {#if here.length || trash}
   <div class="crumbs">

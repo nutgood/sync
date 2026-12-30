@@ -1,6 +1,6 @@
 <script lang="ts">
   import Button from "./ui/Button.svelte";
-  import { reload, unsaved } from "./release";
+  import { reload, reloadAnyway, unsaved } from "./release";
 
   let {tabs,link}: {tabs:number; link:string|null} = $props();
   let blocked = $state(false);
@@ -16,7 +16,7 @@
     {:else}Drive was updated. Save your work{tabs > 1 ? ", close the other Drive tabs" : ""}, then reload.{/if}
   </span>
   <div class="button-group">
-    {#if blocked}<Button class="small" onclick={() => reload(link)}>Reload anyway</Button>{/if}
+    {#if blocked}<Button class="small" onclick={() => reloadAnyway(link)}>Reload anyway</Button>{/if}
     <Button class="small" onclick={request}>Reload Drive</Button>
   </div>
 </div>

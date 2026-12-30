@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { warnBeforeLeaving } from "./release";
   import { onMount, untrack } from "svelte";
   import { trackDraft } from "./draft";
   import { fileType } from "./common";
@@ -64,7 +65,7 @@
   }
 </script>
 
-<svelte:window onbeforeunload={e => { if (dirty || task.busy) { e.preventDefault(); e.returnValue = true; } }}/>
+<svelte:window onbeforeunload={e => { if (dirty || task.busy) warnBeforeLeaving(e); }}/>
 <Modal title={inTable?"Edit table":markdown?(file?"Edit Markdown":"New Markdown file"):file ? "Edit text" : "New text file"}
   onClose={dismiss} class={inTable||markdown?"editor wide-editor":"editor"} busy={task.busy}>
   <form onsubmit={submit}>

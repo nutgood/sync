@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { warnBeforeLeaving } from "./release";
   import { onMount, untrack } from "svelte";
   import {
     Bold, Check, Code, Download, FileText, Highlighter, History, Italic, List, Share2, Tag,
@@ -164,7 +165,7 @@
   }
 </script>
 
-<svelte:window onbeforeunload={e => {if (doc.dirty) {e.preventDefault(); e.returnValue = true;}}}/>
+<svelte:window onbeforeunload={e => {if (doc.dirty) warnBeforeLeaving(e);}}/>
 <svelte:document onvisibilitychange={() => {foreground = !document.hidden; refresh();}}/>
 <Modal title={file.name} class="document-editor" busy={task.busy} onClose={() => dismiss()}>
   {#if task.error || doc.failure || doc.notice}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { warnBeforeLeaving } from "../release";
   import { onDestroy, tick, untrack } from "svelte";
   import { Download, MonitorDown, X } from "@lucide/svelte";
   import { trackDraft } from "../draft";
@@ -217,7 +218,7 @@
 </script>
 
 <svelte:window onkeydown={key} onbeforeunload={e=>{
-  if(view?.editor?.dirty || view?.editor?.saving || (view?.server && view.editor?.draft)){e.preventDefault();e.returnValue=true;}
+  if(view?.editor?.dirty || view?.editor?.saving || (view?.server && view.editor?.draft)) warnBeforeLeaving(e);
 }}/>
 <svelte:document onvisibilitychange={()=>{if(document.hidden && view?.editor) void view.editor.flush();}}
   onfullscreenchange={()=>{if(!document.fullscreenElement) presenting=false;}}/>

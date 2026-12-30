@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { warnBeforeLeaving } from "../release";
   import Button from "../ui/Button.svelte";
   import Modal from "../ui/Modal.svelte";
   import type { Hold } from "../drive-state.svelte";
@@ -22,7 +23,7 @@
   }
 </script>
 
-<svelte:window onbeforeunload={e=>{e.preventDefault();e.returnValue=true;}}/>
+<svelte:window onbeforeunload={warnBeforeLeaving}/>
 {#if asking}
   <Modal title="Discard your changes?" onClose={()=>asking=false}>
     <p>These edits haven’t been saved to the server.</p>

@@ -50,6 +50,16 @@ export async function load<T>(module:()=>Promise<T>):Promise<T> {
   catch { throw await assetError(); }
 }
 
+// The same event can reach several editors and transfers. Consent only
+// covers the single browser event from the requested reload.
+let approved: "next"|BeforeUnloadEvent|undefined;
+export function warnBeforeLeaving(event:BeforeUnloadEvent) {
+  if (approved==="next" && event.isTrusted) approved=event;
+  if (event===approved) return;
+  event.preventDefault();
+  event.returnValue=true;
+}
+
 // Editors and transfers already object when the page is about to close. Some
 // mobile browsers never ask them, so ask before reloading from a button.
 export function unsaved() {
@@ -62,4 +72,15 @@ export function unsaved() {
 export function reload(link?:string|null) {
   if (link) location.replace(link);
   else location.reload();
+}
+
+// In Firefox a cancelled beforeunload prompt can disable further calls to
+// location.reload() in this document. Ask before starting that navigation.
+// Shared links use location.replace() and keep the browser's usual prompt.
+export function reloadAnyway(link:string|null) {
+  if (link || !unsaved()) return reload(link);
+  if (!window.confirm("Reload Drive? You may lose changes that haven’t been saved or synced.")) return;
+  approved="next";
+  setTimeout(()=>{approved=undefined;},0);
+  location.reload();
 }

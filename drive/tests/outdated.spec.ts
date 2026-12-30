@@ -146,7 +146,8 @@ test("an open draft survives an update and saves before the reload",async({drive
   await expect(dialog(page)).toContainText("Typed after the update");
 });
 
-test("reloading waits for unsynced changes unless the user insists",async({drive,page})=>{
+for (const force of [false,true]) test(force ? "a confirmed reload preserves the session and pending writes" :
+  "reloading waits for unsynced changes unless the user insists",async({drive,page})=>{
   await register(page,drive.setup);
   await add(page,"Tides.epub",book,"application/epub+zip");
   await sync(page);
@@ -161,20 +162,31 @@ test("reloading waits for unsynced changes unless the user insists",async({drive
 
   await button(page,"Reload Drive").click();
   await expect(page.getByText("Some work isn’t saved or synced yet.",{exact:false})).toBeVisible();
-  await screenshot(page,"outdated-unsynced");
-  // The browser still asks before leaving, and staying keeps the tab.
+  if (!force) await screenshot(page,"outdated-unsynced");
+  // Declining keeps both the document and its normal unload guard.
   const asked=page.waitForEvent("dialog");
   const click=button(page,"Reload anyway").click();
   const question=await asked;
-  expect(question.type()).toBe("beforeunload");
+  expect(question.type()).toBe("confirm");
+  expect(question.message()).toContain("may lose changes");
   await question.dismiss();
   await click;
   expect(await original(page)).toBe(true);
   await expect(open(page,"Offline.txt")).toBeVisible();
 
-  await drive.start(false,web);
-  await expect(page.locator("#sync-status")).toHaveText("Synced",{timeout:60_000});
-  await Promise.all([page.waitForEvent("load"),button(page,"Reload Drive").click()]);
+  expect(await page.evaluate(()=>!window.dispatchEvent(new Event("beforeunload",{cancelable:true})))).toBe(true);
+  if (force) {
+    const prompt=page.waitForEvent("dialog");
+    const proceed=button(page,"Reload anyway").click();
+    const confirm=await prompt;
+    await drive.start(false,web);
+    await Promise.all([page.waitForEvent("load"),confirm.accept(),proceed]);
+  } else {
+    await drive.start(false,web);
+    await expect(page.locator("#sync-status")).toHaveText("Synced",{timeout:60_000});
+    await Promise.all([page.waitForEvent("load"),button(page,"Reload Drive").click()]);
+  }
+  expect(await original(page)).toBe(false);
   await open(page,"Offline.txt").click();
   await expect(dialog(page)).toContainText("Written while the host was away");
 });
