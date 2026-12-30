@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount,untrack } from "svelte";
+  import { onDestroy,onMount,untrack } from "svelte";
   import { AlertCircle, ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, Download, Ellipsis, FilePenLine,
     FilePlus2, FileUp, FolderInput, FolderOpen, FolderPlus, FolderUp, HardDrive, History, Info, LockKeyholeOpen,
     RefreshCw, RotateCcw, Trash2, Upload, X, PanelsTopLeft } from "@lucide/svelte";
@@ -34,7 +34,8 @@
   const trash=$derived(location.trash);
   const name=$derived(trash?"Trash":location.path.at(-1)?.name??library.name);
   const page=$derived(browser.snapshot);
-  const busy=$derived(!!browser.transfer);
+  let gathering=$state.raw<AbortController>();
+  const busy=$derived(!!browser.transfer || !!gathering);
   const edit=$derived(library.access!=="reader" && !paused);
   const owner=$derived(library.access==="owner" && !paused);
   let limit=$state(160);
@@ -45,9 +46,8 @@
   let replacing:NativeEntry|undefined;
   let error=$state("");
   let drag=$state(0);
-  let gathering=$state(false);
   let unreadable=$state.raw<string[]>([]);
-  const writable=$derived(browser.writable && !busy && !gathering && !!page);
+  const writable=$derived(browser.writable && !busy && !!page);
   const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:"base"});
   const rows=$derived.by(()=>{
     const q=query.toLocaleLowerCase().trim();
@@ -101,21 +101,37 @@
     if(writable && items.length)void perform(()=>browser.upload(items,file));
   }
   const canDrop=$derived(writable && !dialog && !browser.conflict);
+  function cancelSelection(){
+    if(!gathering)return;
+    gathering.abort();
+    gathering=undefined;
+    success("Upload canceled. No files were sent.");
+  }
+  // Navigating inside this library keeps the selection and its original
+  // destination. Leaving the library must never send files to another one.
+  onDestroy(cancelSelection);
   function drop(e:DragEvent){
     drag=0;
     const data=e.dataTransfer;
     if(!canDrop || !data || !data.types.includes("Files"))return;
     e.preventDefault();
     void perform(async()=>{
-      const start=location;
-      gathering=true;
+      const target=location;
+      const selection=gathering=new AbortController();
+      const skipped:string[]=[];
+      let files;
       try{
-        const skipped:string[]=[];
-        const files=await fromDrop(data,skipped);
-        if(location!==start)return;
-        unreadable=skipped;
-        await browser.upload(files);
-      }finally{gathering=false;}
+        files=await fromDrop(data,skipped,selection.signal);
+        selection.signal.throwIfAborted();
+      }finally{
+        if(gathering===selection)gathering=undefined;
+      }
+      unreadable=skipped;
+      if(paused || library.access==="reader"){
+        success("Upload canceled. Check your access and drop the files again.");
+        return;
+      }
+      await browser.upload(files,undefined,target);
     });
   }
   onMount(()=>folders.setAttribute("webkitdirectory",""));
@@ -222,7 +238,13 @@
   </p>
 {/if}
 
-{#if browser.transfer}
+{#if gathering}
+  <div class="transfer">
+    <Spinner size={16}/>
+    <div class="transfer-info" role="status">Reading selection…</div>
+    <IconButton label="Cancel selection" onclick={cancelSelection}><X size={18}/></IconButton>
+  </div>
+{:else if browser.transfer}
   {const transfer=$derived(browser.transfer)}
   <div class="transfer" role="status">
     <div class="transfer-info">

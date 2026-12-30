@@ -206,13 +206,17 @@ export class Browser {
     }finally{void this.refresh();}
   }
 
-  async upload(files:UploadFile[],replace?:NativeEntry){
-    if(!this.writable || !files.length)return;
+  async upload(files:UploadFile[],replace?:NativeEntry,target=this.location){
+    if(!files.length)return;
+    if(this.signedOut)throw Error(signIn);
+    if(this.closed || target.id!==this.id || target.trash || this.library().access==="reader"){
+      throw Error("Choose a writable server folder first.");
+    }
     if(replace && files.length!==1)throw Error("Select one replacement.");
-    const startAt=replace?.parent??this.parent;
+    const startAt=replace?.parent??target.path.at(-1)?.node??0;
     const folders=new Map<string,number>();
     let complete=0;
-    const api=this.api,library=this.library().name;
+    const api=this.api,library=target.path.at(-1)?.name??this.library().name;
     try{
       await this.run(async signal=>{
         for(const {file,path} of files){

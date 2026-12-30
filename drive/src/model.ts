@@ -136,11 +136,12 @@ export function fromPicker(files: FileList | null): UploadFile[] {
 }
 
 // With a skipped list, one unreadable item doesn't discard the rest.
-export async function fromDrop(data: DataTransfer, skipped?: string[]): Promise<UploadFile[]> {
+export async function fromDrop(data: DataTransfer, skipped?: string[], signal?: AbortSignal): Promise<UploadFile[]> {
   const entries = Array.from(data.items).map(i => i.webkitGetAsEntry?.()).filter(e => !!e);
   if (!entries.length) return fromPicker(data.files);
   const files: UploadFile[] = [];
   async function read<T>(name: string[], run: (done: (value: T) => void, fail: (err: DOMException) => void) => void) {
+    signal?.throwIfAborted();
     try { return await new Promise<T>(run); }
     catch (err) {
       if (!skipped) throw err;

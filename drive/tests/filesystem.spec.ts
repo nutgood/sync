@@ -51,6 +51,49 @@ async function configure(page:Page,drive:Instance,base:string,history="full",bac
   return root;
 }
 
+test("a drop keeps its original library folder while the browser reads the selection",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try {
+    const root=await configure(page,drive,base);
+    await dropItems(page,true,true);
+    const warns=()=>page.evaluate(()=>!window.dispatchEvent(new Event("beforeunload",{cancelable:true})));
+    const guarded=await warns();
+    await open(page,"Itineraries").click();
+    await expect(heading(page,"Itineraries")).toBeVisible();
+    const reading=await page.getByText("Reading selection…").isVisible();
+    await page.evaluate(()=>window.dispatchEvent(new Event("release-drop")));
+    await expect.poll(()=>readFile(join(root,"Coast.txt"),"utf8").catch(()=>""),{timeout:5000}).toBe("Coast.txt");
+    await expect(stat(join(root,"Itineraries","Coast.txt"))).rejects.toMatchObject({code:"ENOENT"});
+    await expect(heading(page,"Itineraries")).toBeVisible();
+    await page.getByText("1 file was skipped").click();
+    await expect(page.locator(".skipped")).toContainText("Lost.txt");
+    expect(guarded).toBe(true);
+    expect(reading).toBe(true);
+    await expect.poll(warns).toBe(false);
+  } finally {await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
+test("canceling a selection or leaving the library stops a delayed drop",async({page,drive})=>{
+  const base=await mkdtemp(join(tmpdir(),"drive-library-"));
+  try {
+    const root=await configure(page,drive,base);
+    await dropItems(page,true,true);
+    await button(page,"Cancel selection").click();
+    await expect(page.getByText("Upload canceled. No files were sent.")).toBeVisible();
+    await expect(button(page,"Upload")).toBeEnabled();
+    // Start another read. A late callback must not start the old upload.
+    await dropItems(page,true,true);
+    await expect(button(page,"Cancel selection")).toBeVisible();
+    await page.getByRole("navigation").getByRole("button",{name:"My drive"}).click();
+    await expect(heading(page,"My drive")).toBeVisible();
+    await page.evaluate(()=>window.dispatchEvent(new Event("release-drop")));
+    await button(page,"Field archive").click();
+    await expect(open(page,"Sailing notes.md")).toBeVisible();
+    await expect(open(page,"Coast.txt")).toHaveCount(0);
+    await expect(stat(join(root,"Coast.txt"))).rejects.toMatchObject({code:"ENOENT"});
+  } finally {await drive.stop();await rm(base,{recursive:true,force:true});}
+});
+
 test("a server library reports unreadable drops and uploads the other files",async({page,drive})=>{
   const base=await mkdtemp(join(tmpdir(),"drive-library-"));
   try{
