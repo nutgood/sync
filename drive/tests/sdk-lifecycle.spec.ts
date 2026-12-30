@@ -219,12 +219,13 @@ test("two tabs opening while the shared worker loads get one replica", async ({d
     const b = await hold(other);
     const first = failure(page);
     await expect.poll(() => a.evaluate(messages => messages.length)).toBe(1);
-    // Stagger the tabs so only the first times out and reconnects.
+    // Cross the short timeout used for stalled sessions. A new worker
+    // should still have its original ports, even on a slow connection.
     await page.clock.fastForward(2000);
     const second = failure(other);
     await expect.poll(() => b.evaluate(messages => messages.length)).toBe(1);
-    await page.clock.fastForward(2100);
-    await expect.poll(() => a.evaluate(messages => messages.length)).toBe(2);
+    await page.clock.fastForward(4100);
+    expect(await a.evaluate(messages => messages.length)).toBe(1);
     await Promise.all([a, b].map(h => h.evaluate(messages => messages.forEach(send => send()))));
     expect(await Promise.all([first, second])).toEqual(["ready", "ready"]);
     const sessions = await page.evaluate(async () => (await navigator.locks.query()).held!

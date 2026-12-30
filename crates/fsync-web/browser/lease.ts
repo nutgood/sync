@@ -43,14 +43,17 @@ export async function shareWorker(id: string, signal: AbortSignal, silent: Reado
         connected = candidate;
         break;
       }
+      // Only a worker watching a lease can overrule a full startup
+      // timeout. Two waiting tabs cannot keep a silent session alive.
+      if (silent.has("sync-v1-" + candidate)) continue;
       if (active.has("sync-load-" + owner)) starting ??= candidate;
-      else if (!silent.has("sync-v1-" + candidate)) other ??= candidate;
+      else other ??= candidate;
     }
     const session = connected ?? starting ?? other ?? crypto.randomUUID();
     const lease = await holdTab(prefix + session + "/" + tab, signal);
     if (!connected && (starting || !other)) {
-      // Keep this mark through a silent handoff. The new tab's mark is
-      // acquired under the election lock before the old one is released.
+      // Another tab can join the same download until we hear back or
+      // give up. Keep both marks under the same election lock.
       const load = new AbortController();
       const started = () => load.abort();
       signal.throwIfAborted();

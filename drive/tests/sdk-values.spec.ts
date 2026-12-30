@@ -67,7 +67,7 @@ test("reopening avoids a silent session and later tabs prefer the connected work
   try {
     const closed = await shareWorker(id, life.signal);
     const stale = await shareWorker(id, life.signal);
-    const stillLoading = await shareWorker(id, life.signal, new Set([closed.name]));
+    const stillLoading = await shareWorker(id, life.signal);
     expect(stillLoading.name).toBe(closed.name);
     closed.started?.();
     stale.started?.();
@@ -90,35 +90,50 @@ test("reopening avoids a silent session and later tabs prefer the connected work
 });
 
 // Script the first reply of each successive worker. Undefined never replies.
-async function handoff(replies: (boolean | undefined)[]) {
+async function handoff(replies: (boolean | undefined)[] | "silent first session", count = 1) {
+  const names: string[] = [];
   const locks = navigator.locks;
   const original = Object.getOwnPropertyDescriptor(globalThis, "SharedWorker");
   const leases: string[] = [];
   const open = new Set<MessagePort>();
   class FakeWorker {
     port: MessagePort;
-    constructor() {
+    constructor(_: URL, {name}: WorkerOptions) {
+      names.push(name!);
       const {port1, port2} = new MessageChannel();
       this.port = port1;
       open.add(port1).add(port2);
-      const joined = replies.shift();
+      const joined = Array.isArray(replies) ? replies.shift() : name === names[0] ? undefined : true;
       port2.onmessage = ({data}: MessageEvent<ToWorker>) => {
         if (!("init" in data)) return;
         leases.push(data.lease!);
-        if (joined !== undefined) port2.postMessage({joined});
+        if (joined === undefined) return;
+        if (joined) void locks.request(data.lease!, () => {});
+        port2.postMessage({joined});
       };
     }
   }
   Object.defineProperty(globalThis, "SharedWorker", {value: FakeWorker, configurable: true});
   try {
     const config = {origin: "https://sync.example.com", namespace: "n", clientId: "c", account: "a", label: "l"};
-    const link = await join(config, "sync.wasm", () => {});
-    expect(replies).toHaveLength(0);
-    expect(new Set(leases).size).toBe(leases.length);
-    // Every abandoned attempt released its lease. Only the last tab is live.
-    await expect.poll(async () => (await locks.query()).held!.map(lock => lock.name)
-      .filter(name => leases.includes(name!))).toEqual([leases.at(-1)]);
-    link.dispose();
+    const results = await Promise.allSettled(Array.from({length: count}, () => join(config, "sync.wasm", () => {})));
+    try {
+      const live = results.map(result => {
+        if (result.status === "rejected") throw result.reason;
+        return result.value;
+      });
+      if (Array.isArray(replies)) expect(replies).toHaveLength(0);
+      else {
+        expect(new Set(names).size).toBe(2);
+        for (const link of live) expect(link.name).not.toBe(names[0]);
+      }
+      expect(new Set(leases).size).toBe(leases.length);
+      // Every abandoned attempt released its lease.
+      await expect.poll(async () => (await locks.query()).held!.map(lock => lock.name)
+        .filter(name => leases.includes(name!)).sort()).toEqual(live.map(link => link.lease).sort());
+    } finally {
+      for (const result of results) if (result.status === "fulfilled") result.value.dispose();
+    }
   } finally {
     for (const port of open) port.close();
     if (original) Object.defineProperty(globalThis, "SharedWorker", original);
@@ -126,10 +141,7 @@ async function handoff(replies: (boolean | undefined)[]) {
   }
 }
 
-test("connecting waits for a closing worker and recovers from a lost connection", () =>
-  handoff([false, false, undefined, true]));
-
-test("a worker that is slow to answer still gets its full time to close", async () => {
+async function fastStart(run: (elapsed: () => number) => Promise<void>) {
   const schedule = globalThis.setTimeout;
   const now = performance.now;
   let elapsed = 0;
@@ -141,17 +153,28 @@ test("a worker that is slow to answer still gets its full time to close", async 
     return Reflect.apply(target, receiver, args);
   }});
   performance.now = () => now.call(performance) + elapsed;
-  try {
-    await handoff([undefined, undefined, false, true]);
-    expect(elapsed).toBe(12_000);
-    // A worker that keeps refusing is still reported.
-    performance.now = () => (elapsed += 6000);
-    await expect(handoff([false, false, false, false])).rejects.toMatchObject({name: "DeviceBusyError"});
-  } finally {
+  try { await run(() => elapsed); }
+  finally {
     globalThis.setTimeout = schedule;
     performance.now = now;
   }
-});
+}
+
+test("connecting waits for a closing worker and recovers from a lost connection", () =>
+  fastStart(() => handoff([false, false, undefined, true])));
+
+for (const count of [1, 2]) test("a silent loading worker cannot trap " + (count === 1 ? "one tab" : "two tabs"), () =>
+  fastStart(() => handoff("silent first session", count)));
+
+test("a worker that is slow to answer still gets its full time to close", () =>
+  fastStart(async elapsed => {
+    await handoff([undefined, false, true]);
+    expect(elapsed()).toBe(28_000);
+    // A worker that keeps refusing is still reported.
+    let clock = 0;
+    performance.now = () => (clock += 6000);
+    await expect(handoff([false, false, false, false])).rejects.toMatchObject({name: "DeviceBusyError"});
+  }));
 
 test("a dedicated worker that never loads its script is terminated", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "Worker");

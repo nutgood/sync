@@ -56,12 +56,15 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
     let link: Link | undefined;
     try {
       link = await launch(config, unanswered);
-      // Connect again before letting go. A worker whose script is still
-      // loading would otherwise lose its only document and start over.
+      // Keep the old lease through the election so overlapping tabs
+      // can agree on a replacement before the old session disappears.
       silent?.dispose();
       silent = undefined;
-      // A dedicated worker can also stall before it loads the module.
-      // There is no peer handing off its lock in this case, so try once.
+      // A new script can be slow. Keep the original port for all three
+      // initial waits (4 + 8 + 16 seconds). Reconnecting mid-download
+      // leaves a worker trying to unlock through an abandoned port.
+      if (link.started) patience = Math.max(patience, 28_000);
+      // Try a dedicated worker only once. It has no peer to hand off to.
       const joined = await greet(link, config, wasm, receive, link.lease ? patience : 120_000);
       if (joined) {
         link.started?.();
@@ -77,7 +80,7 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
         await pause(Math.min(50 * 2 ** refused++, 500));
       } else {
         if (!link.lease || patience > 30_000) throw new DOMException("Sync did not start in time.", "TimeoutError");
-        patience *= 2;
+        patience = Math.min(patience * 2, 32_000);
         leaving = undefined;
         if (link.name) unanswered.add(link.name);
         silent = link;
