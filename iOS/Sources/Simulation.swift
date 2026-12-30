@@ -49,7 +49,8 @@ import SwiftUI
             let detail = (error as? DriveError)?.localizedDescription ?? app.startError ?? "Check failed"
             let safe = detail.replacingOccurrences(of: "\n", with: " ").prefix(170)
             let state = app.status.map { $0.phase + " " + $0.state } ?? "no session"
-            try? record("failed \(stage) \(state) \(safe)")
+            // The host can report the stage without publishing the error detail.
+            try? record("failed \(stage)\n\(state) \(safe)")
         }
     }
 

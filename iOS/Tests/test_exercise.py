@@ -1,0 +1,86 @@
+"""Check the Simulator test handshake without Xcode or an Apple account."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+EXERCISE = Path(__file__).resolve().parents[1] / "Scripts" / "exercise.sh"
+
+
+class Exercise(unittest.TestCase):
+    def exercise(self, progress, *, hosted=True):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            simulator = "57A23DDE-B1AA-4F3F-BC96-427D36622A34"
+            data = root / simulator / "data/Containers/Data/Application/test"
+            cache = data / "Library/Caches"
+            cache.mkdir(parents=True)
+            fixture = root / "fixture.json"
+            fixture.write_text("{}")
+            # Only a stubbed xcrun sees the simulated device identifier.
+            xcrun = root / "xcrun"
+            xcrun.write_text("""#!/bin/sh
+set -eu
+case "$2" in
+    get_app_container) echo "$APP_DATA" ;;
+    launch)
+        cache="$APP_DATA/Library/Caches"
+        if [ -f "$cache/loopback.json" ]; then
+            rm "$cache/loopback.json"
+            printf %s "$RESULT" > "$cache/progress"
+        else
+            echo done > "$cache/progress"
+        fi ;;
+    terminate) ;;
+    io) exit 17 ;;
+    *) exit 19 ;;
+esac
+""")
+            xcrun.chmod(0o700)
+            return subprocess.run(
+                ["bash", EXERCISE, fixture], capture_output=True, text=True, timeout=10,
+                env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
+                     "DRIVE_SIMULATOR": simulator, "DRIVE_PHONE": "iphone",
+                     "DRIVE_IOS_SCREENSHOTS": str(root), "APP_DATA": str(data),
+                     "RESULT": progress, "GITHUB_ACTIONS": "true" if hosted else "false"},
+            )
+
+    def test_hosted_failure_includes_the_stage_but_no_fixture_details(self):
+        result = self.exercise("failed timeout waiting for sync\nready test-file-name")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error", result.stderr)
+        self.assertIn("iphone", result.stderr)
+        self.assertIn("timeout waiting for sync", result.stderr)
+        self.assertNotIn("test-file-name", result.stderr + result.stdout)
+
+    def test_unrecognized_status_does_not_become_an_annotation(self):
+        for line in ("failed old format includes test-file-name",
+                     "failed bad:stage\n::notice::test-file-name"):
+            result = self.exercise(line)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("test-file-name", result.stdout + result.stderr)
+            self.assertNotIn("::notice", result.stdout + result.stderr)
+
+    def test_local_failure_keeps_the_detail(self):
+        result = self.exercise("failed browse\nready details", hosted=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ready details", result.stderr)
+        self.assertNotIn("::error", result.stderr)
+
+    def test_capture_failure_preserves_the_tool_exit_code(self):
+        result = self.exercise("capture spaces")
+        self.assertEqual(result.returncode, 17)
+        self.assertIn("::error", result.stderr)
+        self.assertIn("capture spaces", result.stderr)
+
+    def test_relaunch_does_not_report_an_error(self):
+        result = self.exercise("restart")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Verified iphone", result.stdout)
+        self.assertNotIn("::error", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

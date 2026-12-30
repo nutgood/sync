@@ -6,6 +6,19 @@ set -euo pipefail
 : "${DRIVE_IOS_SCREENSHOTS:?Run iOS/test.sh}"
 : "${DRIVE_PHONE:?Run iOS/test.sh}"
 [[ $DRIVE_SIMULATOR =~ ^[A-Fa-f0-9-]{36}$ && -f "$1" ]] || exit 1
+case "$DRIVE_PHONE" in iphone|tablet|duo|duo-inner) ;; *) exit 1 ;; esac
+step="locate app data"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    # Only include the known model, step and capture names. The fixture
+    # and any error returned by the app stay out of public annotations.
+    # shellcheck disable=SC2329 # called by the EXIT trap
+    report_failure() {
+        if (( $? != 0 )); then
+            printf '::error file=iOS/Scripts/exercise.sh,title=iOS Simulator::%s - %s\n' "$DRIVE_PHONE" "$step" >&2
+        fi
+    }
+    trap report_failure EXIT
+fi
 id=org.fsync.drive.ios
 sim() { xcrun simctl "$1" "$DRIVE_SIMULATOR" "${@:2}"; }
 data=$(sim get_app_container "$id" data)
@@ -14,6 +27,7 @@ cache="$data/Library/Caches"
 mkdir -p "$cache"
 install -m 600 "$1" "$cache/loopback.json"
 launch() { SIMCTL_CHILD_DRIVE_SIMULATION=1 sim launch "$id"; }
+step=launch
 launch
 last=
 end=$((SECONDS + 390))
@@ -26,6 +40,7 @@ while (( SECONDS < end )); do
             [[ "$name" =~ ^[a-z-]+$ ]] || exit 1
             if [[ "$last" != "$name" ]]; then
                 image="$DRIVE_IOS_SCREENSHOTS/$DRIVE_PHONE-$name.png"
+                step="capture $name"
                 started=$SECONDS
                 if [[ "$DRIVE_PHONE" == duo || "$DRIVE_PHONE" == duo-inner ]]; then
                     python3 -B "$(dirname "$0")/duo.py" "$image"
@@ -43,22 +58,35 @@ while (( SECONDS < end )); do
                     echo "$DRIVE_PHONE $name screenshot took ${elapsed}s"
                 fi
                 last=$name
+                step="waiting after $name"
             fi
             ;;
         "media "*)
+            step="check media playback"
             if [[ ! -f "$cache/measured" ]]; then
                 [[ "$progress" =~ ^media\ [0-9]+\ [0-9]+\ [0-9]+$ ]] || exit 1
                 echo "$DRIVE_PHONE playback bytes before seek, after seek, total: $progress"
                 touch "$cache/measured"
             fi
             ;;
-        "failed "*) echo "$progress" >&2; exit 1 ;;
+        "failed "*)
+            step="app check after ${last:-launch}"
+            label=${progress%%$'\n'*}
+            stage_format='^failed [a-z0-9 -]{1,80}$'
+            if [[ "$progress" == *$'\n'* && "$label" =~ $stage_format ]]; then
+                step=$label
+            fi
+            if [[ "${GITHUB_ACTIONS:-}" != true ]]; then echo "$progress" >&2; fi
+            exit 1
+            ;;
         restart)
+            step=relaunch
             sim terminate "$id"
             rm "$cache/progress"
             launch
             ;;
         done)
+            step="terminate simulator app"
             sim terminate "$id"
             echo "Verified $DRIVE_PHONE including relaunch, draft recovery, offline read and sign-out"
             exit 0
@@ -66,5 +94,6 @@ while (( SECONDS < end )); do
     esac
     sleep 0.25
 done
-echo "iOS exercise timed out between captures after ${last:-launch}" >&2
+step="timed out after ${last:-launch}"
+echo "iOS exercise $step" >&2
 exit 1

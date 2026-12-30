@@ -41,6 +41,7 @@ jobs:
         run: |
           python3 -B iOS/Tests/test_models.py
           python3 -B iOS/Tests/test_duo.py
+          python3 -B iOS/Tests/test_exercise.py
       - name: Install Rust targets and list Simulator runtimes
         run: |
           echo "DEVELOPER_DIR=$(xcode-select --print-path)" >> "$GITHUB_ENV"
@@ -70,7 +71,12 @@ jobs:
             export DRIVE_IOS_TESSERACT
             "$DRIVE_IOS_TESSERACT" --list-langs | grep -x eng
           fi
-          ./iOS/test.sh "${models[@]}"
+          # Preserve the simulator output and exit code. Also surface a
+          # Rust fixture failure by source location, without the panic body.
+          set -o pipefail
+          ./iOS/test.sh "${models[@]}" 2>&1 | sed -nE '
+            p
+            s@^thread .* panicked at (crates/[A-Za-z0-9_./-]+\.rs):([0-9]+):[0-9]+:$@::error file=\1,line=\2,title=iOS test fixture::Rust test failed at \1 line \2@p'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request'
         with:
