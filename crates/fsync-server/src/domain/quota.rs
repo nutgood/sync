@@ -61,6 +61,27 @@ pub(crate) struct Capacity {
     writer_reserved: u64,
 }
 
+impl Capacity {
+    fn bound(
+        &mut self,
+        cap: u64,
+        used: u64,
+        reserved: u64,
+        bytes: u64,
+        reason: &str,
+    ) -> ApiResult<()> {
+        // Adding the counters can saturate at the cap itself when a plan
+        // sets u64::MAX. Subtract first so a full quota never admits more.
+        let room = cap
+            .checked_sub(used)
+            .and_then(|n| n.checked_sub(reserved))
+            .filter(|&n| bytes <= n)
+            .ok_or_else(|| quota_exceeded(reason))?;
+        self.remaining = self.remaining.min(room);
+        Ok(())
+    }
+}
+
 impl Upload<'_> {
     /// Return the current counters if the upload fits.
     pub(crate) fn check(
@@ -70,7 +91,10 @@ impl Upload<'_> {
         bytes: u64,
         now: Ms,
     ) -> ApiResult<Capacity> {
-        let mut remaining = u64::MAX;
+        let mut capacity = Capacity {
+            remaining: u64::MAX,
+            writer_reserved: 0,
+        };
         let Self {
             owner,
             ns,
@@ -87,22 +111,26 @@ impl Upload<'_> {
             let used = account_used(&state.metering, tx, &owner, now)?;
             let reserved = account_reserved(&state.metering, tx, &owner, now)?;
             let cap = quota_of(&state.cfg, &acct);
-            let taken = used.saturating_add(reserved);
-            if taken.saturating_add(bytes) > cap {
-                return Err(quota_exceeded("the owner's account quota is exhausted"));
-            }
-            remaining = cap - taken;
+            capacity.bound(
+                cap,
+                used,
+                reserved,
+                bytes,
+                "the owner's account quota is exhausted",
+            )?;
         }
         // 2. Namespace cap (spec 14.5 "A manifest quota adds a per-namespace cap").
         if let Some(cap) = ns_cap(plan_of(&state.cfg, &acct), ns, &pol) {
             let used = counter_u64(tables::ns_used::T.get(tx, &tables::ns_used::key(&owner, ns))?);
             let reserved =
                 counter_u64(tables::ns_reserved::T.get(tx, &tables::ns_reserved::key(&owner, ns))?);
-            let taken = used.saturating_add(reserved);
-            if taken.saturating_add(bytes) > cap {
-                return Err(quota_exceeded("the namespace quota is exhausted"));
-            }
-            remaining = remaining.min(cap - taken);
+            capacity.bound(
+                cap,
+                used,
+                reserved,
+                bytes,
+                "the namespace quota is exhausted",
+            )?;
         }
         // 3. Writer limit (spec 11.3).
         let w_used = counter_u64(
@@ -112,16 +140,16 @@ impl Upload<'_> {
             tables::writer_reserved::T.get(tx, &tables::writer_reserved::key(&space, &writer))?,
         );
         if let Some(l) = limit {
-            let taken = w_used.saturating_add(w_reserved);
-            if taken.saturating_add(bytes) > l {
-                return Err(quota_exceeded("the writer limit is exhausted"));
-            }
-            remaining = remaining.min(l - taken);
+            capacity.bound(
+                l,
+                w_used,
+                w_reserved,
+                bytes,
+                "the writer limit is exhausted",
+            )?;
         }
-        Ok(Capacity {
-            remaining,
-            writer_reserved: w_reserved,
-        })
+        capacity.writer_reserved = w_reserved;
+        Ok(capacity)
     }
 }
 
@@ -471,6 +499,27 @@ mod tests {
         AccountId, DeviceId, EdgesHash, Hash32, Head, ManifestId, NodeTag, SpaceId, VersionId,
     };
     use fsync_proto::op::{ObjectionPlain, OpEnvelope, OpPlain, TombstonePlain, VersionPlain};
+
+    #[test]
+    fn available_room_respects_the_tightest_limit_without_saturating() {
+        let mut capacity = Capacity {
+            remaining: u64::MAX,
+            writer_reserved: 0,
+        };
+        capacity.bound(100, 10, 20, 70, "owner").unwrap();
+        capacity.bound(200, 0, 0, 70, "namespace").unwrap();
+        assert_eq!(capacity.remaining, 70);
+        capacity
+            .bound(u64::MAX, u64::MAX - 10, 3, 7, "writer")
+            .unwrap();
+        assert_eq!(capacity.remaining, 7);
+        for (reserved, bytes) in [(3, 8), (11, 0)] {
+            let err = capacity
+                .bound(u64::MAX, u64::MAX - 10, reserved, bytes, "writer")
+                .unwrap_err();
+            assert_eq!(err.code(), &ErrorCode::QuotaExceeded);
+        }
+    }
 
     fn op(plain: OpPlain, node: u8, ct_len: usize) -> OpEnvelope {
         OpEnvelope {
