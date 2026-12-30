@@ -11,6 +11,7 @@
 
   let {view,presenting,finish}:{view:View;presenting:boolean;finish:()=>void}=$props();
   const sheet=$derived(view.kind==="spreadsheet" && view.basicVisible);
+  const canTurn=$derived(view.basicVisible || !!view.pdf);
   const slide=$derived(view.kind==="presentation");
   const label=$derived(sheet?"Sheet":slide?"Slide":"Page");
   let area:HTMLDivElement;
@@ -42,7 +43,7 @@
     area?.scrollTo(0,0);
   });
   function turn(value:number) {
-    if(!Number.isInteger(value)) return;
+    if(!canTurn || !Number.isInteger(value)) return;
     highlight="";
     view.page=Math.max(1,Math.min(view.count,value));
   }
@@ -92,7 +93,7 @@
 </div>
 <footer class={{presenting}}>
   <div class="pagination">
-    <IconButton label={"Previous "+label.toLowerCase()} disabled={view.page===1} onclick={()=>turn(view.page-1)}><ChevronLeft size={18}/></IconButton>
+    <IconButton label={"Previous "+label.toLowerCase()} disabled={!canTurn || view.page===1} onclick={()=>turn(view.page-1)}><ChevronLeft size={18}/></IconButton>
     {#if sheet && view.basic}
       <select aria-label="Sheet" value={view.page} onchange={e=>turn(Number(e.currentTarget.value))}>
         {#each view.basic.pages as p,i}<option value={i+1}>{p.title}</option>{/each}
@@ -100,14 +101,14 @@
     {:else if view.kind==="pdf"}
       <label class="jump">
         <span>Page</span>
-        <input type="number" min="1" max={view.count} value={view.page} aria-label="Go to page"
+        <input type="number" disabled={!canTurn} min="1" max={view.count} value={view.page} aria-label="Go to page"
           onchange={e=>{turn(e.currentTarget.valueAsNumber);e.currentTarget.value=String(view.page);}}/>
         <span class="of">of</span> {view.count}
       </label>
     {:else}
       <span aria-live="polite">{label} {view.page} <span class="of">of</span> {view.count}</span>
     {/if}
-    <IconButton label={"Next "+label.toLowerCase()} disabled={view.page===view.count} onclick={()=>turn(view.page+1)}><ChevronRight size={18}/></IconButton>
+    <IconButton label={"Next "+label.toLowerCase()} disabled={!canTurn || view.page===view.count} onclick={()=>turn(view.page+1)}><ChevronRight size={18}/></IconButton>
   </div>
   {#if presenting}
     <IconButton label="End presentation" onclick={finish}><Minimize size={18}/></IconButton>

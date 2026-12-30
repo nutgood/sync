@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { strToU8, zipSync } from "fflate";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { expect, register, test, type Instance } from "./fixtures";
 import { add, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
@@ -180,22 +180,38 @@ test("an Office download failure keeps the local preview usable – "+fault,asyn
 
 test("a saved cover does not hide a missing Office reader",async({drive,page,browser})=>{
   await register(page,drive.setup);
-  await add(page,"Letter.odt",Buffer.from(await blank("odt").arrayBuffer()),blank("odt").type);
-  await expect(open(page,"Letter.odt").locator("img.office-cover")).toBeVisible();
+  const deck=blank("odp");
+  const files=unzipSync(new Uint8Array(await deck.arrayBuffer()));
+  files["content.xml"]=strToU8(strFromU8(files["content.xml"]).replace(
+    /<draw:page [\s\S]*?<\/draw:page>/,slide=>slide+slide.replace("Slide 1","Slide 2")));
+  await add(page,"Slides.odp",Buffer.from(zipSync(files)),deck.type);
+  await expect(open(page,"Slides.odp").locator("img.office-cover")).toBeVisible();
   await sync(page);
   // Another browser has the encrypted cover but no cached file parser.
   const peer=await browser.newPage();
+  let release!:()=>void;
+  const loading=new Promise<void>(resolve=>release=resolve);
   try {
     await pair(page,peer,drive.origin);
-    await expect(open(peer,"Letter.odt").locator("img.office-cover")).toBeVisible();
+    await expect(open(peer,"Slides.odp").locator("img.office-cover")).toBeVisible();
     await serve(drive,without(/archive\.worker-/));
     const miss=peer.waitForResponse(r=>/\/archive\.worker-[^/]+\.js$/.test(r.url()) && r.status()===404);
-    await open(peer,"Letter.odt").click();
+    await peer.context().route(/\/archive\.worker-[^/]+\.js$/,async route=>{
+      await loading;
+      await route.continue();
+    });
+    await open(peer,"Slides.odp").click();
+    await expect(dialog(peer).getByRole("img",{name:"First page"})).toBeVisible();
+    await expect(button(peer,"Next slide")).toBeDisabled();
+    await peer.keyboard.press("PageDown");
+    release();
     await miss;
     await expect(dialog(peer).getByRole("alert")).toContainText("Only the first page is available.");
     await expect(dialog(peer).getByRole("img",{name:"First page"})).toBeVisible();
-    await expect(button(peer,"Next page")).toBeDisabled();
-  } finally { await peer.close(); }
+    await expect(button(peer,"Next slide")).toBeDisabled();
+    await peer.keyboard.press("PageDown");
+    await expect(dialog(peer).getByText("Slide 1 of 2")).toBeVisible();
+  } finally { release(); await peer.close(); }
 });
 
 for (const force of [false,true]) test(force ? "a confirmed reload preserves the session and pending writes" :
