@@ -449,6 +449,29 @@ fn a_download_continues_after_a_pause() {
 }
 
 #[test]
+fn incomplete_history_needs_attention_until_repaired() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        let mut desk = Desk::pair(env, &web).await;
+        let mut status = desk.worker.conn.as_ref().unwrap().status();
+        status.history_incomplete.insert(home.id());
+        desk.worker.emit_snapshot(true, status).unwrap();
+        let message = &desk.worker.prev;
+        assert_eq!(message["state"], "attention");
+        assert_eq!(message["historyIncomplete"], json!([home.id()]));
+        assert!(
+            message["detail"]
+                .as_str()
+                .unwrap()
+                .contains("save unsent changes")
+        );
+        desk.worker.emit_status(false).unwrap();
+        assert_eq!(desk.worker.prev["historyIncomplete"], json!([]));
+        assert!(desk.worker.prev["detail"].is_null());
+    });
+}
+
+#[test]
 fn pending_reset_still_allows_sync_and_cancellation() {
     run_local(async {
         let (env, web, home) = environment(false).await;

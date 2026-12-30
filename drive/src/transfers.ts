@@ -3,7 +3,7 @@ import type { Transfers } from "../../crates/fsync-web/browser/meter";
 export { emptyTransfers, transferTime, type Transfers } from "../../crates/fsync-web/browser/meter";
 
 export function needsAttention(status: SyncStatus | null) {
-  return !!(status && (status.faults || status.blocked || status.updateRequired.length || status.waitingForMemory?.length || status.documentErrors?.length || status.storageFull));
+  return !!(status && (status.faults || status.blocked || status.updateRequired.length || status.waitingForMemory?.length || status.documentErrors?.length || status.historyIncomplete?.length || status.storageFull));
 }
 
 export function syncSummary(status: SyncStatus | null, paused: boolean, t: Transfers) {
@@ -26,6 +26,7 @@ export function syncSummary(status: SyncStatus | null, paused: boolean, t: Trans
     return status.pending + " queued";
   }
   if (t.checking) return "Checking…";
+  if (status.historyIncomplete?.length) return "History incomplete";
   return "Synced";
 }
 

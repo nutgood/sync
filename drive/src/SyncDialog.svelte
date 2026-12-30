@@ -26,6 +26,8 @@
   const task = new DialogTask();
   const tabs = $derived(bridge.tabs);
   const updates = $derived(status?.updateRequired.length ?? 0);
+  const incomplete = $derived(status?.historyIncomplete ?? []);
+  const needsHistory = $derived(incomplete.includes(space.id));
   const needsUpdate = $derived(status?.updateRequired.includes(space.id));
 
   function pendingReason(p: Pending) {
@@ -156,6 +158,17 @@
         Close other tabs or apps to free memory. Sync will retry in a minute.
       </div>
     {/if}
+    {#if incomplete.length}
+      <div class="notice" role="alert">
+        {#if incomplete.length === 1}
+          This browser can’t verify all earlier changes in {needsHistory ? "this space" : "another space"}.
+        {:else}
+          This browser can’t verify all earlier changes in {incomplete.length} spaces{needsHistory ? ", including this one" : ""}.
+        {/if}
+        Files still sync, but this browser can’t check or create checkpoints there. Drive will retry.
+        If this continues, save unsent changes and check your files on another device before pairing a fresh browser.
+      </div>
+    {/if}
     {#if updates}
       <div class="notice" role="alert">
         {#if updates === 1}
@@ -214,7 +227,7 @@
         </div>
       {/each}
       {#if writable(space)}
-        <Button icon={ShieldCheck} disabled={task.busy} onclick={() => task.run(checkpoint)}>Create checkpoint</Button>
+        <Button icon={ShieldCheck} disabled={task.busy || needsHistory} onclick={() => task.run(checkpoint)}>Create checkpoint</Button>
       {/if}
     </section>
     {#if task.busy}<div class="inline"><Spinner/>Checking sync…</div>{/if}

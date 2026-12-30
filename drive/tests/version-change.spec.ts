@@ -1,6 +1,6 @@
 import { expect, credentials, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, heading, open, pair, reloadDocument, screenshot, sync } from "./actions";
-import { emptyTransfers, syncSummary, writeStage } from "../src/transfers";
+import { emptyTransfers, needsAttention, syncSummary, writeStage } from "../src/transfers";
 import type { Pending, SyncStatus } from "../src/types";
 
 test("an idle queue cannot hide a paused space or mislabel uploads to other spaces",()=>{
@@ -28,7 +28,16 @@ test("an idle queue cannot hide a paused space or mislabel uploads to other spac
   expect(syncSummary(status,false,traffic)).toBe("Storage full");
   expect(writeStage(write,undefined,status,false,traffic)).toContain("waiting for free storage");
   status.storageFull=false;
+  status.historyIncomplete=["older"];
+  expect(needsAttention(status)).toBe(true);
   expect(syncSummary(status,false,traffic)).toBe("Uploading");
+  expect(writeStage(write,undefined,status,false,traffic)).toBe("Uploading encrypted data");
+  traffic.uploading=0;
+  status.pending=0;
+  expect(syncSummary(status,false,traffic)).toBe("History incomplete");
+  status.historyIncomplete=[];
+  expect(needsAttention(status)).toBe(false);
+  expect(syncSummary(status,false,traffic)).toBe("Synced");
 });
 
 test("a policy change pauses old tabs and keeps a queued file through the update",async({drive,page,browser})=>{

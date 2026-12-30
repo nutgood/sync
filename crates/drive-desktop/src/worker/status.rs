@@ -102,13 +102,22 @@ impl Worker {
         Ok(())
     }
     pub(super) fn emit_status(&mut self, force: bool) -> io::Result<()> {
+        let status = self.conn.as_ref().map(Sync::status).unwrap_or_default();
+        self.emit_snapshot(force, status)
+    }
+
+    pub(super) fn emit_snapshot(
+        &mut self,
+        force: bool,
+        status: fsync_client::Status,
+    ) -> io::Result<()> {
         let account = self
             .db
             .profile()
             .map_err(|_| io::Error::other("Cannot open Drive settings"))?;
         let p = account.as_ref();
-        let status = self.conn.as_ref().map(Sync::status).unwrap_or_default();
         let pending = status.pending_batches;
+        let incomplete = !status.history_incomplete.is_empty();
         let update = self
             .home
             .as_ref()
@@ -145,6 +154,7 @@ impl Worker {
         } else if status.reset_at_ms.is_some()
             || memory
             || engine
+            || incomplete
             || full
             || self.detail.is_some() && status.online
         {
@@ -193,9 +203,11 @@ impl Worker {
                 Some("This device is out of storage. Free some space and sync will continue.")
             } else if engine {
                 Some("Sync could not read a document on this device. It will retry in a minute.")
+            } else if memory {
+                Some("Sync needs more memory to read a document. It will retry in a minute.")
             } else {
-                memory.then_some(
-                    "Sync needs more memory to read a document. It will retry in a minute.",
+                incomplete.then_some(
+                    "Files still sync, but this device can’t verify all earlier changes or create checkpoints for affected spaces. Drive will retry. If this continues, save unsent changes and check your files on another device before pairing a fresh copy of Drive.",
                 )
             }
         });
@@ -216,6 +228,7 @@ impl Worker {
             "review":self.review,"issues":self.issues,"used":self.usage.map(|(used,_)|used),"quota":self.usage.map(|(_,quota)|quota),
         });
         next["resetAt"] = json!(status.reset_at_ms);
+        next["historyIncomplete"] = json!(status.history_incomplete);
         next["cancelling"] = json!(self.cancelling());
         next["unsaved"] = json!(self.unsaved);
         next["storage"] = json!({

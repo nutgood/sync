@@ -31,6 +31,7 @@
     if (traffic.preparing) return "Preparing this file on your device. Keep a Drive tab open until it’s saved.";
     if (count) return "Changes are saved locally and will publish in order.";
     if (traffic.checking) return "Comparing your copy with the server…";
+    if (status.historyIncomplete?.length) return "This device can’t verify some earlier changes. Files still sync.";
     return status.realtime ? "Listening for changes from other devices." : "Checking periodically while live updates reconnect.";
   });
   const metrics = $derived([

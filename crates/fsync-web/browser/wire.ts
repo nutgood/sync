@@ -21,6 +21,8 @@ export type Status = {
   waitingForMemory?: string[];
   /** Space IDs where the document engine failed. The worker will retry. */
   documentErrors?: string[];
+  /** Files still sync here, but this device cannot check or create checkpoints in these spaces. */
+  historyIncomplete?: string[];
   /** Local storage has no room left. Sync is paused and the worker will retry. */
   storageFull?: boolean;
   /** Scheduled account reset in Unix milliseconds. Null when none is pending. */

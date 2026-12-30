@@ -11,6 +11,7 @@ pub(crate) fn status(s: &Status) -> Value {
            "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len(),
            "updateRequired":s.update_required, "waitingForMemory":s.waiting_for_memory,
            "documentErrors":s.document_errors, "storageFull":s.storage_full,
+           "historyIncomplete":s.history_incomplete,
            "resetAt":s.reset_at_ms})
 }
 

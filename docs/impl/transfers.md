@@ -270,7 +270,13 @@ devices may still make concurrent edits. Check `stat().conflict`.
   IDs of spaces whose verified policy needs a newer app. Show an update
   warning even with an empty queue and a connected WebSocket. Other spaces
   can still sync. Preserve local data when updating the client.
-  Rust exposes the same set as `Status::update_required`. Check the initial
+  `historyIncomplete` (Rust `Status::history_incomplete`) lists spaces where
+  this device can still sync but lacks records needed to check or create
+  checkpoints. Show a warning even with an empty queue. Keep uploads enabled
+  and disable checkpoint creation for the affected spaces. Sync retries on
+  its own. If the warning persists, save any unsent edits and confirm that
+  another device has the files before pairing a fresh copy.
+  Rust exposes `updateRequired` as `Status::update_required`. Check the initial
   status and subsequent status events. A policy change can leave the file
   log unchanged. Keep the client open to make progress.
   A closed browser resumes durable work when reopened.
