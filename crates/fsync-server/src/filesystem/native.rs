@@ -388,6 +388,8 @@ impl Files {
         while let Some(folder) = todo.pop() {
             match self.list_folder(&folder, &mut result, &mut audit, &mut vacant, watch) {
                 Ok(children) => todo.extend(children),
+                // The audit has to accept every item before the tree is attached.
+                Err(e @ (Failure::Ownership | Failure::Permissions)) => return Err(e),
                 Err(e) if watch.is_some() || folder.is_empty() || !e.local() => return Err(e),
                 Err(e) => {
                     self.mounted()?;

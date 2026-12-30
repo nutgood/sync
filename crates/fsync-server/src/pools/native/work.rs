@@ -545,7 +545,11 @@ impl Lease {
                 } else {
                     0
                 };
-                state.failures = 0;
+                // Repeat expensive attempts as rarely as a failed pass. Any
+                // commit starts over, and wakes the space right away.
+                let stuck =
+                    seq == Some(self.position.0) && scan.issues.iter().any(|(_, why)| why.costly());
+                let failures = std::mem::take(&mut state.failures);
                 state.listing = found;
                 state.checked_ms = Some(now.max(0) as u64);
                 state.scanned = seq;
@@ -558,6 +562,9 @@ impl Lease {
                     // A commit raced the scan. The kick can be consumed in
                     // this very millisecond, before a future due key exists.
                     0
+                } else if stuck {
+                    state.failures = failures.saturating_add(1);
+                    backoff(RETRY_MS, failures, RETRY_LIMIT_MS, listing)
                 } else {
                     let base = if state.attention > 0 {
                         RETRY_MS

@@ -327,8 +327,9 @@ can't do that. Common causes:
 
 The check tries one file for each combination of owner, group and mode. It
 can miss a file with an unusual ACL or capability. The same problem can also
-appear later, when another NAS user adds a file. Drive then shows the reason
-under **External files**, and publication waits until the host fixes it.
+appear later, when another NAS user adds a file. Drive then lists the item and
+the reason under **External files**. The original stays as it is, and an edit
+made in Drive waits until the host fixes the access. Other items keep syncing.
 
 New files and folders follow their parent. They get its group if the parent
 has the setgid bit, its POSIX default ACL and its group access. They never

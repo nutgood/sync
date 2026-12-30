@@ -314,6 +314,43 @@ async fn failures_back_off_but_a_change_during_the_pass_does_not_wait() {
     assert_eq!(f.saved(A).await.failures, 0);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn items_which_need_the_host_are_tried_less_often() {
+    let f = fixture().await;
+    f.add(A, "a").await;
+    let mut pauses = Vec::new();
+    for (why, seq) in [
+        (Failure::Ownership, 0),
+        (Failure::Permissions, 0),
+        (Failure::Ownership, 0),
+        (Failure::Ownership, 0),
+        (Failure::Ownership, 0),
+        // Other items keep their interval, and so does a space in use.
+        (Failure::AccessDenied, 0),
+        (Failure::Ownership, 0),
+        (Failure::Ownership, 1),
+        (Failure::Ownership, 0),
+    ] {
+        let lease = f.claim().await.unwrap();
+        let now = f.state().now_ms();
+        let scan = reconcile::Scan {
+            waiting: true,
+            issues: vec![("theirs".into(), why)],
+            ..reconcile::Scan::untracked(Some(seq))
+        };
+        lease.finish(Ok(scan)).await.unwrap();
+        let state = f.saved(A).await;
+        assert!(state.passed && state.attention == 1);
+        let pause = state.due.unwrap() - now;
+        f.server
+            .clock
+            .advance(Duration::from_millis(pause as u64 + 1));
+        pauses.push(pause / 1000);
+    }
+    assert_eq!(pauses, [10, 20, 40, 60, 60, 10, 10, 0, 10]);
+}
+
 #[tokio::test]
 async fn stale_and_damaged_entries_do_not_hide_the_rest_of_the_queue() {
     let f = fixture().await;

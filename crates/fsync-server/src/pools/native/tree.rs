@@ -49,10 +49,14 @@ impl Failure {
     /// Whether the failure can belong to one path. Everything else casts
     /// doubt on the root, the lease or the replica and must end the pass.
     pub fn local(self) -> bool {
-        // The permission audit for replacing files still stops the whole
-        // pass. An ordinary denied read can be isolated to its subtree.
+        // Once a tree is attached, the owner and access rules of an item
+        // are only tried on its private staged copy. The permission audit
+        // of a first listing never relies on this. See `Files::list`.
         #[cfg(target_os = "linux")]
-        if self == Self::AccessDenied {
+        if matches!(
+            self,
+            Self::AccessDenied | Self::Ownership | Self::Permissions
+        ) {
             return true;
         }
         matches!(
@@ -76,6 +80,15 @@ impl Failure {
     /// The outcome cannot differ until one of the two listings does.
     pub fn settled(self) -> bool {
         matches!(self, Self::Unsupported | Self::Name | Self::Collision)
+    }
+
+    /// Waits for a person, while every attempt copies the whole item.
+    pub fn costly(self) -> bool {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::Ownership | Self::Permissions) {
+            return true;
+        }
+        false
     }
 
     /// Advice for the owner or operator about a single path.

@@ -376,6 +376,112 @@ fn a_file_that_never_holds_still_only_delays_itself() {
     });
 }
 
+/// Give an item to an unrelated account, as another NAS client would. This
+/// needs the subordinate IDs that rootless containers use.
+fn give_away(path: &std::path::Path) -> bool {
+    std::process::Command::new("unshare")
+        .args(["--map-auto", "--map-root-user", "chown", "1:1"])
+        .arg(path)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn an_item_sync_cannot_replace_only_holds_up_itself() {
+    run_local(async {
+        let n = Native::start().await;
+        for path in ["Team/seen.txt", "a.sh", "gone.txt", "old.txt", "plan.txt"] {
+            n.write(path, path.as_bytes());
+        }
+        n.published().await;
+        // Another NAS user adds or takes over files after the import.
+        let script = n.root.join("a.sh");
+        fs::set_permissions(&script, Permissions::from_mode(0o4755)).unwrap();
+        let foreign = give_away(&n.root.join("plan.txt"));
+        if foreign {
+            let team = n.root.join("Team");
+            assert!(give_away(&team));
+            let status = std::process::Command::new("unshare")
+                .args(["--map-auto", "--map-root-user", "chmod", "2777"])
+                .arg(&team)
+                .status();
+            assert!(status.unwrap().success());
+        } else {
+            eprintln!("skipped foreign owners: no subordinate user IDs");
+        }
+        let mut before = n.published().await;
+
+        put(&n.space, "/a.sh", b"edited in Drive").await;
+        put(&n.space, "/z.txt", b"from Drive").await;
+        let old = n.space.node("/old.txt").await.unwrap().unwrap();
+        old.rename("new.txt").await.unwrap();
+        let gone = n.space.node("/gone.txt").await.unwrap().unwrap();
+        gone.delete().await.unwrap();
+        let mut expected = vec!["a.sh"];
+        if foreign {
+            put(&n.space, "/plan.txt", b"edited in Drive").await;
+            // Its setgid bit asks for a group which Sync can't give.
+            put(&n.space, "/Team/New/deep.txt", b"from Drive").await;
+            expected = vec!["Team/New", "a.sh", "plan.txt"];
+        }
+        for pass in 0..3 {
+            n.write("nas.txt", format!("pass {pass}").as_bytes());
+            let status = n.scan().await;
+            assert_eq!(status.state, Publication::Failed, "{status:?}");
+            assert_eq!(paths(&status), expected, "{status:?}");
+            for issue in &status.issues {
+                let want = if issue.path == "a.sh" {
+                    "keep its permissions"
+                } else {
+                    "owner or group"
+                };
+                assert!(issue.reason.contains(want), "{issue:?}");
+            }
+            assert_eq!(status.published, before.published, "still the last one");
+            assert_eq!(n.external("z.txt").unwrap(), b"from Drive");
+            assert_eq!(n.external("new.txt").unwrap(), b"old.txt");
+            assert!(n.external("old.txt").is_none() && n.external("gone.txt").is_none());
+            assert_eq!(
+                n.drive("/nas.txt").await.unwrap(),
+                format!("pass {pass}").as_bytes()
+            );
+            // The original stays as it was, and so does the edit in Drive.
+            assert_eq!(n.external("a.sh").unwrap(), b"a.sh");
+            assert_eq!(n.drive("/a.sh").await.unwrap(), b"edited in Drive");
+            assert_eq!(
+                fs::metadata(&script).unwrap().permissions().mode() & 0o7777,
+                0o4755
+            );
+            if foreign {
+                assert_eq!(n.external("plan.txt").unwrap(), b"plan.txt");
+                assert!(!n.root.join("Team/New").exists());
+            }
+            let work = n.root.with_file_name("publication");
+            assert_eq!(fs::read_dir(work).unwrap().count(), 0, "staging is empty");
+        }
+
+        // The host corrects the access. Nothing else is needed.
+        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+        if foreign {
+            for path in ["plan.txt", "Team"] {
+                let status = std::process::Command::new("unshare")
+                    .args(["--map-auto", "--map-root-user", "chown", "0:0"])
+                    .arg(n.root.join(path))
+                    .status();
+                assert!(status.unwrap().success());
+            }
+        }
+        n.scan().await;
+        before = n.published().await;
+        assert_eq!(before.published, Some(before.head));
+        assert_eq!(n.external("a.sh").unwrap(), b"edited in Drive");
+        if foreign {
+            assert_eq!(n.external("plan.txt").unwrap(), b"edited in Drive");
+            assert_eq!(n.external("Team/New/deep.txt").unwrap(), b"from Drive");
+        }
+    });
+}
+
 #[test]
 fn names_the_volume_cannot_hold_leave_every_copy_in_place() {
     run_local(async {
