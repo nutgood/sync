@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 
 mod cost;
 
+/// Raise this whenever a build can judge an update, a snapshot or the copy into
+/// a new history differently from the one before. Clients then replay what an
+/// earlier build judged. A test compares it with a set of verdicts.
+pub const RULES: u32 = 1;
 /// Application and peer-independent limits for the v1 note profile.
 pub const MAX_UPDATE: usize = 512 * 1024;
 /// Fits in a single padded snapshot chunk even with a version and peer table.

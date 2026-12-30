@@ -19,9 +19,7 @@ use fsync_proto::ids::{ManifestId, SpaceId};
 use fsync_proto::log::Batch;
 use fsync_proto::op::OpPlain;
 
-/// Raise this whenever a build can judge a document update, a document
-/// snapshot or a new document history differently from the one before.
-pub(crate) const DOCUMENT_RULES: u32 = 1;
+pub(crate) use fsync_document::RULES as DOCUMENT_RULES;
 
 /// Builds without this row ignore it. They still move the tree, so the row
 /// counts only while it names the current position and base.

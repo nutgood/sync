@@ -964,3 +964,111 @@ fn a_local_reload_failure_does_not_reject_a_new_update() {
         Some(Error::Invalid)
     );
 }
+
+/// How `RULES` judges a set of updates, and what it copies into a new history.
+const VERDICTS: &str = "\
+rules 1
+engine 1.21.2
+limits [524288, 4000000, 4131072, 524288, 4096, 8000000, 16384, 100000, 100663296, 201326592, 64]
+first change: ef49535ed2568740 500
+next change: b3411462100889de 542
+repeated change: History
+missing change: History
+other author: Peer
+cut off: Invalid
+unknown root: Invalid
+number in a field: Invalid
+field deletions: 35f41dde5aa61ae1 34496
+field values: 697c2819ae278b5e 24496
+text: 559371316ca086ce 936
+typing: 2000dab82979a880 8496
+text deletions: 63a836b6ee69bf11 10536
+styles: Invalid
+items: b15b29bd63aa4b2b 16096
+nested lists: Invalid
+nested maps: Invalid
+changes: 04314fbe49363b90 22986
+changes after 1 author: Invalid
+changes after 9 authors: Invalid
+changes after 50 authors: Invalid
+copy: 112e6d5f8c7ec7f9 502 b98c397d87d20cc7
+copy after the last peer: b644aae0bb5a126e 502 544f2d48e78ec1e7
+";
+
+/// Devices replay stored documents only when `RULES` is raised. Without that,
+/// a device that already accepted or refused an edit keeps the old result and
+/// refuses the checkpoints of the others.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn verdicts_change_only_together_with_the_rules() {
+    fn state(replica: &Replica) -> String {
+        format!("{} {}", &hex(&replica.state_hash())[..16], replica.cost)
+    }
+    let start = make();
+    let next = start
+        .replica
+        .edit(A, Some(start.peer), None, &[insert(0, "B")])
+        .unwrap()
+        .unwrap();
+    let foreign = writer(7);
+    foreign.get_text("other").insert(0, "x").unwrap();
+    foreign.commit();
+    let field = writer(7);
+    field.get_map("fields").insert("size", 9).unwrap();
+    field.commit();
+    let all = |d: &LoroDoc| d.export(ExportMode::all_updates()).unwrap();
+
+    let empty = Replica::default();
+    let mut cases = vec![
+        ("first change", &empty, A, start.update.clone()),
+        ("next change", &start.replica, A, next.update.clone()),
+        ("repeated change", &start.replica, A, start.update.clone()),
+        ("missing change", &empty, A, next.update.clone()),
+        ("other author", &start.replica, B, next.update.clone()),
+        ("cut off", &empty, A, start.update[..99].to_vec()),
+        ("unknown root", &empty, A, all(&foreign)),
+        ("number in a field", &empty, A, all(&field)),
+    ];
+    for (name, build) in WORKLOADS {
+        let doc = writer(9);
+        build(&doc, 200);
+        doc.commit();
+        cases.push((name, &empty, A, all(&doc)));
+    }
+    let engine = include_str!("../../../Cargo.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("loro = { version = \"="))
+        .and_then(|rest| rest.split('"').next())
+        .expect("the engine has an exact version");
+    let limits = [
+        MAX_UPDATE as u64,
+        MAX_SNAPSHOT as u64,
+        MAX_STORED as u64,
+        MAX_VISIBLE as u64,
+        MAX_PEERS as u64,
+        MAX_OPS as u64,
+        MAX_CELLS as u64,
+        MAX_CHANGES.into(),
+        MAX_COST,
+        max_stored_cost(),
+        COPY_MARGIN as u64,
+    ];
+    let mut found = format!("rules {RULES}\nengine {engine}\nlimits {limits:?}\n");
+    for (name, replica, author, update) in cases {
+        let verdict = match replica.apply(author, &update) {
+            Ok(next) => state(&next),
+            Err(error) => format!("{error:?}"),
+        };
+        found += &format!("{name}: {verdict}\n");
+    }
+    for (name, seed) in [("copy", 9), ("copy after the last peer", u64::MAX)] {
+        let (copy, updates) = next.replica.fresh_copy(B, Some(seed)).unwrap();
+        let updates = digest(&updates.concat());
+        found += &format!("{name}: {} {updates}\n", state(&copy));
+    }
+    assert!(
+        found == VERDICTS,
+        "Documents are judged differently from what RULES {RULES} stands for. Raise RULES, \
+         and then replace VERDICTS with this:\n{found}"
+    );
+}
