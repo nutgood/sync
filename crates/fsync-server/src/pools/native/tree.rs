@@ -34,6 +34,9 @@ pub(crate) enum Failure {
     /// The host denied access to a specific path.
     #[cfg(target_os = "linux")]
     AccessDenied,
+    /// This folder was deleted in Drive, but another program still uses it.
+    #[cfg(target_os = "linux")]
+    HiddenFiles,
     /// A name one side accepts and the other cannot hold.
     Name,
     /// The immutable Sync bytes of one item could not be read.
@@ -57,7 +60,7 @@ impl Failure {
         #[cfg(target_os = "linux")]
         if matches!(
             self,
-            Self::AccessDenied | Self::Ownership | Self::Permissions
+            Self::AccessDenied | Self::Ownership | Self::Permissions | Self::HiddenFiles
         ) {
             return true;
         }
@@ -137,6 +140,10 @@ impl Failure {
             #[cfg(target_os = "linux")]
             Self::AccessDenied => {
                 "The host denied access to this path. Check its owner and permissions."
+            }
+            #[cfg(target_os = "linux")]
+            Self::HiddenFiles => {
+                "Another app has hidden files in this folder. Move them out of the folder or rename the file in Drive."
             }
             Self::Identity => "The native root changed. Restore the original directory or bucket.",
             Self::Replica => {

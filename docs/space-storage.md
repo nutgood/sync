@@ -199,8 +199,8 @@ This cleanup never removes files from a pool or a shared mount.
 An upload to `Reports/April.pdf` publishes the original PDF bytes to the
 same relative path. Sync tracks stable IDs and observed revisions, compares
 the last published state with both sides, and retains competing edits.
-Before writing a file it records the planned version and a fingerprint of
-the bytes. If it loses the reply, it checks the file on the next scan.
+Before a file becomes visible, Sync records the planned version and a
+fingerprint of the bytes. If it loses the reply, it checks the file on the next scan.
 A match lets Sync finish the write even if someone has since renamed or
 deleted it in Drive. If the bytes differ, Sync uses the last confirmed
 version to check for competing edits and keeps both versions when needed.
@@ -420,8 +420,10 @@ to S3.
 Sync never deletes them. If you delete a folder in Drive that still contains
 such items, the folder stays on the mount and is hidden from Drive. Sync
 removes it once it is empty. It returns to Drive if someone adds another file.
-A file that someone uploads to Drive under one of these names is published
-and syncs normally.
+If you replace the folder with a file in Drive, Sync tells you which folder
+still holds hidden files. Move those items out of the folder or give the new
+file a different name in Drive. Sync publishes files that you upload to
+Drive under one of the skipped names and keeps them in sync.
 
 Folders connected before this rule existed keep syncing all names. To apply
 it, disconnect the folder and import it into a new space.

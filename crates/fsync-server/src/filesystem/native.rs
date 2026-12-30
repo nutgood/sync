@@ -920,6 +920,18 @@ impl Files {
             }
             Some((observed, digest))
         } else {
+            // Removing a folder can leave e.g. a .DS_Store behind. Keep
+            // the original folder hidden until the ordinary listing can
+            // finish that deletion. Revealing it here would import the
+            // folder as a new item that conflicts with the Drive file.
+            if let Some(kept) = self.names.kept(path)?
+                && let Ok(Some(found)) = paths::current(&dir, name)
+                && found.kind == Kind::Folder
+                && found.identity == kept
+                && self.residue(path, &dir, name)?
+            {
+                return Err(Failure::HiddenFiles);
+            }
             self.claim(path, &dir, name)
                 .and_then(|()| Ok(paths::absent(&dir, name)?))
                 .map_err(|e| self.occupied(path, &dir, name, e))?;

@@ -1271,6 +1271,37 @@ fn external_type_replacements_keep_independent_drive_changes() {
 }
 
 #[test]
+fn hidden_mount_files_explain_a_blocked_drive_replacement() {
+    run_local(async {
+        let n = Native::start_on(test_mount()).await;
+        n.write("X/a", b"first");
+        n.write("X/.DS_Store", b"other app");
+        n.write("X/@eaDir/info", b"index");
+        n.published().await;
+        let folder = n.space.node("/X").await.unwrap().unwrap();
+        folder.delete().await.unwrap();
+        put(&n.space, "/X", b"now a file").await;
+        put(&n.space, "/Y", b"neighbour").await;
+        for _ in 0..3 {
+            let status = n.scan().await;
+            assert_eq!(paths(&status), ["X"]);
+            assert!(
+                status.issues[0].reason.contains("hidden files"),
+                "{status:?}"
+            );
+            assert_eq!(n.external("X/.DS_Store").unwrap(), b"other app");
+            assert_eq!(n.external("X/@eaDir/info").unwrap(), b"index");
+            assert!(n.external("X/a").is_none());
+            assert_eq!(n.external("Y").unwrap(), b"neighbour");
+        }
+        fs::remove_file(n.root.join("X/.DS_Store")).unwrap();
+        fs::remove_dir_all(n.root.join("X/@eaDir")).unwrap();
+        n.published().await;
+        assert_eq!(n.external("X").unwrap(), b"now a file");
+    });
+}
+
+#[test]
 fn drive_type_replacements_keep_independent_mount_changes() {
     run_local(async {
         let n = Native::start().await;
