@@ -93,7 +93,57 @@ fn native_import_server_access_external() {
     run_local(scenario(external_options(), test_mount(), true));
 }
 
+// object_store's Path trims a trailing slash and rejects empty segments.
+// Send these fixture requests directly so the bucket receives the exact key.
+struct RawKeys<'a> {
+    bucket: &'a object_store::aws::AmazonS3,
+    region: &'a str,
+    root: &'a str,
+}
+
+impl RawKeys<'_> {
+    async fn request(&self, method: reqwest::Method, key: &str) -> reqwest::StatusCode {
+        use object_store::{
+            aws::AwsAuthorizer,
+            client::{HttpRequest, HttpRequestBody},
+            path::Path,
+            signer::Signer,
+        };
+        let prefix = Path::parse(self.root).unwrap();
+        let mut url = self
+            .bucket
+            .signed_url(
+                reqwest::Method::GET,
+                &prefix,
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        url.set_query(None);
+        url.path_segments_mut().unwrap().extend(key.split('/'));
+        let credentials = self.bucket.credentials().get_credential().await.unwrap();
+        let mut req = HttpRequest::new(HttpRequestBody::empty());
+        *req.method_mut() = method.clone();
+        *req.uri_mut() = url.as_str().parse().unwrap();
+        AwsAuthorizer::new(&credentials, "s3", self.region)
+            .try_authorize(&mut req, None)
+            .unwrap();
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .request(method, url)
+            .headers(req.headers().clone())
+            .header(reqwest::header::CONTENT_LENGTH, "0")
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+}
+
 async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
+    use reqwest::{Method, StatusCode};
     let temp = tempfile::tempdir().unwrap();
     // Named disk imports keep the private objects and journal on local
     // disk even when the source lives across an NFS or SMB mount boundary.
@@ -102,6 +152,25 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     // The folder belongs to an outside program before a space exists.
     let fixture = SpaceId([17; 16]);
     let (external, root) = original_store.independent(fixture);
+    let region = opts
+        .config
+        .as_ref()
+        .and_then(|cfg| cfg.s3.as_ref())
+        .map(|s3| s3.region.clone());
+    let raw = match &external {
+        native_peer::Volume::Bucket(bucket, _) => {
+            let raw = RawKeys {
+                bucket,
+                region: region.as_deref().unwrap(),
+                root: &root,
+            };
+            for folder in ["", "Reports/", "Empty/"] {
+                assert_eq!(raw.request(Method::PUT, folder).await, StatusCode::OK);
+            }
+            Some(raw)
+        }
+        native_peer::Volume::Disk(_) => None,
+    };
     external
         .write(fixture, "Reports/May.txt", Some(b"read me".to_vec()))
         .await;
@@ -231,13 +300,45 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
         (env, owner, guest, archive)
     };
     let plan = archive.review_native().await.unwrap();
-    assert_eq!((plan.files, plan.folders, plan.bytes), (1, 1, 7));
+    let folders = if raw.is_some() { 2 } else { 1 };
+    assert_eq!((plan.files, plan.folders, plan.bytes), (1, folders, 7));
     assert!(!listed(&guest.sync, id).await);
     archive.adopt_native(plan).await.unwrap();
     assert!(archive.set_server_access(Reader).await.is_err());
     let storage = published(&env, &archive).await;
     assert!(storage.imported);
     let private = storage.server_sharing.unwrap();
+    if let Some(raw) = raw {
+        let empty = archive.node("/Empty").await.unwrap().unwrap();
+        assert_eq!(raw.request(Method::HEAD, "Empty/").await, StatusCode::OK);
+        empty.delete().await.unwrap();
+        owner.flush().await;
+        published(&env, &archive).await;
+        assert_eq!(
+            raw.request(Method::HEAD, "Empty/").await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(raw.request(Method::HEAD, "Reports/").await, StatusCode::OK);
+        // An unrelated unrepresentable key must not stop other files syncing.
+        assert_eq!(
+            raw.request(Method::PUT, r"Reports/odd\name").await,
+            StatusCode::OK
+        );
+        external
+            .write(fixture, "Reports/Valid.txt", Some(b"ok".to_vec()))
+            .await;
+        let status = native_scan(&env, &archive).await;
+        assert_eq!(status.issue_count, 1, "{status:?}");
+        assert_eq!(status.issues[0].path, r"Reports/odd\name");
+        owner.flush().await;
+        assert_eq!(read(&archive, "/Reports/Valid.txt").await.unwrap(), b"ok");
+        assert!(
+            raw.request(Method::DELETE, r"Reports/odd\name")
+                .await
+                .is_success()
+        );
+        published(&env, &archive).await;
+    }
     // An item grant must never move an imported file or directory out
     // of the externally managed tree, even before the server grant.
     for path in ["/Reports/May.txt", "/Reports"] {
