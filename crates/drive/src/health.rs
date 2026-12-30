@@ -2,9 +2,9 @@
 //! no configuration, account counts or diagnostic details.
 use axum::{Router, extract::State, http::StatusCode, routing::get};
 use fsync_server::{AppState, Table, readiness::Check, store::verify_volume};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     time::timeout,
@@ -16,13 +16,56 @@ pub fn router(state: &AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/readyz", get(ready))
-        .with_state((state.clone(), Arc::new(Semaphore::new(1))))
+        .with_state((state.clone(), Arc::new(Probes::new())))
 }
 
-async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> StatusCode {
+struct Probes {
+    current: Mutex<Option<watch::Receiver<bool>>>,
+    gate: Arc<Semaphore>,
+}
+
+impl Probes {
+    fn new() -> Self {
+        Self {
+            current: Mutex::new(None),
+            gate: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    // Share work only while a check is running. The receiver in the slot
+    // never consumes the result, so a change marks the end of this group.
+    fn join(&self, state: AppState) -> watch::Receiver<bool> {
+        let mut current = self.current.lock().unwrap();
+        if let Some(rx) = &*current
+            && matches!(rx.has_changed(), Ok(false))
+        {
+            return rx.clone();
+        }
+        let (tx, rx) = watch::channel(false);
+        *current = Some(rx.clone());
+        let gate = self.gate.clone();
+        // The first caller can disconnect without cancelling the check
+        // or making all the other callers start over.
+        tokio::spawn(async move {
+            let _ = tx.send(probe(state, gate).await);
+        });
+        rx
+    }
+}
+
+async fn ready(State((state, probes)): State<(AppState, Arc<Probes>)>) -> StatusCode {
     if !state.serving() {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
+    let mut result = probes.join(state.clone());
+    if result.changed().await.is_ok() && *result.borrow() && state.serving() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}
+
+async fn probe(state: AppState, gate: Arc<Semaphore>) -> bool {
     let replica = state.clone();
     let check = async {
         let Ok(permit) = gate.acquire_owned().await else {
@@ -74,11 +117,7 @@ async fn ready(State((state, gate)): State<(AppState, Arc<Semaphore>)>) -> Statu
         .await
         .unwrap_or_else(|_| Err(replica.readiness.current()));
     replica.readiness.record(result);
-    if result.is_ok() && replica.serving() {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    }
+    result.is_ok()
 }
 
 pub async fn check(listen: String) -> Result<(), Failure> {
@@ -109,7 +148,7 @@ mod tests {
 
     /// A shared object store that passes, fails or never answers its check.
     #[derive(Default)]
-    struct Bucket(AtomicU8);
+    struct Bucket(AtomicU8, AtomicU8);
 
     impl BlobStore for Bucket {
         fn shared(&self) -> bool {
@@ -117,6 +156,8 @@ mod tests {
         }
         fn check(&self) -> BoxFut<'_, Result<(), BlobError>> {
             Box::pin(async {
+                self.1.fetch_add(1, Relaxed);
+                tokio::task::yield_now().await;
                 match self.0.load(Relaxed) {
                     0 => Ok(()),
                     1 => Err(BlobError::Unavailable("check")),
@@ -138,8 +179,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn probes_record_the_dependency_that_failed_or_stalled() {
+    async fn with_bucket() -> (tempfile::TempDir, Server, Arc<Bucket>) {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = fsync_server::Config {
             data_dir: tmp.path().to_owned(),
@@ -151,9 +191,34 @@ mod tests {
         let bucket = Arc::new(Bucket::default());
         deps.blobs = bucket.clone();
         let server = Server::new(cfg, deps).await.unwrap();
+        (tmp, server, bucket)
+    }
+
+    #[tokio::test]
+    async fn overlapping_readiness_checks_share_one_result_and_the_next_call_checks_again() {
+        let (_tmp, server, bucket) = with_bucket().await;
+        let gate = Arc::new(Probes::new());
+        let request = || ready(State((server.state().clone(), gate.clone())));
+        for (mode, expected) in [(0, StatusCode::OK), (1, StatusCode::SERVICE_UNAVAILABLE)] {
+            bucket.0.store(mode, Relaxed);
+            bucket.1.store(0, Relaxed);
+            // The first caller leaves before any work has completed.
+            drop(gate.join(server.state().clone()));
+            let results = tokio::join!(request(), request(), request(), request());
+            assert_eq!(results, (expected, expected, expected, expected));
+            assert_eq!(bucket.1.load(Relaxed), 1, "one bucket check per group");
+        }
+        bucket.0.store(0, Relaxed);
+        assert_eq!(request().await, StatusCode::OK);
+        assert_eq!(bucket.1.load(Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn probes_record_the_dependency_that_failed_or_stalled() {
+        let (_tmp, server, bucket) = with_bucket().await;
         let state = server.state();
         assert!(state.readiness.last().is_none());
-        let gate = Arc::new(Semaphore::new(1));
+        let gate = Arc::new(Probes::new());
         for (mode, status, failed) in [
             (0, StatusCode::OK, None),
             (1, StatusCode::SERVICE_UNAVAILABLE, Some(Check::ObjectStore)),
