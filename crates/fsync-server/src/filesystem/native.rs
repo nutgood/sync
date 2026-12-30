@@ -379,6 +379,15 @@ impl Files {
         self.mounted()
     }
 
+    pub fn confirm_replacement(&self, path: &str, expected: &Revision) -> Checked<()> {
+        let (dir, name) = self.parent(path)?;
+        let current = paths::current(&dir, name)?.ok_or(Failure::Changed)?;
+        if revision(&current) != *expected {
+            return Err(Failure::Changed);
+        }
+        self.mounted()
+    }
+
     #[cfg(test)]
     pub fn scan(&self) -> Checked<tree::Snapshot> {
         self.list(None)?.complete()

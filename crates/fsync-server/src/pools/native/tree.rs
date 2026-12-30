@@ -670,6 +670,16 @@ impl Tree {
         }
     }
 
+    /// Independently check the occupant before retiring an item of the
+    /// opposite kind. A list alone can be stale or incomplete.
+    pub async fn confirm_replacement(&self, path: &str, expected: &Revision) -> Checked<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.confirm_replacement(path, expected),
+            Self::S3(s) => s.confirm(path, Some(expected)).await,
+        }
+    }
+
     /// Confirm that nothing is left under the old name of a renamed item.
     pub async fn confirm_renamed(&self, old: &str, new: &str) -> Checked<()> {
         match self {

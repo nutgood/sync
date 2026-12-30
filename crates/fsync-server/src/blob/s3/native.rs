@@ -485,25 +485,53 @@ impl Keys {
     }
 
     pub async fn confirm_missing(&self, path: &str) -> Checked<()> {
+        self.confirm(path, None).await
+    }
+
+    /// Check both key spaces. A file can coexist with a prefix of the
+    /// same name on S3, in which case neither may replace the other.
+    pub async fn confirm(&self, path: &str, expected: Option<&Revision>) -> Checked<()> {
         self.store.check().await.map_err(|_| Failure::Identity)?;
         let _slot = self
             .store
             .permit()
             .await
             .map_err(|_| Failure::Unavailable)?;
-        for root in [&self.files, &self.dirs] {
-            let key = ordinary(root, path)?;
-            match self.store.objects.head(&key).await {
-                Err(Error::NotFound { .. }) => {}
-                Ok(_) => return Err(Failure::Changed),
-                Err(_) => return Err(Failure::Unavailable),
+        let key = ordinary(&self.files, path)?;
+        let want_file = expected.filter(|e| !e.folder);
+        match self.store.objects.head(&key).await {
+            Err(Error::NotFound { .. }) if want_file.is_none() => {}
+            Ok(meta) if want_file.is_some() => {
+                if Some(&file(meta.size, meta.e_tag)?) != want_file {
+                    return Err(Failure::Changed);
+                }
             }
+            Ok(_) | Err(Error::NotFound { .. }) => return Err(Failure::Changed),
+            Err(_) => return Err(Failure::Unavailable),
+        }
+        let want_folder = expected.is_some_and(|e| e.folder);
+        let marker = ordinary(&self.dirs, path)?;
+        match self.store.objects.head(&marker).await {
+            Err(Error::NotFound { .. }) => {}
+            Ok(_) if want_folder => return Ok(()),
+            Ok(_) => return Err(Failure::Changed),
+            Err(_) => return Err(Failure::Unavailable),
+        }
+        for (root, key) in [(&self.files, key), (&self.dirs, marker)] {
             let inside = self.inside(root, &key).await?;
             if inside.contents || inside.marker.is_some() {
-                return Err(Failure::Collision);
+                return if want_folder {
+                    Ok(())
+                } else {
+                    Err(Failure::Collision)
+                };
             }
         }
-        Ok(())
+        if want_folder {
+            Err(Failure::Changed)
+        } else {
+            Ok(())
+        }
     }
 
     pub async fn read(&self, path: &str, expected: &Revision) -> Checked<Staged> {

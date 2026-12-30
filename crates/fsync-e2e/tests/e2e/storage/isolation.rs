@@ -1088,3 +1088,104 @@ fn native_quota_allows_an_edit_that_reuses_large_file_chunks() {
         assert!(n.drive("/large.bin").await.unwrap() == bytes);
     });
 }
+
+#[test]
+fn external_type_replacements_wait_for_two_complete_scans() {
+    run_local(async {
+        let n = Native::start().await;
+        n.write("ToFolder", b"original");
+        n.write("ToFile/old/item", b"nested");
+        n.published().await;
+        let file = n.space.node("/ToFolder").await.unwrap().unwrap().id();
+        let folder = n.space.node("/ToFile").await.unwrap().unwrap().id();
+        fs::remove_file(n.root.join("ToFolder")).unwrap();
+        fs::remove_dir_all(n.root.join("ToFile")).unwrap();
+        n.write("ToFolder/sub/new", b"child");
+        n.write("ToFile", b"replacement");
+        n.write("Neighbor", b"other");
+        let first = n.scan().await;
+        assert!(paths(&first).is_empty(), "{first:?}");
+        assert_eq!(n.drive("/ToFolder").await.unwrap(), b"original");
+        assert_eq!(n.drive("/ToFile/old/item").await.unwrap(), b"nested");
+        assert_eq!(n.drive("/Neighbor").await.unwrap(), b"other");
+        n.published().await;
+        assert_eq!(n.drive("/ToFolder/sub/new").await.unwrap(), b"child");
+        assert_eq!(n.drive("/ToFile").await.unwrap(), b"replacement");
+        let trash = n
+            .space
+            .directory()
+            .await
+            .unwrap()
+            .trash_roots()
+            .await
+            .unwrap();
+        assert_eq!(trash.len(), 2);
+        for id in [file, folder] {
+            assert!(trash.iter().any(|row| row.id == id));
+        }
+        n.published().await;
+    });
+}
+
+#[test]
+fn external_type_replacements_keep_independent_drive_changes() {
+    run_local(async {
+        let n = Native::start().await;
+        n.write("File", b"original");
+        for folder in ["Folder", "WithDoc"] {
+            n.write(&format!("{folder}/old/item"), b"nested");
+        }
+        n.published().await;
+        fs::remove_file(n.root.join("File")).unwrap();
+        n.write("File/sub/new", b"child");
+        for folder in ["Folder", "WithDoc"] {
+            fs::remove_dir_all(n.root.join(folder)).unwrap();
+            n.write(folder, b"replacement");
+        }
+        n.scan().await;
+        put(&n.space, "/File", b"updated file").await;
+        put(&n.space, "/Folder/old/item", b"updated child").await;
+        n.space.doc("/WithDoc/old/Notes").await.unwrap();
+        for _ in 0..3 {
+            let status = n.scan().await;
+            assert_eq!(paths(&status), ["File", "Folder", "WithDoc"]);
+            assert_eq!(n.drive("/File").await.unwrap(), b"updated file");
+            assert_eq!(n.drive("/Folder/old/item").await.unwrap(), b"updated child");
+            assert_eq!(n.drive("/WithDoc/old/item").await.unwrap(), b"nested");
+            assert!(n.space.node("/WithDoc/old/Notes").await.unwrap().is_some());
+            assert_eq!(n.external("File/sub/new").unwrap(), b"child");
+            for folder in ["Folder", "WithDoc"] {
+                assert_eq!(n.external(folder).unwrap(), b"replacement");
+            }
+        }
+    });
+}
+
+#[test]
+fn drive_type_replacements_keep_independent_mount_changes() {
+    run_local(async {
+        let n = Native::start().await;
+        let file = put(&n.space, "/File", b"original").await;
+        put(&n.space, "/Folder/old/item", b"original").await;
+        put(&n.space, "/Folder/unmodified", b"untouched").await;
+        let folder = n.space.node("/Folder").await.unwrap().unwrap();
+        n.published().await;
+        file.delete().await.unwrap();
+        folder.delete().await.unwrap();
+        put(&n.space, "/File/new", b"from Drive").await;
+        put(&n.space, "/Folder", b"from Drive").await;
+        n.write("File", b"updated file");
+        n.write("Folder/old/item", b"updated child");
+        n.write("Folder/new", b"another file");
+        for _ in 0..3 {
+            let status = n.scan().await;
+            assert!(!paths(&status).is_empty());
+            assert_eq!(n.drive("/File/new").await.unwrap(), b"from Drive");
+            assert_eq!(n.drive("/Folder").await.unwrap(), b"from Drive");
+            assert_eq!(n.external("File").unwrap(), b"updated file");
+            assert_eq!(n.external("Folder/old/item").unwrap(), b"updated child");
+            assert_eq!(n.external("Folder/new").unwrap(), b"another file");
+            assert_eq!(n.external("Folder/unmodified").unwrap(), b"untouched");
+        }
+    });
+}

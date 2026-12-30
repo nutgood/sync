@@ -197,17 +197,23 @@ the bytes. If it loses the reply, it checks the file on the next scan.
 A match lets Sync finish the write even if someone has since renamed or
 deleted it in Drive. If the bytes differ, Sync uses the last confirmed
 version to check for competing edits and keeps both versions when needed.
-A second complete scan and an independent absence check are required to
-move a missing file to Trash. Other changes don't wait for that second
-scan. In S3, a folder may exist only because it contains a file. When
+Sync checks twice before moving a missing item to Trash. It needs two
+complete scans and a separate check at the original path. This also
+applies when an outside application replaces a file with a folder or a
+folder with a file. If someone edited the original in Drive or the folder
+holds a document or shared folder, Sync keeps both sides and reports the
+conflict. Move one item to a different path to keep both. Unrelated changes
+continue to sync.
+
+In S3, a folder may exist only because it contains a file. When
 you remove the last file in Drive, Sync saves a private directory record
 so the empty folder stays in Drive.
 
-Drive documents and separately shared folders never appear in the tree. If someone removes a folder that still holds one, Sync moves the missing
-files to Trash and creates the folder again. A lost mount, a replaced root or
-a failed bucket listing stops
-publication. Restore the original storage and check the
-last published revision before resuming outside writers. Stop outside
+Drive documents and separately shared folders never appear in the tree.
+If someone removes a folder that still holds one, Sync moves the missing
+files to Trash and creates the folder again. A lost mount, a replaced root
+or a failed bucket listing stops publication. Restore the original storage
+and check the last published revision before resuming outside writers. Stop outside
 writers for backup or relocation. A legitimate bulk deletion by another
 application is still a deletion.
 

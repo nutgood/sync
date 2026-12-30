@@ -848,6 +848,68 @@ impl Pass<'_> {
             .await
     }
 
+    /// A new file can hide a whole Drive folder. Moving the folder to
+    /// Trash is safe only when we last published every item still in it.
+    fn unchanged_subtree(&self, path: &str) -> bool {
+        let unchanged = |p: &str, row: &NodeInfo| {
+            !row.conflict
+                && !self.view.holders.contains(p)
+                && self.previous.get(p).is_some_and(|old| {
+                    old.matches(row) && !self.unnamed.contains(&old.external.identity)
+                })
+        };
+        let prefix = format!("{path}/");
+        unchanged(path, &self.view.live[path])
+            && self
+                .view
+                .live
+                .range(prefix.clone()..)
+                .take_while(|(p, _)| p.starts_with(&prefix))
+                .all(|(p, row)| unchanged(p, row))
+    }
+
+    /// A different kind of item at the same external path means the old
+    /// item disappeared. Confirm this just like an ordinary deletion, then
+    /// let import create the new item with its own identity.
+    async fn replacements(&mut self) -> Checked<()> {
+        let paths: Vec<_> = self
+            .previous
+            .iter()
+            .filter_map(|(path, old)| {
+                let ext = self.disk.get(path)?;
+                let row = self.view.live.get(path)?;
+                (ext.folder != old.external.folder && row.id == old.node)
+                    .then(|| (path.clone(), old.missing, old.node))
+            })
+            .collect();
+        let mut selected = vec![];
+        for (path, seen, id) in paths {
+            let uncertain = self.covers(&path)
+                || self.below(&path)
+                || self.unsettled.contains("")
+                || tree::ancestors(&path).any(|p| self.unsettled.contains(p));
+            if uncertain || !self.unchanged_subtree(&path) {
+                self.set_missing(&path, false).await?;
+                self.blocked
+                    .insert(path, (!uncertain).then_some(Failure::Collision));
+            } else if let Err(e) = self
+                .tree
+                .confirm_replacement(&path, &self.disk[&path])
+                .await
+            {
+                self.isolate(&path, e).await?;
+                self.set_missing(&path, false).await?;
+            } else if seen {
+                selected.push((path, id));
+            } else {
+                self.set_missing(&path, true).await?;
+                self.recheck = true;
+                self.blocked.insert(path, None);
+            }
+        }
+        self.trash(selected).await
+    }
+
     /// Drop only entries whose agreed versions are still current. A child
     /// created or edited in Sync keeps its containing directory alive, and
     /// so does a document or shared folder, which the volume never shows.
@@ -922,11 +984,15 @@ impl Pass<'_> {
             let (parent, _) = tree::parts(path)?;
             if !candidates.contains(parent) {
                 match self.tree.confirm_missing(path).await {
-                    Ok(()) => selected.push((path, self.previous[path].node)),
+                    Ok(()) => selected.push((path.clone(), self.previous[path].node)),
                     Err(e) => self.isolate(path, e).await?,
                 }
             }
         }
+        self.trash(selected).await
+    }
+
+    async fn trash(&mut self, selected: Vec<(String, NodeId)>) -> Checked<()> {
         if !selected.is_empty() {
             self.lease.fence().await?;
             let nodes: Vec<_> = selected.iter().map(|(_, id)| *id).collect();
@@ -941,7 +1007,7 @@ impl Pass<'_> {
                 // Never recreate what someone deleted outside.
                 Err(Failure::Quota) => {
                     for (path, _) in selected {
-                        self.isolate(path, Failure::Quota).await?;
+                        self.isolate(&path, Failure::Quota).await?;
                     }
                 }
                 result => result?,
@@ -1037,22 +1103,53 @@ impl Pass<'_> {
     }
 
     async fn export(&mut self) -> Checked<()> {
-        let paths: Vec<_> = self
-            .view
-            .live
-            .iter()
-            .filter_map(|(path, item)| {
-                if let Some(old) = self.previous.get(path)
-                    && old.matches(item)
-                    && Some(&old.external) == self.disk.get(path)
-                    && !old.missing
-                {
-                    return None;
+        let mut ready = vec![];
+        let mut later = vec![];
+        let mut replacing = BTreeSet::new();
+        for (path, item) in &self.view.live {
+            if let Some(old) = self.previous.get(path)
+                && Some(&old.external) == self.disk.get(path)
+            {
+                if old.matches(item) && !old.missing {
+                    continue;
                 }
-                Some(path.clone())
-            })
-            .collect();
-        let mut rest = paths.as_slice();
+                if old.node != item.id && old.external.folder != (item.kind == NodeKind::Folder) {
+                    replacing.insert(path.clone());
+                }
+            }
+            if !replacing.is_empty() && tree::ancestors(path).any(|p| replacing.contains(p)) {
+                later.push(path.clone());
+            } else {
+                ready.push(path.clone());
+            }
+        }
+        // Finish ordinary moves first. Only a replacement and its own
+        // children have to wait for the previous occupant to leave.
+        self.export_paths(&ready).await?;
+        let (before, after): (Vec<_>, Vec<_>) = self
+            .previous
+            .keys()
+            .rev()
+            .filter(|p| !self.view.live.contains_key(*p) || replacing.contains(*p))
+            .cloned()
+            .partition(|path| {
+                !replacing.is_empty() && tree::ancestors(path).any(|p| replacing.contains(p))
+            });
+        if !before.is_empty() {
+            // If a child changed independently, leave its whole folder
+            // alone. Otherwise remove children before the folder itself.
+            for path in replacing {
+                if self.below(&path) {
+                    self.blocked.insert(path, None);
+                }
+            }
+            self.retire(before).await?;
+            self.export_paths(&later).await?;
+        }
+        self.retire(after).await
+    }
+
+    async fn export_paths(&mut self, mut rest: &[String]) -> Checked<()> {
         while let Some((path, tail)) = rest.split_first() {
             if self.covers(path) {
                 rest = tail;
@@ -1118,7 +1215,7 @@ impl Pass<'_> {
                 self.isolate(path, e).await?;
             }
         }
-        self.retire().await
+        Ok(())
     }
 
     /// Plan this before removing anything, since deleting a nested key
@@ -1164,7 +1261,10 @@ impl Pass<'_> {
 
     /// Remove paths that left the Sync tree. An item that moved keeps its
     /// old external copy until the new one is readable.
-    async fn retire(&mut self) -> Checked<()> {
+    async fn retire(&mut self, stale: Vec<String>) -> Checked<()> {
+        if stale.is_empty() {
+            return Ok(());
+        }
         let mut kept = self.view.unplaced.clone();
         kept.extend(
             self.view
@@ -1173,13 +1273,6 @@ impl Pass<'_> {
                 .filter(|(path, _)| self.covers(path))
                 .map(|(_, item)| item.id),
         );
-        let stale: Vec<_> = self
-            .previous
-            .keys()
-            .rev()
-            .filter(|path| !self.view.live.contains_key(*path))
-            .cloned()
-            .collect();
         if matches!(self.tree, Tree::S3(_)) {
             self.keep_empty_folders(&stale).await?;
         }
@@ -1309,6 +1402,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         // The new names may match items which were renamed on both sides.
         pass.moves().await?;
     }
+    pass.replacements().await?;
     pass.import().await?;
     pass.deletions().await?;
     pass.export().await?;

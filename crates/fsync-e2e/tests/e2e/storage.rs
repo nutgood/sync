@@ -2055,6 +2055,89 @@ mod native_peer {
     }
 }
 
+/// A prefix created by another S3 client can be replaced by an object
+/// with exactly the same key. No private marker was present in this case.
+#[cfg(target_os = "linux")]
+async fn bucket_type_replacements(
+    env: &TestEnv,
+    space: &fsync_client::Space,
+    device: &fsync_e2e::TestDevice,
+    volume: &native_peer::Volume,
+) {
+    if !matches!(volume, native_peer::Volume::Bucket(..)) {
+        return;
+    }
+    let id = space.id();
+    use crate::util::read;
+    let mut previous = "Report";
+    volume
+        .write(id, previous, Some(previous.as_bytes().to_vec()))
+        .await;
+    published(env, space).await;
+    device.flush().await;
+    for next in ["Report/Final", "Report"] {
+        volume.write(id, next, Some(next.as_bytes().to_vec())).await;
+        // An ambiguous listing isn't evidence of a replacement.
+        let collision = native_scan(env, space).await;
+        assert!(collision.issues.iter().any(|issue| issue.path == "Report"));
+        volume.write(id, previous, None).await;
+        let first = native_scan(env, space).await;
+        assert!(first.issues.is_empty(), "{first:?}");
+        device.flush().await;
+        assert_eq!(
+            read(space, &format!("/{previous}")).await.unwrap(),
+            previous.as_bytes()
+        );
+        published(env, space).await;
+        device.flush().await;
+        assert_eq!(
+            read(space, &format!("/{next}")).await.unwrap(),
+            next.as_bytes()
+        );
+        previous = next;
+    }
+    space
+        .node("/Report")
+        .await
+        .unwrap()
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    device.flush().await;
+    published(env, space).await;
+}
+
+/// Drive can reuse a name before the next scan. Retire the old copy
+/// before publishing the replacement and any of its children.
+#[cfg(target_os = "linux")]
+async fn drive_type_replacements(
+    env: &TestEnv,
+    space: &fsync_client::Space,
+    device: &fsync_e2e::TestDevice,
+    volume: &native_peer::Volume,
+) {
+    let id = space.id();
+    let first = put(space, "/Swap", b"one").await;
+    device.flush().await;
+    published(env, space).await;
+    assert_eq!(volume.read(id, "Swap").await.unwrap(), b"one");
+    first.delete().await.unwrap();
+    let folder = space.mkdir("/Swap").await.unwrap();
+    put(space, "/Swap/sub/child", b"nested").await;
+    device.flush().await;
+    published(env, space).await;
+    assert_eq!(volume.read(id, "Swap/sub/child").await.unwrap(), b"nested");
+    folder.delete().await.unwrap();
+    let last = put(space, "/Swap", b"two").await;
+    device.flush().await;
+    published(env, space).await;
+    assert_eq!(volume.read(id, "Swap").await.unwrap(), b"two");
+    last.delete().await.unwrap();
+    device.flush().await;
+    published(env, space).await;
+}
+
 /// No marker exists for these two prefixes. Removing the last object
 /// through Drive must leave both folders in place across later scans.
 #[cfg(target_os = "linux")]
@@ -2306,6 +2389,8 @@ async fn native_conformance(mut opts: TestOptions, mount: Option<Mounted>) {
     assert!(b.node(&format!("/{moved}")).await.unwrap().is_none());
     interrupted_exports(&env, &b, &peer, &external).await;
     empty_bucket_folder(&env, &b, &peer, &external).await;
+    drive_type_replacements(&env, &b, &peer, &external).await;
+    bucket_type_replacements(&env, &b, &peer, &external).await;
     let check = b"visible only after approving the new destination";
     let fresh = put(&b, "/Keep.txt", check).await;
     peer.flush().await;
