@@ -156,7 +156,16 @@ async fn renamed_in_drive(v: &Volume) {
     // This edit belongs to the renamed file, not to a new one. Nor does a
     // link outside of Sync's control hold up its folder.
     v.write("note.txt", b"edited outside");
-    std::os::unix::fs::symlink("a.jpg", v.root.join("photos/link")).unwrap();
+    let link = v.root.join("photos/link");
+    if let Some(smb) = v.mount.as_ref().filter(|m| m.kind == "smb") {
+        // SMB without POSIX extensions can still expose a file linked
+        // from outside the publication. Leave it behind on either spelling.
+        let source = smb.dir.path().join("outside");
+        fs::write(&source, b"unrelated").unwrap();
+        fs::hard_link(source, link).unwrap();
+    } else {
+        std::os::unix::fs::symlink("a.jpg", link).unwrap();
+    }
     let status = v.scan().await;
     assert_eq!(paths(&status), ["Photos/link"], "{status:?}");
     fs::remove_file(v.root.join("Photos/link")).unwrap();

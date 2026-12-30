@@ -15,7 +15,7 @@ pub(super) struct Native {
     pub env: TestEnv,
     pub root: PathBuf,
     _temp: tempfile::TempDir,
-    _mount: Option<Mounted>,
+    pub(super) mount: Option<Mounted>,
 }
 
 impl Native {
@@ -46,7 +46,7 @@ impl Native {
             env,
             root,
             _temp: temp,
-            _mount: mount,
+            mount,
         }
     }
 
@@ -64,7 +64,7 @@ impl Native {
             env,
             root: source.root,
             _temp: temp,
-            _mount: None,
+            mount: None,
         }
     }
 
