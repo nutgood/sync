@@ -924,12 +924,7 @@ pub(crate) async fn handle_notify(inner: &Inner, kind: &str, r: &str) -> Result<
         }
         // Sent when a reset starts and when it is cancelled.
         "reset_started" => {
-            let me = crate::account::onboard::me(inner).await?;
-            if let Some(reset) = me.reset {
-                inner.emit(Event::ResetStarted {
-                    effective_at_ms: reset.effective_at.0 * 1000,
-                });
-            }
+            crate::account::onboard::me(inner).await?;
         }
         "master_blob_fetched" => {
             let _ = crate::account::onboard::me(inner).await?;

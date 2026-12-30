@@ -247,21 +247,49 @@ pub(crate) async fn sign_up(inner: &Inner) -> Result<SignUpOutcome, Error> {
     Ok(SignUpOutcome::Created { account_id })
 }
 
+fn reset_deadline(reset: &ResetInfo) -> u64 {
+    reset.effective_at.0.saturating_mul(1000)
+}
+
+fn reset_changed(inner: &Inner, revision: u64, at: Option<u64>) -> bool {
+    revision != inner.reset_revision.get() && at != inner.status.borrow().reset_at_ms
+}
+
+/// Notify on a newly confirmed deadline, regardless of which request saw it.
+/// The live hint may arrive late, more than once, or not at all (C-18.11).
+fn remember_reset(inner: &Inner, at: Option<u64>) {
+    inner
+        .reset_revision
+        .set(inner.reset_revision.get().wrapping_add(1));
+    if inner.status.borrow().reset_at_ms == at {
+        return;
+    }
+    inner.update_status(|s| s.reset_at_ms = at);
+    if let Some(effective_at_ms) = at {
+        inner.emit(crate::Event::ResetStarted { effective_at_ms });
+    }
+}
+
 /// `GET /v1/me`. Every answer replaces the remembered reset (C-18.11), because the
 /// notification of its start or cancellation may have been missed.
 pub(crate) async fn me(inner: &Inner) -> Result<Me, Error> {
-    let me = inner.api.me().await?;
-    if inner
-        .identity()
-        .is_ok_and(|id| id.account_id() == me.account_id)
-    {
-        let at = me
-            .reset
-            .as_ref()
-            .map(|r| r.effective_at.0.saturating_mul(1000));
-        inner.update_status(|s| s.reset_at_ms = at);
+    loop {
+        let revision = inner.reset_revision.get();
+        let me = inner.api.me().await?;
+        if inner
+            .identity()
+            .is_ok_and(|id| id.account_id() == me.account_id)
+        {
+            let at = me.reset.as_ref().map(reset_deadline);
+            // Conflicting replies can arrive in either order. Get the
+            // current deadline before replacing a more recent observation.
+            if reset_changed(inner, revision, at) {
+                continue;
+            }
+            remember_reset(inner, at);
+        }
+        return Ok(me);
     }
-    Ok(me)
 }
 
 /// Opens a session and stores the verified email (`GET /v1/me`, C-18.1 step 9).
@@ -1491,23 +1519,47 @@ pub(crate) async fn resume_master_key(inner: &Inner) -> Result<(), Error> {
     }
 }
 
+/// A receipt describes a successful write. A concurrent read can already
+/// have seen a subsequent change by another device. Resolve that ambiguity
+/// without holding up other actions or attributing the receipt to a new user.
+async fn reset_receipt(inner: &Inner, owner: Option<AccountId>, revision: u64, at: Option<u64>) {
+    let same_owner = || inner.identity().ok().map(|id| id.account_id()) == owner;
+    if !same_owner() {
+        return;
+    }
+    if owner.is_some() && reset_changed(inner, revision, at) {
+        // A failed refresh cannot resolve the conflict. Keep a pending
+        // deadline visible so the regular sync loop will check it again.
+        if me(inner).await.is_ok() || !same_owner() || inner.status.borrow().reset_at_ms.is_some() {
+            return;
+        }
+    }
+    remember_reset(inner, at);
+}
+
 /// `POST /v1/me/reset` (C-18.11).
 pub(crate) async fn start_reset(inner: &Inner) -> Result<ResetInfo, Error> {
+    let account = inner.identity().ok().map(|id| id.account_id());
     let tok = inner.api.id_token(false).await?;
+    if inner.identity().ok().map(|id| id.account_id()) != account {
+        return Err(crate::HostError::Cancelled.into());
+    }
+    let revision = inner.reset_revision.get();
     let r = inner.api.reset_start(tok).await?;
     let info = ResetInfo {
         requested_at: r.requested_at,
         effective_at: r.effective_at,
     };
-    inner.update_status(|s| s.reset_at_ms = Some(info.effective_at.0.saturating_mul(1000)));
+    reset_receipt(inner, account, revision, Some(reset_deadline(&info))).await;
     Ok(info)
 }
 
 /// `DELETE /v1/me/reset` (C-18.11).
 pub(crate) async fn cancel_reset(inner: &Inner) -> Result<(), Error> {
-    inner.ready_identity()?;
+    let account = inner.ready_identity()?.account_id();
+    let revision = inner.reset_revision.get();
     inner.api.reset_cancel().await?;
-    inner.update_status(|s| s.reset_at_ms = None);
+    reset_receipt(inner, Some(account), revision, None).await;
     Ok(())
 }
 

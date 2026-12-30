@@ -633,6 +633,45 @@ fn reset_cancel_and_effect() {
     });
 }
 
+/// C-18.11. A reset can be accepted before the live connection is ready.
+/// HTTP-only devices never receive the hint, even after they reconnect.
+#[test]
+fn reset_events_without_realtime() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let alice = env.person("alice@example.org");
+        let mut a = env.account(&alice, "A", DeviceOpts::http_only()).await;
+        let mut b = env
+            .second_device(&a, "B", DeviceOpts::http_only(), KeyChoice::Primary)
+            .await;
+        let started = |device: &mut fsync_e2e::TestDevice| {
+            device
+                .drain_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::ResetStarted { effective_at_ms } => Some(effective_at_ms),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..2 {
+            let info = a.sync.recovery().start_reset().await.unwrap();
+            let at = info.effective_at.0 * 1000;
+            assert_eq!(started(&mut a), [at]);
+            assert_eq!(a.sync.recovery().start_reset().await.unwrap(), info);
+            assert_eq!(a.sync.me().await.unwrap().reset, Some(info.clone()));
+            assert!(started(&mut a).is_empty());
+
+            assert_eq!(b.sync.me().await.unwrap().reset, Some(info));
+            assert_eq!(started(&mut b), [at]);
+            a.sync.recovery().cancel_reset().await.unwrap();
+            assert!(b.sync.me().await.unwrap().reset.is_none());
+            assert!(started(&mut a).is_empty());
+            assert!(started(&mut b).is_empty());
+        }
+    });
+}
+
 /// Time spent suspended cannot count towards a reset deadline. Exercise the
 /// maintenance index both when the owner intervenes and when no one does.
 #[test]

@@ -360,6 +360,9 @@ pub(crate) struct Inner {
     /// redrawn after a failed confirmation.
     pub ceremony_groups: core::cell::Cell<Option<[u8; 2]>>,
     pub account_lock: Mutex<()>,
+    /// Detect a newer observation without locking across a network call
+    /// or an interactive sign-in that the host may leave pending.
+    pub reset_revision: Cell<u64>,
     /// Last account chain length hint and time of the check. Avoid a
     /// separate account request for every unchanged space listing.
     pub account_hint: Cell<Option<(u32, u64)>>,
@@ -445,6 +448,7 @@ impl Inner {
                 master_pending: RefCell::new(None),
                 ceremony_groups: core::cell::Cell::new(None),
                 account_lock: Mutex::new(()),
+                reset_revision: Cell::default(),
                 account_hint: Cell::new(None),
                 create_lock: Mutex::new(()),
                 lookup_lock: Mutex::new(()),

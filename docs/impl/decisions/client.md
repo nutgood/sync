@@ -2675,7 +2675,7 @@ enrollments and invitations are polled on the space-list refresh.
 | `invite_received` | `GET /v1/me/invites` → `InviteReceived` |
 | `invite_accepted` | `GET /v1/spaces/{space}/invites` for admin spaces → C-13.4 |
 | `space_added` | refresh followed spaces; catch up the new one |
-| `reset_started` | `GET /v1/me` → `ResetStarted`, `AccountStatus::Reset`; after a cancellation `StatusChanged` and the previous status (C-18.11) |
+| `reset_started` | Read `GET /v1/me`. A new deadline triggers `ResetStarted`. Cancellation restores the previous status (C-18.11). |
 | `master_blob_fetched` | `GET /v1/me` → `MasterBlobFetched` (the host should alert the person) |
 | `checkpoint_objection` | `GET /v1/spaces/{ref}/checkpoints` → `CheckpointObjection` |
 
@@ -3003,9 +3003,15 @@ clears a device that restarted or was offline and never learned the date.
 **The remembered date** is available in `Status::reset_at_ms`. The account view
 reports `AccountStatus::Reset` while a reset is pending. Use `Sync::device_status()`
 for enrollment decisions. An enrolled device can keep syncing and a primary holder
-can cancel the reset. The date is kept in memory. Every `GET /v1/me` sets or clears
-it, and a change emits `StatusChanged`. Check on every connection, including after a
-restart. Either notice may have been missed. Also check at each periodic space-list
+can cancel the reset. The client keeps the date in memory. When the server confirms
+a new deadline in the reply to `start_reset()` or `GET /v1/me`, the client emits
+`StatusChanged` followed by `ResetStarted`. Reading the same pending deadline again
+does not repeat the alert. Cancellation clears the date and emits `StatusChanged`.
+If two responses overlap and disagree, the client checks the account again.
+
+Check on every connection. After a restart the client has forgotten the date,
+so it alerts the user again if a reset is still pending. Either notice may
+have been missed. Also check at each periodic space-list
 refresh while long polling, while a date is known or when the previous check failed.
 Long polling carries no reset notices. A failed check leaves the date alone and sync
 can continue.

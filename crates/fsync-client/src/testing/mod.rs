@@ -4,6 +4,7 @@
 pub(crate) mod fake;
 pub(crate) mod fixtures;
 pub(crate) mod flows;
+mod reset;
 pub(crate) mod smoke;
 
 use core::cell::Cell;

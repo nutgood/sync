@@ -179,7 +179,8 @@ pub enum Event {
         /// Keyring index of the checkpoint entry.
         keyring_n: u32,
     },
-    /// An account reset was started.
+    /// The client learned of a pending account reset or a new deadline.
+    /// Repeated confirmations of the same pending deadline emit no event.
     ResetStarted {
         /// When it takes effect (ms).
         effective_at_ms: u64,
