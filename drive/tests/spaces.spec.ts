@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
-import { action, add, button, bytes, choose, dialog, field, heading, open, screenshot, sync } from "./actions";
+import { action, add, button, bytes, choose, dialog, field, heading, newFolder, open, screenshot, sync } from "./actions";
 import { expect, finishSetup, inspectWorker, Instance, prepareNativeSource, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { Desktop, readableMac } from "./desktop";
@@ -139,6 +139,58 @@ test("a readable OIDC session stays separate from an encrypted vault until expli
     await button(fresh, "My drive").first().click();
     await expect(open(fresh, "Shared.txt")).toBeVisible();
   } finally { await other.close(); await close(); }
+});
+
+test("an accepted encrypted folder appears after its reader finishes recovery setup", async ({page, browser}) => {
+  const {drive, provider, close} = await host();
+  const other = await browser.newContext();
+  try {
+    await readable(page, drive.origin);
+    await button(page, "Unlock encrypted spaces").click();
+    await finishSetup(page, true);
+    await create(page, "Vault", true);
+    await newFolder(page, "Plans");
+    await open(page, "Plans").click();
+    await add(page, "trip.txt", "Train at nine");
+    await sync(page);
+    await page.getByRole("navigation").getByRole("button", {name: "Vault", exact: true}).click();
+
+    provider.subject = "reader";
+    provider.email = "reader@example.org";
+    const guest = await other.newPage();
+    await readable(guest, drive.origin);
+    await action(page, "Plans", "Share");
+    await field(page, "Username or email").fill(provider.email);
+    await button(page, "Create invitation").click();
+    const url = await field(page, "Private invitation").inputValue();
+    await button(page, "Manage access").click();
+    await button(guest, "Shared").click();
+    await button(guest, "Open invitation").click();
+    await field(guest, "Invitation link").fill(url);
+    await button(guest, "Check invitation").click();
+    await button(guest, "Accept invitation").click();
+    const id = await dialog(guest).locator("code").innerText();
+    await button(guest, "Done").click();
+    await button(page, "Refresh access").click();
+    await button(page, "Review request").click();
+    await expect(dialog(page).locator("code").first()).toHaveText(id);
+    await button(page, "Grant access").click();
+    await expect(field(page, "Member permission")).toBeVisible();
+    await button(page, "Close").click();
+
+    // Receive the invitation while the reader is still locked. No later
+    // edits, manual sync or page reload should be needed to see the file.
+    await sync(guest);
+    await expect(open(guest, "Plans")).toHaveCount(0);
+    await button(guest, "Unlock encrypted spaces").click();
+    await finishSetup(guest, true);
+    await open(guest, "Plans").click();
+    const file = await bytes(guest, () => action(guest, "trip.txt", "Download"));
+    expect(file.data.toString()).toBe("Train at nine");
+  } finally {
+    await other.close();
+    await close();
+  }
 });
 
 test("a late approval can unlock encrypted spaces after the browser cancelled", async ({page, browser}) => {

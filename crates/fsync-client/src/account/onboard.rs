@@ -340,8 +340,7 @@ pub(crate) async fn confirm_master_key(
     put_identity(&mut b, &rec);
     inner.db.commit(b).await?;
     *inner.master_pending.borrow_mut() = None;
-    *inner.identity_rec.borrow_mut() = Some(rec);
-    inner.wake(Wake::Refresh);
+    publish_enrollment(inner, rec);
     Ok(())
 }
 
@@ -714,8 +713,7 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
         .clone()
         .ok_or(Error::NoAccount)?;
     let mut b = WriteBatch::default();
-    let unlocked = rec.state == IdentityState::Plaintext && state == IdentityState::Ready;
-    if unlocked {
+    if rec.state == IdentityState::Plaintext && state == IdentityState::Ready {
         // This browser just acquired its first primary grant by pairing.
         // Never carry a refused removal into the new grant. A browser
         // which created the account finishes its own ceremony separately.
@@ -726,13 +724,20 @@ async fn finish_enrollment(inner: &Inner, state: IdentityState) -> Result<(), Er
     b.delete(table::META, meta_key::ENROLLMENT);
     inner.db.commit(b).await?;
     *inner.enrollment.borrow_mut() = None;
+    publish_enrollment(inner, rec);
+    Ok(())
+}
+
+/// Both the creator's recovery check and approval on another device can
+/// unlock a running session. Publish the committed state before waking it.
+fn publish_enrollment(inner: &Inner, rec: IdentityRecord) {
+    let unlocked = inner.plaintext_only() && rec.state == IdentityState::Ready;
     *inner.identity_rec.borrow_mut() = Some(rec);
     inner.wake(if unlocked {
         Wake::Unlocked
     } else {
         Wake::Refresh
     });
-    Ok(())
 }
 
 /// Unwraps what the chain grants this device and adds a key of its own when there is

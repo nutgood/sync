@@ -3802,6 +3802,104 @@ fn late_plaintext_upgrade_is_completed() {
     });
 }
 
+/// The browser that created a server-readable account already holds a
+/// primary grant. An invitation can reach it before the recovery check.
+#[test]
+fn confirming_recovery_opens_an_idle_invited_vault() {
+    use crate::sharing::opts;
+    use fsync_client::{Delivery, Role};
+    use fsync_e2e::{Action, env::confirm_ceremony};
+    use fsync_proto::realtime::{Frame, Message};
+
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let owner = env
+            .account(
+                &env.person("owner@example.org"),
+                "owner",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = owner
+            .sync
+            .create_space_with_confidentiality("Shared vault", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        put(&space, FILE, b"shared").await;
+        owner.flush().await;
+        let reader = env
+            .device(
+                &env.person("reader@example.org"),
+                "reader",
+                DeviceOpts::default(),
+            )
+            .await;
+        reader.sync.sign_in_plaintext().await.unwrap();
+        reader
+            .sync
+            .home(HOME, Confidentiality::Plaintext)
+            .await
+            .unwrap();
+        let invite = space
+            .share(
+                "/",
+                opts(
+                    &reader.person.email,
+                    Role::Reader,
+                    true,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap();
+        let id = reader.sync.accept_invite(&invite.link, None).await.unwrap();
+        let delivered = Rc::new(std::cell::Cell::new(false));
+        let seen = delivered.clone();
+        reader.net.on_rt_in(move |bytes| {
+            if let Ok(Message {
+                frame: Frame::Batches(batch),
+                ..
+            }) = fsync_proto::from_slice::<Message>(bytes)
+                && batch.space_id == id
+            {
+                seen.set(true);
+            }
+            Action::Keep
+        });
+        space
+            .complete_invite_for(invite.invite_id, reader.account())
+            .await
+            .unwrap();
+        reader.flush().await;
+        let position = || {
+            reader
+                .sync
+                .followed_spaces()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.space_id == id)
+                .map(|s| s.seq)
+        };
+        eventually(&[], "backlog delivered while locked", || async {
+            (delivered.get() && position() == Some(0)).then_some(())
+        })
+        .await;
+        assert!(matches!(
+            reader.sync.space_by_id(id).await,
+            Err(fsync_client::Error::KeyUnavailable)
+        ));
+        confirm_ceremony(&reader.sync).await;
+        let head = space.verified_info().unwrap().seq;
+        eventually(&[], "invited vault after recovery check", || async {
+            (position() == Some(head)).then_some(())
+        })
+        .await;
+        let vault = reader.sync.space_by_id(id).await.unwrap();
+        let file = vault.node(FILE).await.unwrap().unwrap();
+        assert_eq!(file.read_all().await.unwrap(), b"shared");
+    });
+}
+
 /// The device is already following its readable home when access changes.
 /// A vault with no new writes must become visible without a manual flush.
 async fn unlock_idle_vault(realtime: bool) {
