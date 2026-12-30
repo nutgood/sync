@@ -476,6 +476,66 @@ fn retain_only(srv: &FakeServer, space: &Space, cp: &crate::CheckpointInfo) {
 }
 
 #[test]
+fn retained_history_repair_continues_after_a_short_page() {
+    use super::rules::Retained;
+    use crate::document::history::Scope;
+    use crate::store::seq_key;
+
+    let (srv, _, sync, space) = laptop();
+    let id = space.id();
+    let cell = space.cell().unwrap();
+    let from = position(&space).0;
+    for i in 0..66 {
+        block_on(space.mkdir(&format!("/item-{i}"))).unwrap();
+        block_on(sync.flush()).unwrap();
+    }
+    let before = position(&space);
+    assert_eq!(before.0, from + 66);
+    let mut remove = WriteBatch::default();
+    let mut originals = Vec::new();
+    for seq in from + 1..=before.0 {
+        let key = seq_key(&id, seq);
+        let raw = block_on(sync.inner.db.get(table::BATCH_LOG, &key))
+            .unwrap()
+            .unwrap();
+        remove.delete(table::BATCH_LOG, key.clone());
+        originals.push((key, raw));
+    }
+    block_on(sync.inner.db.commit(remove)).unwrap();
+
+    // Return just one record for the first request. The next page is
+    // full and the final record must still be requested and checked.
+    let first = originals[0].1.clone();
+    srv.set_intercept(move |r| {
+        r.url
+            .contains(&format!("/log?after={from}&limit=64"))
+            .then(|| crate::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: first.clone(),
+            })
+    });
+    let mut log = Retained::new(&cell, from, before.0, Scope::Base);
+    let mut at = from;
+    for count in [1, 64, 1] {
+        let page = block_on(log.next(&sync.inner)).unwrap().unwrap();
+        assert_eq!(page.len(), count);
+        for (seq, _) in page {
+            at += 1;
+            assert_eq!(seq, at);
+        }
+    }
+    assert!(block_on(log.next(&sync.inner)).unwrap().is_none());
+    for (key, raw) in originals {
+        assert_eq!(
+            block_on(sync.inner.db.get(table::BATCH_LOG, &key)).unwrap(),
+            Some(raw)
+        );
+    }
+    assert_eq!(position(&space), before);
+}
+
+#[test]
 fn a_released_base_recovers_the_damaged_tail_after_restart() {
     enum Reply {
         Complete,
