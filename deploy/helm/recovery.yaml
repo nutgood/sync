@@ -1,14 +1,16 @@
 # Extra values that create the database from a CloudNativePG backup in object
 # storage. Follow "Recover a database backup" in charts/sync/README.md. Use a new
 # release name, or remove the lost Cluster first, since only creation reads these.
+# Copy to a private file and edit the archive names and optional target time.
 database:
   mode: cnpg
   cnpg:
     recovery:
       source: origin
-      # Omit to replay the entire archive. Match the retained object versions.
-      recoveryTarget:
-        targetTime: "2026-12-01T03:00:00Z"
+      # By default replay the entire archive. For a specific recovery point,
+      # uncomment both lines and set a time that matches the retained objects.
+      # recoveryTarget:
+      #   targetTime: "2026-12-01T03:00:00Z"
     externalClusters:
       - name: origin
         plugin:

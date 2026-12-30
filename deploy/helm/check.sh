@@ -141,13 +141,22 @@ accept 'recovery:'
 accept 'database: sync'
 accept 'owner: sync'
 accept 'source: origin'
-accept 'targetTime: "2026-12-01T03:00:00Z"'
+reject 'recoveryTarget:'
+reject 'targetTime:'
 accept 'externalClusters:'
 accept 'serverName: team-sync-db'
 accept 'serverName: recovered-sync-db'
 accept 'name: maintenance'
-render -f "$recovery" -f deploy/helm/cluster.yaml --set maintenance=true
+# Pass a private, edited copy last, just as in the recovery guide.
+sed -e 's/^      # recoveryTarget:/      recoveryTarget:/' \
+    -e 's/^      #   targetTime:.*/        targetTime: "2026-09-18T11:30:00Z"/' \
+    -e 's/team-sync-db/original-db/' -e 's/recovered-sync-db/restored-db/' "$recovery" |
+    render -f deploy/helm/cluster.yaml -f - --set maintenance=true
 reject 'initdb:'
+accept 'targetTime: "2026-09-18T11:30:00Z"'
+accept 'serverName: original-db'
+accept 'serverName: restored-db'
+reject 'serverName: team-sync-db'
 accept 'replicas: 0'
 render --set 'database.cnpg.recovery.volumeSnapshots.storage.name=db-1'
 reject 'initdb:'

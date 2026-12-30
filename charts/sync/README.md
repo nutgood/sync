@@ -333,12 +333,13 @@ The operator reads these settings only when it creates a Cluster. They never cha
 1. **Fence the old installation.** Stop its API pods, routes and any automation that could restart them. Two installations must never use the same bucket prefix or file volume. The recovered server also deletes objects, so for a rehearsal use a **copy** of the objects under a separate prefix or volume.
 2. **Choose matching objects.** They must include everything the database referenced at the recovery point. Deleted S3 objects stay for only seven days by default, so an older point needs retained object versions. Keep the installation marker. After losing just the database, the original prefix or data volume can be reused.
 3. **Prepare the namespace.** Create the ObjectStore or VolumeSnapshot and its credentials, the S3, OIDC and operator Secrets, and the certificates that the values refer to. For file storage, set `persistence.existingClaim` to a volume that holds the matching files. The operator generates a new database password and CA for the recovered Cluster.
-4. **Set the source.** Point `externalClusters` at the old archive. Its `serverName` is the old Cluster, `<fullname>-db`. Give the new Cluster's own archive a different `serverName`. The operator refuses to archive into a location that already has data. Keep the PostgreSQL major version, and keep `max_connections`, `max_locks_per_transaction` and similar limits at least as high as before.
-5. **Create the database offline.** Keep the public origin and use the full private values. Pin the image release that wrote the backup.
+4. **Set the source.** Copy `deploy/helm/recovery.yaml` to a private `recovery-source.yaml` file. Edit that copy to point `externalClusters` at the old archive. Its `serverName` is the old Cluster, `<fullname>-db`. Give the new Cluster's own archive a different `serverName`. The operator refuses to archive into a location that already has data. Keep the PostgreSQL major version, and keep `max_connections`, `max_locks_per_transaction` and similar limits at least as high as before.
+   By default the operator replays the whole archive. To stop at a specific time, set `database.cnpg.recovery.recoveryTarget.targetTime` in your copy. Check that the time matches the objects you retained.
+5. **Create the database offline.** Keep the public origin and use the full private values in `recovery-values.yaml`. Pin the image release that wrote the backup. Pass your edited source file last. Helm takes the last value for each setting and replaces whole lists, including `externalClusters` and `plugins`.
 
 ```sh
 helm install recovered charts/sync -n recovery --kube-context "$context" \
-  --create-namespace -f recovery-values.yaml -f deploy/helm/recovery.yaml \
+  --create-namespace -f recovery-values.yaml -f recovery-source.yaml \
   --set maintenance=true --set ingress.enabled=false --set httpRoute.enabled=false \
   --wait --timeout 10m
 kubectl --context "$context" -n recovery wait --for=condition=Ready \
