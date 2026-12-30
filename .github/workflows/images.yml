@@ -53,8 +53,12 @@ jobs:
           log="$RUNNER_TEMP/workspace.log"
           cargo test --locked --workspace --no-fail-fast | tee "$log" || {
             status=$?
-            # Show test names on the run page without copying fixture output.
-            sed -nE 's/^test ([a-zA-Z0-9_:]+) \.\.\. FAILED$/::error title=Rust test failed::\1/p' "$log"
+            # Report names even when there is no panic (e.g. a test returned
+            # Err). Only copy source locations, never the panic or fixture text.
+            sed -nE '
+              s/^test ([a-zA-Z0-9_:]+) \.\.\. FAILED$/::error title=Rust test failed::\1/p
+              s@^thread .* panicked at (crates/([a-zA-Z0-9_-]+/)+[a-zA-Z0-9_-]+\.rs):([0-9]+):([0-9]+):$@::error file=\1,line=\3,col=\4,title=Rust panic::Test panicked at \1 line \3@p
+            ' "$log"
             exit "$status"
           }
           for example in sqlite_bench protocol; do
