@@ -266,7 +266,7 @@
             </div>
           </form>
           {/if}
-          <div hidden={!!guided}><Experiments lab={primary}/></div>
+          <div hidden={!!guided}><Experiments lab={primary} visible={!learning&&!guided}/></div>
         </section>
         {#if lab.busy||starting}
           <div class="feedback" role="status"><span class="spinner"></span><span>{starting?"Starting isolated tour":lab.busy}…</span></div>

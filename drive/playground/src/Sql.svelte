@@ -5,7 +5,7 @@
   import { download,encode } from "./save";
   import {walk,walkEdits} from "./walk";
   import Grid from "./Grid.svelte";
-  let {lab}:{lab:Lab}=$props();
+  let {lab,active}:{lab:Lab;active:boolean}=$props();
 
   interface Choice{device:string;value:unknown}
   interface Conflict{token:string;kind:string;table:string;key:unknown[];column?:string;options?:Choice[];reason?:string;values?:unknown[]}
@@ -76,11 +76,11 @@
       history=[];past=undefined;
     }
   }
-  // An experiment stays mounted when the reader visits another one.
+  // The Guide and other experiments hide this page without unmounting it.
   // Finish the refresh there, but save the error for the SQL page.
   let deferred=$state<{session:number;message:string}>();
   $effect(()=>{
-    if(!deferred||lab.scene!=="sql")return;
+    if(!deferred||!active)return;
     if(deferred.session===lab.session)lab.error=deferred.message;
     deferred=undefined;
   });
@@ -104,7 +104,7 @@
     if(local)show(local);
     const message=local?error:error+" Could not refresh the results. "+lab.error;
     lab.last="";
-    if(lab.scene==="sql")lab.error=message;
+    if(active)lab.error=message;
     else{
       deferred={session,message};
       lab.error="";

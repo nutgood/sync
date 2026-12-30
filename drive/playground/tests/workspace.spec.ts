@@ -247,12 +247,16 @@ test("show the laptop write if the phone statement fails", async ({ page }) => {
   await expect(laptop.getByRole("cell", { name: "13", exact: true })).toBeVisible();
 });
 
-for (const delay of ["sql-run", "sql-refresh"]) {
-  test("keep a saved laptop edit when leaving SQLite during " + delay, async ({ page }) => {
+for (const [delay, destination] of [
+  ["sql-run", "Offline changes"],
+  ["sql-refresh", "Offline changes"],
+  ["sql-run", "Guide"],
+] as const) {
+  test("keep a saved laptop edit when leaving SQLite for " + destination + " during " + delay, async ({ page }) => {
     await page.goto(offline + "#playground/sql");
     await button(page, "Open on both devices").click();
     await page.getByLabel("Phone SQL").fill("UPDATE missing_table SET plays = 0");
-    // Deliver the real command only once the other experiment is visible.
+    // Deliver the real command only once the other page is visible.
     await page.evaluate(op => {
       Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
         apply(post, worker, args) {
@@ -266,12 +270,16 @@ for (const delay of ["sql-run", "sql-refresh"]) {
     }, delay);
     await button(page, "Run both offline").click();
     await expect(page.locator("body")).toHaveAttribute("data-held", delay);
-    await button(page, "Offline changes").click();
-    await expect(page.getByRole("heading", { name: "Offline changes", exact: true })).toBeVisible();
+    await button(page, destination).click();
+    if (destination === "Guide")
+      await expect(button(page, "Guide")).toHaveAttribute("aria-pressed", "true");
+    else
+      await expect(page.getByRole("heading", { name: destination, exact: true })).toBeVisible();
     await page.evaluate(() => window.dispatchEvent(new Event("resume-sql")));
     await expect(page.locator(".feedback .spinner")).toHaveCount(0);
-    await expect(page.locator(".feedback.error")).toHaveCount(0);
-    await button(page, "SQLite sync").click();
+    await expect(page.locator(".feedback.error:visible")).toHaveCount(0);
+    if (destination === "Guide") await page.goBack();
+    else await button(page, "SQLite sync").click();
     await expect(page.getByText("1 local transaction pending")).toBeVisible();
     const laptop = page.locator("section.boxed").filter({ has: page.getByLabel("Laptop SQL") });
     await expect(laptop.getByRole("cell", { name: "10", exact: true })).toBeVisible();
