@@ -25,8 +25,9 @@ async function request<T>(path:string,data?:unknown) {
   }).catch(()=>{ throw new Error("Couldn’t contact Drive. Check your connection and try again."); });
   if (!res.ok) {
     const Failure=path==="oidc/finish" && res.status===403 ? AccountRefused : res.status===422 ? UnknownField : Error;
-    if (res.headers.get("Content-Type")?.startsWith("text/plain")) throw new Failure((await res.text()).slice(0,200));
-    throw new Error("Sign-in is unavailable. Try again later.");
+    const unavailable="Sign-in is unavailable. Try again later.";
+    if (!res.headers.get("Content-Type")?.startsWith("text/plain")) throw new Error(unavailable);
+    throw new Failure((await res.text()).slice(0,200).trim() || unavailable);
   }
   return await res.json() as T;
 }

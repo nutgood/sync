@@ -410,7 +410,7 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
   await context.route("**/v1/identity/config",async route=>{
     if (failures && new URL(route.request().headers().referer ?? drive.origin).origin===drive.origin) {
       failures--;
-      return route.fulfill({status:503,body:""});
+      return route.fulfill({status:503,contentType:"text/plain",body:failures?"":"  \n"});
     }
     await route.continue();
   });
