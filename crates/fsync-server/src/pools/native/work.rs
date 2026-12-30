@@ -533,6 +533,15 @@ impl Lease {
     /// The real reservations still enforce all limits if another client
     /// writes or the quota changes while we read the file.
     pub(super) async fn check_import(&self, bytes: u64) -> Checked<()> {
+        if bytes > self.import_room().await? {
+            return Err(Failure::Quota);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn import_room(&self) -> Checked<u64> {
+        #[cfg(feature = "testing")]
+        self.st.pools.import_checks.fetch_add(1, Ordering::Relaxed);
         let lease = self.clone();
         self.prepare(move |tx| {
             let writer = lease.writer.ok_or(Failure::Identity)?.0;
@@ -547,31 +556,31 @@ impl Lease {
                 writer,
                 limit,
             }
-            .check(&lease.st, tx, bytes, lease.st.now_ms())
-            .map(|_| ())
-            .map_err(|e| match e.code() {
-                fsync_proto::ErrorCode::QuotaExceeded => Failure::Quota,
-                _ => Failure::Database,
+            .check(&lease.st, tx, 0, lease.st.now_ms())
+            .map(|capacity| capacity.remaining)
+            .or_else(|e| match e.code() {
+                fsync_proto::ErrorCode::QuotaExceeded => Ok(0),
+                _ => Err(Failure::Database),
             })
         })
         .await
     }
 
     /// Record the intended external write in the existing lease check.
-    pub(super) async fn prepare(
+    pub(super) async fn prepare<T: Send + 'static>(
         &self,
-        f: impl FnMut(&mut dyn WriteTx) -> Checked<()> + Send + 'static,
-    ) -> Checked<()> {
+        f: impl FnMut(&mut dyn WriteTx) -> Checked<T> + Send + 'static,
+    ) -> Checked<T> {
         if self.stopping() {
             return Err(Failure::Lease);
         }
         self.renew(f).await
     }
 
-    async fn renew(
+    async fn renew<T: Send + 'static>(
         &self,
-        mut f: impl FnMut(&mut dyn WriteTx) -> Checked<()> + Send + 'static,
-    ) -> Checked<()> {
+        mut f: impl FnMut(&mut dyn WriteTx) -> Checked<T> + Send + 'static,
+    ) -> Checked<T> {
         let lease = self.clone();
         let now = lease.st.now_ms();
         run_write(self.st.meta.clone(), move |tx| {

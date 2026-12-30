@@ -195,6 +195,8 @@ pub struct Pools {
     /// Directory rows loaded by native passes, to test how work scales.
     #[cfg(feature = "testing")]
     pub view_rows: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testing")]
+    pub import_checks: std::sync::atomic::AtomicU64,
 }
 
 impl Pools {

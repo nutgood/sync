@@ -55,15 +55,22 @@ pub(crate) struct Upload<'a> {
     pub limit: Option<u64>,
 }
 
+pub(crate) struct Capacity {
+    /// Bytes available before this upload across all applicable quotas.
+    pub remaining: u64,
+    writer_reserved: u64,
+}
+
 impl Upload<'_> {
-    /// Return the writer's outstanding reservations if the upload fits.
+    /// Return the current counters if the upload fits.
     pub(crate) fn check(
         self,
         state: &AppState,
         tx: &mut (impl ReadTx + ?Sized),
         bytes: u64,
         now: Ms,
-    ) -> ApiResult<u64> {
+    ) -> ApiResult<Capacity> {
+        let mut remaining = u64::MAX;
         let Self {
             owner,
             ns,
@@ -79,18 +86,23 @@ impl Upload<'_> {
         if metered(&pol) {
             let used = account_used(&state.metering, tx, &owner, now)?;
             let reserved = account_reserved(&state.metering, tx, &owner, now)?;
-            if used.saturating_add(reserved).saturating_add(bytes) > quota_of(&state.cfg, &acct) {
+            let cap = quota_of(&state.cfg, &acct);
+            let taken = used.saturating_add(reserved);
+            if taken.saturating_add(bytes) > cap {
                 return Err(quota_exceeded("the owner's account quota is exhausted"));
             }
+            remaining = cap - taken;
         }
         // 2. Namespace cap (spec 14.5 "A manifest quota adds a per-namespace cap").
         if let Some(cap) = ns_cap(plan_of(&state.cfg, &acct), ns, &pol) {
             let used = counter_u64(tables::ns_used::T.get(tx, &tables::ns_used::key(&owner, ns))?);
             let reserved =
                 counter_u64(tables::ns_reserved::T.get(tx, &tables::ns_reserved::key(&owner, ns))?);
-            if used.saturating_add(reserved).saturating_add(bytes) > cap {
+            let taken = used.saturating_add(reserved);
+            if taken.saturating_add(bytes) > cap {
                 return Err(quota_exceeded("the namespace quota is exhausted"));
             }
+            remaining = remaining.min(cap - taken);
         }
         // 3. Writer limit (spec 11.3).
         let w_used = counter_u64(
@@ -99,12 +111,17 @@ impl Upload<'_> {
         let w_reserved = counter_u64(
             tables::writer_reserved::T.get(tx, &tables::writer_reserved::key(&space, &writer))?,
         );
-        if let Some(l) = limit
-            && w_used.saturating_add(w_reserved).saturating_add(bytes) > l
-        {
-            return Err(quota_exceeded("the writer limit is exhausted"));
+        if let Some(l) = limit {
+            let taken = w_used.saturating_add(w_reserved);
+            if taken.saturating_add(bytes) > l {
+                return Err(quota_exceeded("the writer limit is exhausted"));
+            }
+            remaining = remaining.min(l - taken);
         }
-        Ok(w_reserved)
+        Ok(Capacity {
+            remaining,
+            writer_reserved: w_reserved,
+        })
     }
 }
 
@@ -161,7 +178,8 @@ pub fn reserve_tx(
         writer,
         limit: auth.member.as_ref().and_then(|m| m.writer_limit),
     }
-    .check(state, tx, bytes, now)?;
+    .check(state, tx, bytes, now)?
+    .writer_reserved;
     // 4. Outstanding reservations ≤ 1 GiB (spec 11.2 step 3). Step 3 enforced a lower
     // remaining limit. The request itself fits, so this passes without any change by the
     // client: interrupted uploads hold their bytes until they expire.

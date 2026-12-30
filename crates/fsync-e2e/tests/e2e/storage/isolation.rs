@@ -607,6 +607,49 @@ async fn oversized(n: Native) {
     assert!(n.drive("/c/2.bin").await == n.external("c/2.bin"));
 }
 
+#[test]
+fn a_refused_edit_does_not_guess_the_quota_for_later_files() {
+    run_local(async {
+        let n = Native::start().await;
+        n.write("a.bin", &data("old", 18 << 20));
+        n.published().await;
+        n.quota(12 << 20).await;
+        n.write("a.bin", &data("rewritten", 18 << 20));
+        let fits = data("new file", 10 << 20);
+        n.write("b.bin", &fits);
+        let status = n.scan().await;
+        assert_eq!(paths(&status), ["a.bin"]);
+        assert!(n.drive("/b.bin").await.as_ref() == Some(&fits));
+    });
+}
+
+#[test]
+fn a_full_quota_is_checked_once_for_a_thousand_new_files() {
+    run_local(async {
+        let n = Native::start().await;
+        n.quota(0).await;
+        for i in 0..1000 {
+            fs::File::create(n.root.join(format!("{i:04}.bin")))
+                .unwrap()
+                .set_len((2 << 20) - i)
+                .unwrap();
+        }
+        let checks = || {
+            n.env
+                .server
+                .server()
+                .state()
+                .pools
+                .import_checks
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = checks();
+        let status = n.scan().await;
+        assert_eq!(status.issue_count, 1000);
+        assert_eq!(checks() - before, 1);
+    });
+}
+
 /// Every import waits here. No copy may win over another in the meantime,
 /// and a file seen again is not one that was missing twice in a row.
 #[test]

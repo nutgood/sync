@@ -258,9 +258,9 @@ struct Pass<'a> {
     previous: History,
     view: View,
     blocked: Blocked,
-    /// Set once the quota refused an import. Only try much smaller items
-    /// after that, so a full account costs a pass few attempts.
-    limit: Option<u64>,
+    /// A refusal can rule out other new files in this scan. Edits may
+    /// reuse chunks, so only the SDK can tell how much they need.
+    room: Option<u64>,
     /// Another pass can make progress without any new outside change.
     recheck: bool,
 }
@@ -591,10 +591,16 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Too large to try again after what the quota already refused.
-    fn full(&self, ext: &Revision) -> bool {
-        let size = if ext.folder { 0 } else { ext.size };
-        self.limit.is_some_and(|limit| size >= limit)
+    async fn fits(&mut self, bytes: u64) -> Checked<bool> {
+        if self.room.is_some_and(|room| bytes > room) {
+            return Ok(false);
+        }
+        let room = self.lease.import_room().await?;
+        if bytes > room {
+            self.room = Some(room);
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Coalesce only genuinely new siblings. Replacements, moves and
@@ -608,7 +614,7 @@ impl Pass<'_> {
             let ext = &self.disk[path];
             if ext.folder
                 || ext.size > remaining
-                || self.full(ext)
+                || self.room.is_some_and(|room| ext.size > room)
                 || self.covers(path)
                 || self.view.taken(path)
                 || self.previous.contains_key(path)
@@ -626,15 +632,11 @@ impl Pass<'_> {
     async fn import_siblings(&mut self, paths: &[String]) -> Checked<()> {
         let total = paths.iter().map(|p| self.disk[p].size).sum();
         if total >= CHECK_QUOTA_FROM {
-            match self.lease.check_import(total).await {
-                Ok(()) => {}
-                Err(Failure::Quota) => {
-                    for path in paths {
-                        self.import_or_isolate(path).await?;
-                    }
-                    return Ok(());
+            if !self.fits(total).await? {
+                for path in paths {
+                    self.import_or_isolate(path).await?;
                 }
-                Err(e) => return Err(e),
+                return Ok(());
             }
         } else {
             self.lease.fence().await?;
@@ -736,26 +738,11 @@ impl Pass<'_> {
         match self.import_item(path).await {
             Ok(()) => Ok(()),
             Err(e) => {
-                if e == Failure::Quota {
-                    let ext = &self.disk[path];
-                    self.limit = Some(if ext.folder { 0 } else { ext.size / 2 });
+                if e == Failure::Quota && self.room != Some(0) {
+                    self.room = Some(self.lease.import_room().await?);
                 }
                 self.isolate(path, e).await
             }
-        }
-    }
-
-    async fn can_import(&mut self, path: &str, size: u64) -> Checked<bool> {
-        match self.lease.check_import(size).await {
-            Ok(()) => Ok(true),
-            Err(Failure::Quota) => {
-                // No upload has started. Don't halve the attempted size
-                // for the next item, which might fit by a single byte.
-                self.blocked.insert(path, Some(Failure::Quota));
-                self.recheck = true;
-                Ok(false)
-            }
-            Err(e) => Err(e),
         }
     }
 
@@ -781,12 +768,6 @@ impl Pass<'_> {
         {
             return self.remember(path, folder.id, None, ext, [0; 32]).await;
         }
-        if self.full(&ext) {
-            // Both copies stay as they are until there is room.
-            self.recheck = true;
-            self.blocked.insert(path, Some(Failure::Quota));
-            return Ok(());
-        }
         if ext.folder {
             self.ensure_parent(path).await?;
             return Ok(());
@@ -795,8 +776,13 @@ impl Pass<'_> {
         // too large. An existing file may simply have a new timestamp,
         // or we may have committed it and lost the reply. Check those
         // digests first, even when no bytes remain in the quota.
-        let check_new = ext.size >= CHECK_QUOTA_FROM && prior.is_none() && remote.is_none();
-        if check_new && !self.can_import(path, ext.size).await? {
+        if prior.is_none()
+            && remote.is_none()
+            && (self.room == Some(0)
+                || ext.size >= CHECK_QUOTA_FROM && !self.fits(ext.size).await?)
+        {
+            self.blocked.insert(path, Some(Failure::Quota));
+            self.recheck = true;
             return Ok(());
         }
         let bytes = self.tree.read(path, &ext).await?;
@@ -1417,7 +1403,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         unsettled: first.unsettled,
         unnamed: first.unnamed,
         blocked: first.problems.clone(),
-        limit: None,
+        room: None,
         previous,
         view,
     };
