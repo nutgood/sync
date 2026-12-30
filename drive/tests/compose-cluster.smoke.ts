@@ -145,10 +145,10 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
     expect(link.startsWith(site + "/#setup=")).toBe(true);
     const page = await browser.newPage();
     const recovery = await register(page, link, "casey");
+    const gateway = () => compose("ps", "--status", "running", "--quiet", "gateway");
+    const original = gateway();
+    expect(original).not.toBe("");
     await test.step("add two APIs while a Drive tab is subscribed", async () => {
-      const gateway = () => compose("ps", "--status", "running", "--quiet", "gateway");
-      const original = gateway();
-      expect(original).not.toBe("");
       await expect.poll(async () => (await scrape(1))("fsync_realtime_subscriptions"),
         {timeout:30000}).toBeGreaterThan(0);
       env.SYNC_API_REPLICAS = "3";
@@ -223,6 +223,13 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
     expect(result.stderr.includes("uses S3")).toBe(true);
     expect(existsSync(backup)).toBe(false);
     await healthy(3);
+    await test.step("reduce the pool to one API without replacing the gateway", async () => {
+      env.SYNC_API_REPLICAS = "1";
+      up();
+      expect(gateway()).toBe(original);
+      await healthy(1);
+      await scrape(1);
+    });
     expect((await request.delete(admin + "/session", {headers})).status()).toBe(204);
   } finally {
     if (existsSync(store)) {
