@@ -25,9 +25,11 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
             // Pausing Drive cancels requests the system still wants.
             case "cancelled" where !cancelled: self = .serverUnavailable(key)
             case "key": self = .keyUnavailable(key)
-            // A deleted item still returns noSuchItem to Finder. It no
-            // longer needs a retry and must not delay a later outage.
-            case nil, "missing": self = .resolved(key)
+            // Finder still receives the original error. A final reply ends
+            // this request's retry even when the user must fix the file.
+            case nil, "missing", "page", "anchor", "stale", "collision", "invalid",
+                 "readonly", "encoding", "size", "diskFull", "cancelled":
+                self = .resolved(key)
             default: return nil
             }
         }
@@ -89,6 +91,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                   let query, let worker else { return false }
             let task = Task.detached(priority: .userInitiated) { [self] in
                 defer { lock.withLock { jobs[ticket] = nil } }
+                let fault: String?
                 do {
                     let answer = try await withTaskCancellationHandler {
                         try await process(worker, ticket, query, file)
@@ -96,16 +99,19 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                         Task { @MainActor in _ = try? await worker.call("cancelFinder", ["ticket": ticket]) }
                     }
                     reply(try JSONEncoder().encode(answer))
-                    if let result = Outcome(key, fault: answer.fault, cancelled: Task.isCancelled) {
-                        outcome(result)
-                    }
+                    fault = answer.fault
                 } catch is CancellationError {
                     reply(Data(#"{"fault":"cancelled"}"#.utf8))
+                    fault = "cancelled"
                 } catch where FinderWire.diskFull(error) {
                     reply(Data(#"{"fault":"diskFull"}"#.utf8))
+                    fault = "diskFull"
                 } catch {
                     reply(failed)
-                    outcome(.serverUnavailable(key))
+                    fault = "unavailable"
+                }
+                if let result = Outcome(key, fault: fault, cancelled: Task.isCancelled) {
+                    outcome(result)
                 }
             }
             jobs[ticket] = Job(task: task, saves: query.changesTree)

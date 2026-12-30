@@ -230,10 +230,14 @@ final class FinderRecoveryTests: XCTestCase {
             try await wait("large group") { releases == round + 1 }
         }
         XCTAssertEqual(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map { .seconds($0) })
-        // One file disappeared during the outage. All the others arrived.
+        // Some retries ended with a final error or a cancellation from
+        // Finder. None of these requests should delay the next group.
+        let finished = ["missing", "stale", "collision", "invalid", "readonly", "encoding",
+                        "size", "anchor", "page", "diskFull", "cancelled"]
         for i in 0..<128 {
             let key = FinderRetryKey("fetch", item: String(i))
-            let result = FinderHost.Outcome(key, fault: i == 127 ? "missing" : nil, cancelled: false)
+            let fault = i >= 128 - finished.count ? finished[127 - i] : nil
+            let result = FinderHost.Outcome(key, fault: fault, cancelled: fault == "cancelled")
             if case let .resolved(item)? = result { held.resolved(item) }
         }
         for i in 128..<256 { held.refused(FinderRetryKey("fetch", item: String(i))) }

@@ -138,7 +138,9 @@ final class RefusalTests: XCTestCase {
             XCTAssertEqual(reply, text)
         }
         XCTAssertEqual(keys.value, 1)
-        XCTAssertEqual(resolved.value, 2, "Both success and a missing item end a retry")
+        // Success, stale version, bad encoding, a full disk and a missing
+        // item are final. The other replies need the app or system to act.
+        XCTAssertEqual(resolved.value, 5)
         try Data().write(to: folder.appendingPathComponent("broken"))
         let failed = await ask()
         XCTAssertTrue(failed.contains("unavailable"))
