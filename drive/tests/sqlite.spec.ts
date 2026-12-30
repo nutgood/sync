@@ -500,7 +500,7 @@ async function captureWorker(page: Page) {
     };
   });
   let id=1_000_000;
-  return <K extends keyof Requests>(kind:K, data:Requests[K][0]) => page.evaluate(({id,action})=>
+  return <K extends keyof Requests>(kind:K, data:Requests[K][0], file?:Buffer) => page.evaluate(({id,action,bytes})=>
     new Promise<unknown>((resolve,reject)=>{
       const {worker,space}=(window as unknown as {databases:{worker:Worker; space:string}}).databases;
       worker.addEventListener("message",function reply({data}){
@@ -508,8 +508,9 @@ async function captureWorker(page: Page) {
         worker.removeEventListener("message",reply);
         if(data.error) reject(new Error(data.error)); else resolve(data.value);
       });
-      worker.postMessage({id,request:{op:"sql",space,action}});
-    }),{id:id++,action:{kind,...data}}) as Promise<Requests[K][1]>;
+      const blob=bytes ? new Blob([Uint8Array.from(bytes)]) : undefined;
+      worker.postMessage({id,request:{op:"sql",space,action},blob});
+    }),{id:id++,action:{kind,...data},bytes:file ? Array.from(file) : undefined}) as Promise<Requests[K][1]>;
 }
 
 test("a database with a broken trigger still opens and migrates, but a new one is refused",async({page,drive})=>{
@@ -549,6 +550,12 @@ END;`;
   await screenshot(page,"database-trigger");
   await button(page,"Open database").click();
   await expect(grid(page)).toContainText("new");
+  // An old database can still be exported. Importing the same schema into
+  // a fresh database has to pass the stricter creation check.
+  const file=await bytes(page,()=>button(page,"Export SQLite").click());
+  expect(file.data.subarray(0,16).toString()).toBe("SQLite format 3\0");
+  await expect(command("open",{name:"Copy",schema,create:true,import:true},file.data)).rejects.toThrow("would fail");
+  expect(await command("catalogue",{})).toHaveLength(1);
   await sql(page,"UPDATE nests SET state='visited'");
   await expect(dialog(page)).toContainText("Transaction saved");
   await sql(page,"UPDATE nests SET eggs=3");
