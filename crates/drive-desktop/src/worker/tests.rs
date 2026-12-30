@@ -532,6 +532,16 @@ fn incomplete_history_needs_attention_until_repaired() {
         assert_eq!(desk.worker.prev["historyIncomplete"], json!([home.id()]));
         assert!(desk.worker.prev["detail"].is_null());
         status.online = true;
+        desk.worker.creds.requested.set(true);
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "login");
+        assert!(desk.worker.prev["detail"].is_null());
+        desk.worker.creds.requested.set(false);
+        desk.worker.removed = true;
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "removed");
+        assert!(desk.worker.prev["detail"].is_null());
+        desk.worker.removed = false;
         status.faulted.push(home.id());
         desk.worker.emit_snapshot(true, status.clone()).unwrap();
         assert_eq!(desk.worker.prev["state"], "blocked");

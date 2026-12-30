@@ -201,7 +201,7 @@ impl Worker {
             } else {
                 // The native apps use detail before their state-specific
                 // instructions. Keep those instructions for urgent states.
-                (incomplete && !matches!(state, "update" | "blocked" | "paused" | "offline")).then_some(
+                (incomplete && matches!(state, "attention" | "checking" | "syncing" | "review")).then_some(
                     "This device can’t verify all earlier changes or create checkpoints for affected spaces. Drive will retry. If this continues, save unsent changes and check your files on another device before pairing a fresh copy of Drive.",
                 )
             }
