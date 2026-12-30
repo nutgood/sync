@@ -7,7 +7,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, truncate
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { diagnose, expect, inspectWorker, Instance, register, test } from "./fixtures";
+import { diagnose, expect, inspectWorker, Instance, readableHome, register, test } from "./fixtures";
 import { action, button, bytes, choose, dialog, dropItems, field, heading, newFolder, open, screenshot } from "./actions";
 import { relay } from "./benchmark/link";
 import { receive } from "./benchmark/download";
@@ -151,7 +151,9 @@ test("native folder, browser edits, outside changes and copy on conflict",async(
     await button(page,"Close").click();
     await button(page,"My drive").click();
     await expect(heading(page,"My drive")).toBeVisible();
-    await expect(page.getByText("End-to-end encrypted",{exact:true})).toBeVisible();
+    const privacy = page.locator(".privacy");
+    await expect(privacy).toBeVisible();
+    await expect(privacy).toHaveText(readableHome ? "Server-readable" : "End-to-end encrypted");
     await expect(open(page,"Guide.md")).toHaveCount(0);
     await page.goBack();
     await expect(open(page,"Guide.md")).toBeVisible();

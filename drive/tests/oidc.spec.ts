@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { nativeApp } from "./native-app";
 import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
 import { action, add, button, bytes, createLink, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
-import { inspectWorker, diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
+import { acknowledgeStorage, inspectWorker, diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
 const phrase=randomUUID();
@@ -160,6 +160,7 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
     const second=await browser.newPage();
     await second.goto(drive.origin);
     await authButton(second).click();
+    await acknowledgeStorage(second);
     await button(second,"Use recovery key").click();
     await field(second,"Recovery key").fill(recovery);
     await button(second,"Recover access").click();

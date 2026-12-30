@@ -18,6 +18,10 @@ the bundled host. It runs the portable tests in Node, then launches Playwright.
 Set `DRIVE_BROWSER=firefox` or `DRIVE_BROWSER=webkit` to exercise other engines.
 WebKit needs an active network interface even when all traffic stays on loopback.
 
+Run `FSYNC_TEST_PROFILE=plaintext ./drive.sh test` to repeat the browser
+tests with a server-readable home space. The default is end-to-end encryption.
+Tests that set their own space policy still use that policy.
+
 On a Mac, [build and test Drive.app](../../macOS/README.md#build-and-test) to check SwiftUI, folder notifications and the packaged helper. On Linux or macOS, `./drive.sh test tests/desktop.spec.ts` exercises the helper with the bundled website and a disposable account.
 
 | Scenario | What the test checks |

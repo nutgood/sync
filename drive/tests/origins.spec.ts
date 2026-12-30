@@ -2,7 +2,7 @@ import { unzipSync } from "fflate";
 import type { Request } from "@playwright/test";
 import { expectOfficeDownload } from "./office-download";
 import { button, field, add, bytes, choose, createLink, edit, heading, open, reloadDocument, screenshot, sync } from "./actions";
-import { expect, finishSetup, register, test } from "./fixtures";
+import { acknowledgeStorage, expect, finishSetup, register, test } from "./fixtures";
 import { split } from "./split";
 import { driveWeb } from "./drive-web";
 import { withLoopbackPorts } from "./ports";
@@ -186,6 +186,7 @@ test("operator and Drive OIDC callbacks return to their own origins", async ({ p
   try {
     await page.goto(server.setup);
     await button(page, "Continue with Northwind").click();
+    await acknowledgeStorage(page);
     await expect(heading(page, "Save your recovery key")).toBeVisible();
     expect(provider.lastAuthorization!.get("redirect_uri")).toBe(app + "/drive/oidc/callback");
     await finishSetup(page);

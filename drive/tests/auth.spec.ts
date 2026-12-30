@@ -1,4 +1,4 @@
-import { inspectWorker, credentials, diagnose, expect, finishSetup, register, test } from "./fixtures";
+import { readableHome, inspectWorker, credentials, diagnose, expect, finishSetup, register, test } from "./fixtures";
 import { button, heading, screenshot } from "./actions";
 
 test("setup, encrypted local replica, shared ownership and reload", async ({ drive, page, context }) => {
@@ -40,7 +40,10 @@ test("pairing can switch directly to recovery without another sign-in",async ({d
 
 test("lost account and home replies replay the same request once", async ({drive, page, context}) => {
   const attempts: number[] = [];
-  for (const [index, name] of ["accounts","spaces"].entries()) {
+  // The default host creates a space directly. The server-readable
+  // fixture advertises space policies and binds the home in one request.
+  const home = readableHome ? "me/homes" : "spaces";
+  for (const [index, name] of ["accounts", home].entries()) {
     let key: string | undefined;
     let body: Buffer | null;
     attempts[index] = 0;
