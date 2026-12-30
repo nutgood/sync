@@ -7,8 +7,8 @@ navigation paths while the available width changes.
 
 ## Try the simulator build
 
-Use an Apple silicon Mac with Xcode 27.2, an installed iOS 27.2 Simulator
-runtime, Rust and the simulator target. The release app has no test
+Use an Apple silicon Mac with Xcode 27, an iOS 27 Simulator runtime,
+Rust and the simulator target. The release app has no test
 account, bundled server or embedded sign-in credentials.
 
 ```sh
@@ -109,7 +109,9 @@ to anyone who can read the app's storage.
 ## Reproduce the integration test
 
 The tests use Python 3 and `jq`. Run `./iOS/test.sh both` for iPhone 17 Pro
-and iPhone Duo with the two 27.2 runtimes installed. Use `all` to also
+and iPhone Duo with both Simulator images installed. The script picks
+the newest available iOS 27 runtime for each device. The Duo uses its own
+image, which can have a different minor version. Use `all` to also
 exercise the regular-width layout on iPad mini. You can select several
 models, such as `./iOS/test.sh duo tablet`, and build the app just once.
 The tablet test also switches between the sidebar

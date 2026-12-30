@@ -12,11 +12,11 @@ PHONE = "iOS-27-2"
 DUO = "iOS-27-2-iPhone19-4"
 
 
-def select(text):
+def select(text, *model):
     with tempfile.TemporaryDirectory() as folder:
         runtimes = Path(folder) / "runtimes.json"
         runtimes.write_text(text)
-        return subprocess.run(["bash", SCRIPT, runtimes], capture_output=True, text=True,
+        return subprocess.run(["bash", SCRIPT, runtimes, *model], capture_output=True, text=True,
                               env={"PATH": os.environ["PATH"]})
 
 
@@ -39,6 +39,27 @@ class Selection(unittest.TestCase):
             result = select(runtimes)
             self.assertEqual((result.returncode, result.stdout.split()), (0, ["iphone", "tablet"]))
             self.assertIn("::warning::Skipped duo", result.stderr)
+
+    def test_newest_runtime_for_each_device(self):
+        prefix = "com.apple.CoreSimulator.SimRuntime."
+        available = [
+            PHONE, DUO, "iOS-27-3-iPhone19-4", "iOS-27-9", "iOS-27-10", "iOS-27-10-1",
+            "iOS-27-9-7", "iOS-26-20", "iOS-28-0", "iOS-27-11-iPhone20-4", "tvOS-27-90",
+        ]
+        rows = [{"identifier": prefix + name, "isAvailable": True} for name in available]
+        rows.append({"identifier": prefix + "iOS-27-11", "isAvailable": False})
+        data = json.dumps({"runtimes": rows})
+        for model in ("iphone", "tablet", "duo", "duo-inner"):
+            result = select(data, model)
+            expected = "iOS-27-3-iPhone19-4" if model.startswith("duo") else "iOS-27-10-1"
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, prefix + expected))
+
+    def test_never_substitute_an_incompatible_runtime(self):
+        for data, model in [(installed(duo=True), "iphone"), (installed(phone=True), "duo"),
+                            (installed(phone=True), "duo-inner"), (installed(phone=True), "wrong")]:
+            result = select(data, model)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
 
     def test_no_iphone_fails(self):
         for runtimes in [installed(), installed(duo=True), installed(phone=False), installed(old=True), "", "{}"]:

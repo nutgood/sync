@@ -37,7 +37,10 @@ test_name=auth::interop::native_ios_roundtrip
 export DRIVE_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/drive"
 export DRIVE_IOS_SCREENSHOTS="${DRIVE_IOS_SCREENSHOTS:-$PWD/iOS/build/screenshots}"
 mkdir -p "$DRIVE_IOS_SCREENSHOTS"
+runtimes=$(xcrun simctl list runtimes --json)
 for phone in "${phones[@]}"; do
+    runtime=$(./iOS/Scripts/models.sh - "$phone" <<< "$runtimes")
+    echo "Testing $phone with $runtime"
     (
         case "$phone" in
             tablet)
@@ -48,14 +51,13 @@ for phone in "${phones[@]}"; do
                         sub(/^.*\.SimDeviceType\./, ""); sub(/\)$/, ""); print; found=1
                     }')
                 [[ $device =~ ^iPad-mini-[A-Za-z0-9.-]+$ ]] || exit 1
-                runtime=iOS-27-2
                 ;;
-            duo|duo-inner) device=iPhone-Duo; runtime=iOS-27-2-iPhone19-4 ;;
-            iphone) device=iPhone-17-Pro; runtime=iOS-27-2 ;;
+            duo|duo-inner) device=iPhone-Duo ;;
+            iphone) device=iPhone-17-Pro ;;
         esac
         name="Drive test $(uuidgen)"
         udid=$(xcrun simctl create "$name" \
-            "com.apple.CoreSimulator.SimDeviceType.$device" "com.apple.CoreSimulator.SimRuntime.$runtime")
+            "com.apple.CoreSimulator.SimDeviceType.$device" "$runtime")
         [[ $udid =~ ^[A-Fa-f0-9-]{36}$ ]] || exit 1
         # shellcheck disable=SC2329 # called by the subshell EXIT trap
         cleanup() {
@@ -76,4 +78,5 @@ for phone in "${phones[@]}"; do
     if [[ $phone == tablet ]]; then
         xcrun --sdk macosx swift iOS/Tests/headers.swift "$DRIVE_IOS_SCREENSHOTS"
     fi
+    printf 'Passed %s on %s\n' "$phone" "${runtime##*.}" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
 done
