@@ -735,6 +735,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
+    fn relay_cleanup_rechecks_a_stall_after_waiting_for_the_pool() {
+        let db = open(1, pool::IO);
+        let horizon = db.relay_snapshot().unwrap();
+        thread::scope(|scope| {
+            let only = db.get().unwrap();
+            let baseline = db.epoch.receiver_count();
+            let cleanup = scope.spawn(|| db.expire_relay(&horizon, 1));
+            // Checkout subscribes to the admission before waiting for a
+            // connection. The worker has passed the first check by then.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while db.epoch.receiver_count() == baseline {
+                assert!(Instant::now() < deadline, "cleanup did not queue");
+                thread::sleep(Duration::from_millis(1));
+            }
+            db.standby.interrupt();
+            assert!(db.standby.check(|| Verdict::Stalled).is_err());
+            drop(only);
+            assert!(matches!(cleanup.join().unwrap(), Err(StoreError::PoolBusy)));
+        });
+        expire_backoff(&db.standby);
+        assert_eq!(db.expire_relay(&horizon, 1).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a disposable FSYNC_TEST_DATABASE_URL_FILE"]
     fn a_write_is_refused_once_its_admission_is_gone() {
         let db = open(1, pool::IO);
         // Binding a session retires earlier connections of the same store.

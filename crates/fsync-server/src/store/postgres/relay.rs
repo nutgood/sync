@@ -13,7 +13,9 @@ impl PostgresStore {
 
     pub(crate) fn expire_relay(&self, horizon: &str, limit: i64) -> Result<u64> {
         self.guarded_write(|| {
-            self.get()?.execute(
+            let mut conn = self.get()?;
+            self.recheck(&mut conn)?;
+            conn.execute(
                 "DELETE FROM fsync_relay WHERE id IN (
                  SELECT id FROM fsync_relay
                   WHERE created < statement_timestamp() - interval '90 seconds'
