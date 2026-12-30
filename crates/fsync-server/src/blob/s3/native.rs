@@ -273,6 +273,24 @@ fn insert(
     };
     let marker = slash && size == 0;
     let usable = ordinary(prefix, path).is_ok();
+    // Public objects are listed first. Only a zero-byte entry in Sync's
+    // private directory index can yield to a file at the exact same path.
+    // Public slash keys and children under either prefix still collide.
+    if is_dir
+        && usable
+        && !slash
+        && size == 0
+        && watch.is_none()
+        && listing.files.get(path).is_some_and(|old| !old.folder)
+    {
+        match file(size, tag) {
+            Ok(marker) => {
+                listing.markers.insert(path.into(), marker.tag);
+            }
+            Err(e) => listing.reject(path, e),
+        }
+        return Ok(());
+    }
     let revision = if is_dir || marker {
         Ok(directory())
     } else {
@@ -485,12 +503,18 @@ impl Keys {
     }
 
     pub async fn confirm_missing(&self, path: &str) -> Checked<()> {
-        self.confirm(path, None).await
+        self.confirm(path, None, None, false).await
     }
 
     /// Check both key spaces. A file can coexist with a prefix of the
     /// same name on S3, in which case neither may replace the other.
-    pub async fn confirm(&self, path: &str, expected: Option<&Revision>) -> Checked<()> {
+    pub async fn confirm(
+        &self,
+        path: &str,
+        expected: Option<&Revision>,
+        private: Option<&str>,
+        confirmed: bool,
+    ) -> Checked<()> {
         self.store.check().await.map_err(|_| Failure::Identity)?;
         let _slot = self
             .store
@@ -512,13 +536,18 @@ impl Keys {
         let want_folder = expected.is_some_and(|e| e.folder);
         let marker = ordinary(&self.dirs, path)?;
         match self.store.objects.head(&marker).await {
-            Err(Error::NotFound { .. }) => {}
+            Err(Error::NotFound { .. }) if private.is_none() => {}
             Ok(_) if want_folder => return Ok(()),
-            Ok(_) => return Err(Failure::Changed),
+            Ok(meta)
+                if want_file.is_some()
+                    && meta.size == 0
+                    && private.is_some()
+                    && meta.e_tag.as_deref() == private => {}
+            Ok(_) | Err(Error::NotFound { .. }) => return Err(Failure::Changed),
             Err(_) => return Err(Failure::Unavailable),
         }
-        for (root, key) in [(&self.files, key), (&self.dirs, marker)] {
-            let inside = self.inside(root, &key).await?;
+        for (root, key) in [(&self.files, &key), (&self.dirs, &marker)] {
+            let inside = self.inside(root, key).await?;
             if inside.contents || inside.marker.is_some() {
                 return if want_folder {
                     Ok(())
@@ -528,10 +557,12 @@ impl Keys {
             }
         }
         if want_folder {
-            Err(Failure::Changed)
-        } else {
-            Ok(())
+            return Err(Failure::Changed);
         }
+        if confirmed && let Some(tag) = private {
+            self.wire.request(&marker, Some(tag), None).await?;
+        }
+        Ok(())
     }
 
     pub async fn read(&self, path: &str, expected: &Revision) -> Checked<Staged> {

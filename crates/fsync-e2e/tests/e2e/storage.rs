@@ -2101,6 +2101,55 @@ async fn bucket_type_replacements(
     }
     let id = space.id();
     use crate::util::read;
+    for name in ["Made in Drive", "Kept"] {
+        let path = format!("/{name}");
+        if name == "Kept" {
+            volume
+                .write(id, "Kept/Child", Some(b"child".to_vec()))
+                .await;
+            published(env, space).await;
+            device.flush().await;
+            space
+                .node("/Kept/Child")
+                .await
+                .unwrap()
+                .unwrap()
+                .delete()
+                .await
+                .unwrap();
+        } else {
+            space.mkdir(&path).await.unwrap();
+        }
+        device.flush().await;
+        published(env, space).await;
+        assert_eq!(
+            volume.read_in(id, "directories", name).await,
+            Some(Vec::new())
+        );
+        let folder = space.node(&path).await.unwrap().unwrap();
+        volume.write(id, name, Some(b"outside".to_vec())).await;
+        let first = native_scan(env, space).await;
+        assert!(first.issues.is_empty(), "{first:?}");
+        device.flush().await;
+        assert_eq!(space.node(&path).await.unwrap().unwrap().id(), folder.id());
+        assert!(volume.read_in(id, "directories", name).await.is_some());
+        published(env, space).await;
+        device.flush().await;
+        assert_eq!(read(space, &path).await.unwrap(), b"outside");
+        assert!(volume.read_in(id, "directories", name).await.is_none());
+        space
+            .node(&path)
+            .await
+            .unwrap()
+            .unwrap()
+            .delete()
+            .await
+            .unwrap();
+        device.flush().await;
+        published(env, space).await;
+        assert!(volume.read(id, name).await.is_none());
+    }
+
     let mut previous = "Report";
     volume
         .write(id, previous, Some(previous.as_bytes().to_vec()))

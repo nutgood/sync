@@ -218,7 +218,11 @@ continue to sync.
 
 In S3, a folder may exist only because it contains a file. When
 you remove the last file in Drive, Sync saves a private directory record
-so the empty folder stays in Drive.
+so the empty folder stays in Drive. If you later upload a file at that
+exact key, Sync checks both listings again before removing its private
+record. A public folder marker (a key ending in `/`) or any remaining child
+keeps the folder in use. Sync reports the collision and leaves both sides
+alone.
 
 Drive documents and separately shared folders never appear in the tree.
 If someone removes a folder that still holds one, Sync moves the missing

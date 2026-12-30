@@ -882,7 +882,7 @@ impl Pass<'_> {
     /// A different kind of item at the same external path means the old
     /// item disappeared. Confirm this just like an ordinary deletion, then
     /// let import create the new item with its own identity.
-    async fn replacements(&mut self) -> Checked<()> {
+    async fn replacements(&mut self, mut markers: BTreeMap<String, String>) -> Checked<()> {
         let paths: Vec<_> = self
             .previous
             .iter()
@@ -895,6 +895,10 @@ impl Pass<'_> {
             .collect();
         let mut selected = vec![];
         for (path, seen, id) in paths {
+            let marker = markers.remove(&path);
+            if seen && marker.is_some() {
+                self.lease.fence().await?;
+            }
             let uncertain = self.covers(&path)
                 || self.below(&path)
                 || self.unsettled.contains("")
@@ -905,7 +909,7 @@ impl Pass<'_> {
                     .insert(path, (!uncertain).then_some(Failure::Collision));
             } else if let Err(e) = self
                 .tree
-                .confirm_replacement(&path, &self.disk[&path])
+                .confirm_replacement(&path, &self.disk[&path], marker.as_deref(), seen)
                 .await
             {
                 self.isolate(&path, e).await?;
@@ -916,6 +920,30 @@ impl Pass<'_> {
                 self.set_missing(&path, true).await?;
                 self.recheck = true;
                 self.blocked.insert(path, None);
+            }
+        }
+        // A folder renamed or removed in Drive no longer needs a marker.
+        // In this case there is no folder to move to Trash. Still confirm
+        // the file and both prefixes before removing anything.
+        for (path, tag) in markers {
+            if self.covers(&path)
+                || self.below(&path)
+                || self
+                    .view
+                    .live
+                    .get(&path)
+                    .is_some_and(|r| r.kind == NodeKind::Folder)
+            {
+                self.blocked.insert(path, Some(Failure::Collision));
+                continue;
+            }
+            self.lease.fence().await?;
+            if let Err(e) = self
+                .tree
+                .confirm_replacement(&path, &self.disk[&path], Some(&tag), true)
+                .await
+            {
+                self.isolate(&path, e).await?;
             }
         }
         self.trash(selected).await
@@ -1394,6 +1422,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     // Sync head are all still checked. Skip only redundant replica work.
     if let Some((seq, saved)) = lease.last
         && first.unsettled.is_empty()
+        && first.markers.is_empty()
         && fingerprint(&first)? == saved
     {
         return Ok(Scan {
@@ -1424,7 +1453,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         // The new names may match items which were renamed on both sides.
         pass.moves().await?;
     }
-    pass.replacements().await?;
+    pass.replacements(first.markers).await?;
     pass.import().await?;
     pass.deletions().await?;
     pass.export().await?;
@@ -1442,6 +1471,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     let quiet = !pass.recheck
         && visible
         && last.unsettled.is_empty()
+        && last.markers.is_empty()
         && last.files == pass.disk
         && last.problems == first.problems;
     Ok(Scan {

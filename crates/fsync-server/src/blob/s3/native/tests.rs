@@ -407,6 +407,47 @@ async fn unusable_keys_are_reported_beside_a_usable_tree() {
 }
 
 #[tokio::test]
+async fn only_an_empty_private_marker_can_yield_to_a_file() {
+    let bucket = Bucket::with(Some(2), &[]);
+    let (_dir, keys) = open_at(bucket.clone(), Some("team")).await;
+    let private = |path| format!("{}/{path}", keys.dirs);
+    for path in ["ok", "public", "child", "nested", "bad", "changed", "late"] {
+        keys.mkdir(path).await.unwrap();
+        bucket.put(&format!("team/{path}"), "data");
+    }
+    bucket.put("team/public/", "");
+    bucket.put("team/child/sub", "child");
+    bucket.put(&private("nested/sub"), "");
+    bucket.put(&private("bad"), "unexpected");
+    let listing = keys.list(None).await.unwrap();
+    for path in ["public", "child", "nested", "bad"] {
+        assert!(listing.problems.covers(path), "{path}");
+        assert!(!listing.markers.contains_key(path));
+        assert!(bucket.has(&private(path)));
+    }
+    assert!(!listing.is_complete());
+    // A concurrent change between listing and the point check must
+    // prevent retirement, even if it only added a child.
+    bucket.put("team/late/new", "new");
+    bucket.put(&private("changed"), "updated");
+    for path in ["ok", "late", "changed"] {
+        let item = &listing.files[path];
+        let tag = &listing.markers[path];
+        assert!(!item.folder);
+        if path == "ok" {
+            keys.confirm(path, Some(item), Some(tag), false)
+                .await
+                .unwrap();
+            assert!(bucket.has(&private(path)));
+        }
+        let result = keys.confirm(path, Some(item), Some(tag), true).await;
+        assert_eq!(result.is_ok(), path == "ok", "{path}: {result:?}");
+        assert_eq!(bucket.has(&private(path)), path != "ok");
+        assert!(bucket.has(&format!("team/{path}")));
+    }
+}
+
+#[tokio::test]
 async fn removing_a_folder_removes_its_marker_and_nothing_else() {
     let bucket = Bucket::with(
         None,

@@ -265,6 +265,9 @@ pub(crate) fn relocate<T>(map: &mut BTreeMap<String, T>, old: &str, new: &str) -
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Listing {
     pub files: Snapshot,
+    /// File paths which also have Sync's private empty-folder marker.
+    /// A replacement needs to check and retire that exact marker.
+    pub markers: BTreeMap<String, String>,
     /// These paths exist. Nothing is known about them or their contents.
     pub problems: Blocked,
     /// Folders that never held still. Their entries are real, but a name
@@ -281,12 +284,12 @@ impl Listing {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.problems.is_empty() && self.unsettled.is_empty()
+        self.problems.is_empty() && self.unsettled.is_empty() && self.markers.is_empty()
     }
 
     /// For callers that need every entry, such as an import review.
     pub fn complete(self) -> Checked<Snapshot> {
-        if !self.problems.is_empty() {
+        if !self.problems.is_empty() || !self.markers.is_empty() {
             return Err(Failure::Incomplete);
         }
         if !self.unsettled.is_empty() {
@@ -300,6 +303,7 @@ impl Listing {
         if !self.problems.is_empty() {
             let problems = &self.problems;
             self.files.retain(|path, _| !problems.covers(path));
+            self.markers.retain(|path, _| self.files.contains_key(path));
         }
     }
 }
@@ -680,11 +684,17 @@ impl Tree {
 
     /// Independently check the occupant before retiring an item of the
     /// opposite kind. A list alone can be stale or incomplete.
-    pub async fn confirm_replacement(&self, path: &str, expected: &Revision) -> Checked<()> {
+    pub async fn confirm_replacement(
+        &self,
+        path: &str,
+        expected: &Revision,
+        marker: Option<&str>,
+        confirmed: bool,
+    ) -> Checked<()> {
         match self {
             #[cfg(target_os = "linux")]
             Self::Disk(f) => f.confirm_replacement(path, expected),
-            Self::S3(s) => s.confirm(path, Some(expected)).await,
+            Self::S3(s) => s.confirm(path, Some(expected), marker, confirmed).await,
         }
     }
 
