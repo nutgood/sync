@@ -8,6 +8,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+// Servers from the first v3 rollout advertised 3 in the original field.
+// Always require support for additions and request only a version we know.
+fn follow_version(additions: Option<u16>, preparing: Option<u16>) -> u16 {
+    match additions {
+        Some(v) if v >= FollowWithReferences::ADDITIONS => v
+            .max(preparing.unwrap_or_default())
+            .min(FollowWithReferences::PREPARING),
+        _ => VERSION,
+    }
+}
+
 /// Readers that replay the same SDK journal share its validity. Revocation
 /// must hide every open copy without invalidating unrelated subscriptions.
 /// No handles are kept alive by the registry.
@@ -1116,10 +1127,8 @@ impl Subscription {
         let mut compact = self.compact();
         let reuse = lib.page_references()?;
         let mut version = if reuse && self.progress.complete && !self.restart {
-            match lib.inner.api.instance()?.limits.shared_ref_additions {
-                Some(v @ (FollowWithReferences::ADDITIONS | FollowWithReferences::PREPARING)) => v,
-                _ => VERSION,
-            }
+            let limits = &lib.inner.api.instance()?.limits;
+            follow_version(limits.shared_ref_additions, limits.shared_ref_preparing)
         } else {
             VERSION
         };
@@ -1698,5 +1707,21 @@ impl SharedCollection {
     /// Signed metadata head for local compare-and-set.
     pub fn revision(&self) -> Hash32 {
         self.signed.statement.digest()
+    }
+}
+
+#[test]
+fn follow_version_requires_additions_and_caps_future_servers() {
+    for (additions, preparing, expected) in [
+        (None, None, 1),
+        (None, Some(3), 1),
+        (Some(1), Some(3), 1),
+        (Some(2), None, 2),
+        (Some(2), Some(3), 3),
+        (Some(3), None, 3),
+        (Some(2), Some(4), 3),
+        (Some(4), None, 3),
+    ] {
+        assert_eq!(follow_version(additions, preparing), expected);
     }
 }

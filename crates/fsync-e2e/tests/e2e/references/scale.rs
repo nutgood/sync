@@ -470,7 +470,8 @@ fn adding_photos() {
             .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
                 let mut doc: fsync_proto::api::InstanceDocument =
                     serde_json::from_slice(&resp.body).unwrap();
-                assert!(doc.limits.shared_ref_additions.take().is_some());
+                assert_eq!(doc.limits.shared_ref_additions.take(), Some(2));
+                assert_eq!(doc.limits.shared_ref_preparing.take(), Some(3));
                 resp.body = serde_json::to_vec(&doc).unwrap();
                 Action::Done
             });

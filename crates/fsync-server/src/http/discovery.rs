@@ -75,7 +75,12 @@ pub fn instance_document(st: &AppState) -> InstanceDocument {
                 .cfg
                 .shared_ref_grants
                 .then_some(fsync_proto::references::VERSION),
+            // The first readers compare this field with exactly 2.
             shared_ref_additions: st
+                .cfg
+                .shared_ref_grants
+                .then_some(fsync_proto::references::FollowWithReferences::ADDITIONS),
+            shared_ref_preparing: st
                 .cfg
                 .shared_ref_grants
                 .then_some(fsync_proto::references::FollowWithReferences::PREPARING),

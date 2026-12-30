@@ -2226,7 +2226,15 @@ fn added_links_keep_the_view_while_a_new_photo_waits_for_delivery() {
             .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
                 let mut doc: fsync_proto::api::InstanceDocument =
                     serde_json::from_slice(&resp.body).unwrap();
-                doc.limits.shared_ref_additions = Some(FollowWithReferences::ADDITIONS);
+                // V2 readers check for exactly 2, even on an upgraded server.
+                assert_eq!(
+                    doc.limits.shared_ref_additions,
+                    Some(FollowWithReferences::ADDITIONS)
+                );
+                assert_eq!(
+                    doc.limits.shared_ref_preparing.take(),
+                    Some(FollowWithReferences::PREPARING)
+                );
                 resp.body = serde_json::to_vec(&doc).unwrap();
                 Action::Done
             });
@@ -2473,6 +2481,10 @@ fn added_links_require_negotiation_and_respect_the_collection_filter() {
                     serde_json::from_slice(&resp.body).unwrap();
                 assert_eq!(
                     doc.limits.shared_ref_additions.take(),
+                    Some(FollowWithReferences::ADDITIONS)
+                );
+                assert_eq!(
+                    doc.limits.shared_ref_preparing.take(),
                     Some(FollowWithReferences::PREPARING)
                 );
                 resp.body = serde_json::to_vec(&doc).unwrap();

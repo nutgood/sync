@@ -2400,9 +2400,12 @@ from the draft calls. Omitting it retains ordinary private replication.
 A server advertises `limits.shared_refs = 1` for indexed relationships.
 `shared_ref_grants = 1` additionally allows read grants. `shared_ref_batch`
 is the maximum number of import rows, at most 32. `shared_ref_pages = 1`
-permits repeated records within a feed page. `shared_ref_additions` gives
-the highest supported wrapper for adding links. Version 2 requires a
-completed key delivery. Version 3 also accepts links awaiting delivery.
+permits repeated records within a feed page. Keep `shared_ref_additions = 2`
+for readers that require completed key delivery and compare this field
+with exactly 2. With that option enabled, `shared_ref_preparing = 3`
+advertises the highest follow wrapper that accepts links awaiting delivery.
+Use the highest mutually supported version. Readers may also accept
+`shared_ref_additions = 3` from the first version 3 servers.
 `shared_ref_query = 1` enables comparisons. A missing option confers no support. Reject unsupported versions,
 unknown command tags and undeclared clear fields. Require a separate explicit
 owner decision before disclosing a graph or expanding a declaration.
