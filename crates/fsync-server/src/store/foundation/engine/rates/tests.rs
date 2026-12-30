@@ -10,6 +10,17 @@ fn full(rate: Rate) -> Bucket {
     }
 }
 
+// The first grant can reserve one or two requests depending on the
+// interval between debits. Check the balance against the actual hold.
+fn check_initial_debit(debit: &[u8], rate: Rate, requests: usize) -> Result<()> {
+    assert_eq!(debit.len(), 56);
+    let bucket = Bucket::parse(debit)?;
+    let reserved = u64::from_be_bytes(*debit.last_chunk().unwrap());
+    assert!((1..=2).contains(&reserved));
+    assert!(bucket.tokens <= rate.burst - requests as f64 - reserved as f64);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires FSYNC_TEST_FDB_CLUSTER_FILE"]
 fn prepaid_traffic_still_checks_the_persisted_balance_and_admission() -> Result<()> {
@@ -17,44 +28,41 @@ fn prepaid_traffic_still_checks_the_persisted_balance_and_admission() -> Result<
     let a = membership::Admission::new(None)?;
     store.pulse(&a, true, true)?;
     store.bind(&a, Instant::now())?;
-    let id = [17; 32];
     let rate = Rate::new(50., 200.);
-    let key = store.key(RATE, &[&[0u8][..], &id].concat());
-    let protected = store.key(RATE, &[&[1u8][..], &id].concat());
-    let charge = |kind| store.charge(&mut [(id, rate)], 1., kind, 1);
+    let charge = |id, kind| store.charge(&mut [(id, rate)], 1., kind, 1);
     let read = |key: &[u8]| get(&store.begin()?, key).map(Option::unwrap);
 
     let charged = Charge::Charged {
         granted: 1,
         retry_after: Duration::ZERO,
     };
-    assert_eq!(charge(Budget::Traffic)?, charged);
-    assert_eq!(read(&key)?.len(), 32);
-
-    // Allow another window if a slow commit already passed its
-    // reservation cutoff. At least one grant must skip a debit.
-    let mut observed = false;
-    for _ in 0..12 {
+    // A permit that expires unused suppresses grants for four seconds.
+    // Try a fresh bucket if the commit took us past the 250 ms window.
+    let mut observed = None;
+    for index in 0..4 {
+        let id = [17 + index; 32];
+        let key = store.key(RATE, &[&[0u8][..], &id].concat());
+        assert_eq!(charge(id, Budget::Traffic)?, charged);
+        assert_eq!(read(&key)?.len(), 32);
+        assert_eq!(charge(id, Budget::Traffic)?, charged);
         let debit = read(&key)?;
         let before = store.activity();
-        match charge(Budget::Traffic)? {
+        match charge(id, Budget::Traffic)? {
             Charge::Prepaid(1) => {
                 let after = store.activity();
                 assert_eq!(after.traffic_commits, before.traffic_commits);
                 assert_eq!(after.prepaid_grants, before.prepaid_grants + 1);
-                assert_eq!(debit.len(), 56);
-                assert!(Bucket::parse(&debit)?.tokens <= rate.burst - 3.);
+                check_initial_debit(&debit, rate, 1)?;
                 assert_eq!(read(&key)?, debit);
-                observed = true;
+                observed = Some((id, key));
                 break;
             }
             other => assert_eq!(other, charged),
         }
     }
-    assert!(
-        observed,
-        "no live permit in twelve consecutive charge attempts"
-    );
+    let (id, key) = observed.expect("no live permit in four fresh traffic buckets");
+    let protected = store.key(RATE, &[&[1u8][..], &id].concat());
+    let charge = |kind| charge(id, kind);
     // Removing the persisted balance also invalidates any unspent
     // credits. This call must establish a new bucket from scratch.
     store.retry(|tx| {
@@ -466,6 +474,9 @@ fn size_a_grant_to_the_local_pace_and_available_balance() {
             Some((&cache, &key)),
         );
         assert_eq!(b.tokens, balance - (requests + reserved) as f64);
+        if reserved > 0 {
+            check_initial_debit(&b.bytes(), rate, requests).unwrap();
+        }
         if let Some(update) = grant {
             cache.finish(key, update, &Ok(()));
         }
