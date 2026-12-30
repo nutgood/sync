@@ -8,8 +8,9 @@
 use super::{base_state, rebase};
 use crate::error::Error;
 use crate::events::Event;
-use crate::host::WriteBatch;
+use crate::host::{StoreError, WriteBatch};
 use crate::inner::{Inner, SpaceCell, SpaceState, Wake};
+use crate::keyring::keys::Deriver;
 use crate::store::{SpaceRecord, cbor_record, meta_key, put_rec, seq_key, table};
 use crate::tree::VerifiedTree;
 use fsync_proto::codec::from_slice;
@@ -71,26 +72,82 @@ pub(crate) async fn current(inner: &Inner, cell: &SpaceCell) -> Result<bool, Err
     Ok(current)
 }
 
+/// The stored tree now follows this build's rules, whether it was replayed or
+/// replaced. No earlier failure to get there matters any more.
+pub(super) fn replayed(inner: &Inner, cell: &SpaceCell) {
+    cell.rules_current.set(true);
+    cell.rebuild_failed.set(None);
+    inner.checkpoint_wait(cell, None);
+}
+
+/// A replay that lacked something this device does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Failed {
+    at: u64,
+    times: u32,
+    /// Another keyring entry, key or base can make the next attempt succeed.
+    with: (i64, Option<u32>, Option<ManifestId>),
+}
+
+impl Failed {
+    fn now(inner: &Inner, cell: &SpaceCell) -> Self {
+        let rec = cell.rec.borrow();
+        Failed {
+            at: inner.now_ms(),
+            times: 1,
+            with: (
+                rec.keyring_n,
+                Deriver::new(inner).first_obtainable(&cell.id),
+                rec.tree_base.map(|b| b.cp_id),
+            ),
+        }
+    }
+
+    /// The replay can be as long as the log, and usually nothing brings the
+    /// missing part back. Wait a minute at first and about half an hour later.
+    fn holds(&self, now: &Failed) -> bool {
+        let wait = crate::config::DOCUMENT_RETRY_MS << (self.times - 1).min(5);
+        self.with == now.with && now.at.abs_diff(self.at) < wait
+    }
+}
+
 /// Called with the space mutex held, before the tree is extended, signed
 /// against or sealed. A failure leaves the previous tree readable. Returns
 /// `false` if this device no longer has what it takes to rebuild. It then
 /// keeps its tree and must not write a checkpoint of it.
+///
+/// Every pull and every served record gets here. Only a checkpoint that
+/// someone `requested` repeats a replay that failed a moment ago.
 pub(crate) async fn refresh(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut SpaceState,
+    requested: bool,
 ) -> Result<bool, Error> {
     crate::log::settle_commit(inner, cell, st).await?;
     if current(inner, cell).await? {
         return Ok(true);
     }
-    match rebuild(inner, cell, st).await {
-        Ok(()) => {
-            inner.checkpoint_wait(cell, None);
-            Ok(true)
+    let mut failed = Failed::now(inner, cell);
+    let last = cell.rebuild_failed.get();
+    if !requested {
+        if let Some(e) = cell.recent_checkpoint_stop(failed.at) {
+            return Err(e);
         }
-        Err(e) if missing(&e) => {
-            cell.rebuild_tried.set(Some(inner.now_ms()));
+        if last.is_some_and(|last| last.holds(&failed)) {
+            return Ok(false);
+        }
+    }
+    match rebuild(inner, cell, st).await {
+        Ok(()) => Ok(true),
+        // A damaged local record is as good as a missing one. Older builds
+        // never read it again, and it must not stop the other spaces.
+        Err(e) if missing(&e) || matches!(e, Error::Store(StoreError::Corrupt(_))) => {
+            if let Some(last) = last.filter(|last| last.with == failed.with) {
+                failed.times = last.times.saturating_add(1);
+            }
+            cell.rebuild_failed.set(Some(failed));
+            inner.checkpoint_wait(cell, None);
             Ok(false)
         }
         Err(e) => {
@@ -98,31 +155,6 @@ pub(crate) async fn refresh(
             Err(e)
         }
     }
-}
-
-/// As [`refresh`] for served records. The space list and the retry timer
-/// pull the whole space. A push in between must not repeat a stopped replay.
-pub(crate) async fn before_records(
-    inner: &Inner,
-    cell: &SpaceCell,
-    st: &mut SpaceState,
-) -> Result<(), Error> {
-    crate::log::settle_commit(inner, cell, st).await?;
-    if current(inner, cell).await? {
-        return Ok(());
-    }
-    let now = inner.now_ms();
-    if let Some(e) = cell.recent_checkpoint_stop(now) {
-        return Err(e);
-    }
-    if cell
-        .rebuild_tried
-        .get()
-        .is_some_and(|at| now.abs_diff(at) < crate::config::DOCUMENT_RETRY_MS)
-    {
-        return Ok(());
-    }
-    refresh(inner, cell, st).await.map(|_| ())
 }
 
 /// Neither a retry nor waiting brings these back.
@@ -150,7 +182,7 @@ async fn rebuild(inner: &Inner, cell: &SpaceCell, st: &mut SpaceState) -> Result
         let mut b = WriteBatch::default();
         mark(&mut b, &cell.id, &rec);
         inner.db.commit(b).await?;
-        cell.rules_current.set(true);
+        replayed(inner, cell);
         return Ok(());
     }
     let state = base_state(inner, cell).await?;

@@ -85,6 +85,11 @@ struct Upgrade {
 
 /// The laptop's old build recorded the phone's edit "two " as invalid.
 fn rejected_edit() -> Upgrade {
+    rejected_edit_then(|_| {})
+}
+
+/// `more` happens on the phone before the laptop's old build syncs.
+fn rejected_edit_then(more: impl FnOnce(&Space)) -> Upgrade {
     let (srv, store, sync, space) = laptop();
     let doc = block_on(space.doc("/plan")).unwrap();
     type_text(&doc, "one");
@@ -93,6 +98,7 @@ fn rejected_edit() -> Upgrade {
     let there = block_on(phone.space_by_id(space.id())).unwrap();
     type_text(&block_on(there.doc("/plan")).unwrap(), "two ");
     let update = queued(&there);
+    more(&there);
     block_on(phone.flush()).unwrap();
     test_reject(update);
     block_on(sync.flush()).unwrap();
@@ -333,7 +339,7 @@ fn an_interrupted_rebuild_keeps_the_old_tree_and_starts_over() {
     up.store.fail_next_commit();
     let crashed = block_on(async {
         let mut st = cell.state.lock().await;
-        super::rules::refresh(&sync.inner, &cell, &mut st).await
+        super::rules::refresh(&sync.inner, &cell, &mut st, true).await
     });
     assert!(matches!(crashed, Err(Error::Store(_))), "{crashed:?}");
     drop((sync, space));
@@ -529,6 +535,130 @@ fn a_history_over_the_cost_limit_takes_no_edits_and_blocks_nothing() {
         assert_eq!(state_hash(&anew), state_hash(&space));
         drop(limit);
     }
+}
+
+/// Each attempt can read the whole log. Pulls and uploads must not repeat it,
+/// and someone who looks can see what is wrong.
+#[test]
+fn a_rebuild_that_lacks_an_object_waits_longer_after_each_attempt() {
+    // The old build had no use for the snapshot of a state it did not have.
+    let up = rejected_edit_then(|there| {
+        block_on(async { there.doc("/plan").await?.tag("draft").await }).unwrap();
+    });
+    let (sync, space) = up.reopen();
+    let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = attempts.clone();
+    let gone = std::rc::Rc::new(std::cell::Cell::new(true));
+    let missing = gone.clone();
+    up.srv.set_intercept(move |r| {
+        (missing.get() && r.url.contains("/chunks/read")).then(|| {
+            count.set(count.get() + 1);
+            let problem = fsync_proto::Problem::new(fsync_proto::ErrorCode::NotFound, "gone");
+            crate::HttpResponse {
+                status: problem.status,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&problem).unwrap(),
+            }
+        })
+    });
+    let cell = space.cell().unwrap();
+    block_on(sync.flush()).unwrap();
+    let first = attempts.get();
+    assert!(first > 0);
+    for name in ["/a", "/b", "/c"] {
+        block_on(space.mkdir(name)).unwrap();
+        block_on(sync.flush()).unwrap();
+    }
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    assert_eq!(attempts.get(), first);
+    assert!(sync.status().history_incomplete.contains(&up.id));
+    assert!(sync.status().document_errors.is_empty());
+    assert_eq!(text(&space, "/plan"), "one");
+
+    let wait = || {
+        up.srv.clock.advance(crate::config::DOCUMENT_RETRY_MS);
+        let before = attempts.get();
+        block_on(sync.flush()).unwrap();
+        attempts.get() - before
+    };
+    let one = wait();
+    assert!(one > 0);
+    // Two minutes after the second attempt.
+    assert_eq!(wait(), 0);
+    assert_eq!(wait(), one);
+    // Asking for a checkpoint does not wait.
+    assert!(matches!(
+        block_on(space.checkpoint_now()),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(attempts.get(), first + 3 * one);
+    gone.set(false);
+    let cp = block_on(space.checkpoint_now()).unwrap();
+    assert!(sync.status().history_incomplete.is_empty());
+    assert!(cell.rules_current.get());
+    assert_eq!(position(&space), (cp.seq, Some(cp.seq), Vec::new()));
+    assert_eq!(text(&space, "/plan"), "two one");
+}
+
+/// A damaged record of one upgraded space is no reason to stop the others.
+#[test]
+fn a_damaged_local_log_does_not_stop_other_spaces() {
+    let up = rejected_edit();
+    let (sync, space) = up.reopen();
+    let healthy = block_on(up.phone.create_space("healthy")).unwrap();
+    block_on(healthy.mkdir("/photos")).unwrap();
+    block_on(up.phone.flush()).unwrap();
+    let mut b = WriteBatch::default();
+    b.put(table::BATCH_LOG, crate::store::seq_key(&up.id, 2), vec![0]);
+    block_on(sync.inner.db.commit(b)).unwrap();
+    block_on(space.mkdir("/new")).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    assert!(sync.status().history_incomplete.contains(&up.id));
+    let here = block_on(sync.space_by_id(healthy.id())).unwrap();
+    assert!(block_on(here.node("/photos")).unwrap().is_some());
+}
+
+/// The log is verified up to its end. Only the checkpoint is not.
+#[test]
+fn edits_are_sent_while_a_checkpoint_replay_is_stopped() {
+    let (srv, store, sync, space) = laptop();
+    type_text(&block_on(space.doc("/plan")).unwrap(), "one");
+    block_on(sync.flush()).unwrap();
+    let phone = second_device(&srv, &sync, USER);
+    let there = block_on(phone.space_by_id(space.id())).unwrap();
+    let cp = block_on(there.checkpoint_now()).unwrap();
+    let seen = (space.id(), cp.keyring_n);
+    sync.inner.ckpt_seen.borrow_mut().insert(seen);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(position(&space).1, None);
+    block_on(space.mkdir("/queued")).unwrap();
+    drop(sync);
+
+    let sync = open(&srv, &store, USER, "laptop");
+    let space = block_on(sync.space_by_id(space.id())).unwrap();
+    {
+        let _panic = fsync_document::test_engine_panic();
+        let stopped = block_on(sync.flush());
+        assert!(matches!(stopped, Err(Error::DocumentEngine)), "{stopped:?}");
+        assert!(block_on(space.pending()).unwrap().is_empty());
+        assert!(sync.status().document_errors.contains(&space.id()));
+    }
+    // It would succeed now, but uploads do not repeat the replay.
+    block_on(space.mkdir("/next")).unwrap();
+    let mut retries = crate::retry::Backoff::new();
+    let cell = space.cell().unwrap();
+    block_on(crate::outbox::flush_space(&sync.inner, &cell, &mut retries)).unwrap();
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    block_on(crate::sync_loop::catch_up(&sync.inner, &cell)).unwrap();
+    assert_eq!(position(&space).1, None);
+    assert!(sync.status().document_errors.contains(&space.id()));
+    // Someone who asks for a sync does not have to wait.
+    block_on(sync.flush()).unwrap();
+    assert_eq!(position(&space).1, Some(cp.seq));
+    assert!(sync.status().document_errors.is_empty());
+    block_on(phone.flush()).unwrap();
+    assert!(block_on(there.node("/queued")).unwrap().is_some());
 }
 
 /// On the web the transaction ends even if nobody waits for it any more.

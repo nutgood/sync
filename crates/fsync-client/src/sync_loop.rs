@@ -99,12 +99,17 @@ pub(crate) fn parse_log(s: &SpaceId, body: &[u8]) -> Result<Vec<(u64, Head, Vec<
 }
 
 /// C-15.3: catches one space up over HTTP (rollback checks, keyring, log pages).
+/// Also reports a document that stopped the replay of a checkpoint.
 pub(crate) async fn catch_up(inner: &Inner, cell: &SpaceCell) -> Result<(), Error> {
-    catch_up_covered(inner, cell).await.map(|_| ())
+    match pull(inner, cell, None).await?.1 {
+        Some(stop) => Err(stop),
+        None => Ok(()),
+    }
 }
 
 /// A successful partial pull is useful for browsing, but cannot rule out an
 /// accepted write. Only return true after verifying through the advertised tip.
+/// A checkpoint that could not be replayed does not change that.
 pub(crate) async fn catch_up_covered(inner: &Inner, cell: &SpaceCell) -> Result<bool, Error> {
     catch_up_listed(inner, cell, None).await
 }
@@ -114,9 +119,18 @@ async fn catch_up_listed(
     cell: &SpaceCell,
     listed: Option<&SpaceSummary>,
 ) -> Result<bool, Error> {
+    Ok(pull(inner, cell, listed).await?.0)
+}
+
+async fn pull(
+    inner: &Inner,
+    cell: &SpaceCell,
+    listed: Option<&SpaceSummary>,
+) -> Result<(bool, Option<Error>), Error> {
     cell.check_not_faulted()?;
     let mut st = cell.state.lock().await;
     let mut inventory = None;
+    let mut stopped = None;
     let pending = cell.rec.borrow().pending_promotion.is_some();
     let r = catch_up_locked(
         inner,
@@ -124,6 +138,7 @@ async fn catch_up_listed(
         &mut st,
         listed.filter(|_| !pending),
         &mut inventory,
+        &mut stopped,
     )
     .await;
     let covered = guard(inner, cell, r).await?;
@@ -140,7 +155,7 @@ async fn catch_up_listed(
         // The server requests this again until a complete listing arrives.
         let _ = crate::native::inventory(inner, cell, seq).await;
     }
-    Ok(covered)
+    Ok((covered, stopped))
 }
 
 async fn space_summary(inner: &Inner, cell: &SpaceCell) -> Result<SpaceSummary, Error> {
@@ -162,6 +177,7 @@ async fn catch_up_locked(
     st: &mut crate::inner::SpaceState,
     listed: Option<&SpaceSummary>,
     inventory: &mut Option<u64>,
+    stopped: &mut Option<Error>,
 ) -> Result<bool, Error> {
     let s = cell.id;
     crate::log::settle_commit(inner, cell, st).await?;
@@ -265,7 +281,7 @@ async fn catch_up_locked(
         }
     }
     // C-12.5: extend and compare only a tree of this build's document rules.
-    crate::checkpoint::rules::refresh(inner, cell, st).await?;
+    crate::checkpoint::rules::refresh(inner, cell, st, false).await?;
     let mut redirected = false;
     loop {
         let rec = cell.rec();
@@ -344,7 +360,7 @@ async fn catch_up_locked(
         }
     }
     // C-12.4: verify checkpoints the log now covers (and rebase onto them).
-    crate::checkpoint::process(inner, cell, st).await?;
+    *stopped = crate::checkpoint::process_verified(inner, cell, st).await?;
     // C-5.3 item 5: rewrap intents of this device's verified history breaks.
     crate::membership::run_duties_for(inner, cell, st).await?;
     if summary.inventory_at == Some(summary.seq) && summary.seq == cell.rec.borrow().seq {
@@ -737,6 +753,9 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
     }
     crate::outbox::repair_counts(inner).await?;
     refresh_spaces(inner).await?;
+    for cell in followed(inner) {
+        cell.retry_checkpoint();
+    }
     // A foreground sync just reached the server, even if there was nothing
     // to upload. Resume a disconnected loop without waiting out its old
     // backoff. Do this only on the transition, never on every manual flush.

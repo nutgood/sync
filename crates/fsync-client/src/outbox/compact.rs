@@ -262,7 +262,8 @@ pub(super) async fn send(
             return Ok(false);
         }
         let result = async {
-            crate::checkpoint::process(inner, cell, &mut st).await?;
+            // The write is verified. The status shows a stopped replay.
+            crate::checkpoint::process_verified(inner, cell, &mut st).await?;
             crate::membership::run_duties_for(inner, cell, &mut st).await?;
             Ok(())
         }

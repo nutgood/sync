@@ -171,13 +171,13 @@ pub(crate) struct SpaceCell {
     replay_stop: Cell<Option<DocumentStop>>,
     // New log records can arrive while the replay of retained ones for a
     // checkpoint is stopped. Keep the time so that they do not repeat it.
-    checkpoint_stop: Cell<Option<(DocumentStop, u64)>>,
+    checkpoint_stop: Cell<Option<(DocumentStop, Option<u64>)>>,
     signing_stop: Cell<Option<(u64, DocumentStop)>>,
     /// The stored tree is known to follow this build's document rules
     /// (C-12.5). `false` also if nobody has looked yet.
     pub rules_current: Cell<bool>,
-    /// The last time that a rebuild lacked keys, records or objects.
-    pub rebuild_tried: Cell<Option<u64>>,
+    /// The last rebuild lacked keys, records or objects.
+    pub rebuild_failed: Cell<Option<crate::checkpoint::rules::Failed>>,
     /// A commit of the tree whose end nobody has seen (`log::commit_tree`).
     pub commit_open: Cell<bool>,
     /// A local DELETE or confirmed absence of this mount. Never infer deletion from
@@ -221,7 +221,7 @@ impl SpaceCell {
             replay_stop: Cell::new(None),
             checkpoint_stop: Cell::new(None),
             rules_current: Cell::new(false),
-            rebuild_tried: Cell::new(None),
+            rebuild_failed: Cell::new(None),
             commit_open: Cell::new(false),
             signing_stop: Cell::new(None),
             mount_deleted: Cell::new(false),
@@ -247,8 +247,18 @@ impl SpaceCell {
     pub(crate) fn recent_checkpoint_stop(&self, now: u64) -> Option<Error> {
         self.checkpoint_stop
             .get()
-            .filter(|(_, at)| now.abs_diff(*at) < crate::config::DOCUMENT_RETRY_MS)
+            .filter(|(_, at)| {
+                at.is_some_and(|at| now.abs_diff(at) < crate::config::DOCUMENT_RETRY_MS)
+            })
             .map(|(stop, _)| stop.error())
+    }
+
+    /// Someone asked for a sync. Try a stopped replay once more, and keep
+    /// showing the stop until that has succeeded.
+    pub(crate) fn retry_checkpoint(&self) {
+        if let Some((stop, _)) = self.checkpoint_stop.get() {
+            self.checkpoint_stop.set(Some((stop, None)));
+        }
     }
 
     pub(crate) fn rec(&self) -> SpaceRecord {
@@ -568,7 +578,7 @@ impl Inner {
             return;
         }
         cell.checkpoint_stop
-            .set(stop.map(|stop| (stop, self.now_ms())));
+            .set(stop.map(|stop| (stop, Some(self.now_ms()))));
         self.refresh_document_status(cell);
     }
 
@@ -617,6 +627,7 @@ impl Inner {
             cell.replay_stop.set(None);
             cell.checkpoint_stop.set(None);
             cell.signing_stop.set(None);
+            cell.rebuild_failed.set(None);
         }
         let stop = cell
             .replay_stop
@@ -625,10 +636,12 @@ impl Inner {
             .or_else(|| cell.signing_stop.get().map(|(_, cause)| cause));
         let memory = stop == Some(DocumentStop::Memory);
         let engine = stop == Some(DocumentStop::Engine);
+        let incomplete = cell.rebuild_failed.get().is_some();
         {
             let status = self.status.borrow();
             if status.waiting_for_memory.contains(&cell.id) == memory
                 && status.document_errors.contains(&cell.id) == engine
+                && status.history_incomplete.contains(&cell.id) == incomplete
             {
                 return;
             }
@@ -636,6 +649,10 @@ impl Inner {
         self.update_status(|s| {
             s.waiting_for_memory.remove(&cell.id);
             s.document_errors.remove(&cell.id);
+            s.history_incomplete.remove(&cell.id);
+            if incomplete {
+                s.history_incomplete.insert(cell.id);
+            }
             if memory {
                 s.waiting_for_memory.insert(cell.id);
             } else if engine {

@@ -51,6 +51,7 @@ pub(crate) async fn fault_space(
         s.update_required.remove(&cell.id);
         s.waiting_for_memory.remove(&cell.id);
         s.document_errors.remove(&cell.id);
+        s.history_incomplete.remove(&cell.id);
         if !s.faulted.contains(&cell.id) {
             s.faulted.push(cell.id);
         }
@@ -163,7 +164,7 @@ pub(crate) async fn apply_records(
     cell.check_not_faulted()?;
     let before = cell.rec.borrow().seq;
     let r = async {
-        crate::checkpoint::rules::before_records(inner, cell, st).await?;
+        crate::checkpoint::rules::refresh(inner, cell, st, false).await?;
         apply_inner(inner, cell, st, records).await
     }
     .await;

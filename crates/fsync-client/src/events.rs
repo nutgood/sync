@@ -33,6 +33,11 @@ pub struct Status {
     pub waiting_for_memory: BTreeSet<SpaceId>,
     /// Spaces where the local document engine stopped. The previous state is intact.
     pub document_errors: BTreeSet<SpaceId>,
+    /// Spaces that this device could not replay after an upgrade, because log
+    /// records, keys or objects are missing here. Their files and edits keep
+    /// syncing, but this device neither checks nor writes checkpoints of them.
+    /// Pairing it again with a clean store solves this.
+    pub history_incomplete: BTreeSet<SpaceId>,
     /// The background loop could not store a change, even after making room
     /// in the cache. It keeps retrying. Queued writes stay on this device.
     pub storage_full: bool,

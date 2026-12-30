@@ -775,7 +775,7 @@ async fn install(
     *cell.rec.borrow_mut() = rec;
     st.tree = Some(tree);
     crate::tree::invalidate(cell);
-    cell.rules_current.set(true);
+    rules::replayed(inner, cell);
     let finished = receipts.finish(inner, s).await;
     inner.wake(crate::inner::Wake::Outbox(s));
     let seq = c.info.seq;
@@ -1094,9 +1094,27 @@ async fn rebase(
     *cell.rec.borrow_mut() = rec;
     st.tree = Some(t);
     crate::tree::invalidate(cell);
-    cell.rules_current.set(true);
+    rules::replayed(inner, cell);
     inner.pins.wake();
     Ok(())
+}
+
+/// [`process`] after records were verified. The log and the tree are good even
+/// if a document stops the replay of a checkpoint. That is returned apart from
+/// other errors, so that it does not hold back edits. The status shows it, and
+/// neither records nor writes repeat the replay for a minute.
+pub(crate) async fn process_verified(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut SpaceState,
+) -> Result<Option<Error>, Error> {
+    if cell.recent_checkpoint_stop(inner.now_ms()).is_some() {
+        return Ok(None);
+    }
+    match process(inner, cell, st).await {
+        Err(e) if e.is_document_stop() => Ok(Some(e)),
+        r => r.map(|()| None),
+    }
 }
 
 /// C-12.4 for every verified checkpoint entry after the base and within the verified log,
@@ -1503,7 +1521,8 @@ async fn write_when_ready(
         if !reason.holds(inner, cell).await? {
             return Ok(None);
         }
-        if !rules::refresh(inner, cell, &mut st).await? {
+        let requested = matches!(reason, Reason::Requested(_));
+        if !rules::refresh(inner, cell, &mut st, requested).await? {
             return Err(Error::InvalidArgument(
                 "This device cannot replay its local history, so it cannot vouch for a checkpoint."
                     .into(),
