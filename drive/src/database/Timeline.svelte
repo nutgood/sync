@@ -7,9 +7,9 @@
   import DataGrid from "./DataGrid.svelte";
   import { type Change, type Client, type Historical, type Table, preview } from "./api";
 
-  let {api, handle, revision, count, pending, tables, busy, download, initial}:{
+  let {api, handle, revision, listFailure=$bindable(), retry, count, pending, tables, busy, download, initial}:{
     api:Client; handle:number; revision:number; count:number; pending:number; tables:Table[]; busy:boolean;
-    initial:string; download:(seq:number,written:boolean)=>void;
+    listFailure:string; retry:()=>void; initial:string; download:(seq:number,written:boolean)=>void;
   }=$props();
   let entries=$state.raw<Change[]>([]);
   let cursors=$state.raw<number[]>([]);
@@ -20,7 +20,6 @@
   let reading=$state(false);
   let loading=$state(false);
   let failure=$state("");
-  let listFailure=$state("");
   let nextRequest=0;
   const locked=$derived(busy||reading||loading);
 
@@ -78,7 +77,10 @@
     {#if pending}<span class="pending">{pending} waiting for sync</span>{/if}
   </header>
   {#if listFailure}
-    <div class="notice error" role="alert">{listFailure}</div>
+    <div class="notice error row" role="alert">
+      {listFailure}
+      <Button class="small" disabled={locked} onclick={retry}>Retry history</Button>
+    </div>
   {:else if !count}
     <div class="empty"><History size={25}/><h4>No verified transactions yet</h4><p>New changes appear here once the server acknowledges them.</p></div>
   {:else}

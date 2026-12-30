@@ -646,6 +646,7 @@ test("verified history recovers a deleted offline edit as the writer saw it with
     await sync(page);
     await phone.context().setOffline(false);
     await expect(dialog(phone)).toContainText("4 verified",{timeout:30000});
+    await expect(dialog(phone).getByRole("group",{name:"Verified transactions"}).getByRole("button")).toHaveCount(4);
     await button(phone,"Close").click();
     await sync(phone);
     await sync(page);
@@ -916,8 +917,15 @@ async function controlRefresh(page: Page) {
     window.Worker=class extends Base {
       private refresh?: number;
       postMessage(packet:WorkerMessage, options?:StructuredSerializeOptions|Transferable[]) {
-        if("request" in packet && packet.request.op==="sql" && packet.request.action.kind==="refresh"
-            && document.documentElement.dataset.refresh==="delay") this.refresh=packet.id;
+        if("request" in packet && packet.request.op==="sql"){
+          const {kind}=packet.request.action;
+          if(kind==="refresh" && document.documentElement.dataset.refresh==="delay")this.refresh=packet.id;
+          if(kind==="history" && document.documentElement.dataset.history==="fail"){
+            const data={id:packet.id,error:"History unavailable"};
+            queueMicrotask(()=>this.dispatchEvent(new MessageEvent("message",{data})));
+            return;
+          }
+        }
         super.postMessage(packet,Array.isArray(options)?{transfer:options}:options);
       }
       constructor(...args: ConstructorParameters<typeof Worker>) {
@@ -1020,4 +1028,34 @@ test("an unchanged database refresh keeps a history query clickable",async ({pag
     expect(await interrupted.evaluate(check=>check())).toBe(false);
   } finally {await page.mouse.up();}
   await expect(grid(page).locator("td")).toHaveText(["42"]);
+});
+
+test("the history list can recover on refresh or retry without a new transaction",async ({page,drive})=>{
+  await controlRefresh(page);
+  await register(page,drive.setup,"lin");
+  await sample(page);
+  await button(page,"Close").click();
+  await sync(page);
+  await page.evaluate(()=>{document.documentElement.dataset.refresh="delay";});
+  await sample(page,false);
+  await expect(page.locator("html")).toHaveAttribute("data-refresh","held");
+  const setFailure=(fail:boolean)=>page.evaluate(fail=>{
+    document.documentElement.dataset.history=fail?"fail":"";
+  },fail);
+  const error=dialog(page).getByRole("alert");
+  const first=dialog(page).getByRole("button",{name:/Initial copy/});
+  await setFailure(true);
+  await button(page,"History").click();
+  await expect(error).toContainText("History unavailable");
+  await setFailure(false);
+  await page.evaluate(()=>window.dispatchEvent(new Event("finish-refresh")));
+  await expect(first).toBeEnabled();
+  await setFailure(true);
+  await button(page,"Refresh database").click();
+  await expect(error).toContainText("History unavailable");
+  await setFailure(false);
+  await button(page,"Retry history").click();
+  await expect(first).toBeEnabled();
+  await expect(error).toHaveCount(0);
+  await expect(grid(page)).toContainText("Lago di Braies");
 });
