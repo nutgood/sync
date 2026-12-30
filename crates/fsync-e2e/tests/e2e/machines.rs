@@ -2,10 +2,10 @@
 
 use std::time::Duration;
 
-use fsync_client::machine::{MachineGrant, MachineRegistration};
+use fsync_client::machine::{MachineGrant, MachineRegistration, NamespaceAccess};
 use fsync_client::{
     AccountId, Error, Follow, Host, KeyChoice, LinkRights, MemoryStore, ProtoErrorCode, PutSource,
-    Role, Sync,
+    Role, Space, Sync,
 };
 use fsync_client_native::FileStore;
 use fsync_e2e::{
@@ -33,12 +33,13 @@ fn host(env: &TestEnv, net: TamperHandle) -> Host {
 }
 
 pub(crate) async fn service(env: &TestEnv, owner: &TestDevice) -> (Sync, AccountId) {
-    let sync = Sync::open(
-        env.config("Service", &quiet()),
-        host(env, TamperHandle::default()),
-    )
-    .await
-    .unwrap();
+    service_on(env, owner, TamperHandle::default()).await
+}
+
+async fn service_on(env: &TestEnv, owner: &TestDevice, net: TamperHandle) -> (Sync, AccountId) {
+    let sync = Sync::open(env.config("Service", &quiet()), host(env, net))
+        .await
+        .unwrap();
     let request = sync.prepare_machine(owner.account()).await.unwrap();
     let account = owner
         .sync
@@ -831,6 +832,441 @@ fn an_expired_service_does_not_block_sharing_a_folder() {
         owner.flush().await;
         let inner = owner.sync.space_by_id(child).await.unwrap();
         assert!(inner.machine_members().unwrap().is_empty());
+    })
+}
+
+/// R holds C, and C holds D. Returns the three as the owner sees them.
+async fn nested(owner: &TestDevice) -> [Space; 3] {
+    let r = owner.sync.space("Drive").await.unwrap();
+    put(&r, "/c/d/deep", b"deep").await;
+    put(&r, "/c/file", b"file").await;
+    owner.flush().await;
+    let promote = async |s: &Space, path: &str| {
+        let node = s.node(path).await.unwrap().unwrap();
+        let id = node.share_link(LinkRights::Read).await.unwrap().space_id;
+        owner.flush().await;
+        owner.sync.space_by_id(id).await.unwrap()
+    };
+    let c = promote(&r, "/c").await;
+    let d = promote(&c, "/d").await;
+    [r, c, d]
+}
+
+/// Role, inheritance and expiry in seconds.
+fn access(s: &Space) -> Option<(Role, bool, u64)> {
+    let m = s.machine_members().unwrap().into_iter().next()?;
+    Some((m.role, m.inherited, m.expires_at_ms / 1000))
+}
+
+/// The end of a folder's own grant leaves the access that a wider grant gives. Ending or
+/// renewing the wider grant still reaches the folder.
+#[test]
+fn an_expired_folder_grant_falls_back_to_the_wider_one() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let [r, c, d] = nested(&owner).await;
+        let (service, account) = service(&env, &owner).await;
+        let after = |secs: u64| env.clock(0).now_ms() + secs * 1000;
+        let registry = owner.sync.machines();
+        let short = MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(after(60))
+        };
+        c.delegate_machine(account, short).await.unwrap();
+        assert_eq!(c.machine_access_above(account).unwrap(), None);
+        let wide = MachineGrant {
+            with_history: true,
+            byte_limit: Some(1 << 20),
+            checkpointer: true,
+            ..MachineGrant::writer(after(600))
+        };
+        registry.delegate_namespace(account, wide).await.unwrap();
+        let until = wide.expires_at_ms / 1000;
+        for (space, inherited) in [(&c, false), (&d, true)] {
+            let short = short.expires_at_ms / 1000;
+            assert_eq!(access(space), Some((Role::Reader, inherited, short)));
+        }
+        let above = c.machine_access_above(account).unwrap().unwrap();
+        assert_eq!(above.role, Role::Writer);
+        assert_eq!(above.expires_at_ms / 1000, until);
+        assert_eq!(d.machine_access_above(account).unwrap(), None);
+
+        env.advance(Duration::from_secs(70));
+        // The expired record stays until the one request that replaces it commits.
+        owner
+            .net
+            .on_request(Matcher::call(calls::KEYRING_APPEND), |_| {
+                Some(fsync_e2e::Pre::Fail(fsync_client::TransportError::Broken(
+                    "connection lost".into(),
+                )))
+            });
+        assert!(registry.maintain().await.is_err());
+        owner.net.clear_rules();
+        assert!(!access(&c).unwrap().1);
+        assert!(c.machine_access_above(account).unwrap().is_some());
+        let epochs = [&c, &d].map(|s| s.id());
+        let mut before = Vec::new();
+        for id in epochs {
+            let s = owner.sync.space_by_id(id).await.unwrap();
+            before.push(s.info().await.unwrap().keyring_n);
+        }
+        let done = registry.maintain().await.unwrap();
+        assert_eq!(done.inherited, [(c.id(), account)]);
+        assert!(done.removed.is_empty() && done.granted.is_empty());
+        for (space, before) in [&c, &d].into_iter().zip(before) {
+            let m = space.machine_members().unwrap()[0];
+            assert_eq!(access(space), Some((Role::Writer, true, until)));
+            assert!(m.checkpointer && m.byte_limit == wide.byte_limit);
+            let n = space.info().await.unwrap().keyring_n;
+            assert_eq!(n, before + 3, "removal, rotation and inherited access");
+        }
+        assert_eq!(registry.maintain().await.unwrap(), Default::default());
+
+        put(&d, "/new", b"new").await;
+        owner.flush().await;
+        service.flush().await.unwrap();
+        for (id, path, bytes) in [
+            (c.id(), "/file", &b"file"[..]),
+            (d.id(), "/deep", b"deep"),
+            (d.id(), "/new", b"new"),
+        ] {
+            let copy = service.space_by_id(id).await.unwrap();
+            assert_eq!(read(&copy, path).await.unwrap(), bytes);
+        }
+        let copy = service.space_by_id(d.id()).await.unwrap();
+        put(&copy, "/report", b"done").await;
+        copy.flush().await.unwrap();
+        owner.flush().await;
+        assert_eq!(read(&d, "/report").await.unwrap(), b"done");
+
+        let renewed = MachineGrant {
+            expires_at_ms: after(1200),
+            ..wide
+        };
+        let done = registry.delegate_namespace(account, renewed).await.unwrap();
+        assert_eq!(done.renewed, [(r.id(), account)]);
+        for space in [&r, &c, &d] {
+            assert_eq!(access(space).unwrap().2, renewed.expires_at_ms / 1000);
+        }
+        r.remove_member(account).await.unwrap();
+        registry.maintain().await.unwrap();
+        for space in [&r, &c, &d] {
+            assert_eq!(access(space), None);
+        }
+        assert!(copy.checkpoints().await.is_err());
+    })
+}
+
+/// Expiry never brings back access that the owner removed, nor access that ended above.
+#[test]
+fn an_expired_folder_grant_does_not_restore_removed_access() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let [r, c, d] = nested(&owner).await;
+        let (_service, account) = service(&env, &owner).await;
+        let registry = owner.sync.machines();
+        let grant = async |s: &Space, secs: u64| {
+            let expires = env.clock(0).now_ms() + secs * 1000;
+            let grant = MachineGrant {
+                with_history: true,
+                ..MachineGrant::reader(expires)
+            };
+            s.delegate_machine(account, grant).await.unwrap();
+        };
+        // Two grants end together. The lower one follows the one above it.
+        grant(&d, 60).await;
+        grant(&c, 60).await;
+        grant(&r, 600).await;
+        env.advance(Duration::from_secs(70));
+        let done = registry.maintain().await.unwrap();
+        assert_eq!(done.inherited, [(c.id(), account), (d.id(), account)]);
+        let until = access(&r).unwrap().2;
+        assert_eq!(access(&d), Some((Role::Reader, true, until)));
+        r.remove_member(account).await.unwrap();
+
+        // C was removed on purpose, which closes D once its own grant ends.
+        grant(&d, 60).await;
+        grant(&c, 300).await;
+        grant(&r, 600).await;
+        c.remove_member(account).await.unwrap();
+        assert_eq!(d.machine_access_above(account).unwrap(), None);
+        env.advance(Duration::from_secs(70));
+        let done = registry.maintain().await.unwrap();
+        assert_eq!(done.removed, [(d.id(), account)]);
+        assert!(done.inherited.is_empty());
+        assert_eq!((access(&c), access(&d)), (None, None));
+        r.remove_member(account).await.unwrap();
+
+        // The wider grant was removed, or ended as well.
+        grant(&c, 60).await;
+        grant(&r, 600).await;
+        r.remove_member(account).await.unwrap();
+        env.advance(Duration::from_secs(70));
+        assert_eq!(
+            registry.maintain().await.unwrap().removed,
+            [(c.id(), account)]
+        );
+        grant(&c, 60).await;
+        grant(&r, 65).await;
+        env.advance(Duration::from_secs(70));
+        let mut done = registry.maintain().await.unwrap();
+        done.removed.sort();
+        let mut both = [(c.id(), account), (r.id(), account)];
+        both.sort();
+        assert_eq!(done.removed, both);
+        assert!(done.inherited.is_empty());
+
+        // Revocation ends every grant.
+        grant(&c, 60).await;
+        grant(&r, 600).await;
+        env.advance(Duration::from_secs(70));
+        let done = registry.revoke(account).await.unwrap();
+        assert!(done.inherited.is_empty() && done.removed.len() == 2);
+        assert_eq!((access(&c), access(&d)), (None, None));
+    })
+}
+
+/// Only the account that registered a service can sign its records. Another admin leaves
+/// an expired one in place while a wider grant still covers the folder.
+#[test]
+fn another_admin_does_not_end_access_that_a_wider_grant_gives() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = env
+            .account(
+                &env.person("owner@drive.invalid"),
+                "Owner",
+                DeviceOpts::default(),
+            )
+            .await;
+        let bob = env
+            .account(&env.person("bob@example.org"), "Bob", DeviceOpts::default())
+            .await;
+        env.advance(31 * Duration::from_secs(86_400));
+        let [r, c, _d] = nested(&owner).await;
+        put(&r, "/top", b"top").await;
+        owner.flush().await;
+        crate::sharing::invite_and_join(&owner, &c, "/", &bob, Role::Admin, "/file").await;
+        crate::sharing::invite_and_join(&owner, &r, "/", &bob, Role::Reader, "/top").await;
+        let (_service, account) = service(&env, &owner).await;
+        for (space, secs) in [(&c, 60), (&r, 600)] {
+            let grant = MachineGrant {
+                with_history: true,
+                ..MachineGrant::reader(env.clock(0).now_ms() + secs * 1000)
+            };
+            space.delegate_machine(account, grant).await.unwrap();
+        }
+        bob.flush().await;
+        owner.net.set_offline(true);
+        env.advance(Duration::from_secs(70));
+        let done = bob.sync.machines().maintain().await.unwrap();
+        assert_eq!(done, Default::default());
+        let copy = bob.sync.space_by_id(c.id()).await.unwrap();
+        assert!(!access(&copy).unwrap().1);
+        owner.net.set_offline(false);
+        owner.sync.machines().maintain().await.unwrap();
+        assert_eq!(access(&c), access(&r).map(|(role, _, t)| (role, true, t)));
+    })
+}
+
+/// A retained promotion checkpoint starts a complete replay even when a newer
+/// checkpoint also exists before this service ever opens the space.
+#[test]
+fn new_reader_gets_the_full_history_of_a_promoted_folder() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let [_, c, _] = nested(&owner).await;
+        let file = c.node("/file").await.unwrap().unwrap();
+        let first = file.versions().await.unwrap()[0].id;
+        file.write(PutSource::Bytes(b"second".to_vec()), Default::default())
+            .await
+            .unwrap();
+        owner.flush().await;
+        c.checkpoint_now().await.unwrap();
+        let (service, account) = service(&env, &owner).await;
+        c.delegate_machine(
+            account,
+            MachineGrant {
+                with_history: true,
+                ..MachineGrant::reader(env.clock(0).now_ms() + 600_000)
+            },
+        )
+        .await
+        .unwrap();
+        owner.flush().await;
+        service.flush().await.unwrap();
+        let copy = service.space_by_id(c.id()).await.unwrap();
+        let file = copy.node("/file").await.unwrap().unwrap();
+        assert_eq!(file.versions().await.unwrap().len(), 2);
+        assert_eq!(file.read_all().await.unwrap(), b"second");
+        assert_eq!(
+            file.at(first).await.unwrap().read_all().await.unwrap(),
+            b"file"
+        );
+    })
+}
+
+/// Versions a service finds in C after its current-only grant there gave way to a grant of
+/// R. The replica has the service's keys but reads for the first time.
+async fn versions_after_fallback(with_history: bool) -> usize {
+    let env = TestEnv::default_env().await;
+    let owner = person(&env).await;
+    let [r, c, _d] = nested(&owner).await;
+    let file = c.node("/file").await.unwrap().unwrap();
+    let first = file.versions().await.unwrap()[0].id;
+    file.write(PutSource::Bytes(b"second".to_vec()), Default::default())
+        .await
+        .unwrap();
+    owner.flush().await;
+    let net = TamperHandle::default();
+    let (service, account) = service_on(&env, &owner, net.clone()).await;
+    let after = |secs: u64| env.clock(0).now_ms() + secs * 1000;
+    c.delegate_machine(account, MachineGrant::reader(after(60)))
+        .await
+        .unwrap();
+    owner.flush().await;
+    let wide = MachineGrant {
+        with_history,
+        ..MachineGrant::reader(after(600))
+    };
+    r.delegate_machine(account, wide).await.unwrap();
+    owner.flush().await;
+    env.advance(Duration::from_secs(70));
+    let done = owner.sync.machines().maintain().await.unwrap();
+    assert_eq!(done.inherited, [(c.id(), account)]);
+    owner.flush().await;
+    assert!(c.pending().await.unwrap().is_empty());
+
+    // Hold back the parent's keyring on the first pass. The old direct grant
+    // can still open an intermediate checkpoint. Installing it would throw
+    // away the earlier versions before we learn what the parent permits.
+    let root = r.id().to_hex();
+    let checks = capture(&net, Matcher::call(calls::CHECKPOINTS));
+    net.on_request(Matcher::call(calls::KEYRING_GET), move |req| {
+        req.url.contains(&root).then(|| {
+            fsync_e2e::Pre::Respond(fsync_client::HttpResponse {
+                status: 503,
+                headers: vec![],
+                body: vec![],
+            })
+        })
+    });
+    assert!(matches!(
+        service.flush().await,
+        Err(Error::Server {
+            code: ProtoErrorCode::Unavailable,
+            ..
+        })
+    ));
+    assert!(
+        !checks
+            .borrow()
+            .iter()
+            .any(|req| req.url.contains(&c.id().to_hex()))
+    );
+    net.clear_rules();
+    service.flush().await.unwrap();
+    let copy = service.space_by_id(c.id()).await.unwrap();
+    let file = copy.node("/file").await.unwrap().unwrap();
+    assert_eq!(file.read_all().await.unwrap(), b"second");
+    if with_history {
+        assert_eq!(
+            file.at(first).await.unwrap().read_all().await.unwrap(),
+            b"file"
+        );
+    } else {
+        // The checkpoint head has no log record naming its parent.
+        assert!(matches!(file.at(first).await, Err(Error::NotFound)));
+    }
+    file.versions().await.unwrap().len()
+}
+
+/// The service only gets versions from before its own grant if the wider one has history.
+#[test]
+fn falling_back_does_not_open_older_history() {
+    run_local(async {
+        assert_eq!(versions_after_fallback(false).await, 1);
+    })
+}
+
+#[test]
+fn falling_back_keeps_the_history_of_the_wider_grant() {
+    run_local(async {
+        assert_eq!(versions_after_fallback(true).await, 2);
+    })
+}
+
+/// What a renewal reached stays visible, also when it was interrupted.
+#[test]
+fn namespace_coverage_reports_partial_renewals() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let a = owner.sync.space("A").await.unwrap();
+        let b = owner.sync.space("B").await.unwrap();
+        owner.flush().await;
+        let (_service, account) = service(&env, &owner).await;
+        let after = |secs: u64| env.clock(0).now_ms() + secs * 1000;
+        let reader = |secs| MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(after(secs))
+        };
+        let registry = owner.sync.machines();
+        let of = async |s: &Space| {
+            let all = registry.namespace_coverage(account).await.unwrap();
+            all.into_iter()
+                .find(|r| r.space_id == s.id())
+                .map(|r| r.access)
+        };
+        assert_eq!(of(&a).await, None, "no policy yet");
+        let writer = MachineGrant {
+            with_history: true,
+            ..MachineGrant::writer(after(120))
+        };
+        a.delegate_machine(account, writer).await.unwrap();
+        registry
+            .delegate_namespace(account, reader(60))
+            .await
+            .unwrap();
+        assert_eq!(of(&a).await, Some(NamespaceAccess::Current));
+        assert_eq!(of(&b).await, Some(NamespaceAccess::Current));
+
+        // The writer grant keeps its expiry. The other extension does not get through.
+        owner
+            .net
+            .on_request(Matcher::call(calls::KEYRING_APPEND), |_| {
+                Some(fsync_e2e::Pre::Fail(fsync_client::TransportError::Broken(
+                    "connection lost".into(),
+                )))
+            });
+        assert!(
+            registry
+                .delegate_namespace(account, reader(600))
+                .await
+                .is_err()
+        );
+        owner.net.clear_rules();
+        let kept = NamespaceAccess::Kept {
+            expires_at_ms: writer.expires_at_ms / 1000 * 1000,
+        };
+        assert_eq!(of(&a).await, Some(kept));
+        assert_eq!(of(&b).await, Some(NamespaceAccess::Pending));
+        registry.maintain().await.unwrap();
+        assert_eq!(of(&a).await, Some(kept));
+        assert_eq!(of(&b).await, Some(NamespaceAccess::Current));
+
+        // Once the broader grant ends, the policy takes over. A removal is final.
+        env.advance(Duration::from_secs(130));
+        assert_eq!(of(&a).await, Some(NamespaceAccess::Pending));
+        registry.maintain().await.unwrap();
+        assert_eq!(of(&a).await, Some(NamespaceAccess::Current));
+        b.remove_member(account).await.unwrap();
+        assert_eq!(of(&b).await, Some(NamespaceAccess::Ended));
+        registry.stop_namespace(account).await.unwrap();
+        assert_eq!(of(&a).await, None);
     })
 }
 

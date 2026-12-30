@@ -816,10 +816,15 @@ choice or negotiate an alternative. D-21 records a resolved milestone gap.
   beneath this one". It does not cover a member who also has a direct grant in between.
   Applied literally, removing the higher grant also ends access that the lower one gives.
 - Implementation: inherited access follows the nearest direct grant above the space.
-- Open: whether removing the lower grant should fall back to the higher one. Today the
-  member keeps only the higher space. A fallback needs a new keyring rule.
+- A service's lower grant that **expires** falls back to the higher one. One request
+  removes the direct record, rotates and adds an inherited copy of the higher grant. The
+  server accepts that add only as an exact copy, next to the removal.
+- Open: whether **removing** the lower grant should fall back too. Today the member keeps
+  only the higher space, so an explicit removal is final.
 - Proposed (7.4 step 5): "…to every space mounted beneath this one, except beneath a space
-  where the member has another direct grant."
+  where the member has another direct grant. When that grant expires, an admin device
+  SHOULD replace it with an inherited copy of the nearest direct grant above that is still
+  valid."
 
 **7.5-5 Admins of a parent with less access in a mounted space.** [client-28]
 - Spec 7.5: "The parent's admins are inherited admins of S′ and cannot be removed there". A

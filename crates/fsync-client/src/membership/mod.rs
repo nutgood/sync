@@ -33,6 +33,7 @@ use crate::keyring::keys::Deriver;
 use crate::store::{BreakDuty, PlainOp, RevokeDuty, SpaceRecord, meta_key, put_rec, table};
 use crate::{MasterKeyCeremony, RevokeOutcome, ShareLink};
 
+pub(crate) mod fallback;
 pub(crate) mod link;
 pub(crate) mod promote;
 

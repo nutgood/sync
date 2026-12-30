@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { Bot, Check, FileText, Folder, ListChecks, Plus, RefreshCw, ShieldCheck } from "@lucide/svelte";
-  import { date, readable, short } from "./common";
+  import { date, laterAccess, readable, short } from "./common";
   import type { SheetProps } from "./content";
   import { DialogTask } from "./dialogTask.svelte";
   import { target } from "./model";
-  import { ROOT, type Id, type Inventory, type Item, type ServiceAccess, type ServiceAccount, type ServiceDirectory, type ServiceGrant } from "./types";
+  import { ROOT, type Id, type Inventory, type Item, type LaterAccess, type ServiceAccess, type ServiceAccount, type ServiceDirectory, type ServiceGrant } from "./types";
   import Directory from "./ServiceDirectory.svelte";
   import ServiceGrantForm from "./ServiceGrantForm.svelte";
   import Button from "./ui/Button.svelte";
@@ -20,7 +20,7 @@
   const available = $derived(registry?.accounts.filter(a => !a.local && !services?.some(s => s.id === a.id)) ?? []);
   let services = $state.raw<ServiceAccess[]>();
   let adding = $state(false);
-  let confirm = $state.raw<ServiceAccount>();
+  let confirm = $state.raw<ServiceAccount & Partial<LaterAccess>>();
   let output = $state.raw<{ id: Id; data: Inventory }>();
   let signed = $state.raw<{ id: Id; seq: number }>();
   let now = $state(Date.now());
@@ -92,6 +92,7 @@
     <p>{file
       ? "Remove this service from the folder and its subfolders? The service keeps any copies it already read."
       : "Revoke this service account everywhere? All its sessions will end. It keeps any copies it already read."}</p>
+    {#if file && confirm.above}<p>It won’t open this folder through the parent folder’s access either.</p>{/if}
     <div class="modal-actions">
       <Button disabled={task.busy} onclick={() => confirm = undefined}>Cancel</Button>
       <Button disabled={task.busy} class="danger" onclick={() => task.run(remove)}>{file ? "Confirm removal" : "Revoke everywhere"}</Button>
@@ -116,6 +117,8 @@
             <strong><bdi>{service.label || "Service"}</bdi></strong>
             <p title={service.id}>{short(service.id)} · {service.role === "reader" ? "Can view" : "Can write"}{service.role === "writer" && service.limit !== null ? " · " + readable(service.limit) + " limit" : ""}</p>
             <p>{active ? "Expires" : "Expired"} {date(service.expires, true)}</p>
+            {const later = $derived(laterAccess(service,now))}
+            {#if later}<p>{later}</p>{/if}
           </div>
           {#if !service.inherited}
             <Button class="small red" disabled={task.busy} onclick={() => confirm = service}>Remove access</Button>

@@ -2,13 +2,14 @@
 //! the browser. The owner's replica only handles public registration data.
 use std::collections::BTreeMap;
 
-use fsync_client::machine::{MachineGrant, MachineMember, MachineRegistration};
+use fsync_client::machine::{MachineGrant, MachineMember, MachineRegistration, NamespaceAccess};
 use fsync_client::{
     AccountId, AccountStatus, Clock, Error, MemoryStore, NodeId, NodeKind, PutOptions, PutSource,
     Role, Space, SpaceId, Sync,
 };
 use fsync_tree::ROOT;
 use serde_json::{Value, json};
+use wasm_bindgen::JsCast;
 
 use super::{Command, Drive, NAMESPACE, config};
 use crate::host::Browser;
@@ -47,6 +48,13 @@ fn permission(
     Ok(grant)
 }
 
+/// What a service inherits from a parent folder once its own grant here expires.
+fn above(space: &Space, account: AccountId) -> Result<Option<Value>, Error> {
+    Ok(space
+        .machine_access_above(account)?
+        .map(|m| json!({"role":m.role,"expires":m.expires_at_ms})))
+}
+
 impl Drive {
     pub(super) async fn service(&self, cmd: Command) -> Result<Value, Error> {
         let owner = self.device()?;
@@ -67,6 +75,7 @@ impl Drive {
                 let accounts = registry.list().await?;
                 let policies = registry.namespace_grants().await?;
                 let mut grants: BTreeMap<AccountId, Vec<Value>> = BTreeMap::new();
+                let mut names: BTreeMap<SpaceId, Option<String>> = BTreeMap::new();
                 let mut unavailable = 0;
                 if accounts.iter().any(|m| !m.revoked) {
                     for info in owner
@@ -82,32 +91,56 @@ impl Drive {
                         if members.is_empty() {
                             continue;
                         }
-                        let name = match self.directory(info.space_id).await {
-                            Ok(dir) => dir
-                                .entry(ROOT)
-                                .await
-                                .ok()
-                                .map(|n| n.name)
-                                .filter(|name| !name.is_empty()),
-                            Err(_) => None,
-                        };
+                        let name = self.folder_name(info.space_id).await;
+                        names.insert(info.space_id, name.clone());
                         for member in members {
                             grants.entry(member.account_id).or_default().push(json!({
                                 "space":info.space_id,"name":name,"role":member.role,
                                 "checkpoint":member.checkpointer,"limit":member.byte_limit,
-                                "inherited":member.inherited,"expires":member.expires_at_ms
+                                "inherited":member.inherited,"expires":member.expires_at_ms,
+                                "above":above(&space, member.account_id)?
                             }));
                         }
                     }
                 }
+                let mut rules = BTreeMap::new();
+                for (id, p) in policies {
+                    let mut roots = Vec::new();
+                    for root in registry.namespace_coverage(id).await? {
+                        let name = match names.get(&root.space_id) {
+                            Some(name) => name.clone(),
+                            None => {
+                                let name = self.folder_name(root.space_id).await;
+                                names.insert(root.space_id, name.clone());
+                                name
+                            }
+                        };
+                        let (state, expires) = match root.access {
+                            NamespaceAccess::Current => ("current", None),
+                            NamespaceAccess::Kept { expires_at_ms } => {
+                                ("kept", Some(expires_at_ms))
+                            }
+                            NamespaceAccess::Ended => ("ended", None),
+                            NamespaceAccess::Pending => ("pending", None),
+                            NamespaceAccess::Unavailable => ("unavailable", None),
+                        };
+                        roots.push(json!({
+                            "space":root.space_id,"name":name,"state":state,"expires":expires
+                        }));
+                    }
+                    rules.insert(
+                        id,
+                        json!({
+                            "expires":p.expires_at_ms,"role":p.role,"limit":p.byte_limit,
+                            "checkpoint":p.checkpointer,"history":p.with_history,"roots":roots
+                        }),
+                    );
+                }
                 let live = self.services.borrow();
                 let list = accounts.into_iter().filter(|m| !m.revoked).map(|m| {
-                    let policy = policies.iter().find(|(id,_)|*id==m.account_id).map(|(_,p)|json!({
-                        "expires":p.expires_at_ms, "role":p.role, "limit":p.byte_limit,
-                        "checkpoint":p.checkpointer, "history":p.with_history
-                    }));
                     json!({"id":m.account_id,"label":m.label,"local":live.contains_key(&m.account_id),
-                        "grants":grants.remove(&m.account_id).unwrap_or_default(), "policy":policy})
+                        "grants":grants.remove(&m.account_id).unwrap_or_default(),
+                        "policy":rules.remove(&m.account_id)})
                 }).collect::<Vec<_>>();
                 Ok(json!({"owner":owner_id,"accounts":list,"unavailable":unavailable}))
             }
@@ -150,9 +183,33 @@ impl Drive {
                 history,
             } => {
                 let grant = permission(now, minutes, role, checkpoint, limit, history)?;
-                let changes = registry.delegate_namespace(account, grant).await?;
-                owner.flush().await?;
-                Ok(json!(changes.granted.len()))
+                let error = match registry.delegate_namespace(account, grant).await {
+                    Ok(_) => owner.flush().await.err(),
+                    Err(e @ Error::Store(_)) => return Err(e),
+                    // The rule is saved before it is applied. Sync resumes the rest, and
+                    // `ServiceAccounts` lists what each drive got so far.
+                    Err(e) => {
+                        let saved = registry.namespace_grants().await?;
+                        if !saved.contains(&(account, grant)) {
+                            return Err(e);
+                        }
+                        // Another space can have failed without affecting this rule.
+                        let left = registry.namespace_coverage(account).await?;
+                        left.iter()
+                            .any(|r| {
+                                matches!(
+                                    r.access,
+                                    NamespaceAccess::Pending | NamespaceAccess::Unavailable
+                                )
+                            })
+                            .then_some(e)
+                    }
+                };
+                let error = error.map(|e| {
+                    let e = super::public_error(e).unchecked_into::<js_sys::Error>();
+                    String::from(e.message())
+                });
+                Ok(json!({"error":error}))
             }
             Command::StopDriveService { account } => {
                 registry.stop_namespace(account).await?;
@@ -163,11 +220,12 @@ impl Drive {
                 let registrations = registry.list().await?;
                 let live = self.services.borrow();
                 let list = target.machine_members()?.into_iter().map(|m| {
+                    let above = above(&target, m.account_id)?;
                     let registration = registrations.iter().find(|r| r.account_id == m.account_id);
-                    json!({"id":m.account_id,"role":m.role,"inherited":m.inherited,
+                    Ok(json!({"id":m.account_id,"role":m.role,"inherited":m.inherited,"above":above,
                         "label":registration.map(|r| &r.label),"checkpoint":m.checkpointer,"limit":m.byte_limit,
-                        "expires":m.expires_at_ms,"local":live.get(&m.account_id).is_some_and(|svc| svc.space == space)})
-                }).collect::<Vec<_>>();
+                        "expires":m.expires_at_ms,"local":live.get(&m.account_id).is_some_and(|svc| svc.space == space)}))
+                }).collect::<Result<Vec<_>, Error>>()?;
                 Ok(json!(list))
             }
             Command::GrantService {
@@ -249,6 +307,12 @@ impl Drive {
             }
             _ => Err(Error::InvalidArgument("Unknown service command.".into())),
         }
+    }
+
+    async fn folder_name(&self, space: SpaceId) -> Option<String> {
+        let dir = self.directory(space).await.ok()?;
+        let root = dir.entry(ROOT).await.ok()?;
+        Some(root.name).filter(|name| !name.is_empty())
     }
 
     async fn grant_service(

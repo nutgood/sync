@@ -107,19 +107,27 @@ export interface ServiceAccount {
 export interface ServiceGrant {
   role: "reader" | "writer"; minutes: number; checkpoint: boolean; limit: number | null; history: boolean;
 }
-export interface ServiceScope {
+// What a parent folder's grant gives once the folder's own grant expires.
+export interface LaterAccess { above: {role: "reader" | "writer"; expires: number} | null }
+export interface ServiceScope extends LaterAccess {
   space: Id; name: string | null; role: "reader" | "writer"; expires: number;
   checkpoint: boolean; inherited: boolean; limit: number | null;
 }
+// Where a Drive rule applies. A kept grant has its own earlier end, and an
+// ended one was removed or changed after the rule.
+export interface RuleRoot {
+  space: Id; name: string | null; state: "current" | "kept" | "ended" | "pending" | "unavailable"; expires: number | null;
+}
+export interface DriveRule extends Omit<ServiceGrant,"minutes"> { expires: number; roots: RuleRoot[] }
 export interface RegisteredService extends ServiceAccount {
   grants: ServiceScope[];
-  policy: (Omit<ServiceGrant,"minutes"> & {expires:number}) | null;
+  policy: DriveRule | null;
 }
 export interface ServiceDirectory {
   owner: Id; accounts: RegisteredService[]; unavailable: number;
 }
 export interface ServiceRequest {id: Id; device: Id; label: string}
-export interface ServiceAccess extends ServiceAccount {
+export interface ServiceAccess extends ServiceAccount, LaterAccess {
   role: "reader" | "writer"; expires: number; checkpoint: boolean; inherited: boolean; limit: number | null;
 }
 export interface Inventory {
@@ -249,7 +257,7 @@ export type CallMap = {
   serviceAccounts: [None, ServiceDirectory];
   inspectService: [{request:string}, ServiceRequest];
   registerService: [{request:string; account:Id; label:string}, Id];
-  grantDriveService: [ServiceGrant & {account:Id}, number];
+  grantDriveService: [ServiceGrant & {account:Id}, {error: string | null}];
   stopDriveService: [{account:Id}, void];
   services: [InSpace, ServiceAccess[]];
   grantService: [Target & ServiceGrant & { label: string; account: Id | null }, { space: Id; account: Id }];

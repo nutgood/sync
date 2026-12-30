@@ -1057,6 +1057,78 @@ async fn overlapping_grants_follow_the_nearest() {
     send([rm_c, rm_d].concat()).await.ok();
 }
 
+/// server.md S-9.3.2 (note server-spaces-3): a direct record can give way to an inherited
+/// copy of the grant above it in one request. The copy has to be exact, and the record in
+/// the same space has to be removed by that request.
+#[tokio::test]
+async fn a_direct_grant_can_fall_back_to_the_one_above() {
+    let h = H::start().await;
+    let (a, s) = person(&h, "alice@example.org").await;
+    let (b, bs) = person(&h, "bob@example.org").await;
+    let who = MemberId(b.id);
+    let mut r = create(&h, &a, &s, &[]).await;
+    let mount = async |parent: &mut Sp| {
+        let (mut child, g) = parent.child_genesis(&a, &a);
+        let e0 = child.epoch(&a, false);
+        keyring(&h, &s, keyring_append(vec![g, e0], vec![], vec![], None))
+            .await
+            .ok();
+        child
+    };
+    let mut c = mount(&mut r).await;
+    let mut d = mount(&mut c).await;
+    let send = |entries| keyring(&h, &s, keyring_append(entries, vec![], vec![], None));
+    let add_c = c.add_member(record(&b, Role::Reader, false), &a, None);
+    let add_d = d.add_member(record(&b, Role::Reader, true), &a, None);
+    send(vec![add_c, add_d]).await.ok();
+    let limited = |limit| fsync_proto::keyring::MemberRecord {
+        byte_limit: Some(limit),
+        ..record(&b, Role::Writer, true)
+    };
+    let wide = fsync_proto::keyring::MemberRecord {
+        inherited: false,
+        ..limited(5)
+    };
+    send(vec![r.add_member(wide, &a, None)]).await.ok();
+
+    // Replaces the records of C and D with inherited ones.
+    let swap = |c: &mut Sp, d: &mut Sp, in_c, in_d| {
+        let mut out = Vec::new();
+        for (sp, rec) in [(c, in_c), (d, in_d)] {
+            out.push(sp.remove_member(who, &a));
+            out.push(sp.epoch(&a, true));
+            out.push(sp.add_member(rec, &a, None));
+        }
+        out
+    };
+    for (in_c, in_d) in [
+        (limited(6), limited(6)),
+        (limited(5), limited(6)),
+        (record(&b, Role::Reader, true), limited(5)),
+    ] {
+        let (mut c, mut d) = (c.clone(), d.clone());
+        send(swap(&mut c, &mut d, in_c, in_d))
+            .await
+            .expect(400, "invalid_request");
+    }
+    // Leaving C closed closes D too.
+    let (mut c1, mut d1) = (c.clone(), d.clone());
+    let mut entries = swap(&mut c1, &mut d1, limited(5), limited(5));
+    entries.remove(2);
+    send(entries).await.expect(400, "invalid_request");
+    send(swap(&mut c, &mut d, limited(5), limited(5)))
+        .await
+        .ok();
+    for sp in [&c, &d] {
+        let v = h.sget(&bs, &format!("/v1/spaces/{}", sp.hex())).await.ok();
+        assert_eq!(v["role"], "writer");
+    }
+
+    // Once removed, the access does not come back without a change above.
+    let rm = [&mut c, &mut d].map(|sp| [sp.remove_member(who, &a), sp.epoch(&a, true)]);
+    send(rm.concat()).await.expect(400, "invalid_request");
+}
+
 /// server.md S-10.5.10 / SI-37: only the owner deletes; admins get `not_admin`.
 #[tokio::test]
 async fn delete_space_owner_only() {

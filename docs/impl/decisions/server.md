@@ -1320,11 +1320,13 @@ unchanged from before. The server neither requires nor rejects those descendant 
   subject. Such a nearer grant governs D instead (note server-spaces-3). Missing →
   `invalid_request` (spec 7.4 step 5: "MUST reject a membership change that omits a mounted
   descendant").
-- Every inherited change in D MUST match a change (same subject, action, role) in some
+- Every inherited change in D MUST match a direct change (same subject, action, role) in some
   ancestor of D in this request, else `invalid_request`. An inherited add or change may
   instead set the role of the subject's nearest direct grant when the request changes a
   direct record of the subject in an ancestor. No inherited role may exceed that grant's
-  (note server-spaces-3).
+  (note server-spaces-3). An inherited add may also follow a removal of the subject from D
+  in the same request, if its role, expiry, byte limit and checkpoint permission equal
+  both the parent's record of the subject and that nearest direct grant.
 - A direct remove or change-role of a member whose current record in that space has
   `inherited = true` → `invalid_request` (spec 7.5 inherited admins "cannot be removed
   there"). With the derivation above, a remove of an inherited member is always an
@@ -3670,11 +3672,18 @@ Supersedes the parts of server-storage-1 it contradicts.
   grant is `invalid_request`, so an older client cannot raise R's role above C's for such a
   member until it is upgraded. Clients do not check propagation across spaces, so
   older readers accept the new entries.
-- **Not covered.** Removing C's record while R still has one leaves the member in R only.
-  C and D stay closed to them on the server, although R's mount key opens the new epochs.
-  Falling back to R's grant would need an inherited add next to a direct removal, or a
-  change of directness, which existing keyring rules and older servers refuse.
+- **Falling back.** C's record can be replaced by an inherited copy of R's grant: remove,
+  epoch, inherited add, and the same for each space beneath that follows C. The keyring
+  rules always allowed this order, so older clients verify it. The server accepts the add
+  only as an exact copy of the rights in the parent's record and the nearest direct grant,
+  both as left by the request. A space in between without a record therefore blocks it.
+  Clients use this for expired services (client.md note client-27). Servers from before
+  this rule answer `invalid_request` and change nothing.
+- **Not covered.** Only removing C's record while R still has one leaves the member in R
+  only. C and D stay closed to them on the server, although R's mount key opens the new
+  epochs. This is what an admin asks for by removing the grant.
 - Tests: `http_spaces::overlapping_grants_follow_the_nearest`,
+  `http_spaces::a_direct_grant_can_fall_back_to_the_one_above`,
   `membership::a_reset_member_does_not_block_sharing` and
   `machines::an_expired_service_does_not_block_sharing_a_folder`.
 

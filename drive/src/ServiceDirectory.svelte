@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowLeft, Bot, ChevronRight, Clipboard, Folder, FolderPlus, HardDrive, KeyRound, Link2, RefreshCw, ShieldCheck } from "@lucide/svelte";
-  import { date, readable, short } from "./common";
+  import { date, laterAccess, readable, short } from "./common";
   import { materialize, target } from "./model";
   import type { SheetProps } from "./content";
   import type { DialogTask } from "./dialogTask.svelte";
@@ -22,8 +22,15 @@
   let folders = $state.raw<Item[]>([]);
   let spaces = new Map<Id,Space>();
   const current = $derived(path.at(-1));
+  // A renewal extends a narrower grant without adding rights to it.
+  function narrower(space: Id) {
+    const rule = service?.policy, grant = service?.grants.find(g => g.space===space && !g.inherited);
+    return !!rule && !!grant && rule.role==="writer" && (grant.role==="reader" || rule.checkpoint && !grant.checkpoint ||
+      grant.limit!==null && (rule.limit===null || grant.limit<rule.limit));
+  }
+  const exceptions = $derived(service?.policy?.roots.filter(root => root.state !== "current" || narrower(root.space)) ?? []);
   const title = $derived(panel === "connect" ? "Connect a service" : panel === "choose" ? "Choose a folder" :
-    panel === "drive" ? "Drive-wide access" : panel === "grant" ? "Folder access" : panel === "stop" ? "Stop future access" :
+    panel === "drive" ? (service?.policy ? "Renew Drive-wide access" : "Drive-wide access") : panel === "grant" ? "Folder access" : panel === "stop" ? "Stop future access" :
     panel === "remove" ? "Remove access" : service?.label || "Service details");
 
   function show(next: Panel) { task.error=""; panel=next; }
@@ -54,7 +61,13 @@
     if (!service || account !== service.id) return;
     try {
       if (panel==="drive") {
-        await bridge.call("grantDriveService",{account,...grant});
+        const renewed = !!service.policy;
+        const {error} = await bridge.call("grantDriveService",{account,...grant});
+        show("detail");
+        await refresh();
+        if (error) task.error=error;
+        success(exceptions.length ? "Drive rule saved. Some drives have different access" : error ? "Drive rule saved" : renewed ? "Drive access renewed" : "Drive access granted");
+        return;
       } else if (current && panel==="grant") {
         await bridge.call("grantService",{...target(current),account,label,...grant});
       } else return;
@@ -133,7 +146,21 @@
         <HardDrive size={18}/><div class="grow"><strong>Drive rule on this browser</strong>
         <p>{service.policy.role === "writer" ? "Can write" : "Can view"} · {service.policy.expires>now?"Until":"Expired"} {date(service.policy.expires,true)}</p>
         <p>New roots get access when this browser syncs.</p></div>
+        <Button class="small" disabled={task.busy} onclick={() => show("drive")}>Renew</Button>
         <Button class="small" disabled={task.busy} onclick={() => show("stop")}>Stop rule</Button>
+        {#if exceptions.length}
+          <ul class="exceptions" aria-label="Drives with different access">
+            {#each exceptions as root (root.space)}
+              <li class={root.state}><strong><bdi>{root.name || "My drive"}</bdi></strong>
+                {#if root.state === "current"}keeps its narrower access. To change it, remove the access and add the folder again.
+                {:else if root.state === "kept"}keeps its own access until {date(root.expires,true)}. It allows more than this rule or was changed later.
+                {:else if root.state === "ended"}isn’t shared. Its access was removed or ended separately. Use Add folder to share it again.
+                {:else if root.state === "pending"}isn’t up to date yet. Drive tries again when it syncs.
+                {:else}can’t be updated by this browser right now.{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
       </div>
     {/if}
     <div class="section-line"><h3>Folder access</h3><Button class="small" icon={FolderPlus} disabled={task.busy || service.local} onclick={() => task.run(() => browse([]))}>Add folder</Button></div>
@@ -148,6 +175,8 @@
           <strong><bdi>{grant.name || "Shared folder"}</bdi></strong>
           <p>{grant.role === "writer" ? "Can write" : "Can view"}{grant.limit !== null ? " · " + readable(grant.limit) + " limit" : ""}{grant.checkpoint ? " · Signs checkpoints" : ""}</p>
           <p>{grant.expires>now?"Expires":"Expired"} {date(grant.expires,true)}</p>
+          {const later = $derived(laterAccess(grant,now))}
+          {#if later}<p>{later}</p>{/if}
           <button class="copy" disabled={task.busy} onclick={() => task.run(() => copy(grant.space))}><Clipboard size={13}/>Copy space ID</button>
         </div>
         {#if !grant.inherited}
@@ -187,12 +216,13 @@
     {/if}
   {:else if panel === "grant" || panel === "drive"}
     {#if panel==="grant" && current}<div class="share-name"><Folder size={17}/><bdi>{current.name || "My drive"}</bdi></div>{/if}
-    <ServiceGrantForm accounts={[service]} fixed={service.id} drive={panel==="drive"}
+    <ServiceGrantForm accounts={[service]} fixed={service.id} drive={panel==="drive"} rule={panel==="drive" ? service.policy : null}
       promote={panel==="grant" && !!current && target(current).node!==ROOT} busy={task.busy}
       submit={(id,label,grant) => task.run(() => granted(id,label,grant))} back={goBack}/>
   {:else}
     <p>{panel==="stop" ? "Stop granting new Drive roots from this browser? Existing grants will remain until you remove them or they expire." :
       "Remove access to " + (removed?.name || "this folder") + " and its subfolders? Copies already downloaded remain with the service."}</p>
+    {#if panel==="remove" && removed?.above}<p>It won’t open this folder through the parent folder’s access either.</p>{/if}
     <div class="modal-actions"><Button disabled={task.busy} onclick={goBack}>Cancel</Button>
       <Button class="danger" disabled={task.busy} onclick={() => task.run(remove)}>{panel==="stop" ? "Stop future grants" : "Confirm removal"}</Button>
     </div>
@@ -210,6 +240,10 @@
   .account, .grant, .policy { border:1px solid #e3e8f2; border-radius:13px; padding:12px; gap:9px }
   .open-service, .choice { text-align:left; flex:1; font-size:14px; padding:6px; border-radius:9px }
   .open-service:hover, .choice:hover { background:#f4f7fb }
+  .policy { flex-wrap:wrap }
+  .exceptions { flex-basis:100%; margin:0; padding:9px 0 0; border-top:1px solid #e3e8f2; list-style:none; max-height:30dvh; overflow:auto; font-size:13px; line-height:1.5; overflow-wrap:anywhere }
+  .exceptions li + li { margin-top:6px }
+  .exceptions .pending,.exceptions .unavailable { color:#965500 }
   .grant { align-items:flex-start; padding:14px; color:#405574 }
   .grant strong { color:var(--ink) }
   .grant span { font-size:12px }

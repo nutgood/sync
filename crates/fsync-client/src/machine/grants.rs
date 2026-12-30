@@ -7,6 +7,7 @@ use super::invalid;
 use crate::account::chain::fetch_chain;
 use crate::api::Auth;
 use crate::inner::Inner;
+use crate::membership::fallback::{Above, above};
 use crate::{AccountId, Error, MemberId, Node, Role, Space, SpaceId};
 
 /// The exact access requested for one registered service (spec 7.2 and 7.9).
@@ -93,6 +94,22 @@ pub struct MachineMember {
     pub byte_limit: Option<u64>,
 }
 
+impl MachineMember {
+    fn of(m: &MemberRecord) -> Result<Self, Error> {
+        let expiry = m
+            .expires
+            .ok_or_else(|| Error::Protocol("machine has no expiry".into()))?;
+        Ok(Self {
+            account_id: AccountId::from(m.member),
+            role: m.role,
+            expires_at_ms: expiry.saturating_mul(1000),
+            byte_limit: m.byte_limit,
+            checkpointer: m.checkpointer,
+            inherited: m.inherited,
+        })
+    }
+}
+
 /// Use the same clock as signed requests, including the server offset.
 pub(super) async fn now_s(inner: &Inner) -> Result<u64, Error> {
     let session = inner.api.sessions.current(&inner.api).await?;
@@ -166,20 +183,24 @@ impl Space {
         view.state
             .members_at(view.state.len())
             .filter(|m| m.kind == MemberKind::Machine)
-            .map(|m| {
-                let expiry = m
-                    .expires
-                    .ok_or_else(|| Error::Protocol("machine has no expiry".into()))?;
-                Ok(MachineMember {
-                    account_id: AccountId::from(m.member),
-                    role: m.role,
-                    expires_at_ms: expiry.saturating_mul(1000),
-                    byte_limit: m.byte_limit,
-                    checkpointer: m.checkpointer,
-                    inherited: m.inherited,
-                })
-            })
+            .map(MachineMember::of)
             .collect()
+    }
+
+    /// The live grant of a parent space that a direct machine grant here takes the place
+    /// of, with the parent's rights. The machine gets this access once its own grant
+    /// expires and an admin device has cleaned it up. Removing the direct grant instead
+    /// ends its access here. `None` without a direct grant or a visible live grant above.
+    pub fn machine_access_above(&self, account: AccountId) -> Result<Option<MachineMember>, Error> {
+        let direct = self
+            .machine_members()?
+            .iter()
+            .any(|m| m.account_id == account && !m.inherited);
+        let now = self.inner.now_ms() / 1000;
+        match above(&self.inner, &self.id, &MemberId::from(account), now) {
+            Above::Live(r) if direct => MachineMember::of(&r).map(Some),
+            _ => Ok(None),
+        }
     }
 }
 

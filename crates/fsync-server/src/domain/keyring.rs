@@ -2048,6 +2048,23 @@ fn ancestors(
     Ok(out)
 }
 
+/// The current record of `subject` in `space`, as left by the whole request.
+fn record_in(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    works: &BTreeMap<[u8; 16], Work>,
+    space: &[u8; 16],
+    subject: &MemberId,
+) -> ApiResult<Option<MemberRecord>> {
+    Ok(match works.get(space) {
+        Some(w) => w.state.member_at(w.state.len(), subject).cloned(),
+        None => state
+            .keyrings
+            .load(tx, space)?
+            .and_then(|k| k.member_at(k.len(), subject).cloned()),
+    })
+}
+
 /// The direct record of `subject` nearest to `space` in `chain` (its ancestors, parent
 /// first), as left by the whole request. Inherited records in between only copy it.
 fn nearest_grant(
@@ -2058,18 +2075,44 @@ fn nearest_grant(
     subject: &MemberId,
 ) -> ApiResult<Option<MemberRecord>> {
     for s in chain {
-        let record = match works.get(s) {
-            Some(w) => w.state.member_at(w.state.len(), subject).cloned(),
-            None => state
-                .keyrings
-                .load(tx, s)?
-                .and_then(|k| k.member_at(k.len(), subject).cloned()),
-        };
+        let record = record_in(state, tx, works, s, subject)?;
         if let Some(r) = record.filter(|r| !r.inherited) {
             return Ok(Some(r));
         }
     }
     Ok(None)
+}
+
+/// Whether an inherited add replaces a record that this request removes from the same
+/// space with an exact copy of `grant`, the subject's nearest direct grant above it. The
+/// parent has to hold that access too, so a removal in between is never bypassed.
+fn falls_back(
+    state: &AppState,
+    tx: &mut (impl ReadTx + ?Sized),
+    works: &BTreeMap<[u8; 16], Work>,
+    changes: &[Change],
+    c: &Change,
+    anc: &[[u8; 16]],
+    grant: &MemberRecord,
+) -> ApiResult<bool> {
+    let replaces = c.action == Action::Add
+        && changes.iter().any(|a| {
+            a.pos < c.pos
+                && a.space == c.space
+                && a.subject == c.subject
+                && a.action == Action::Remove
+        });
+    let Some(parent) = anc.first().filter(|_| replaces) else {
+        return Ok(false);
+    };
+    let rights = |r: &MemberRecord| (r.role, r.expires, r.byte_limit, r.checkpointer);
+    for s in [parent, &c.space] {
+        let held = record_in(state, tx, works, s, &c.subject)?;
+        if held.is_none_or(|r| rights(&r) != rights(grant)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Reader below writer below admin below owner.
@@ -2094,7 +2137,8 @@ fn propagation_rules(
     let same =
         |a: &Change, b: &Change| a.subject == b.subject && a.action == b.action && a.role == b.role;
     // Every inherited change matches a change in some ancestor (and is never a link), or
-    // sets the role of the nearest grant when an ancestor's change concerns the subject.
+    // sets the role of the nearest grant when an ancestor's change concerns the subject, or
+    // falls back to that grant from a record removed here.
     for c in changes.iter().filter(|c| c.inherited) {
         if c.kind == MemberKind::Link {
             return Err(ApiError::invalid("links are never inherited (K11)"));
@@ -2112,7 +2156,16 @@ fn propagation_rules(
         if follows_grant {
             continue;
         }
-        if !changes.iter().any(|a| anc.contains(&a.space) && same(a, c)) {
+        if let Some(g) = &grant
+            && falls_back(state, tx, works, changes, c, &anc, g)?
+        {
+            continue;
+        }
+        // An inherited change above is itself a copy, so it does not justify this one.
+        if !changes
+            .iter()
+            .any(|a| !a.inherited && anc.contains(&a.space) && same(a, c))
+        {
             return Err(ApiError::invalid(
                 "an inherited membership change has no matching change in an ancestor (S-9.3.2)",
             ));

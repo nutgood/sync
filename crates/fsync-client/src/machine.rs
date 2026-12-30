@@ -39,8 +39,8 @@ use crate::store::{
 use crate::{Error, Sync, TamperCheck, TamperReport, WriteBatch};
 
 pub use grants::{MachineGrant, MachineMember};
-pub use namespace::Maintenance;
 pub(crate) use namespace::maintain;
+pub use namespace::{Maintenance, NamespaceAccess, NamespaceRoot};
 
 /// Verified, self-signed first chain entry. The serialized bytes contain only public data.
 /// Authenticate the requested account ID out of band before granting it access.

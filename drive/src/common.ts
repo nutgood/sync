@@ -24,6 +24,14 @@ export function date(ms: number | null, time = false) {
   return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: time ? "short" : undefined });
 }
 
+/** Says what a service keeps through a parent folder after its own grant here. */
+export function laterAccess({ above, expires }: { above: { role: string; expires: number } | null; expires: number }, now: number) {
+  if (!above || above.expires <= now) return "";
+  const access = (above.role === "writer" ? "write" : "view") + " access until " + date(above.expires, true);
+  return expires > now ? "Then the parent folder gives it " + access + "."
+    : "Not updated yet. The parent folder gives it " + access + " once Drive finishes syncing.";
+}
+
 export function short(id: Id) { return id.slice(0, 6) + "…" + id.slice(-5); }
 
 export function saveBlob(data: Blob, name: string) {

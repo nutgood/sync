@@ -4166,9 +4166,15 @@ C-10 to C-14 are implemented and `Error::Unimplemented` is removed from `Error` 
   `device_seq` advances by the number of parent batches and the new child record starts at
   the number of child batches, and log verification settles them like batches of a restored
   store (C-9.2 step 8).
-- A fresh replica of a space whose verified keyring holds a seq-0 checkpoint starts from
-  that checkpoint (PT-8.7: the promoted structure is only in its tree), whatever
-  `oldest_seq` and the first obtainable epoch are (an addition to the C-9.7 cases).
+- A fresh replica of a promoted space needs a checkpoint because the log omits the
+  initial directory structure (PT-8.7). When the replica can read the whole log from
+  epoch zero and the undisputed sequence-zero checkpoint is available, it starts
+  there and replays every version. If the log was cut, access starts later, or that
+  checkpoint is unavailable, it uses the normal C-9.7 checkpoint selection. A
+  checkpoint alone gives current heads, not a complete file history. On a cold
+  pull, process known parents before children. Wait for the current epoch
+  before choosing a starting checkpoint. The keys from an earlier direct grant
+  can give a misleading history limit while a parent is still loading.
 
 ## Implementation note client-18: revocation scope and admin rotations (C-14.4)
 
@@ -4754,14 +4760,38 @@ refused before the removal began leaves no replacement.
   `secrets`, together with the policy. Any later change of that grant makes the index
   stale, so a policy never overrides a newer decision by an admin. A lost response or
   restart resumes from the same rows. Older versions of the app ignore them.
+- **Partial renewals.** `namespace_coverage` derives the state of every covered root from
+  the same decision that maintenance uses, so it stays correct after an error, a restart or
+  a later change. Drive shows it with the rule.
+- **Expired folder grants.** A direct grant in C hides a wider one in R only until it
+  ends. `maintain` then replaces it with an inherited copy of R's grant in one request, also
+  in the descendants that followed C. A removal or a renewal of R's grant reaches C from
+  then on, which a direct copy of the rights would not. Parents are settled before
+  children.
+- The replacement rotates without a history break. The signed keyring keeps the wraps that
+  C's expired grant had, so a break would not take back any epoch, and it would cost one
+  `rewrap` op per node. Nothing older becomes readable: a current-only record in C began
+  with a break whose bridge key is wrapped to a mount key of R from before R's grant.
+- The walk up from C stops at the first space without a record of the service. An admin
+  may have removed it there, so C's expired grant is then removed as before. A manual
+  removal in C leaves no record to expire and is never undone.
+- If the replacement fails, or an older server refuses it, the expired record stays. It
+  gives no access, and the next pass tries again. A device whose account did not register
+  the service leaves the record to one that did, because only that account can sign it. An
+  admin of C who cannot read R does not see the wider grant and removes the expired one.
 - Tests: `membership::tests::inherited_access_follows_the_nearest_direct_grant`,
   `a_former_parent_member_trusts_later_child_entries`,
   `removal_takes_back_rights_an_older_client_copied_too_far`,
   `overlapping_removal_works_on_an_older_server`, and the e2e tests
   `membership::overlapping_grants_keep_the_narrower_access`,
   `machines::active_namespace_policy_can_be_renewed_early`,
-  `early_renewal_grants_only_the_requested_rights` and
-  `an_interrupted_early_renewal_resumes`.
+  `early_renewal_grants_only_the_requested_rights`,
+  `an_interrupted_early_renewal_resumes`, `namespace_coverage_reports_partial_renewals`,
+  `an_expired_folder_grant_falls_back_to_the_wider_one`,
+  `an_expired_folder_grant_does_not_restore_removed_access`,
+  `another_admin_does_not_end_access_that_a_wider_grant_gives` and
+  `falling_back_does_not_open_older_history`.
+  `drive/tests/service-rules.spec.ts` covers the dialog.
 
 ## Implementation note client-28 (nested spaces: failed parent reads, rotation and admins, C-8.2, C-8.5, C-14.3, C-14.4)
 

@@ -1,20 +1,27 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { Bot, Clock3, FolderLock, HardDrive, ListChecks } from "@lucide/svelte";
-  import type { Id, RegisteredService, ServiceGrant } from "./types";
+  import { date, readable } from "./common";
+  import type { DriveRule, Id, RegisteredService, ServiceGrant } from "./types";
   import Button from "./ui/Button.svelte";
 
-  let { accounts, fixed, drive = false, promote = false, busy, submit, back }: {
-    accounts: RegisteredService[]; fixed?: Id; drive?: boolean; promote?: boolean; busy:boolean;
+  let { accounts, fixed, drive = false, promote = false, rule, busy, submit, back }: {
+    accounts: RegisteredService[]; fixed?: Id; drive?: boolean; promote?: boolean; rule?: DriveRule | null; busy:boolean;
     submit:(account: Id | null, label:string, grant:ServiceGrant) => void; back:() => void;
   } = $props();
   let account = $state(untrack(() => fixed ?? accounts[0]?.id ?? ""));
   let label = $state("Folder inventory");
-  let role = $state<"reader" | "writer">("reader");
-  let minutes = $state(60);
-  let limit = $state(16);
-  let checkpoint = $state(false);
-  let history = $state(false);
+  const lengths = [[15,"15 minutes"],[60,"1 hour"],[1440,"24 hours"],[10080,"7 days"],[43200,"30 days"],[129600,"90 days"],[525600,"365 days"]] as const;
+  const limits = [1,16,64,256,1024];
+  // Renewing starts from the current rule and never ends it sooner.
+  const renewal = untrack(() => rule);
+  const later = renewal ? lengths.filter(([m]) => Date.now()+m*60_000 > renewal.expires) : lengths;
+  const saved = renewal?.limit ? renewal.limit/1024/1024 : 0;
+  let role = $state<"reader" | "writer">(renewal?.role ?? "reader");
+  let minutes = $state<number>(renewal ? (later[0] ?? lengths[6])[0] : 60);
+  let limit = $state(renewal?.role === "writer" ? saved : 16);
+  let checkpoint = $state(renewal?.checkpoint ?? false);
+  let history = $state(renewal?.history ?? false);
   let confirmed = $state(false);
   const chosen = $derived(accounts.find(a => a.id === account));
   const long = $derived(!!account && !chosen?.local);
@@ -45,6 +52,7 @@
         <h3><bdi>{chosen?.label}</bdi></h3>
         {#if drive}
           <p>Share every Drive root you own and future roots this browser discovers. Existing grants keep their own limits.</p>
+          {#if renewal}<p>The current rule ends {date(renewal.expires,true)}. Renewing extends grants that allow no more than you choose here. Broader ones keep their own end date.</p>{/if}
         {:else}
           <p>Access includes this folder and its subfolders. Files outside it stay private.</p>
         {/if}
@@ -68,19 +76,18 @@
     </label>
     <label>Expires in
       <select bind:value={minutes} disabled={busy}>
-        <option value={15}>15 minutes</option><option value={60}>1 hour</option><option value={1440}>24 hours</option>
-        {#if long}
-          <option value={10080}>7 days</option><option value={43200}>30 days</option>
-          <option value={129600}>90 days</option><option value={525600}>365 days</option>
-        {/if}
+        {#each lengths as [value,text] (value)}
+          {#if (long || value <= 1440) && (later.length === 0 || later.some(([m]) => m === value))}<option {value}>{text}</option>{/if}
+        {/each}
       </select>
     </label>
   </div>
   {#if role === "writer"}
     <label>Writer limit
       <select bind:value={limit} disabled={busy}>
-        <option value={1}>1 MB</option><option value={16}>16 MB</option><option value={64}>64 MB</option>
-        <option value={256}>256 MB</option><option value={1024}>1 GB</option>
+        {#each saved && !limits.includes(saved) ? [saved,...limits] : limits as value (value)}
+          <option {value}>{readable(value*1024*1024)}</option>
+        {/each}
         <option value={0}>Use the drive quota</option>
       </select>
     </label>
@@ -99,7 +106,7 @@
   {/if}
   <div class="modal-actions">
     <Button disabled={busy} onclick={back}>Cancel</Button>
-    <Button class="primary" icon={Bot} type="submit" disabled={busy || (!account && !label.trim()) || (drive && !confirmed)}>{drive ? "Grant Drive access" : "Grant access"}</Button>
+    <Button class="primary" icon={Bot} type="submit" disabled={busy || (!account && !label.trim()) || (drive && !confirmed)}>{renewal ? "Renew Drive access" : drive ? "Grant Drive access" : "Grant access"}</Button>
   </div>
 </form>
 

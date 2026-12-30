@@ -10,8 +10,9 @@ use super::{MachineGrant, Machines, invalid};
 use crate::account::chain::{fetch_chain, load_chain};
 use crate::api::Auth;
 use crate::inner::{Inner, KeyringView, SpaceCell};
+use crate::membership::fallback::{Above, parents, verified_above};
 use crate::store::{SecretRecord, put_secret, table};
-use crate::{AccountId, Error, MemberId, SpaceId, StoreError, WriteBatch};
+use crate::{AccountId, Error, MemberId, SpaceId, StoreError, WriteBatch, membership};
 
 /// Effects of a completed maintenance pass. An interrupted pass can be resumed
 /// from the verified chain, keyrings and local namespace policy.
@@ -25,6 +26,39 @@ pub struct Maintenance {
     /// Removed direct grants, by space ID and machine account ID. Removes rotate
     /// the epoch in that space and its mounted descendants.
     pub removed: Vec<(SpaceId, AccountId)>,
+    /// Expired direct grants replaced by the live grant of a parent space, by space ID and
+    /// machine account ID. The machine now inherits exactly the parent's access.
+    pub inherited: Vec<(SpaceId, AccountId)>,
+}
+
+/// How far a standing policy reaches in one owned root, from the verified local state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamespaceRoot {
+    /// The root space.
+    pub space_id: SpaceId,
+    /// What the policy has done there.
+    pub access: NamespaceAccess,
+}
+
+/// See [`NamespaceRoot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceAccess {
+    /// A direct grant lasts at least as long as the policy. Its other rights can be
+    /// narrower, see [`Space::machine_members`](crate::Space::machine_members).
+    Current,
+    /// The direct grant keeps its own earlier expiry. It allows more than the policy, or
+    /// an admin changed it after the policy was set.
+    Kept {
+        /// When it ends, in Unix milliseconds.
+        expires_at_ms: u64,
+    },
+    /// No access, and the policy will not restore it. An admin removed the grant, or it
+    /// ended after a change that overrides the policy.
+    Ended,
+    /// The policy still has to be applied. [`Machines::maintain`] and normal sync retry.
+    Pending,
+    /// This device cannot verify or administer the root now.
+    Unavailable,
 }
 
 fn prefix(inner: &Inner, owner: AccountId) -> Vec<u8> {
@@ -162,6 +196,64 @@ impl Machines {
         interrupted.map_or(Ok(result), Err)
     }
 
+    /// What a standing policy of this replica has reached so far, for each owned root it
+    /// covers. This also shows the effect of a renewal that returned an error. Empty
+    /// without a current policy.
+    pub async fn namespace_coverage(
+        &self,
+        machine: AccountId,
+    ) -> Result<Vec<NamespaceRoot>, Error> {
+        let inner = &self.inner;
+        let owner = inner.ready_identity()?.account_id();
+        let now = inner.now_ms() / 1000;
+        let Some((_, policy)) = policies(inner, owner)
+            .await?
+            .into_iter()
+            .find(|(id, p)| *id == machine && p.grant.expires_at_ms / 1000 > now)
+        else {
+            return Ok(Vec::new());
+        };
+        let cells: Vec<_> = inner.spaces.borrow().values().cloned().collect();
+        let mut out = Vec::new();
+        for c in cells {
+            {
+                let rec = c.rec.borrow();
+                if !rec.followed
+                    || rec.owner != owner
+                    || rec.parent.is_some()
+                    || rec.namespace != inner.config.namespace
+                {
+                    continue;
+                }
+            }
+            let access = match c
+                .view()
+                .filter(|v| !c.is_faulted() && administers(inner, v))
+            {
+                None => NamespaceAccess::Unavailable,
+                Some(view) => {
+                    let (last, plan) = plan(inner, owner, machine, &policy, c.id, &view).await?;
+                    match (plan, last) {
+                        (Plan::Current, _) => NamespaceAccess::Current,
+                        (Plan::Keep { .. }, Some(g)) if g.expires > now => NamespaceAccess::Kept {
+                            expires_at_ms: g.expires.saturating_mul(1000),
+                        },
+                        // The next pass removes the expired grant first.
+                        (Plan::Keep { replace: true }, _) | (Plan::Extend | Plan::Grant, _) => {
+                            NamespaceAccess::Pending
+                        }
+                        (Plan::Keep { .. } | Plan::Ended, _) => NamespaceAccess::Ended,
+                    }
+                }
+            };
+            out.push(NamespaceRoot {
+                space_id: c.id,
+                access,
+            });
+        }
+        Ok(out)
+    }
+
     /// Local standing permissions for the configured namespace. Each is
     /// effective only while the registration and expiry still permit it.
     pub async fn namespace_grants(&self) -> Result<Vec<(AccountId, MachineGrant)>, Error> {
@@ -232,6 +324,71 @@ fn owned_root(inner: &Inner, view: &KeyringView, owner: AccountId) -> bool {
         && signed.namespace() == inner.config.namespace
 }
 
+/// Whether this device can sign membership changes of the space.
+fn administers(inner: &Inner, view: &KeyringView) -> bool {
+    inner.ready_identity().is_ok_and(|id| {
+        view.local_member(inner, &MemberId::from(id.account_id()))
+            .is_some_and(|m| m.role.is_admin())
+    })
+}
+
+/// What a standing policy does in one owned root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// The current grant already lasts as long as the policy.
+    Current,
+    /// Leave the current grant to its own expiry. `replace`: the policy then grants its
+    /// own rights.
+    Keep { replace: bool },
+    /// Extend the current grant.
+    Extend,
+    /// Add a grant.
+    Grant,
+    /// The last grant ended in a way the policy must not undo.
+    Ended,
+}
+
+/// Decides from the verified keyring and this replica's receipts, without side effects.
+async fn plan(
+    inner: &Inner,
+    owner: AccountId,
+    account: AccountId,
+    policy: &Policy,
+    space: SpaceId,
+    view: &KeyringView,
+) -> Result<(Option<LastGrant>, Plan), Error> {
+    let member = MemberId::from(account);
+    let Some(last) = last_grant(view, member) else {
+        return Ok((None, Plan::Grant));
+    };
+    let named = |s: Option<SecretRecord>, n: u32| s.is_some_and(|s| s.data.0 == n.to_cbor());
+    let renews = last.expires < policy.grant.expires_at_ms / 1000 && {
+        let secret = inner.db.secret(&renewal_key(owner, account, space)).await?;
+        named(secret, last.changed_n)
+    };
+    // Renew only under an explicit policy created after expiry or naming this grant.
+    let replace = last.expires <= policy.since || renews;
+    let plan = match view.state.member_at(view.state.len(), &member) {
+        Some(_) if last.expires >= policy.grant.expires_at_ms / 1000 => Plan::Current,
+        // Extending a grant with broader rights would grant those for longer than
+        // requested. The policy replaces it after it expires.
+        Some(current) if renews && within(current, &policy.grant) => Plan::Extend,
+        Some(_) => Plan::Keep { replace },
+        // If the old removal was not observed here as an expiry, the owner can still
+        // grant that root individually.
+        None if replace => {
+            let secret = inner.db.secret(&expiry_key(owner, account, space)).await?;
+            if named(secret, last.added_n) {
+                Plan::Grant
+            } else {
+                Plan::Ended
+            }
+        }
+        None => Plan::Ended,
+    };
+    Ok((Some(last), plan))
+}
+
 /// The newest signed grant of a member, which may have ended since.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LastGrant {
@@ -276,6 +433,53 @@ fn within(r: &MemberRecord, grant: &MachineGrant) -> bool {
     role && history && (!r.checkpointer || grant.checkpointer)
 }
 
+/// Outcome for an expired direct grant.
+enum Fallback {
+    /// Nothing above covers the space. Remove the grant.
+    Uncovered,
+    /// The machine now inherits the grant above.
+    Inherited,
+    /// Another device has to finish, or the grant changed.
+    Left,
+}
+
+/// Lets a live grant above take the place of an expired direct one. That grant was given
+/// for the space and everything beneath it, and a direct one only overrides it until it
+/// ends. An admin who removed the direct grant is respected, since none is left to expire.
+async fn fall_back(
+    inner: &Inner,
+    chain: &fsync_proto::chain::state::AccountState,
+    s: SpaceId,
+    account: AccountId,
+    now: u64,
+) -> Result<Fallback, Error> {
+    let member = MemberId::from(account);
+    if parents(inner, &s).is_empty() {
+        return Ok(Fallback::Uncovered);
+    }
+    let grant = match verified_above(inner, &s, &member, now).await? {
+        Above::None => return Ok(Fallback::Uncovered),
+        // Only the account that registered the machine can sign its records.
+        _ if !chain.machine_registered(&account) => return Ok(Fallback::Left),
+        Above::Unsettled => {
+            return Err(invalid("a parent space's access has to be updated first"));
+        }
+        Above::Live(grant) => grant,
+    };
+    let lapsed = |m: &MemberRecord| {
+        if m.kind == MemberKind::Machine && m.expires.is_some_and(|t| t <= now) {
+            Ok(())
+        } else {
+            Err(Error::NotFound)
+        }
+    };
+    match membership::fallback::fall_back(inner, s, member, grant, now, lapsed).await {
+        Ok(()) => Ok(Fallback::Inherited),
+        Err(Error::NotFound) => Ok(Fallback::Left),
+        Err(e) => Err(e),
+    }
+}
+
 /// Reconcile verified spaces only. Never grant based on a server-supplied
 /// space summary, which has no signature. Holding the same lock as revoke and
 /// stop_namespace makes either one a barrier against a concurrent auto-grant.
@@ -286,17 +490,12 @@ pub(crate) async fn maintain(
     let mut result = Maintenance::default();
     let _lock = inner.account_lock.lock().await;
     let owner = inner.ready_identity()?.account_id();
-    let me = MemberId::from(owner);
     let mut direct = Vec::new();
     let mut roots = Vec::new();
     for c in followed(inner) {
         let Some(view) = c.view() else { continue };
         let signed = &view.state;
-        if c.is_faulted()
-            || !view
-                .local_member(inner, &me)
-                .is_some_and(|m| m.role.is_admin())
-        {
+        if c.is_faulted() || !administers(inner, &view) {
             continue;
         }
         for m in signed.members_at(signed.len()) {
@@ -321,6 +520,8 @@ pub(crate) async fn maintain(
     let chain = fetch_chain(inner, &owner, Auth::Session).await?;
     let now = now_s(inner).await?;
     let mut interrupted = None;
+    // A grant falls back to the one above, so settle that one first.
+    direct.sort_by_key(|(s, _, _)| parents(inner, s).len());
     for (s, account, expires) in direct {
         // Another admin may own the registration. Only remove it before expiry
         // if our own signed chain actually records a revocation.
@@ -328,6 +529,23 @@ pub(crate) async fn maintain(
             .machines()
             .any(|(id, m)| *id == account && m.revoked_n.is_some());
         if revoked || expires.is_some_and(|t| t <= now) {
+            if !revoked {
+                match fall_back(inner, &chain, s, account, now).await {
+                    Ok(Fallback::Uncovered) => {}
+                    Ok(Fallback::Inherited) => {
+                        result.inherited.push((s, account));
+                        continue;
+                    }
+                    Ok(Fallback::Left) => continue,
+                    Err(e @ Error::Store(_)) => return Err(e),
+                    Err(e) => {
+                        // The expired record gives no access. Keep it until the
+                        // access above can take its place.
+                        interrupted.get_or_insert(e);
+                        continue;
+                    }
+                }
+            }
             let addition = inner
                 .space_cell(&s)
                 .and_then(|cell| cell.view())
@@ -375,7 +593,8 @@ pub(crate) async fn maintain(
             }
         }
     }
-    for (account, Policy { grant, since }) in grants {
+    for (account, policy) in grants {
+        let grant = policy.grant;
         if grant.expires_at_ms / 1000 <= now || !chain.machine_registered(&account) {
             let mut batch = WriteBatch::default();
             batch.delete(table::SECRETS, key(inner, owner, account));
@@ -388,16 +607,8 @@ pub(crate) async fn maintain(
         let member = MemberId::from(account);
         for cell in &roots {
             let Some(view) = cell.view() else { continue };
-            let previous = last_grant(&view, member);
             let until = grant.expires_at_ms / 1000;
-            let renews = match previous {
-                Some(last) if last.expires < until => inner
-                    .db
-                    .secret(&renewal_key(owner, account, cell.id))
-                    .await?
-                    .is_some_and(|s| s.data.0 == last.changed_n.to_cbor()),
-                _ => false,
-            };
+            let (previous, plan) = plan(inner, owner, account, &policy, cell.id, &view).await?;
             let unchanged = |c: &SpaceCell| {
                 let v = c.view().ok_or(Error::KeyUnavailable)?;
                 if last_grant(&v, member) != previous {
@@ -405,12 +616,7 @@ pub(crate) async fn maintain(
                 }
                 Ok(())
             };
-            if let Some(current) = view.state.member_at(view.state.len(), &member) {
-                // Extending a grant with broader rights would grant those for longer
-                // than requested. The policy replaces it after it expires.
-                if !renews || !within(current, &grant) {
-                    continue;
-                }
+            if plan == Plan::Extend {
                 match crate::membership::extend_machine(inner, cell.id, member, until, unchanged)
                     .await
                 {
@@ -427,19 +633,8 @@ pub(crate) async fn maintain(
                 }
                 continue;
             }
-            if let Some(last) = previous {
-                // Renew only under an explicit policy created after expiry or
-                // naming this grant. If the old removal was not observed here as
-                // an expiry, the owner can still grant that root individually.
-                if (last.expires > since && !renews)
-                    || inner
-                        .db
-                        .secret(&expiry_key(owner, account, cell.id))
-                        .await?
-                        .is_none_or(|s| s.data.0 != last.added_n.to_cbor())
-                {
-                    continue;
-                }
+            if plan != Plan::Grant {
+                continue;
             }
             let r = match record(inner, &chain, account, grant).await {
                 Ok(record) => record,
