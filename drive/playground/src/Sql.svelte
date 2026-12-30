@@ -8,7 +8,7 @@
   let {lab}:{lab:Lab}=$props();
 
   interface Choice{device:string;value:unknown}
-  interface Conflict{kind:string;table:string;key:unknown[];column?:string;options?:Choice[];reason?:string;values?:unknown[]}
+  interface Conflict{token:string;kind:string;table:string;key:unknown[];column?:string;options?:Choice[];reason?:string;values?:unknown[]}
   interface Replica{
     name:string;status:{seq:number;transactions:number;pending:number;rows:number;conflicts:number;rejected:number;blocked:number};
     tables:string[];view?:Rows;result?:Rows;viewError?:string;conflicts:Conflict[];
@@ -76,12 +76,33 @@
       history=[];past=undefined;
     }
   }
+  // The devices commit separately. A later failure cannot undo the
+  // first edit, or a choice saved just before losing the connection.
+  async function apply(title:string,commands:Command[],animate=true){
+    const session=lab.session;
+    const v=await lab.run(title,commands,animate);
+    if(v||!lab.error||session!==lab.session||lab.scene!=="sql")return v;
+    const completed=lab.activeRun.checkpoints.length;
+    const failed=commands[completed];
+    let help="";
+    if(failed?.op==="sql-run"&&failed.device===1){
+      help="The laptop saved its edit. Fix the phone’s SQL and choose “Run on Phone” to avoid repeating the laptop edit. ";
+    }else if(commands.slice(0,completed).some(c=>c.op==="sql-resolve")){
+      help="The laptop saved your choice. Choose “Reconnect & merge” when the server is back. ";
+    }
+    const error=help+lab.error;
+    const local=await lab.run("Check both local databases",fresh(),false);
+    if(session!==lab.session||lab.scene!=="sql")return;
+    if(local)show(local);
+    lab.last="";
+    lab.error=local?error:error+" Could not refresh the results. "+lab.error;
+  }
   async function both(){
-    const v=await lab.run("Edit both databases offline",[...lab.connections(false),write(0),write(1)],false);
+    const v=await apply("Edit both databases offline",[...lab.connections(false),write(0),write(1)],false);
     if(v){show(v);lab.pane="clients"}
   }
   async function merge(resolve?:Command){
-    const v=await lab.run(resolve?"Resolve and publish":"Merge both replicas",[
+    const v=await apply(resolve?"Resolve and publish":"Merge both replicas",[
       ...lab.connections(true),...(resolve?[resolve]:[]),...lab.reconcile(),...fresh()
     ]);
     if(v){show(v);lab.selectedTable="log";lab.focusKey=lab.current!.tables.log.rows.at(-1)?.key??"";lab.dbView="map";lab.pane="database"}
@@ -112,7 +133,7 @@
     <Database size={17}/><h3>{initialized?replicas[0].name:"Two databases, one library"}</h3>
     {#if initialized}
       {#if same&&!pending}<span class="badge"><Check size={12}/>Same query result</span>
-      {:else if pending}<span class="badge warn">{pending} local transactions pending</span>
+      {:else if pending}<span class="badge warn">{pending} local {pending===1?"transaction":"transactions"} pending</span>
       {:else}<span class="badge gray">Check the local results</span>{/if}
     {/if}
     <div class="spacer"></div>
@@ -187,17 +208,17 @@
       <label class="control grow"><span>Compare the same SELECT on both local replicas</span><input aria-label="Compare query" bind:value={view}/></label>
       <button class="btn" onclick={refresh}><Terminal size={15}/>Refresh results</button>
     </div>
-    {#each conflict as c,i}
+    {#each conflict as c (c.token)}
       <div class="tip warn stack">
         <div class="row"><Waypoints size={15}/><strong>{c.table}{c.column?"."+c.column:""} · {c.kind} conflict</strong><code>{JSON.stringify(c.key)}</code>
           {#if c.reason}<span>{c.reason}</span>{/if}
         </div>
         <div class="row">
           {#each c.options??[] as item,j}
-            <button class="btn choice" onclick={()=>merge({op:"sql-resolve",conflict:i,choice:j})}>Keep {deviceName(item.device)} · {typeof item.value==="string"?item.value:JSON.stringify(item.value)}</button>
+            <button class="btn choice" disabled={!lab.current?.up} onclick={()=>merge({op:"sql-resolve",token:c.token,choice:j})}>Keep {deviceName(item.device)} · {typeof item.value==="string"?item.value:JSON.stringify(item.value)}</button>
           {/each}
-          {#if c.kind==="insert"}<button class="btn" onclick={()=>merge({op:"sql-resolve",conflict:i,combine:true})}>Combine inserts</button>{/if}
-          {#if c.kind==="constraint"}<button class="btn danger" onclick={()=>merge({op:"sql-resolve",conflict:i,discard:true})}>Discard suppressed row</button>{/if}
+          {#if c.kind==="insert"}<button class="btn" disabled={!lab.current?.up} onclick={()=>merge({op:"sql-resolve",token:c.token,combine:true})}>Combine inserts</button>{/if}
+          {#if c.kind==="constraint"}<button class="btn danger" disabled={!lab.current?.up} onclick={()=>merge({op:"sql-resolve",token:c.token,discard:true})}>Discard suppressed row</button>{/if}
         </div>
       </div>
     {/each}

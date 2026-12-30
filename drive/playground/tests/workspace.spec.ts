@@ -209,3 +209,135 @@ test("cancel a tour that is still starting when the reader opens the guide", asy
   await button(page, "Run all 7").click();
   await expect(page.getByText("7 of 7 calls verified", { exact: true })).toBeVisible({ timeout: 50_000 });
 });
+
+test("show the laptop write if the phone statement fails", async ({ page }) => {
+  await page.goto(offline + "#playground/sql");
+  await button(page, "Open on both devices").click();
+  const phone = page.getByLabel("Phone SQL");
+  const script = await phone.inputValue();
+  await phone.fill("UPDATE missing_table SET plays = 0");
+  await button(page, "Run both offline").click();
+  await expect(page.locator(".feedback.error")).toContainText("missing_table");
+  await expect(page.getByText("1 local transaction pending")).toBeVisible();
+  const laptop = page.locator("section.boxed").filter({ has: page.getByLabel("Laptop SQL") });
+  await expect(laptop.getByRole("cell", { name: "10", exact: true })).toBeVisible();
+  await expect(page.locator(".feedback.error")).toContainText("Run on Phone");
+  await phone.fill(script);
+  await button(page, "Run on Phone").click();
+  await button(page, "Reconnect & merge").click();
+  await expect(laptop.getByRole("cell", { name: "13", exact: true })).toBeVisible();
+});
+
+test("an old choice cannot resolve a different SQL conflict", async ({ page }) => {
+  await page.goto(offline + "#playground/sql");
+  await button(page, "Schema & merge rules").click();
+  await page.getByLabel("Initial data for a new database").fill(
+    "INSERT INTO tracks VALUES ('a','First',8,'[]','One'), ('b','Second',8,'[]','Two');");
+  await button(page, "Open on both devices").click();
+  await page.getByLabel("Laptop SQL").fill("UPDATE tracks SET title = 'Laptop ' || id");
+  await page.getByLabel("Phone SQL").fill("UPDATE tracks SET title = 'Phone ' || id");
+  await button(page, "Run both offline").click();
+  await button(page, "Reconnect & merge").click();
+  const choices = button(page, /Keep Laptop/);
+  await expect(choices).toHaveCount(2);
+  // Deliver the first choice again after the other conflict has moved up.
+  await page.evaluate(() => {
+    let saved: unknown;
+    Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+      apply(post, worker, args) {
+        const commands = args[0].commands ?? [];
+        const i = commands.findIndex((c: {op: string}) => c.op === "sql-resolve");
+        if (i >= 0) {
+          saved ??= structuredClone(commands[i]);
+          commands[i] = saved;
+        }
+        return Reflect.apply(post, worker, args);
+      },
+    });
+  });
+  await choices.first().click();
+  await expect(choices).toHaveCount(1);
+  const remaining = await choices.innerText();
+  await choices.click();
+  await expect(page.locator(".feedback.error")).toContainText("conflict");
+  await expect(choices).toHaveText(remaining);
+  await page.getByRole("switch", {name: "Sync server online"}).click();
+  await expect(choices).toBeDisabled();
+});
+
+// Stop the server immediately after the local choice, before the upload.
+test("keep a saved SQL choice visible if publishing it fails", async ({ page }) => {
+  await page.goto(offline + "#playground/sql");
+  await button(page, "Open on both devices").click();
+  await button(page, "Run both offline").click();
+  await button(page, "Reconnect & merge").click();
+  const keep = button(page, /Keep Laptop/);
+  await expect(keep).toBeVisible();
+  await page.evaluate(() => {
+    Worker.prototype.postMessage = new Proxy(Worker.prototype.postMessage, {
+      apply(post, worker, args) {
+        const commands = args[0].commands ?? [];
+        const i = commands.findIndex((c: {op: string}) => c.op === "sql-resolve");
+        if (i >= 0) commands.splice(i + 1, 0, {op: "server", on: false});
+        return Reflect.apply(post, worker, args);
+      },
+    });
+  });
+  await keep.click();
+  await expect(page.locator(".feedback.error")).toContainText("The laptop saved your choice");
+  await expect(keep).toHaveCount(0);
+  await expect(page.getByText("1 local transaction pending")).toBeVisible();
+  await page.getByRole("switch", {name: "Sync server online"}).click();
+  await button(page, "Reconnect & merge").click();
+  await expect(page.getByText("Same query result")).toBeVisible();
+  await expect(keep).toHaveCount(0);
+});
+
+test("an empty quota is different from a zero-byte limit", async ({ page }) => {
+  await page.goto(offline + "#playground/spaces");
+  await button(page, "Quotas").click();
+  const limit = page.getByLabel("Limit in MiB");
+  await limit.clear();
+  await expect(button(page, "Commit")).toBeDisabled();
+  await expect(button(page, "Try rollback")).toBeDisabled();
+  await limit.fill("0");
+  await expect(button(page, "Commit")).toBeEnabled();
+  await expect(button(page, "Try rollback")).toBeEnabled();
+});
+
+test("retry a blocked write from the quota controls", async ({ page }) => {
+  await page.goto(offline + "#playground/spaces");
+  await button(page, "Quotas").click();
+  await page.getByLabel("Limit in MiB").fill("0");
+  await button(page, "Commit").click();
+  await button(page, "Offline changes").click();
+  await button(page, "Disconnect & save").click();
+  await button(page, "Reconnect & sync").click();
+  const retry = button(page, "Retry blocked changes on Laptop");
+  await expect(retry).toBeVisible();
+  await button(page, "Spaces & quotas").click();
+  await button(page, "Quotas").click();
+  await button(page, "Use plan default").click();
+  await button(page, "Sync now").click();
+  await expect(retry).toBeVisible();
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await button(page, "Offline changes").click();
+  await expect(page.getByText(/0 queued · /)).toBeVisible();
+});
+
+test("explain why Sam’s list disappears during an access check", async ({ page }) => {
+  await page.goto(offline + "#playground/references");
+  await button(page, "Create albums").click();
+  await page.getByText("Sam’s copy of the library").click();
+  await button(page, "Catch up").click();
+  const list = page.getByRole("list", { name: "Sam’s saved items" });
+  await expect(list.getByRole("listitem")).toHaveCount(1);
+  await page.getByText("Import, cancel and recover").click();
+  await button(page, "Import into Family").click();
+  await button(page, "Read one page").click();
+  await expect(list).toHaveCount(0);
+  await expect(page.getByText(/hides the list while it checks/)).toBeVisible();
+  await button(page, "Catch up").click();
+  await expect(list.getByRole("listitem")).toHaveCount(4);
+});

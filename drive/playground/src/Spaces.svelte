@@ -15,6 +15,7 @@
   let confirming=$state("");
   let selected=$state("");
   let quota=$state(4);
+  let validLimit=$derived(Number.isFinite(quota)&&quota>=0&&quota<=1048576);
   let current=$derived(lab.current!);
   let laptop=$derived(current.devices[0]);
   let chosen=$derived(space(laptop,selected)??space(laptop,current.home)!);
@@ -76,7 +77,8 @@
     note="Deleted space "+brief(id)+". Maintenance will purge the remaining records after the grace period.";
     lab.reveal("space",id);
   }
-  async function inspectUsage(op:string,title:string){
+  async function inspectUsage(op:"usage"|"admin-quota"|"admin-rollback"|"reset"|"retry",title:string,device=0){
+    if((op==="admin-quota"||op==="admin-rollback")&&!validLimit)return;
     const limit=Math.round(quota*1048576);
     const space=target;
     const reading=op==="usage";
@@ -85,7 +87,9 @@
     // The operator changes the database directly. A client then asks for the
     // usage over the network. That can fail after the change is in place.
     const out=await lab.run(title,[
-      ...reading?[]:[{op:op==="reset"?"admin-quota":op,bytes:op==="reset"?undefined:limit}],
+      ...(reading?[]:op==="retry"?[
+        {op:"online",device,on:true},{op:"retry-blocked",device},{op:"sync",device}
+      ]:[{op:op==="reset"?"admin-quota":op,bytes:op==="reset"?undefined:limit}]),
       {op:"usage",optional:!reading},
       {op:"space-usage",space,optional:!reading}
     ]);
@@ -98,11 +102,15 @@
     if(op==="admin-rollback"){
       failure=lab.activeRun.events.find(e=>e.kind==="tx"&&!e.ok)?.id??0;
       note="Rolled back the attempted "+bytes(limit)+" limit. "+(usage?"The server still reports "+bytes(usage.account.quota)+".":"The saved limit did not change.");
+    }else if(op==="retry"){
+      note=current.devices[device].outbox?.some(w=>w.blocked==="quota_exceeded")
+        ?"There is still too little space. Raise the limit and try again."
+        :"The quota no longer blocks these changes.";
     }else if(problem){
       note=op==="reset"?"Restored the limit from the plan.":"Saved the new limit of "+bytes(limit)+".";
     }
     if(problem)note+=" Could not read the usage ("+problem+"). Check the connection, then choose Read usage.";
-    lab.reveal(op==="usage"?"ns_used":"account",laptop.account);
+    lab.reveal(reading||op==="retry"?"ns_used":"account",laptop.account);
   }
 </script>
 <div class="stack">
@@ -193,11 +201,16 @@
           <h3>Server quota transaction</h3>
           <label class="control">Limit in MiB<input type="number" min="0" max="1048576" step="0.01" bind:value={quota}/></label>
           <div class="row tight">
-            <button class="btn primary" disabled={!(quota>=0&&quota<=1048576)} onclick={()=>inspectUsage("admin-quota","Commit new account quota")}>Commit</button>
-            <button class="btn" disabled={!(quota>=0&&quota<=1048576)} onclick={()=>inspectUsage("admin-rollback","Abort quota transaction")}>Try rollback</button>
+            <button class="btn primary" disabled={!validLimit} onclick={()=>inspectUsage("admin-quota","Commit new account quota")}>Commit</button>
+            <button class="btn" disabled={!validLimit} onclick={()=>inspectUsage("admin-rollback","Abort quota transaction")}>Try rollback</button>
             <button class="text-btn" onclick={()=>inspectUsage("reset","Restore plan quota")}>Use plan default</button>
           </div>
-          <p class="hint">Commit a low quota to try a transfer over the limit. Restore the plan default to resume uploads.</p>
+          <p class="hint">Set a low limit to see what happens when a file is too large. Raise the limit or use the plan default. Then retry the blocked changes.</p>
+          {#each current.devices as device,i}
+            {#if device.outbox?.some(w=>w.blocked==="quota_exceeded"&&!w.recovery)}
+              <button class="btn" disabled={!current.up} onclick={()=>inspectUsage("retry","Retry blocked changes on "+device.label,i)}>Retry blocked changes on {device.label}</button>
+            {/if}
+          {/each}
         </div>
       </div>
       {#if note}<div class="tip warn row" role="status">{note}

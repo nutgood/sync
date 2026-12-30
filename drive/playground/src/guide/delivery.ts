@@ -32,7 +32,7 @@ export const delivery:Lesson={
         expect(g.imported===5&&g.feed.pages===1&&!g.feed.complete&&!g.feed.catalog,"The first page did not leave a partial list.");
         return {
           title:"There is more to read",
-          text:"Sam’s app saved the first page. A page can hold information about the groups and the keys before any photos arrive. The app waits for the full list before it replaces the copy on screen.",
+          text:"Sam’s app saved the first page. It can get the groups and their keys before it gets any photos. If only a caption changes, Sam can keep using the old list. When the app has to check access again, it hides the list until all the pages arrive.",
           facts:[fact("First page",bytes(g.feed.bytes)),fact("Saved pages",g.feed.pages),fact("Items on this page",g.feed.items)],
           links:[["Follow the page request",request(requests.find(e=>e.path?.endsWith("/follow")))],["See the server records",table("reference")]],
           status:["Shared six items","More pages ready","Saved one page"]

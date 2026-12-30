@@ -39,7 +39,7 @@ fn options<T>(choices: &[(Revision, T)], f: impl Fn(&T) -> Value) -> Vec<Value> 
 }
 
 fn conflict(c: &Conflict) -> Value {
-    match c {
+    let mut entry = match c {
         Conflict::Cell {
             row,
             column,
@@ -62,16 +62,23 @@ fn conflict(c: &Conflict) -> Value {
         } => {
             json!({"kind":"constraint","table":row.table,"key":cells(&row.key),"values":cells(values),"reason":reason})
         }
-    }
+    };
+    entry["token"] = json!(c.token());
+    entry
 }
 
 async fn resolve(db: &mut Database, c: &Value) -> Result<()> {
-    let index = usize::try_from(c["conflict"].as_u64().unwrap_or(0))?;
+    // Another resolution can move every later conflict up the list.
+    // Match the exact alternatives the user saw, including their order.
+    let stale = "This conflict has changed. Check the current choices and try again.";
+    let token = c["token"].as_str().ok_or(stale)?;
     let choice = usize::try_from(c["choice"].as_u64().unwrap_or(0))?;
     let item = db
         .conflicts()
-        .get(index)
-        .ok_or("Refresh to see current conflicts")?
+        .iter()
+        .take(64)
+        .find(|conflict| conflict.token() == token)
+        .ok_or(stale)?
         .clone();
     let row = match &item {
         Conflict::Cell { row, .. }

@@ -5,7 +5,7 @@ import {expect,delta,fact,keys,online,position,sync,table,type Illustration,type
 
 type Copy={
   view:Grid;
-  conflicts:{column:string;options:{value:string}[]}[];
+  conflicts:{token:string;column:string;options:{value:string}[]}[];
   status:{seq:number;conflicts:number;pending:number;transactions:number};
 };
 const {name,schema,seed,view}=walk;
@@ -97,7 +97,7 @@ export const sqlite:Lesson={
         const {a}=pair(past[2].values);
         const choice=a.conflicts[0].options.findIndex(x=>x.value===input);
         expect(choice>=0,"The place you chose is missing from this row.");
-        return [{op:"sql-resolve",view,choice},...refresh()];
+        return [{op:"sql-resolve",view,choice,token:a.conflicts[0].token},...refresh()];
       },
       explain:({state,past,input,values})=>{
         const {a,b,phone}=pair(values);
