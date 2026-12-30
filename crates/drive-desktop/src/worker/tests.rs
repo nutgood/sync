@@ -530,7 +530,19 @@ fn incomplete_history_needs_attention_until_repaired() {
         desk.worker.emit_snapshot(true, status.clone()).unwrap();
         assert_eq!(desk.worker.prev["state"], "offline");
         assert_eq!(desk.worker.prev["historyIncomplete"], json!([home.id()]));
+        assert!(desk.worker.prev["detail"].is_null());
         status.online = true;
+        status.faulted.push(home.id());
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "blocked");
+        assert!(desk.worker.prev["detail"].is_null());
+        status.update_required.insert(home.id());
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
+        assert_eq!(desk.worker.prev["state"], "update");
+        assert!(desk.worker.prev["detail"].is_null());
+        assert_eq!(desk.worker.prev["historyIncomplete"], json!([home.id()]));
+        status.update_required.clear();
+        status.faulted.clear();
         status.pending_batches = 1;
         desk.worker.emit_snapshot(true, status.clone()).unwrap();
         assert_eq!(desk.worker.prev["state"], "syncing");
@@ -544,7 +556,7 @@ fn incomplete_history_needs_attention_until_repaired() {
         desk.worker.emit_snapshot(true, status.clone()).unwrap();
         assert_eq!(desk.worker.prev["state"], "review");
         desk.worker.review = None;
-        desk.worker.emit_snapshot(true, status).unwrap();
+        desk.worker.emit_snapshot(true, status.clone()).unwrap();
         let message = &desk.worker.prev;
         assert_eq!(message["state"], "attention");
         assert_eq!(message["historyIncomplete"], json!([home.id()]));
@@ -554,6 +566,11 @@ fn incomplete_history_needs_attention_until_repaired() {
                 .unwrap()
                 .contains("save unsent changes")
         );
+        desk.pause(true).await;
+        desk.worker.emit_snapshot(true, status).unwrap();
+        assert_eq!(desk.worker.prev["state"], "paused");
+        assert!(desk.worker.prev["detail"].is_null());
+        desk.pause(false).await;
         desk.worker.emit_status(false).unwrap();
         assert_eq!(desk.worker.prev["historyIncomplete"], json!([]));
         assert!(desk.worker.prev["detail"].is_null());
