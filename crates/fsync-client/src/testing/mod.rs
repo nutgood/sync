@@ -206,6 +206,8 @@ impl crate::host::LocalStore for CountingStore {
         });
         let delay_tree = self.delay_tree_reply.get() && batch.ops.iter().any(|op| {
             matches!(op, crate::WriteOp::DeleteRange { table, .. } if *table == crate::store::table::TREE_OVERLAY)
+                || matches!(op, crate::WriteOp::Delete { table, key } if *table == crate::store::table::META
+                    && key.starts_with(crate::store::meta_key::DOCUMENT_RULES_PREFIX))
         });
         self.inner.commit(batch).await?;
         while delay_tree && self.delay_tree_reply.get() {

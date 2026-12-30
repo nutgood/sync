@@ -807,6 +807,148 @@ fn a_damaged_local_log_does_not_stop_other_spaces() {
     assert!(block_on(here.node("/photos")).unwrap().is_some());
 }
 
+// A current rules marker says which rules produced the tree. It cannot
+// tell us that all the retained records are still readable.
+#[test]
+fn damage_before_a_checkpoint_only_defers_that_spaces_history() {
+    damaged_history(false);
+}
+
+#[test]
+fn damage_after_a_checkpoint_only_defers_that_spaces_history() {
+    damaged_history(true);
+}
+
+fn damaged_history(suffix: bool) {
+    let (srv, disk, sync, space) = laptop();
+    block_on(space.mkdir("/first")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let phone = second_device(&srv, &sync, USER);
+    let there = block_on(phone.space_by_id(space.id())).unwrap();
+    let cp = block_on(there.checkpoint_now()).unwrap();
+    // Delay verification until there are records on both sides of the checkpoint.
+    let seen = (space.id(), cp.keyring_n);
+    sync.inner.ckpt_seen.borrow_mut().insert(seen);
+    block_on(there.mkdir("/second")).unwrap();
+    block_on(phone.flush()).unwrap();
+    block_on(sync.flush()).unwrap();
+    let (seq, base, _) = position(&space);
+    assert!(seq > cp.seq);
+    assert_eq!(base, None);
+    assert!(is_current(&space));
+    let key = crate::store::seq_key(&space.id(), if suffix { seq } else { cp.seq });
+    let original = block_on(sync.inner.db.get(table::BATCH_LOG, &key))
+        .unwrap()
+        .unwrap();
+    let replace = |sync: &Sync, bytes| {
+        let mut b = WriteBatch::default();
+        b.put(table::BATCH_LOG, key.clone(), bytes);
+        block_on(sync.inner.db.commit(b)).unwrap();
+    };
+    replace(&sync, vec![0]);
+    sync.inner.ckpt_seen.borrow_mut().remove(&seen);
+    let healthy = block_on(phone.create_space("healthy")).unwrap();
+    block_on(healthy.mkdir("/photos")).unwrap();
+    block_on(phone.flush()).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert_eq!(position(&space), (seq, None, vec![]));
+    assert!(!sync.inner.ckpt_seen.borrow().contains(&seen));
+    assert!(sync.status().history_incomplete.contains(&space.id()));
+    assert!(block_on(space.node("/second")).unwrap().is_some());
+    let other = block_on(sync.space_by_id(healthy.id())).unwrap();
+    assert!(block_on(other.node("/photos")).unwrap().is_some());
+    block_on(space.mkdir("/third")).unwrap();
+    block_on(sync.flush()).unwrap();
+    assert!(block_on(space.pending()).unwrap().is_empty());
+    assert!(matches!(
+        block_on(space.checkpoint_now()),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Reopening must not lose the need to repair, even after a new write.
+    let id = space.id();
+    drop((space, other, sync));
+    let sync = open(&srv, &disk, USER, "laptop");
+    let space = block_on(sync.space_by_id(id)).unwrap();
+    assert!(!is_current(&space));
+    block_on(sync.flush()).unwrap();
+    assert!(sync.status().history_incomplete.contains(&id));
+    assert_eq!(position(&space).1, None);
+
+    // Retry the same checkpoint after backoff, not on every flush.
+    replace(&sync, original);
+    block_on(sync.flush()).unwrap();
+    assert!(sync.status().history_incomplete.contains(&id));
+    assert_eq!(position(&space).1, None);
+    srv.clock.advance(60 * 60_000);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(position(&space).1, Some(cp.seq));
+    assert!(sync.status().history_incomplete.is_empty());
+    assert!(block_on(space.node("/third")).unwrap().is_some());
+}
+
+#[test]
+fn a_cancelled_verification_rechecks_the_checkpoint_after_repair() {
+    use crate::testing::{CountingStore, TestIdTokens, config};
+    let (srv, disk, sync, space) = laptop();
+    block_on(space.mkdir("/first")).unwrap();
+    block_on(sync.flush()).unwrap();
+    let phone = second_device(&srv, &sync, USER);
+    let id = space.id();
+    drop((sync, space));
+    let there = block_on(phone.space_by_id(id)).unwrap();
+    let cp = block_on(there.checkpoint_now()).unwrap();
+
+    let store = CountingStore {
+        inner: disk,
+        ..Default::default()
+    };
+    let host = crate::Host::new(srv.clone(), store.clone(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new(USER));
+    let sync = block_on(Sync::open(config("laptop"), host)).unwrap();
+    let space = block_on(sync.space_by_id(id)).unwrap();
+    let key = crate::store::seq_key(&id, cp.seq);
+    let original = block_on(sync.inner.db.get(table::BATCH_LOG, &key))
+        .unwrap()
+        .unwrap();
+    let mut b = WriteBatch::default();
+    b.delete(table::BATCH_LOG, key.clone());
+    block_on(sync.inner.db.commit(b)).unwrap();
+
+    // IndexedDB has removed the marker, but its callback never arrived.
+    store.delay_tree_reply.set(true);
+    let marker = super::rules::key(&id);
+    block_on(async {
+        let mut flush = Box::pin(sync.flush());
+        for _ in 0..2000 {
+            assert!(futures::poll!(&mut flush).is_pending());
+            if sync
+                .inner
+                .db
+                .get(table::META, &marker)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                return;
+            }
+        }
+        panic!("verification did not clear the marker");
+    });
+    store.delay_tree_reply.set(false);
+    block_on(sync.flush()).unwrap();
+    assert!(sync.status().history_incomplete.contains(&id));
+    assert_eq!(position(&space).1, None);
+
+    let mut b = WriteBatch::default();
+    b.put(table::BATCH_LOG, key, original);
+    block_on(sync.inner.db.commit(b)).unwrap();
+    srv.clock.advance(60 * 60_000);
+    block_on(sync.flush()).unwrap();
+    assert_eq!(position(&space).1, Some(cp.seq));
+    assert!(sync.status().history_incomplete.is_empty());
+}
+
 /// The log is verified up to its end. Only the checkpoint is not.
 #[test]
 fn edits_are_sent_while_a_checkpoint_replay_is_stopped() {

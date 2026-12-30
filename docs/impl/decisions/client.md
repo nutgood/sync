@@ -828,9 +828,9 @@ pub enum Error {
 // a replay warning. A local edit that stopped before signing keeps its
 // warning until it can proceed or is discarded. Unfollowing clears both.
 //
-// history_incomplete lists spaces that could not be replayed after an
-// upgrade because something is missing on this device (C-12.5). They keep
-// syncing, but this device neither checks nor writes checkpoints of them.
+// history_incomplete lists spaces that could not be replayed because
+// this device lacks a record, key or object or cannot read it (C-12.5).
+// They keep syncing, but the device cannot check or write checkpoints.
 //
 // storage_full is set only by run(), after a commit failed even with the
 // cache evicted. A pass that stores everything clears it. Nothing from the
@@ -2169,6 +2169,12 @@ key, a log record or an object, or finds a damaged one, the device keeps its tre
 the space in `Status::history_incomplete`, continues to sync and refuses to write
 checkpoints. It tries again after `DOCUMENT_RETRY_MS`, doubling up to 32 times that, or at
 once after a new keyring entry, key or base. `checkpoint_now()` always tries.
+
+A missing or unreadable log record can also turn up while checking a new checkpoint,
+even when the rules match. This includes records after the checkpoint that the device
+needs to replay onto it. The device removes that space’s `document-rules` row, keeps
+the old tree and follows the same retry schedule. Restarting the app cannot skip the
+check. A database read or write error still reaches the host.
 
 Every commit that moves the tree goes through `log::commit_tree`. If the caller is dropped
 while it waits, the next holder of the space mutex reloads `SpaceRecord` and the tree from

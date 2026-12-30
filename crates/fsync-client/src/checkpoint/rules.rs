@@ -198,7 +198,7 @@ async fn rebuild(inner: &Inner, cell: &SpaceCell, st: &mut SpaceState) -> Result
 /// Most spaces hold no documents. Reading their log once is enough. This also
 /// finds a gap before the replay starts.
 async fn affected(inner: &Inner, cell: &SpaceCell, rec: &SpaceRecord) -> Result<bool, Error> {
-    let mut log = Retained::new(cell.id, rec.tree_base.map_or(0, |b| b.seq), rec.seq);
+    let mut log = Retained::new(cell, rec.tree_base.map_or(0, |b| b.seq), rec.seq);
     let mut found = false;
     while let Some(rows) = log.next(inner).await? {
         for (seq, batch) in rows {
@@ -216,56 +216,65 @@ async fn affected(inner: &Inner, cell: &SpaceCell, rec: &SpaceRecord) -> Result<
 
 /// The verified log `(from, to]` in table `batch_log`, a bounded page at a
 /// time. The history after a base can be as long as the space.
-pub(super) struct Retained {
-    space: SpaceId,
+pub(super) struct Retained<'a> {
+    cell: &'a SpaceCell,
     at: u64,
     to: u64,
 }
 
-impl Retained {
-    pub(super) fn new(space: SpaceId, from: u64, to: u64) -> Self {
-        Retained {
-            space,
-            at: from,
-            to,
-        }
+impl<'a> Retained<'a> {
+    pub(super) fn new(cell: &'a SpaceCell, from: u64, to: u64) -> Self {
+        Retained { cell, at: from, to }
     }
 
     pub(super) async fn next(&mut self, inner: &Inner) -> Result<Option<Vec<(u64, Batch)>>, Error> {
         if self.at >= self.to {
             return Ok(None);
         }
+        let cell = self.cell;
         let rows = inner
             .db
             .scan(
                 table::BATCH_LOG,
-                &seq_key(&self.space, self.at + 1),
-                Some(&seq_key(&self.space, self.to.saturating_add(1))),
+                &seq_key(&cell.id, self.at + 1),
+                Some(&seq_key(&cell.id, self.to.saturating_add(1))),
                 64,
             )
             .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (k, raw) in rows {
-            let corrupt = |e: &dyn std::fmt::Display| {
-                Error::Store(crate::host::StoreError::Corrupt(format!("batch_log: {e}")))
-            };
-            if k != seq_key(&self.space, self.at + 1) {
-                return Err(self.gap());
-            }
-            let (seq, _, b) = fsync_proto::log::split_log_record(&raw).map_err(|e| corrupt(&e))?;
-            out.push((seq, from_slice(b).map_err(|e| corrupt(&e))?));
-            self.at += 1;
+        if let Some(page) = self.decode(rows) {
+            return Ok(Some(page));
         }
-        if out.is_empty() {
-            return Err(self.gap());
-        }
-        Ok(Some(out))
-    }
 
-    fn gap(&self) -> Error {
-        Error::Protocol(format!(
+        // A later checkpoint can expose a gap even without a rules
+        // upgrade. Keep the old tree and require a successful replay
+        // before this device can verify or write another checkpoint.
+        // Drop the marker on disk too, so reopening cannot skip repair.
+        if cell.rules_current.get() {
+            let mut b = WriteBatch::default();
+            b.delete(table::META, key(&cell.id));
+            crate::log::commit_tree(inner, cell, b).await?;
+            cell.rules_current.set(false);
+            cell.rebuild_failed.set(Some(Failed::now(inner, cell)));
+            inner.checkpoint_wait(cell, None);
+        }
+        Err(Error::Protocol(format!(
             "batch_log does not hold ({}, {}]",
             self.at, self.to
-        ))
+        )))
+    }
+
+    // A damaged row is equivalent to a missing row. Keep actual storage
+    // failures separate so a database error still reaches the host.
+    fn decode(&mut self, rows: Vec<(Vec<u8>, Vec<u8>)>) -> Option<Vec<(u64, Batch)>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, raw) in rows {
+            let (seq, _, batch) = fsync_proto::log::split_log_record(&raw).ok()?;
+            if seq != self.at + 1 || k != seq_key(&self.cell.id, seq) {
+                return None;
+            }
+            out.push((seq, from_slice(batch).ok()?));
+            self.at = seq;
+        }
+        (!out.is_empty()).then_some(out)
     }
 }

@@ -420,7 +420,7 @@ pub(crate) struct Inner {
     pub link: RefCell<Option<Rc<crate::membership::LinkIdentity>>>,
     /// When a space's checkpoint condition first held, plus the jitter (C-12.1).
     pub ckpt_due: RefCell<HashMap<SpaceId, u64>>,
-    /// Checkpoints whose verification was attempted in this process (C-12.4).
+    /// Checkpoints whose verification finished in this process (C-12.4).
     pub ckpt_seen: RefCell<std::collections::HashSet<(SpaceId, u32)>>,
     /// Invitations already reported as awaiting confirmation (C-13.4 step 5).
     pub awaiting: RefCell<std::collections::HashSet<(SpaceId, fsync_proto::ids::InviteId)>>,

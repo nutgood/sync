@@ -983,7 +983,7 @@ pub(crate) async fn fold(
     if to <= from {
         return Ok(documents);
     }
-    let mut log = rules::Retained::new(s, from, to);
+    let mut log = rules::Retained::new(cell, from, to);
     while let Some(rows) = log.next(inner).await? {
         for (seq, batch) in rows {
             let epoch = batch.ops.first().map(|o| o.epoch).unwrap_or(0);
@@ -1208,7 +1208,7 @@ pub(crate) async fn process(
     cell: &SpaceCell,
     st: &mut SpaceState,
 ) -> Result<(), Error> {
-    // Verification needs the same history as a rebuild. While an upgrade
+    // Verification needs the same history as a rebuild. While this device
     // waits for missing data, let refresh own the retry schedule. Otherwise
     // each later checkpoint can repeat the failed replay on every write.
     if cell.is_faulted()
@@ -1240,7 +1240,6 @@ pub(crate) async fn process(
         {
             continue;
         }
-        inner.ckpt_seen.borrow_mut().insert((s, n));
         let r = async {
             match verify_entry(inner, cell, n, &body).await? {
                 Verdict::Good(cp, keys) => {
@@ -1263,12 +1262,17 @@ pub(crate) async fn process(
             Ok(true)
         }
         .await;
+        // The space mutex serializes verification. Remember the entry only
+        // once it finishes so dropping this future leaves it eligible.
         if matches!(r, Ok(true)) {
+            inner.ckpt_seen.borrow_mut().insert((s, n));
             continue;
         }
-        inner.ckpt_seen.borrow_mut().remove(&(s, n));
         match r {
             Err(e @ (Error::Offline | Error::Store(_) | Error::Tamper(_))) => return Err(e),
+            // A gap in the retained log also rules out every later
+            // checkpoint until refresh can replay the missing history.
+            _ if cell.rebuild_failed.get().is_some() => break,
             // This device stopped, which says nothing about the checkpoint.
             // Show it and leave the entry for the delayed retry.
             Err(e) if e.is_document_stop() => {
