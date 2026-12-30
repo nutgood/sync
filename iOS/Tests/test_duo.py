@@ -45,10 +45,12 @@ class Capture(unittest.TestCase):
         self.panels = iter(())
         self.default = 1
         self.frames = []
+        self.screenshot_paths = []
         self.overrides = iter(())
         self.stderr = io.StringIO()
         self.image_override = None
         self.query_times = iter(())
+        self.capture_times = iter(())
         self.start_times = iter(())
         self.query_time = 1
         self.capture_time = 1
@@ -70,7 +72,8 @@ class Capture(unittest.TestCase):
             path.write_text(report(panel) if isinstance(panel, int) else panel)
         else:
             self.assertEqual(cmd[1:5], ["simctl", "io", "test", "screenshot"])
-            delay = self.capture_time
+            self.screenshot_paths.append(path)
+            delay = next(self.capture_times, self.capture_time)
             self.frames.append(int(cmd[5].split("=")[1]))
             data = next(self.overrides, self.image_override or frame(self.frames[-1]))
             if data is not None:
@@ -106,6 +109,42 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.frames, [3])
         self.assertEqual(self.image.read_bytes(), frame(3))
         self.assertLess(self.seconds, 80)
+
+    def test_stalled_screenshot_restarts_with_a_fresh_display_check(self):
+        # A hosted Mac had under three seconds left after simctl timed out.
+        # The next display query also took over 35 seconds to start.
+        self.query_times = iter([21.85, 4, 1])
+        self.capture_times = iter([100, 1])
+        self.start_times = iter([0, 0, 36.3])
+        self.panels = iter([1, 3, 3])
+        self.capture()
+        self.assertIn("taking screenshot: simctl timed out", self.stderr.getvalue())
+        self.assertEqual(self.frames, [1, 3])
+        self.assertNotEqual(*self.screenshot_paths)
+        self.assertEqual(self.image.read_bytes(), frame(3))
+        self.assertGreater(self.seconds, 116)
+        self.assertLess(self.seconds, 160)
+
+    def test_repeated_screenshot_timeouts_cannot_extend_the_second_deadline(self):
+        self.capture_times = iter([100, 100])
+        self.capture_time = 50
+        with self.assertRaisesRegex(SystemExit, "taking screenshot: simctl timed out"):
+            self.capture()
+        self.assertGreater(self.seconds, 110)
+        self.assertLessEqual(self.seconds, 160)
+        self.assertFalse(self.image.exists())
+
+    def test_retry_still_rejects_a_fold_and_a_truncated_frame(self):
+        self.query_times = iter([22, 1, 1, 1, 1])
+        self.capture_times = iter([100, 1, 1])
+        self.panels = iter([1, 1, 3, 3, 3])
+        self.default = 3
+        self.image_override = frame(3)[:-1]
+        with self.assertRaises(SystemExit):
+            self.capture()
+        self.assertIn("active display changed", self.stderr.getvalue())
+        self.assertIn("did not match the PNG end marker", self.stderr.getvalue())
+        self.assertFalse(self.image.exists())
 
     def test_cold_start_waits_for_a_stable_lit_panel_before_the_first_shot(self):
         # The first query times out. Then the backlight comes on and

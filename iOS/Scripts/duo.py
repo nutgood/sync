@@ -11,8 +11,15 @@ import time
 import uuid
 
 
+CAPTURE_SECONDS = 80
+
+
 class Retry(Exception):
     """The simulator is still starting up or its display changed."""
+
+
+class ScreenshotTimeout(Retry):
+    """The host stopped waiting for simctl to write a frame."""
 
 
 def panel(report, inner):
@@ -41,7 +48,7 @@ def xcrun(deadline, *args):
     if remaining <= 0:
         raise Retry(f"no time left for {args[0]}")
     # On hosted Macs even a display query can take over 30s. Give it the
-    # same headroom as the PNG, but charge both to the original deadline.
+    # same headroom as the PNG, but charge both to the capture deadline.
     limit = min(55, remaining)
     try:
         subprocess.run(["xcrun", *args], check=True, timeout=limit,
@@ -52,7 +59,8 @@ def xcrun(deadline, *args):
     except subprocess.CalledProcessError as error:
         raise Retry(f"{args[0]} exited with {error.returncode}") from error
     except subprocess.TimeoutExpired as error:
-        raise Retry(f"{args[0]} timed out after {limit:.1f}s") from error
+        failure = ScreenshotTimeout if args[0] == "simctl" else Retry
+        raise failure(f"{args[0]} timed out after {limit:.1f}s") from error
 
 
 def check(udid, report, inner, deadline):
@@ -85,10 +93,9 @@ def check_frame(shot, size):
 
 def run(udid, inner, output):
     wait = output is None
-    # Simulation.shot waits up to 90s, including Python startup and the
-    # shell's acknowledgement. Both display checks and the PNG share 80s.
+    # Simulation.shot allows 210s on Duo, including startup and acknowledgement.
     start = time.monotonic()
-    deadline = start + (120 if wait else 80)
+    deadline = start + (120 if wait else CAPTURE_SECONDS)
     attempts = 0
     first = last = None
     with tempfile.TemporaryDirectory(dir=None if wait else output.parent) as directory:
@@ -118,6 +125,12 @@ def run(udid, inner, output):
                 if time.monotonic() > deadline:
                     raise Retry("validation finished after the deadline")
             except Retry as error:
+                if isinstance(error, ScreenshotTimeout):
+                    # simctl can stall until there's no time to check the panel
+                    # again. Reserve one more window from the original start.
+                    # A second stall cannot move this deadline any further.
+                    deadline = start + 2 * CAPTURE_SECONDS
+                    shot = Path(directory) / f"frame-{attempts}.png"
                 reason = f"{stage}: {error}"
                 if first is None:
                     first = reason

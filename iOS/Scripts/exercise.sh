@@ -65,8 +65,9 @@ while (( SECONDS < end )); do
                 touch "$cache/captured-$name"
                 elapsed=$((SECONDS - started))
                 # Keep the navigation budget independent of time spent in
-                # host tools. The app limits each capture to 90 seconds and
-                # the Rust fixture bounds the whole run, including captures.
+                # host tools. The app bounds each capture (210s on Duo, 90s
+                # on the other devices). The Rust fixture bounds the whole
+                # run, including captures.
                 end=$((end + elapsed))
                 if (( elapsed >= 10 )); then
                     echo "$DRIVE_PHONE $name screenshot took ${elapsed}s"

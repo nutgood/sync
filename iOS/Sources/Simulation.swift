@@ -81,9 +81,11 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(850))
         try record("capture " + name)
         let saved = cache.appendingPathComponent("captured-" + name)
-        // The host still has to launch simctl and write the PNG. On a busy
-        // runner this can take longer than the app's own navigation checks.
-        try await wait("host capture of \(name)", timeout: .seconds(90)) {
+        // Duo can spend two 80s windows on a stalled simctl capture. On a
+        // busy host, starting a process can itself take over 35 seconds.
+        let model = ProcessInfo.processInfo.environment["DRIVE_PHONE"]
+        let isDuo = model == "duo" || model == "duo-inner"
+        try await wait("host capture of \(name)", timeout: .seconds(isDuo ? 210 : 90)) {
             fm.fileExists(atPath: saved.path)
         }
         stage = name

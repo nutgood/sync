@@ -152,9 +152,14 @@ simulator awake during the exercise and restores its idle setting on exit.
 The unattended Duo run leaves the simulator in its initial posture.
 Once Drive shows the welcome screen, the runner waits up to two minutes
 for two display checks to agree on the same lit panel. Each screenshot
-then has 80 seconds for both display checks, capture and validation.
-If the active panel changes during capture, the test discards that frame
-and tries again. Run `python3 -B iOS/Tests/test_duo.py` to check these
+normally has 80 seconds for both display checks, capture and validation.
+If `simctl` times out taking the screenshot, the runner discards the
+frame and starts again with a fresh display check. In that case the
+deadline is 160 seconds from the original start, even if the tool
+times out again. The test app waits up to 210 seconds for the runner,
+including the time it takes the host to start the script.
+If the active panel changes during capture, the runner discards that
+frame and tries again. Run `python3 -B iOS/Tests/test_duo.py` to check these
 rules and the time limits without a simulator.
 
 For the inner display, run `./iOS/test.sh duo-inner`. Select the newly
