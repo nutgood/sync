@@ -1819,15 +1819,18 @@ fn wait_through_each_failure(key: KeyChoice, lost_reply: bool) {
             (!lost_reply && before.get() == nth).then(unavailable)
         });
         srv.set_break_after(move |_| lost_reply && after.get() == nth);
+        let ended = std::cell::Cell::new(false);
         let wait = async {
             let outcome = b.await_enrollment().await;
+            ended.set(true);
             (outcome, seen.get())
         };
         let (outcome, used) = if nth > 1 {
             block_on(wait)
         } else {
             let late = async {
-                while seen.get() < 2 {
+                // A wait that gives up sends no second poll.
+                while seen.get() < 2 && !ended.get() {
                     yield_now().await;
                 }
                 approve().await;
