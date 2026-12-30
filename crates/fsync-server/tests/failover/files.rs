@@ -8,7 +8,7 @@ use bytes::Bytes;
 use fsync_server::{
     BlobError, BlobKey, BlobStore, Config, DatabaseConfig, StoreError,
     blob::BoxFut,
-    store::tables::{Empty, blob, blob_delete},
+    store::tables::{blob, blob_delete},
     testing::{TestOptions, TestServer},
     workers::storage::{expire_staged_chunks, run_blob_deletes},
 };
@@ -92,7 +92,7 @@ fn options() -> TestOptions {
 
 async fn queue_delete(h: &H, id: [u8; 32]) {
     w(h, move |tx| {
-        blob_delete::T.put(tx, &blob_delete::key(&id), &Empty {})?;
+        blob_delete::T.put(tx, &blob_delete::key(&id), &Default::default())?;
         Ok(())
     })
     .await;

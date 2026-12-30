@@ -395,7 +395,7 @@ async fn file_errors_do_not_starve_later_pages_or_housekeeping() {
     }
     run_write::<_, StoreError, _>(db.clone(), move |tx| {
         for i in 0..=1024 {
-            blob_delete::T.put(tx, &blob_delete::key(&id(i)), &Empty {})?;
+            blob_delete::T.put(tx, &blob_delete::key(&id(i)), &Default::default())?;
         }
         blob::T.put(
             tx,
@@ -447,7 +447,7 @@ async fn cancelling_deletion_keeps_the_file_locked_through_acknowledgement() {
         workers::storage::run_blob_deletes,
     };
     use futures_util::FutureExt;
-    use tables::{Empty, blob_delete};
+    use tables::blob_delete;
     use tokio::sync::Notify;
     use tokio::time::{Duration, timeout};
 
@@ -490,7 +490,7 @@ async fn cancelling_deletion_keeps_the_file_locked_through_acknowledgement() {
     let bytes = Bytes::from_static(b"data");
     state.blobs.put(id, bytes.clone()).await.unwrap();
     run_write(state.meta.clone(), move |tx| {
-        blob_delete::T.put(tx, &blob_delete::key(&id.0), &Empty {})
+        blob_delete::T.put(tx, &blob_delete::key(&id.0), &Default::default())
     })
     .await
     .unwrap();

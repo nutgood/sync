@@ -441,7 +441,7 @@ Storage and accounting
 | 49 | `space_manifest` | Counter | S, M | retained references in S (10.6 `(space,"manifest",id)`) |
 | 50 | `manifest_space` | Map | O, M, S | `{}` spaces where M is referenced or was registered |
 | 51 | `manifest_drop` | Map | O, M | `{enqueued_ms: Ms, next_index: u32}` GC work queue |
-| 52 | `blob_delete` | Map | C | `{}` file installs in progress and physical deletes pending |
+| 52 | `blob_delete` | Map | C | `{expired?}` file installs in progress and physical deletes pending. `expired` is present only after a recovery deadline passes |
 | 53 | `reservation` | Map | reservation_id:str | `ReservationRow` |
 | 54 | `reservation_expiry` | Map | expires_ms:ms, reservation_id:str | `{}` |
 | 55 | `ns_used` | Counter | O, ns:str | bytes used by O in namespace (chunks + log + keyring) |
@@ -1542,8 +1542,10 @@ makes the check O(depth) for clients that know the path; both MUST be supported.
 2. If `ns_cap` set and `ns_used[O, ns] + ns_reserved[O, ns] + N > cap` → `quota_exceeded`.
 3. If `writer_limit` set and `writer_used[S, W] + writer_reserved[S, W] + N > limit` →
    `quota_exceeded`.
-4. `writer_reserved[S, W] + N > min(1 GiB, limit - writer_used if limit set)` →
-   `invalid_request` (spec 11.2 step 3).
+4. `writer_reserved[S, W] + N > 1 GiB` → `rate_limited` with `retry_after = 60` (spec 11.2
+   step 3). The previous check enforces a lower remaining limit. The bytes of
+   interrupted uploads stay reserved until they expire, so the request can succeed later
+   and must not look like a permanent error. The same applies to `POST .../commit`.
 5. Insert `reservation{.., expires_ms: now + DAY}`, `reservation_expiry`, add N to
    `acct_reserved[O]`, `ns_reserved[O, ns]`, `writer_reserved[S, W]`.
 
@@ -1647,7 +1649,9 @@ bring a pending evaluation forward. Apply the following rules to S at `now`.
   (and their `devbatch` rows, found from the decoded batch's device/device_seq), in
   transactions of up to 1,000 batches or 16 MiB of values (always include the first),
   then uncharge their bytes (`ns_used[O, ns]`,
-  `writer_used[S, LogRow.account_id]`); set `oldest_seq = t + 1`. Truncation is disabled
+  `writer_used[S, LogRow.account_id]`); set `oldest_seq = t + 1`. Lock the space's
+  sequencer (S-2.3) separately for each transaction so waiting commits
+  go in between. Each transaction evaluates these rules again. Truncation is disabled
   when `truncation.enabled = false`.
 
 #### S-9.7.3 Retained checkpoints
@@ -2435,6 +2439,19 @@ deletion only when `blob[C]` is absent under the stripe and metadata locks. Befo
 unlinking, rewrite the entry and await its durable commit. Keep the stripe until
 the filesystem operation finishes and cleanup is acknowledged. Referenced chunks
 retain their owner rows.
+
+If `blob[C]` names a pooled object, the file may be the source of a recent move.
+The worker sets `expired` when a window ends. It deletes the file only when
+this flag is set and no later move protects the file. If a failed upload left
+a cleanup entry for a pooled chunk without a known deadline or this flag,
+start a new seven-day recovery window and remove the entry.
+
+A move from a local file to a pool also records the deadline under
+`storage/recover-file/1/<chunk>` in the host table. An older deadline for
+the same path cannot clear a later one. Each cleanup checks for this
+record before deleting, even if a purge already removed the blob row.
+The worker that processes the matching deadline removes the record
+and requests deletion in one transaction.
 
 ---
 
@@ -3427,13 +3444,14 @@ encoding is prefix-free and byte order still equals component-wise order (`""` <
   whole without any shape check (K-1); with either bound, `segment_byte_range` decides.
   A `via` path that does not check out falls back to the upward search.
 - **Reservations (S-9.5.2).** Checks run in the order 1-3 (`quota_exceeded`) then 4
-  (`invalid_request`); the staging transaction re-checks that the reservation belongs to
+  (`rate_limited`); the staging transaction re-checks that the reservation belongs to
   the same space and writer.
 - **Retention (S-9.6.2).** Daily/monthly groups are per `(phase, UTC day | month)` over
   non-heads only. `versions: none` always uses `trash_days = 0`, whatever a plan or the
   instance says. A node without heads (never produced by commits) keeps its newest record.
 - **Truncation (S-9.7.2/3).** The point is clamped to the head `seq`; positions of link
-  members never count; it runs under the space's sequencer (it rewrites `space_head`); the
+  members never count; each transaction runs under the space's sequencer (it rewrites
+  `space_head`) and owns it until its outcome is known, even if the worker stops; the
   checkpoint release step runs on every pass, also when nothing was truncated.
 - **Purge (S-9.13).** `link_token` and `reservation` rows of the space are found by
   scanning those tables (no per-space index); `devseq`, `devbatch`, `retention_cursor`,

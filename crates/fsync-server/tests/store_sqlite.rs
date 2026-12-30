@@ -878,7 +878,7 @@ fn typed_tables_over_sqlite() {
                 owners: 2,
             },
         )?;
-        tables::blob_delete::T.put(tx, &tables::blob_delete::key(&c), &Empty {})?;
+        tables::blob_delete::T.put(tx, &tables::blob_delete::key(&c), &Default::default())?;
         tables::medge::T.put(tx, &tables::medge::key(&o, &m, 0), &c)?;
         tables::chain::T.put(tx, &tables::chain::key(&o, 0), b"\x84raw-chain-entry")
     })

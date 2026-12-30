@@ -440,8 +440,11 @@ async fn with_files(
     if result.is_err() {
         // The cleanup workers own unfinished files/objects. Never unlink
         // on an uncertain commit. A crash also leaves a normal expiring
-        // reservation, never a permanent charge.
-        run_write(st.meta.clone(), move |tx| release(tx, &rid)).await?;
+        // reservation, never a permanent charge. For the same reason a
+        // failure here must not hide why the commit was refused.
+        if let Err(error) = run_write(st.meta.clone(), move |tx| release(tx, &rid)).await {
+            tracing::warn!("commit reservation release deferred: {error}");
+        }
     }
     result
 }

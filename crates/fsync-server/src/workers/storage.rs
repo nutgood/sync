@@ -216,6 +216,8 @@ pub async fn run_gc(state: &AppState) -> Result<u64, ApiError> {
 /// that no `blob[C]` row came back (a concurrent upload), delete the file, then the queue
 /// row. One sweep per pass: uploads in progress also have rows here, so under load the
 /// queue may never be empty. Rows added behind the cursor wait for the next kick or tick.
+/// A file whose chunk moved to a pool goes back to the recovery queue unless it came from
+/// there.
 pub async fn run_blob_deletes(state: &AppState) -> Result<u64, ApiError> {
     let mut total = 0;
     let mut failure = None;
@@ -311,10 +313,11 @@ async fn delete_locked(
     let mut finished = vec![];
     for result in results {
         match result {
-            Ok((c, removed)) => {
-                deleted += u64::from(removed);
+            Ok((c, true)) => {
+                deleted += 1;
                 finished.push((Table::BlobDelete, tables::blob_delete::key(&c)));
             }
+            Ok((_, false)) => {} // Already settled in fence_file_deletion.
             Err(e) if error.is_none() => error = Some(ApiError::from(e)),
             Err(_) => {}
         }

@@ -367,6 +367,15 @@ mod vec_bytes32 {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
 
+/// `blob_delete` value. The default is the same `{}` that older servers write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobDeleteRow {
+    /// The recovery window of a file that moved to a pool has passed. Without it, the
+    /// record comes from an install and says nothing about such a file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AccountKind {
@@ -1156,7 +1165,7 @@ tables! {
     space_manifest: SpaceManifest, counter, [space_id: id16, manifest_id: id32];
     manifest_space: ManifestSpace, map(Empty), [owner: id32, manifest_id: id32, space_id: id16];
     manifest_drop: ManifestDrop, map(ManifestDropRow), [owner: id32, manifest_id: id32];
-    blob_delete: BlobDelete, map(Empty), [chunk_id: id32];
+    blob_delete: BlobDelete, map(BlobDeleteRow), [chunk_id: id32];
     object_reap: ObjectReap, map(ObjectReapRow), [after_ms: ms, object: id32];
     reservation: Reservation, map(ReservationRow), [reservation_id: str];
     reservation_by_space: ReservationBySpace, map(Empty), [space_id: id16, reservation_id: str];

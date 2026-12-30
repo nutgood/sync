@@ -391,3 +391,37 @@ async fn reverse_a_partial_move_to_local_files_while_the_new_pool_is_offline() {
     }
     server.shutdown().await;
 }
+
+/// An earlier trip from local storage to the pool and back can leave a
+/// deadline behind. It must not release a later move's recovery copy.
+#[tokio::test]
+async fn an_earlier_deadline_cannot_shorten_a_second_moves_recovery_window() {
+    let (server, _, _dir) = setup(1, false).await;
+    let st = server.server().state();
+    let chunk = fsync_crypto::chunk::chunk_id(&[0; 10]);
+    let now = st.now_ms();
+    run_write(st.meta.clone(), move |tx| {
+        tx.put(
+            Table::Host,
+            &queue_key(OLD_FILE, now + crate::DAY, &chunk),
+            &[1],
+        )?;
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+    start(st).await;
+    assert_eq!(run(st).await.unwrap(), 1);
+    assert_eq!(progress(st).await.stage, Stage::Complete);
+    server
+        .clock
+        .advance(Duration::from_millis((crate::DAY + 1) as u64));
+    server.workers.run(Worker::BlobDeletes).await.unwrap();
+    assert_eq!(st.blobs.len(BlobKey(chunk)).await.unwrap(), Some(10));
+    server
+        .clock
+        .advance(Duration::from_millis(objects::RECOVERY_WINDOW as u64));
+    server.workers.run(Worker::BlobDeletes).await.unwrap();
+    assert_eq!(st.blobs.len(BlobKey(chunk)).await.unwrap(), None);
+    server.shutdown().await;
+}

@@ -21,7 +21,7 @@ use support::{Sp, space_create, version_op};
 
 const OLD_FILE: &[u8] = b"storage/old-file/1/";
 
-async fn with_pool() -> (H, tempfile::TempDir) {
+fn pool_options() -> (TestOptions, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pool");
     std::fs::create_dir(&path).unwrap();
@@ -31,15 +31,36 @@ async fn with_pool() -> (H, tempfile::TempDir) {
         format!("[pools.archive]\ndriver='filesystem'\nroot={path:?}\nmount='local'\n"),
     )
     .unwrap();
-    let h = H::start_with(TestOptions {
+    let options = TestOptions {
         config: Some(Config {
             storage_file: Some(config),
             ..Default::default()
         }),
         ..Default::default()
+    };
+    (options, dir)
+}
+
+async fn with_pool() -> (H, tempfile::TempDir) {
+    let (options, dir) = pool_options();
+    (H::start_with(options).await, dir)
+}
+
+async fn assign_pool(h: &H, space: [u8; 16]) {
+    w(h, move |tx| {
+        let to = fsync_server::pools::Assignment {
+            pool: "archive".into(),
+            layout: Default::default(),
+        };
+        let row = tables::encode_row(Table::Host, &to)?;
+        tx.put(
+            Table::Host,
+            &[b"storage/space/1/".as_slice(), &space].concat(),
+            &row,
+        )?;
+        Ok(())
     })
     .await;
-    (h, dir)
 }
 
 async fn local(h: &H, id: [u8; 32]) -> Option<u64> {
@@ -133,21 +154,7 @@ async fn a_local_copy_of_a_pooled_chunk_is_removed_after_the_recovery_window() {
         let (h, _dir) = with_pool().await;
         let mut pooled = Client::new(&h, "pooled@example.org").await;
         let mut plain = Client::new(&h, "plain@example.org").await;
-        let space = pooled.space.id;
-        w(&h, move |tx| {
-            let to = fsync_server::pools::Assignment {
-                pool: "archive".into(),
-                layout: Default::default(),
-            };
-            let row = tables::encode_row(Table::Host, &to)?;
-            tx.put(
-                Table::Host,
-                &[b"storage/space/1/".as_slice(), &space].concat(),
-                &row,
-            )?;
-            Ok(())
-        })
-        .await;
+        assign_pool(&h, pooled.space.id).await;
         let (data, id) = chunk(7, 1000);
         pooled.publish(&h, compact, &data, id).await;
         assert_eq!(local(&h, id).await, None);
@@ -188,6 +195,10 @@ enum Fault {
     Busy,
     /// Failed uploads cannot clean up after themselves.
     Cleanup,
+    /// Reservations of 1001 bytes vanish before their upload is staged.
+    Expired,
+    /// Another commit wins, and the reservation can no longer be released.
+    Refused,
 }
 
 struct Faulty {
@@ -207,6 +218,17 @@ impl Faulty {
         let db = self.state.get().unwrap().meta.clone();
         fsync_server::run_write(db, f).await.unwrap();
     }
+}
+
+async fn break_reservations(store: &Faulty) {
+    store
+        .edit(|tx| {
+            for (k, _) in tx.scan(Table::Reservation, KeyRange::all(), 10, Dir::Asc)? {
+                tx.put(Table::Reservation, &k, &[0xff])?;
+            }
+            Ok(())
+        })
+        .await;
 }
 
 impl BlobStore for Faulty {
@@ -232,6 +254,35 @@ impl BlobStore for Faulty {
                 }
                 return Err(BlobError::Unavailable("disk"));
             }
+            match self.fault {
+                Fault::Expired => {
+                    self.edit(|tx| {
+                        for (k, row) in
+                            tables::reservation::T.scan(tx, KeyRange::all(), 10, Dir::Asc)?
+                        {
+                            if row.bytes == 1001 {
+                                tables::reservation::T.delete(tx, &k)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }
+                Fault::Refused => {
+                    break_reservations(self).await;
+                    self.edit(|tx| {
+                        for (k, mut head) in
+                            tables::space_head::T.scan(tx, KeyRange::all(), 10, Dir::Asc)?
+                        {
+                            head.seq += 1;
+                            tables::space_head::T.put(tx, &k, &head)?;
+                        }
+                        Ok(())
+                    })
+                    .await;
+                }
+                Fault::Busy | Fault::Cleanup => {}
+            }
             self.inner.put(key, bytes).await
         })
     }
@@ -244,7 +295,7 @@ impl BlobStore for Faulty {
                             let mut id = common::rand32();
                             id[0] = first;
                             let k = tables::blob_delete::key(&id);
-                            tables::blob_delete::T.put(tx, &k, &tables::Empty {})?;
+                            tables::blob_delete::T.put(tx, &k, &Default::default())?;
                         }
                         Ok(())
                     })
@@ -253,15 +304,10 @@ impl BlobStore for Faulty {
                 }
                 Fault::Cleanup => {
                     // Releasing the reservation fails as well.
-                    self.edit(|tx| {
-                        for (k, _) in tx.scan(Table::Reservation, KeyRange::all(), 10, Dir::Asc)? {
-                            tx.put(Table::Reservation, &k, &[0xff])?;
-                        }
-                        Ok(())
-                    })
-                    .await;
+                    break_reservations(self).await;
                     Err(BlobError::Unavailable("disk"))
                 }
+                Fault::Expired | Fault::Refused => self.inner.delete(key).await,
             }
         })
     }
@@ -274,8 +320,12 @@ impl BlobStore for Faulty {
 }
 
 async fn faulty(shared: bool, fault: Fault) -> H {
+    faulty_with(Default::default(), shared, fault).await
+}
+
+async fn faulty_with(options: TestOptions, shared: bool, fault: Fault) -> H {
     let state = Arc::new(OnceLock::new());
-    let srv = TestServer::with_blob_layer(Default::default(), |inner| {
+    let srv = TestServer::with_blob_layer(options, |inner| {
         Arc::new(Faulty {
             inner,
             shared,
@@ -327,6 +377,69 @@ async fn failed_cleanup_does_not_hide_the_staged_prefix() {
     }
 }
 
+/// The local file of a chunk that moved to a pool stays for its recovery window, also when
+/// an upload of the same chunk fails or the server stops before it could clean up.
+#[tokio::test]
+async fn a_failed_upload_keeps_the_local_copy_of_a_pooled_chunk() {
+    let (options, _dir) = pool_options();
+    let h = faulty_with(options, false, Fault::Expired).await;
+    let mut pooled = Client::new(&h, "pooled@example.org").await;
+    let plain = Client::new(&h, "plain@example.org").await;
+    assign_pool(&h, pooled.space.id).await;
+    let (data, id) = chunk(7, 1000);
+    pooled.publish(&h, false, &data, id).await;
+    upload(&h, &plain.session, &plain.space.id, &[&data]).await;
+    assert_eq!(local(&h, id).await, Some(1000));
+    let row = blob_row(&h, id).await;
+
+    let space = &plain.space.id;
+    let rid = reserve(&h, &plain.session, space, 1001).await;
+    put_raw(&h, &plain.session, space, &rid, upload_body(&[&data]))
+        .await
+        .expect(413, "reservation_exceeded");
+    assert_eq!(local(&h, id).await, Some(1000));
+    assert!(!queued(&h, id).await);
+    // Only the journal of an interrupted upload is left.
+    w(&h, move |tx| {
+        tables::blob_delete::T.put(tx, &tables::blob_delete::key(&id), &Default::default())?;
+        Ok(())
+    })
+    .await;
+    delete_files(&h).await;
+    assert_eq!(local(&h, id).await, Some(1000));
+    assert!(!queued(&h, id).await);
+    h.advance_secs(6 * 86_400);
+    delete_files(&h).await;
+    assert_eq!(local(&h, id).await, Some(1000));
+    h.advance_secs(3 * 86_400);
+    delete_files(&h).await;
+    assert_eq!(local(&h, id).await, None);
+    assert!(!queued(&h, id).await);
+    assert_eq!(blob_row(&h, id).await, row);
+    pooled.check(&h, &data, id).await;
+}
+
+/// The reservation of a refused commit expires on its own.
+#[tokio::test]
+async fn a_failed_release_does_not_hide_why_a_commit_was_refused() {
+    let h = faulty(false, Fault::Refused).await;
+    let mut c = Client::new(&h, "owner@example.org").await;
+    let (data, id) = chunk(1, 100);
+    let op = version_op(1, id, hash_edges(&[]).0, vec![], c.space.cur_epoch());
+    let body = CommitRequest {
+        batch: CBytes(c.space.batch(&c.account, vec![op])),
+        files: vec![CommitFile {
+            manifest: CBytes(data),
+            parts: vec![],
+        }],
+    };
+    let path = format!("/v1/spaces/{}/commit", c.space.hex());
+    h.scbor(&c.session, &path, body.to_cbor())
+        .await
+        .expect(409, "head_conflict");
+    assert!(queued(&h, id).await, "the worker owns the file");
+}
+
 async fn orphan(h: &H, n: u8) -> [u8; 32] {
     let (data, mut id) = chunk(n, 50);
     // In the middle, between the uploads that `Fault::Busy` starts.
@@ -334,7 +447,7 @@ async fn orphan(h: &H, n: u8) -> [u8; 32] {
     let state = h.srv.server().state();
     state.blobs.put(BlobKey(id), data.into()).await.unwrap();
     w(h, move |tx| {
-        tables::blob_delete::T.put(tx, &tables::blob_delete::key(&id), &tables::Empty {})?;
+        tables::blob_delete::T.put(tx, &tables::blob_delete::key(&id), &Default::default())?;
         Ok(())
     })
     .await;

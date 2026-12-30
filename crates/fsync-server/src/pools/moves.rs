@@ -63,6 +63,12 @@ pub(super) struct Job {
     lease: Option<[u8; 16]>,
 }
 
+/// A local filename can leave the pool and come back several times before
+/// its first deadline. Only the latest move may release that copy.
+pub(crate) fn recovery_key(id: &Chunk) -> Vec<u8> {
+    [b"storage/recover-file/1/".as_slice(), id].concat()
+}
+
 pub(super) fn queue_key(prefix: &[u8], time: Ms, id: &[u8]) -> Vec<u8> {
     [prefix, &time.to_be_bytes(), id].concat()
 }
@@ -451,15 +457,9 @@ fn finish(tx: &mut dyn WriteTx, claim: &Claim, now: Ms, failure: Option<&str>) -
         } else {
             // Legacy file keys may be reused. Send them back through the
             // stripe-locked file cleanup path only after the recovery window.
-            tx.put(
-                Table::Host,
-                &queue_key(
-                    OLD_FILE,
-                    now.saturating_add(objects::RECOVERY_WINDOW),
-                    &item.chunk,
-                ),
-                &[1],
-            )?;
+            let due = now.saturating_add(objects::RECOVERY_WINDOW);
+            tx.put(Table::Host, &queue_key(OLD_FILE, due, &item.chunk), &[1])?;
+            tx.put(Table::Host, &recovery_key(&item.chunk), &due.to_be_bytes())?;
         }
         live.placement = item.intent.and_then(|i| i.placement);
         live.object = item.intent.map(|i| i.object);
@@ -493,16 +493,24 @@ pub(crate) async fn release_files(st: &AppState) -> ApiResult<()> {
     loop {
         let more = run_write(st.meta.clone(), move |tx| {
             let keys = due_keys(tx, OLD_FILE, now, 128)?;
-            let mut ids = Vec::with_capacity(keys.len());
+            let mut ids: Vec<Chunk> = Vec::with_capacity(keys.len());
             for key in &keys {
-                let id: Chunk = key
-                    .get(OLD_FILE.len() + 8..)
-                    .and_then(|v| v.try_into().ok())
-                    .ok_or_else(|| invalid("invalid retired file key"))?;
-                ids.push(id);
+                ids.push(
+                    key.get(OLD_FILE.len() + 8..)
+                        .and_then(|v| v.try_into().ok())
+                        .ok_or_else(|| invalid("invalid retired file key"))?,
+                );
+            }
+            tx.prefetch_for_update(&mut ids.iter().map(|id| (Table::Host, recovery_key(id))))?;
+            for (key, id) in keys.iter().zip(&ids) {
+                let hold = recovery_key(id);
+                let due = &key[OLD_FILE.len()..OLD_FILE.len() + 8];
+                if tx.get(Table::Host, &hold)?.as_deref() == Some(due) {
+                    tx.delete(Table::Host, &hold)?;
+                }
                 tx.delete(Table::Host, key)?;
             }
-            manifests::queue_file_cleanup(tx, &ids)?;
+            manifests::queue_expired_files(tx, &ids)?;
             Ok::<_, StoreError>(keys.len() == 128)
         })
         .await?;

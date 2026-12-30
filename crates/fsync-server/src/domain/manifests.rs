@@ -27,7 +27,7 @@ use crate::domain::state::{Need, authorize_space};
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, Effect};
 use crate::store::tables::{
-    self, BlobRow, CounterTable, Empty, MStateRow, ManifestDropRow, OwnerChunkRow,
+    self, BlobDeleteRow, BlobRow, CounterTable, Empty, MStateRow, ManifestDropRow, OwnerChunkRow,
 };
 use crate::store::{Dir, KeyRange, ReadTx, StoreError, Table, WriteTx};
 use crate::workers::Worker;
@@ -299,12 +299,27 @@ pub(crate) fn queue_file_cleanup(
     tx: &mut (impl WriteTx + ?Sized),
     ids: &[[u8; 32]],
 ) -> Result<(), StoreError> {
-    let keys = ids
-        .iter()
-        .map(|id| (Table::BlobDelete, tables::blob_delete::key(id)));
-    tx.prepare_writes(&mut keys.clone())?;
-    for (_, key) in keys {
-        tables::blob_delete::T.put(tx, &key, &Empty {})?;
+    queue_files(tx, ids.iter().map(|id| (id, BlobDeleteRow::default())))
+}
+
+/// Queue the local copies of pooled chunks whose recovery window has passed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn queue_expired_files(
+    tx: &mut (impl WriteTx + ?Sized),
+    ids: &[[u8; 32]],
+) -> Result<(), StoreError> {
+    let row = BlobDeleteRow { expired: true };
+    queue_files(tx, ids.iter().map(|id| (id, row)))
+}
+
+fn queue_files<'a>(
+    tx: &mut (impl WriteTx + ?Sized),
+    files: impl Iterator<Item = (&'a [u8; 32], BlobDeleteRow)> + Clone,
+) -> Result<(), StoreError> {
+    let files = files.map(|(id, row)| (tables::blob_delete::key(id), row));
+    tx.prepare_writes(&mut files.clone().map(|(key, _)| (Table::BlobDelete, key)))?;
+    for (key, row) in files {
+        tables::blob_delete::T.put(tx, &key, &row)?;
     }
     Ok(())
 }
@@ -345,26 +360,68 @@ pub(crate) fn finish_file_install(
 /// the standby. Upsert the durable deletion intent in the same transaction.
 /// The resulting WAL write must finish under the database's synchronous
 /// commit policy before we can unlink. This includes an existing intent.
+///
+/// A file whose chunk lives in a pool may be the source of a recent move.
+/// An unfinished upload must not cut its recovery window short. Move such
+/// a file to that queue, and report it as retained. Only a record made at
+/// the end of the window allows deleting it.
 pub(crate) async fn fence_file_deletion(
     state: &AppState,
     ids: &[[u8; 32]],
 ) -> ApiResult<Vec<bool>> {
     debug_assert!(!state.blobs.shared());
     let ids = ids.to_vec();
+    #[cfg(not(target_arch = "wasm32"))]
+    let now = state.now_ms();
     crate::store::run_write(state.meta.clone(), move |tx| {
-        tx.prefetch(&mut ids.iter().map(|id| (Table::Blob, tables::blob::key(id))))?;
+        let reads = ids.iter().map(|id| (Table::Blob, tables::blob::key(id)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let reads = reads.chain(
+            ids.iter()
+                .map(|id| (Table::Host, crate::pools::moves::recovery_key(id))),
+        );
+        let mut reads = reads.chain(
+            ids.iter()
+                .map(|id| (Table::BlobDelete, tables::blob_delete::key(id))),
+        );
+        tx.prefetch(&mut reads)?;
         let mut retained = Vec::with_capacity(ids.len());
         let mut intents = Vec::new();
         for id in &ids {
-            let keep = tables::blob::T
-                .get(tx, &tables::blob::key(id))?
-                .is_some_and(|row| row.object.is_none());
+            let mut row = BlobDeleteRow::default();
+            let key = tables::blob_delete::key(id);
+            let keep = match tables::blob::T.get(tx, &tables::blob::key(id))? {
+                // An older deadline, a failed upload or a purge can all
+                // arrive during a later move's recovery window.
+                #[cfg(not(target_arch = "wasm32"))]
+                _ if tx
+                    .get(Table::Host, &crate::pools::moves::recovery_key(id))?
+                    .is_some() =>
+                {
+                    true
+                }
+                None => false,
+                Some(blob) if blob.object.is_none() => true,
+                Some(_) => {
+                    row = tables::blob_delete::T.get(tx, &key)?.unwrap_or_default();
+                    // Pools never move files in an embedded worker.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !row.expired {
+                        crate::pools::moves::retire_file(tx, id, now)?;
+                    }
+                    cfg!(not(target_arch = "wasm32")) && !row.expired
+                }
+            };
             retained.push(keep);
-            if !keep {
-                intents.push(*id);
+            if keep {
+                // A later expiration can schedule a new deletion. Clear
+                // only this request, while we still hold the same locks.
+                tables::blob_delete::T.delete(tx, &key)?;
+            } else {
+                intents.push((*id, row));
             }
         }
-        queue_file_cleanup(tx, &intents)?;
+        queue_files(tx, intents.iter().map(|(id, row)| (id, *row)))?;
         Ok(retained)
     })
     .await
@@ -1546,7 +1603,8 @@ fn delete_one(
         if let Some(object) = blob.object {
             super::objects::retire_at(tx, &object, now, blob.placement)?;
         } else {
-            tables::blob_delete::T.put(tx, &tables::blob_delete::key(chunk), &Empty {})?;
+            let row = BlobDeleteRow::default();
+            tables::blob_delete::T.put(tx, &tables::blob_delete::key(chunk), &row)?;
         }
         return Ok(true);
     }
