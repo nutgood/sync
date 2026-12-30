@@ -1,6 +1,8 @@
 //! Cancel queued writes that the server refuses, usually because the account
 //! is full. They hold up every later change in their space. The queue can
-//! hold the only copy of a file, so its content is saved locally first.
+//! hold the only copy of a file, so its content is saved locally first. The
+//! same goes for everything still queued when this device disconnects without
+//! being able to send it.
 use super::*;
 use crate::{
     disk::{Binding, Copy, Download},
@@ -81,23 +83,27 @@ impl Local {
 
 /// Without its upload, an edited file no longer differs from the mirror's
 /// records, and the next pass would replace it with the older version in
-/// Drive. Move the edit to Recovered first. New files need no such care,
-/// since the mirror keeps local files whose Drive item disappears.
-fn keep_edits(locals: &[Local], plan: &[PendingItems]) -> Result<()> {
+/// Drive. That pass also moves new files to Recovered, but it may never run
+/// while sync is paused. Move both before the queue forgets them. `folder`
+/// tells whether a new file is safe where it is if it can't be moved now.
+fn keep_local(locals: &[Local], plan: &[PendingItems], folder: bool) -> Result<()> {
     let created: BTreeSet<_> = plan.iter().flat_map(|r| &r.created).map(|c| c.0).collect();
-    let edited: BTreeSet<_> = plan
-        .iter()
-        .flat_map(|r| &r.content)
-        .filter(|id| !created.contains(id))
-        .collect();
+    let content: BTreeSet<_> = plan.iter().flat_map(|r| &r.content).collect();
     for local in locals {
-        for base in edited.iter().filter_map(|id| local.bases.get(id)) {
-            // An unmounted disk must be back first, or its edit would be lost.
-            let root = local.root.as_ref().ok_or(Error::Detached)?;
-            let (action, file) = if root.absent(&base.path)? {
-                ("", String::new())
-            } else {
-                ("removed", root.recover(&base.path, base.stamp)?)
+        for base in content.iter().filter_map(|id| local.bases.get(id)) {
+            let moved = match &local.root {
+                Some(root) if root.absent(&base.path)? => Ok(None),
+                Some(root) => root.recover(&base.path, base.stamp).map(Some),
+                // An unmounted disk must be back first, or its edit would be lost.
+                None => Err(Error::Detached),
+            };
+            let (action, file) = match moved {
+                Ok(Some(file)) => ("removed", file),
+                Ok(None) => ("", String::new()),
+                // It was edited or locked since, or its disk is away. The
+                // queued version was copied, and the mirror keeps this one.
+                Err(_) if folder && created.contains(&base.id) => continue,
+                Err(e) => return Err(e),
             };
             let detail = match local.db.location() {
                 Some(location) if !file.is_empty() => format!("{}: {file}", location.name),
@@ -109,17 +115,51 @@ fn keep_edits(locals: &[Local], plan: &[PendingItems]) -> Result<()> {
     Ok(())
 }
 
-/// Everything a cancellation needs to run beside other commands. Saving a
-/// large file takes a while.
-struct Cancellation {
+/// Copying a large file takes a while, so it runs beside other commands.
+/// Only one runs at a time.
+pub(super) struct Export {
+    /// The requests waiting for it. A repeated one gets the same answer.
+    replies: Vec<u64>,
+    task: Task,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Task {
+    Cancel(u64),
+    /// Save everything this device may never send before it disconnects.
+    Rescue,
+}
+
+struct Exporter {
     sync: Sync,
     db: Rc<Index>,
-    intent: u64,
     home: Option<SpaceId>,
     /// The main folder. Its Recovered Files take whatever only the queue has.
     main: Option<Binding>,
     mirrors: Vec<(Rc<Index>, Binding)>,
     scopes: BTreeMap<SpaceId, NodeId>,
+    /// The visible folder outlives the account on this device.
+    folder: bool,
+}
+
+/// What a disconnect has to tell the person first.
+#[derive(Default)]
+pub(super) struct Rescued {
+    saved: usize,
+    failed: usize,
+    reason: Option<String>,
+}
+
+pub(super) enum Rescue {
+    Unneeded,
+    /// The reply follows.
+    Started,
+    Unreadable(Value),
+}
+
+/// The app shows this instead of signing out. Without a number of failed
+/// copies, Drive couldn't even read the queue.
+fn held(saved: usize, failed: usize, reason: Option<String>) -> Value {
+    json!({"held":{"saved":saved,"failed":failed,"reason":reason}})
 }
 
 /// The visible IDs of items whose last change was dropped.
@@ -129,34 +169,42 @@ pub(super) struct Dropped {
     edited: Vec<NodeId>,
 }
 
-impl Cancellation {
-    async fn run(self) -> Result<Dropped> {
-        let writes = self.sync.pending_writes().await?;
-        let (space, first) = writes
-            .into_iter()
-            .find(|(_, w)| w.intent == self.intent && cancellable(w))
-            .ok_or_else(gone)?;
-        // The mirror already moved on from a change kept only for recovery.
-        let mut locals = Vec::new();
-        if self.home == Some(space) && !first.recovery_only {
-            for (db, binding) in &self.mirrors {
-                locals.push(Local {
+impl Exporter {
+    fn locals(&self) -> Result<Vec<Local>> {
+        let mirrors = self.mirrors.iter();
+        mirrors
+            .map(|(db, binding)| {
+                Ok(Local {
                     db: db.clone(),
                     root: Root::open(binding.clone()).ok(),
                     bases: db.bases()?,
-                });
-            }
-        }
+                })
+            })
+            .collect()
+    }
+
+    async fn cancel(self, intent: u64) -> Result<Dropped> {
+        let writes = self.sync.pending_writes().await?;
+        let (space, first) = writes
+            .into_iter()
+            .find(|(_, w)| w.intent == intent && cancellable(w))
+            .ok_or_else(gone)?;
+        // The mirror already moved on from a change kept only for recovery.
+        let locals = if self.home == Some(space) && !first.recovery_only {
+            self.locals()?
+        } else {
+            Vec::new()
+        };
         // Another save can build on this one while its content is copied.
         let mut seen = BTreeSet::new();
         let mut copies = Vec::new();
         let plan = loop {
             let rows = self.sync.pending_items(space).await?;
             let plan = if first.recovery_only {
-                let chosen = |r: &PendingItems| r.write.intent == self.intent;
+                let chosen = |r: &PendingItems| r.write.intent == intent;
                 rows.into_iter().filter(chosen).collect()
             } else {
-                dependents(&rows, &BTreeSet::from([self.intent]))
+                dependents(&rows, &BTreeSet::from([intent]))
             };
             if plan.is_empty() || plan.iter().any(sent) {
                 return Err(gone());
@@ -167,19 +215,7 @@ impl Cancellation {
                     continue;
                 }
                 complete = false;
-                let held = |v| locals.iter().any(|l| l.holds(v));
-                if row.versions.is_empty() || !row.versions.iter().all(held) {
-                    let mut saved = self.save(space, row).await?;
-                    if row.versions.is_empty() {
-                        saved.retain(|(_, file)| {
-                            let held = |l: &Local, id| l.holds_text(id, &file.hash);
-                            !row.content
-                                .iter()
-                                .any(|id| locals.iter().any(|l| held(l, id)))
-                        });
-                    }
-                    copies.extend(saved);
-                }
+                copies.extend(self.missing(space, row, &locals).await?);
             }
             if complete {
                 break plan;
@@ -187,11 +223,8 @@ impl Cancellation {
         };
         // Nothing left the queue so far. A failure from here on can only
         // leave an extra copy behind.
-        keep_edits(&locals, &plan)?;
-        for (name, file) in copies {
-            let kept = file.recover(&name).map_err(unsaved)?;
-            let _ = self.db.events(&[("removed", &name, 0, &kept)]);
-        }
+        keep_local(&locals, &plan, self.folder)?;
+        self.publish(copies)?;
         let mut dropped = Dropped::default();
         let scope = (self.home != Some(space)).then(|| {
             let root = self.scopes.get(&space).copied();
@@ -215,6 +248,85 @@ impl Cancellation {
             }
         }
         Ok(dropped)
+    }
+
+    /// Copy what no local folder holds.
+    async fn missing(
+        &self,
+        space: SpaceId,
+        row: &PendingItems,
+        locals: &[Local],
+    ) -> Result<Vec<(String, Download)>> {
+        let held = |v| locals.iter().any(|l| l.holds(v));
+        if !row.versions.is_empty() && row.versions.iter().all(held) {
+            return Ok(Vec::new());
+        }
+        let mut saved = self.save(space, row).await?;
+        if row.versions.is_empty() {
+            saved.retain(|(_, file)| {
+                let held = |l: &Local, id| l.holds_text(id, &file.hash);
+                !row.content
+                    .iter()
+                    .any(|id| locals.iter().any(|l| held(l, id)))
+            });
+        }
+        Ok(saved)
+    }
+
+    fn publish(&self, copies: Vec<(String, Download)>) -> Result<()> {
+        for (name, file) in copies {
+            let kept = file.recover(&name).map_err(unsaved)?;
+            let _ = self.db.events(&[("removed", &name, 0, &kept)]);
+        }
+        Ok(())
+    }
+
+    /// Copy every write that wasn't copied before. The queue stays as it is,
+    /// so signing in again can still send it.
+    async fn rescue(self) -> Result<Rescued> {
+        let kept = self.db.kept()?;
+        let locals = if self.folder {
+            self.locals()?
+        } else {
+            Vec::new()
+        };
+        let writes = self.sync.pending_writes().await?;
+        let spaces: BTreeSet<_> = writes.into_iter().map(|(space, _)| space).collect();
+        let mut out = Rescued::default();
+        for space in spaces {
+            let locals = if self.home == Some(space) {
+                &locals[..]
+            } else {
+                &[]
+            };
+            for row in self.sync.pending_items(space).await? {
+                let intent = row.write.intent;
+                if kept.contains(&intent) {
+                    continue;
+                }
+                // A failed copy must not keep the others from being saved.
+                let saved = async {
+                    let copies = self.missing(space, &row, locals).await?;
+                    if copies.is_empty() {
+                        return Ok::<_, Error>(false);
+                    }
+                    self.publish(copies)?;
+                    self.db.keep(intent)?;
+                    Ok(true)
+                };
+                match saved.await {
+                    Ok(saved) => out.saved += usize::from(saved),
+                    Err(e) => {
+                        let rows = self.sync.pending_items(space).await?;
+                        if rows.iter().any(|r| r.write.intent == intent) {
+                            out.failed += 1;
+                            out.reason.get_or_insert(e.public());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Copy the content of one write out of the queue. It isn't visible
@@ -288,7 +400,7 @@ impl Cancellation {
 fn unsaved(e: Error) -> Error {
     match e {
         Error::Io(e) => message(format!(
-            "Drive couldn’t save a copy to Recovered Files, so it kept the upload. Free up space on this device and try again. {e}"
+            "Drive couldn’t save a copy to Recovered Files, so it kept the change in its queue. Free up space on this device and try again. {e}"
         )),
         e => e,
     }
@@ -312,53 +424,92 @@ impl Worker {
     pub(super) fn cancel_upload(&mut self, id: u64, intent: u64) -> Result<()> {
         self.phase_is(&["ready", "folder"])?;
         self.session()?;
-        self.cancels.push_back((id, intent));
+        self.export(id, Task::Cancel(intent))
+    }
+
+    fn export(&mut self, id: u64, task: Task) -> Result<()> {
+        let mut known = self.exporting.iter_mut().chain(&mut self.exports);
+        if let Some(export) = known.find(|e| e.task == task) {
+            export.replies.push(id);
+            return Ok(());
+        }
+        self.exports.push_back(Export {
+            replies: vec![id],
+            task,
+        });
         if self.scanning {
             // The mirror reads the same files. Stop it first.
             self.control.interrupt();
-        } else {
-            self.next_cancel()?;
+        }
+        self.next_export()
+    }
+
+    pub(super) fn next_export(&mut self) -> Result<()> {
+        while self.exporting.is_none() && !self.scanning {
+            let Some(export) = self.exports.pop_front() else {
+                break;
+            };
+            let allowed = match export.task {
+                Task::Cancel(_) => self.phase_is(&["ready", "folder"]),
+                Task::Rescue => Ok(()),
+            };
+            let job = match allowed.and_then(|()| self.exporter()) {
+                Ok(job) => job,
+                Err(e) => {
+                    self.answer(export, Err(e))?;
+                    continue;
+                }
+            };
+            let task = export.task;
+            self.exporting = Some(export);
+            let tx = self.tx.clone();
+            tokio::task::spawn_local(async move {
+                let _ = tx.send(match task {
+                    Task::Cancel(intent) => Notice::Cancelled(job.cancel(intent).await),
+                    Task::Rescue => Notice::Rescued(job.rescue().await),
+                });
+            });
         }
         Ok(())
     }
 
-    pub(super) fn next_cancel(&mut self) -> Result<()> {
-        if self.cancelling || self.scanning {
-            return Ok(());
+    fn answer(&self, export: Export, reply: Result<Value>) -> Result<()> {
+        let reply = reply.map_err(|e| self.explain(&e));
+        for id in export.replies {
+            self.respond(id, reply.clone().map_err(message))?;
         }
-        let Some((id, intent)) = self.cancels.pop_front() else {
-            return Ok(());
-        };
-        let job = match self.cancellation(intent) {
-            Ok(job) => job,
-            Err(e) => return Ok(self.respond(id, Err(e))?),
-        };
-        self.cancelling = true;
-        let tx = self.tx.clone();
-        tokio::task::spawn_local(async move {
-            let _ = tx.send(Notice::Cancelled(id, job.run().await));
-        });
         Ok(())
     }
 
-    fn cancellation(&self, intent: u64) -> Result<Cancellation> {
-        self.phase_is(&["ready", "folder"])?;
+    fn exporter(&self) -> Result<Exporter> {
+        let profile = self.profile()?;
         let anchors = self.items.iter().filter_map(|i| Some((i.mount?, i.id)));
         let mut scopes: BTreeMap<_, _> = anchors.collect();
         scopes.extend(self.mounts.scopes());
-        Ok(Cancellation {
+        Ok(Exporter {
             sync: self.session()?.clone(),
             db: self.db.clone(),
-            intent,
-            home: self.home.as_ref().map(Space::id),
-            main: self.profile()?.binding,
+            home: self.home.as_ref().map(Space::id).or(profile.space),
+            main: profile.binding,
             mirrors: self.mirrors()?,
             scopes,
+            folder: self.keeps_folder,
         })
     }
 
-    pub(super) fn cancelled(&mut self, id: u64, result: Result<Dropped>) -> Result<()> {
-        self.cancelling = false;
+    /// The blocked writes being cancelled, for the app to show.
+    pub(super) fn cancelling(&self) -> Vec<u64> {
+        let exports = self.exporting.iter().chain(&self.exports);
+        exports
+            .filter_map(|e| match e.task {
+                Task::Cancel(intent) => Some(intent),
+                Task::Rescue => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn cancelled(&mut self, result: Result<Dropped>) -> Result<()> {
+        let export = self.exporting.take();
         self.schedule(Duration::ZERO);
         let reply = result.map(|dropped| {
             self.detail = None;
@@ -371,10 +522,66 @@ impl Worker {
             }
             json!({})
         });
-        self.next_cancel()?;
+        self.next_export()?;
         self.emit_status(true)?;
-        self.respond(id, reply)?;
-        Ok(())
+        export.map_or(Ok(()), |export| self.answer(export, reply))
+    }
+
+    /// This device can't send its queue, now or perhaps ever. Another device
+    /// removed it, it lacks the key, or nobody is signed in.
+    pub(super) fn stranded(&self) -> bool {
+        self.removed || !matches!(self.phase, "ready" | "folder")
+    }
+
+    /// The queued writes that would be lost with this device's data.
+    pub(super) async fn unsaved(&self) -> Result<usize> {
+        let Some(sync) = &self.conn else {
+            return Ok(0);
+        };
+        let writes = sync.pending_writes().await?;
+        let kept = self.db.kept()?;
+        Ok(writes
+            .iter()
+            .filter(|(_, w)| !kept.contains(&w.intent))
+            .count())
+    }
+
+    /// Before a disconnect that can't wait for the queue.
+    pub(super) async fn rescue(&mut self, id: u64) -> Result<Rescue> {
+        if self.phase == "opening"
+            && let Err(e) = self.open().await
+        {
+            // The queue is in there. Don't sign out as if it were empty.
+            return Ok(Rescue::Unreadable(held(0, 0, Some(e.public()))));
+        }
+        match self.unsaved().await {
+            Ok(0) => Ok(Rescue::Unneeded),
+            Ok(_) => {
+                self.export(id, Task::Rescue)?;
+                Ok(Rescue::Started)
+            }
+            Err(e) => Ok(Rescue::Unreadable(held(0, 0, Some(e.public())))),
+        }
+    }
+
+    pub(super) async fn rescued(&mut self, result: Result<Rescued>) -> Result<()> {
+        let export = self.exporting.take();
+        let reply = match result {
+            Ok(out) if out.saved == 0 && out.failed == 0 => {
+                if self.stranded() {
+                    // Nothing was lost, so finish what the person asked for.
+                    self.sign_out().await.map(|()| json!({}))
+                } else {
+                    Err(message("Drive is connected again. Check Activity first."))
+                }
+            }
+            Ok(out) => Ok(held(out.saved, out.failed, out.reason)),
+            Err(e) => Ok(held(0, 0, Some(e.public()))),
+        };
+        self.unsaved = self.unsaved().await.ok();
+        self.next_export()?;
+        self.emit_status(true)?;
+        export.map_or(Ok(()), |export| self.answer(export, reply))
     }
 
     /// The mirror moves a deleted file to Trash once its upload finished. An

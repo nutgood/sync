@@ -298,7 +298,20 @@ package struct Status: Decodable {
     package let saving: Bool?
     package let issues: [Issue]
     package let queue: [PendingChange]
+    /// Queued changes whose contents are being saved before they're dropped.
+    package let cancelling: [UInt64]?
+    /// Queued changes that exist only on this device while it can't send them.
+    package let unsaved: Int?
     package let review: Review?
+
+    package func isCancelling(_ change: PendingChange) -> Bool { cancelling?.contains(change.id) == true }
+
+    /// Shown before a disconnect that can't wait for the queue.
+    package var unsavedWarning: String? {
+        guard let unsaved, unsaved > 0 else { return nil }
+        let changes = unsaved == 1 ? "1 change hasn’t" : "\(unsaved) changes haven’t"
+        return "\(changes) reached Drive. Drive first saves contents that exist only on this device to Recovered Files."
+    }
 
     package var lastSync: Date? { lastGood.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
     package var ready: Bool { phase == "ready" }
@@ -346,7 +359,31 @@ package struct Status: Decodable {
     }
 }
 
+/// The worker's answer when it didn't disconnect, because this device had
+/// changes that never reached Drive. The account is still in place.
+package struct HeldChanges: Decodable, Equatable {
+    package let saved, failed: Int
+    package let reason: String?
+
+    /// Something is still only in the queue, or Drive couldn't even read it.
+    package var incomplete: Bool { failed > 0 || saved == 0 }
+    package var title: String { incomplete ? "Some changes couldn’t be saved" : "Keep your unsent changes" }
+    package var message: String {
+        var parts: [String] = []
+        if saved > 0 {
+            parts.append("Drive saved the contents of \(saved == 1 ? "1 unsent change" : "\(saved) unsent changes") to Recovered Files. Copy what you need to another place, then disconnect again.")
+        }
+        if incomplete {
+            let count = failed == 0 ? "changes that never reached Drive" : failed == 1 ? "1 unsent change" : "\(failed) unsent changes"
+            parts.append("Drive couldn’t save \(count). If you disconnect anyway, you lose them.")
+            if let reason { parts.append(reason) }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
 package struct Reply: Decodable {
+    package let held: HeldChanges?
     package let publication: NativePublication?
     package let plan: NativeImport?
     package let review: NativeReview?

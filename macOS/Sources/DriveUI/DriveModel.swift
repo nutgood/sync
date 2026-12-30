@@ -114,7 +114,7 @@ package final class DriveModel: ObservableObject {
     private var workspaceEvents: AnyCancellable?
     private var closing = false
     private var opening = false
-    private var disconnecting = false
+    @Published private(set) var disconnecting = false
     private let login = BrowserLogin()
     private var quickLookDirectory: URL?
 
@@ -303,6 +303,11 @@ package final class DriveModel: ObservableObject {
 
     func send(_ action: String, _ fields: [String: Any] = [:]) {
         Task { await run(action, fields) }
+    }
+
+    /// Drive answers once the contents are safe. Nothing else has to wait.
+    func cancelUpload(_ change: PendingChange) {
+        Task { await run("cancelUpload", ["intent": change.id], quiet: true) }
     }
 
     func signIn() {
@@ -595,39 +600,64 @@ package final class DriveModel: ObservableObject {
     }
 
     /// Drive can't show these copies any more once it is disconnected.
-    private var keepsRecoveredFiles: Bool {
+    private var recoveredFiles: RecoveredFiles {
         let bindings = [status?.binding].compactMap { $0 } + (status?.locations ?? []).map(\.binding)
-        return bindings.contains { binding in
-            guard let folder = try? binding.checkedRoot(recovered: true) else { return false }
-            return (try? RecoveredFile.list(in: folder))?.isEmpty == false
+        let found = bindings.map { binding in
+            (try? binding.checkedRoot(recovered: true)).map(RecoveredFiles.check) ?? .unreadable
         }
+        return found.contains(.present) ? .present : found.contains(.unreadable) ? .unreadable : .empty
+    }
+
+    /// Why this Mac may have changes that Drive never received. Every step
+    /// that stops syncing them shows this.
+    private var unsentWarning: String? {
+        let missed = "Changes made on this Mac since then may not have reached Drive."
+        switch status?.phase {
+        case "ready" where status?.paused == true:
+            return "Drive is paused. \(missed) To send them, resume sync and wait until Drive is up to date."
+        case "login" where status?.hasProfile == true:
+            return "Drive is signed out. \(missed) To send them, sign in again and wait until Drive is up to date."
+        case "removed", "restricted":
+            return "This Mac lost access to Drive. \(missed)"
+        default:
+            return unsentChanges
+                ? "Some changes made in Finder may not have reached Drive. Only the copies on this Mac have them." : nil
+        }
+    }
+
+    var finderRemovalMessage: String {
+        let message = "macOS will keep downloaded files on this Mac. The offline folder, synced locations and files in Drive won’t be removed."
+        return [unsentWarning, message].compactMap { $0 }.joined(separator: "\n\n")
     }
 
     var disconnectMessage: String {
-        var message = "Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder."
-        if keepsRecoveredFiles {
-            message += "\n\nRecovered Files stay in a hidden folder that Drive can’t open afterwards. Choose Show Recovered Files in Settings and copy what you need first."
+        var parts = [unsentWarning, status?.unsavedWarning].compactMap { $0 }
+        parts.append("Your Finder files will stay on this Mac and stop syncing. Drive will remove this account’s local sync data. Reconnecting requires approval and a new empty folder.")
+        switch recoveredFiles {
+        case .empty: break
+        case .present:
+            parts.append("Recovered Files stay in a hidden folder that Drive can’t open afterwards. Choose Show Recovered Files and copy what you need first.")
+        case .unreadable:
+            parts.append("Drive couldn’t check Recovered Files. Copies there stay in a hidden folder that Drive can’t open afterwards.")
         }
-        if status?.ready == true, status?.paused == true {
-            return "Drive is paused. Changes made on this Mac since then may not have reached Drive. To send them, resume sync and wait until Drive is up to date.\n\n" + message
-        }
-        if unsentChanges {
-            return "Some changes made in Finder may not have reached Drive. Only the copies on this Mac have them.\n\n" + message
-        }
-        return message
+        return parts.joined(separator: "\n\n")
     }
 
-    func disconnect() async {
-        guard !disconnecting else { return }
+    /// Saving a large file first can take a while. Returns what kept Drive
+    /// from disconnecting. `discard` agrees to lose what couldn't be saved.
+    @discardableResult
+    func disconnect(discard: Bool = false) async -> HeldChanges? {
+        guard !disconnecting else { return nil }
         guard importing == nil, saving == nil, let enrollment, let worker else {
             error = "Finish any file copies before signing out."
-            return
+            return nil
         }
         disconnecting = true
         defer { disconnecting = false }
         // The worker checks for pending changes and signs out in one step. Ask
         // it first, so that a refusal leaves the Finder location untouched.
-        guard await run("disconnect") != nil else { return }
+        guard let reply = await run("disconnect", discard ? ["discard": true] : [:]) else { return nil }
+        if let held = reply.held { return held }
         UserDefaults.standard.set(true, forKey: Self.signedOut(enrollment))
         await worker.waitForExit()
         self.worker = nil
@@ -637,6 +667,7 @@ package final class DriveModel: ObservableObject {
         clearPreview()
         go(.drive)
         await retire(enrollment)
+        return nil
     }
 
     private static func signedOut(_ enrollment: Enrollment) -> String { "DriveSignedOut." + enrollment.finderID }

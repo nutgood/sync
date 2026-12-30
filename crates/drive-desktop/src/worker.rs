@@ -237,7 +237,11 @@ enum Command {
         node: NodeId,
         name: Option<String>,
     },
-    Disconnect,
+    Disconnect {
+        /// The person agreed to lose what couldn't be saved.
+        #[serde(default)]
+        discard: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -264,7 +268,8 @@ enum Notice {
     Previewed(u64, Result<crate::disk::Candidate>),
     Linked(u64, Result<Value>),
     Finder(u64, String, bool, Result<crate::finder::Reply>),
-    Cancelled(u64, Result<queue::Dropped>),
+    Cancelled(Result<queue::Dropped>),
+    Rescued(Result<queue::Rescued>),
 }
 type Sender = mpsc::UnboundedSender<Notice>;
 
@@ -330,9 +335,14 @@ struct Worker {
     location_issues: BTreeMap<NodeId, String>,
     issues: Vec<Issue>,
     waiting: bool,
-    cancels: std::collections::VecDeque<(u64, u64)>,
-    /// A cancelled upload is being copied to Recovered Files.
-    cancelling: bool,
+    exports: std::collections::VecDeque<queue::Export>,
+    /// Queued content is being copied to Recovered Files.
+    exporting: Option<queue::Export>,
+    /// Queued writes that only this device has while it can't send them.
+    unsaved: Option<usize>,
+    /// Disconnecting leaves the offline folder in place. On iOS it is private
+    /// to the app and goes with the account.
+    keeps_folder: bool,
     vanished: Option<(Vec<u64>, Instant)>,
     control: Rc<Control>,
     scanning: bool,
@@ -393,8 +403,10 @@ impl Worker {
             location_issues: BTreeMap::new(),
             issues: vec![],
             waiting: false,
-            cancels: Default::default(),
-            cancelling: false,
+            exports: Default::default(),
+            exporting: None,
+            unsaved: None,
+            keeps_folder: !cfg!(target_os = "ios"),
             vanished: None,
             control: Rc::default(),
             scanning: false,
@@ -541,6 +553,10 @@ impl Worker {
         p.name = login.name;
         p.unverified = login.unverified;
         self.db.configure(&p)?;
+        if self.was_removed().await? {
+            self.detail = None;
+            return Ok(());
+        }
         self.repair_access().await?;
         p = self.profile()?;
         self.detail = None;
@@ -633,7 +649,38 @@ impl Worker {
         }
         Ok(())
     }
+    fn device_removed(&mut self) -> Result<()> {
+        self.removed = true;
+        self.phase = "removed";
+        self.cancel_ranges()?;
+        self.cancel_transfer();
+        self.cancel_finder();
+        self.control.interrupt();
+        self.network.pause(true);
+        self.items.clear();
+        self.listing = None;
+        self.mounts = Mounts::default();
+        self.revision += 1;
+        self.library()?;
+        Ok(())
+    }
+    /// The removal outlives this process, but its event doesn't.
+    async fn was_removed(&mut self) -> Result<bool> {
+        let profile = self.profile()?;
+        // An enrollment that never finished can start over.
+        if !self.removed
+            && (profile.has_primary || profile.space.is_some())
+            && matches!(self.session()?.account_status(), AccountStatus::NoAccount)
+            && self.session()?.devices().removed().await?
+        {
+            self.device_removed()?;
+        }
+        Ok(self.removed)
+    }
     async fn activate(&mut self) -> Result<()> {
+        if self.was_removed().await? {
+            return Ok(());
+        }
         self.repair_access().await?;
         let mut profile = self.profile()?;
         let sync = self.session()?.clone();
@@ -757,7 +804,7 @@ impl Worker {
     }
     fn start_scan(&mut self) -> Result<()> {
         if self.scanning
-            || self.cancelling
+            || self.exporting.is_some()
             || self.linking
             || self.refreshing
             || self.removed
@@ -815,20 +862,7 @@ impl Worker {
     async fn notice(&mut self, n: Notice) -> Result<()> {
         match n {
             Notice::Event(e) => match e {
-                Event::DeviceRemoved => {
-                    self.removed = true;
-                    self.phase = "removed";
-                    self.cancel_ranges()?;
-                    self.cancel_transfer();
-                    self.cancel_finder();
-                    self.control.interrupt();
-                    self.network.pause(true);
-                    self.items.clear();
-                    self.listing = None;
-                    self.mounts = Mounts::default();
-                    self.revision += 1;
-                    self.library()?;
-                }
+                Event::DeviceRemoved => self.device_removed()?,
                 Event::DeviceVerificationRequired => {
                     self.cancel_ranges()?;
                     self.creds.requested.set(true);
@@ -924,7 +958,8 @@ impl Worker {
                 }
                 self.respond(id, Ok(json!({"finder":data})))?;
             }
-            Notice::Cancelled(id, result) => self.cancelled(id, result)?,
+            Notice::Cancelled(result) => self.cancelled(result)?,
+            Notice::Rescued(result) => self.rescued(result).await?,
             Notice::Previewed(id, result) => {
                 self.linking = false;
                 let reply = result.and_then(|candidate| self.location_preview(candidate));
@@ -972,7 +1007,7 @@ impl Worker {
                 self.scanning = false;
                 self.scan = None;
                 self.control.begin();
-                self.next_cancel()?;
+                self.next_export()?;
                 if !matches!(self.phase, "ready" | "folder") {
                     return Ok(());
                 }
@@ -990,7 +1025,7 @@ impl Worker {
                 self.waiting = out.waiting;
                 self.review = out.review;
                 self.detail = None;
-                if out.waiting && !out.more && self.review.is_none() && !self.cancelling {
+                if out.waiting && !out.more && self.review.is_none() && self.exporting.is_none() {
                     // Try again on the next pass. The listing is still valid.
                     if let Err(e) = self.drop_removed_uploads().await {
                         self.detail = Some(e.public());
@@ -1007,7 +1042,7 @@ impl Worker {
                         && status.blocked.is_empty()
                         && status.faulted.is_empty()
                         && self.phase == "ready"
-                        && !self.cancelling
+                        && self.exporting.is_none()
                     {
                         if self.space()?.pending().await?.is_empty() {
                             self.db.uploads_confirmed()?;
@@ -1067,11 +1102,17 @@ impl Worker {
     fn respond(&self, id: u64, reply: Result<Value>) -> io::Result<()> {
         self.output(match reply {
             Ok(value) => json!({"id":id,"result":value}),
-            Err(Error::Sync(fsync_client::Error::Offline)) if self.suspended() => {
-                json!({"id":id,"error":"Resume sync to load this from your server."})
-            }
-            Err(e) => json!({"id":id,"error":e.public()}),
+            Err(e) => json!({"id":id,"error":self.explain(&e)}),
         })
+    }
+
+    fn explain(&self, e: &Error) -> String {
+        match e {
+            Error::Sync(fsync_client::Error::Offline) if self.suspended() => {
+                "Resume sync to load this from your server.".into()
+            }
+            e => e.public(),
+        }
     }
 }
 

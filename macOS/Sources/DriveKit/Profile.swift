@@ -156,24 +156,29 @@ package struct RecoveredFile: Identifiable, Hashable, Sendable {
     package let url: URL
     package let name: String
     package let folder: Bool
-    package let size: UInt64
+    /// Unknown for a folder, or if the system can't describe the file.
+    package let size: UInt64?
     package let modified: Date?
     package var id: URL { url }
 
+    package static let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+
     /// Newest first. A folder that doesn't exist yet has no copies. The worker
-    /// puts a random prefix before each name at the top level.
-    package static func list(in folder: URL, top: Bool = true) throws -> [RecoveredFile] {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: folder.path) else { return [] }
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        return try fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+    /// puts a random prefix before each name at the top level. List a file even
+    /// if nothing else about it can be read, because it may be the only copy.
+    package static func list(in folder: URL, top: Bool = true,
+                             describe: (URL) throws -> URLResourceValues = { try $0.resourceValues(forKeys: RecoveredFile.keys) }
+    ) throws -> [RecoveredFile] {
+        let urls: [URL]
+        do { urls = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys)) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [] }
+        return urls
             .filter { $0.lastPathComponent != ".DS_Store" }
             .map { url in
-                let values = try url.resourceValues(forKeys: keys)
+                let values = try? describe(url)
                 let name = url.lastPathComponent
-                return RecoveredFile(url: url, name: top ? original(name) : name,
-                                     folder: values.isDirectory == true, size: UInt64(values.fileSize ?? 0),
-                                     modified: values.contentModificationDate)
+                return RecoveredFile(url: url, name: top ? original(name) : name, folder: values?.isDirectory == true,
+                                     size: values?.fileSize.map { UInt64($0) }, modified: values?.contentModificationDate)
             }
             .sorted { ($0.modified ?? .distantPast, $1.name) > ($1.modified ?? .distantPast, $0.name) }
     }
@@ -183,6 +188,17 @@ package struct RecoveredFile: Identifiable, Hashable, Sendable {
         guard parts.count == 2, !parts[1].isEmpty, parts[0].utf8.count == 12,
               parts[0].allSatisfy(\.isHexDigit) else { return name }
         return String(parts[1])
+    }
+}
+
+/// What disconnecting would leave behind or delete. A folder that can't be
+/// read may well hold the only copy of something.
+package enum RecoveredFiles: Equatable {
+    case empty, present, unreadable
+
+    package static func check(_ folder: URL) -> RecoveredFiles {
+        do { return try RecoveredFile.list(in: folder).isEmpty ? .empty : .present }
+        catch { return .unreadable }
     }
 }
 

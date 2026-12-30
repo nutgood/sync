@@ -40,7 +40,7 @@ impl Worker {
                 "Resume sync so that the current download can finish, then try again.",
             ));
         }
-        if self.scanning || self.cancelling {
+        if self.scanning || self.exporting.is_some() {
             return Err(message("Wait for the current folder check and try again."));
         }
         Ok(())
@@ -52,7 +52,7 @@ impl Worker {
             return Err(message("Resume sync before organizing files."));
         }
         if self.scanning
-            || self.cancelling
+            || self.exporting.is_some()
             || self.linking
             || self.refreshing
             || self.transfer.is_some()
@@ -610,13 +610,26 @@ impl Worker {
                 }
                 self.schedule(Duration::ZERO);
             }
-            Disconnect => {
+            Disconnect { discard } => {
                 if self.transfer.is_some() || !self.finder_jobs.is_empty() {
                     return Err(message(
                         "Finish or cancel your transfer before disconnecting.",
                     ));
                 }
-                if !self.removed {
+                if self.exporting.is_some() || !self.exports.is_empty() {
+                    return Err(message(
+                        "Drive is still saving a copy to Recovered Files. Wait for it to finish before disconnecting.",
+                    ));
+                }
+                if self.stranded() {
+                    if !discard {
+                        match self.rescue(id).await? {
+                            queue::Rescue::Unneeded => {}
+                            queue::Rescue::Started => return Ok(None),
+                            queue::Rescue::Unreadable(held) => return Ok(Some(held)),
+                        }
+                    }
+                } else {
                     let paused = self.suspended();
                     let status = self.conn.as_ref().map(Sync::status).unwrap_or_default();
                     if !status.blocked.is_empty() {
@@ -629,37 +642,41 @@ impl Worker {
                             "Resume sync so that pending changes can finish before disconnecting.",
                         ));
                     }
-                    if status.pending_batches > 0 || self.cancelling || self.scanning && !paused {
+                    if status.pending_batches > 0 || self.scanning && !paused {
                         return Err(message(
                             "Wait for pending changes to finish before disconnecting.",
                         ));
                     }
                 }
-                self.cancel_ranges()?;
-                self.control.interrupt();
-                // A paused download never ends by itself. Nothing is waiting
-                // to be sent, and the partial copy is removed.
-                if let Some(scan) = self.scan.take() {
-                    scan.abort();
-                }
-                if let Some(h) = self.pairing.take() {
-                    h.abort();
-                }
-                if let Some(sync) = self.conn.as_ref() {
-                    sync.shutdown();
-                    if !self.removed && matches!(sync.account_status(), AccountStatus::Ready { .. })
-                    {
-                        self.network.pause(false);
-                        let _ = tokio::time::timeout(Duration::from_secs(5), sync.sign_out()).await;
-                    }
-                }
-                if let Some(grant) = self.creds.take() {
-                    self.site()?.logout(grant).await;
-                }
-                self.done = true;
-                self.phase = "disconnected";
+                self.sign_out().await?;
             }
         }
         Ok(Some(json!({})))
+    }
+
+    pub(super) async fn sign_out(&mut self) -> Result<()> {
+        self.cancel_ranges()?;
+        self.control.interrupt();
+        // A paused download never ends by itself. Nothing is waiting
+        // to be sent, and the partial copy is removed.
+        if let Some(scan) = self.scan.take() {
+            scan.abort();
+        }
+        if let Some(h) = self.pairing.take() {
+            h.abort();
+        }
+        if let Some(sync) = self.conn.as_ref() {
+            sync.shutdown();
+            if !self.removed && matches!(sync.account_status(), AccountStatus::Ready { .. }) {
+                self.network.pause(false);
+                let _ = tokio::time::timeout(Duration::from_secs(5), sync.sign_out()).await;
+            }
+        }
+        if let Some(grant) = self.creds.take() {
+            self.site()?.logout(grant).await;
+        }
+        self.done = true;
+        self.phase = "disconnected";
+        Ok(())
     }
 }

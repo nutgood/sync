@@ -72,7 +72,12 @@ struct ActivityView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(file.name)
                             Text(file.explanation).font(.caption).foregroundStyle(.secondary)
-                            if file.cancellable == true {
+                            if status.isCancelling(file) {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                    Text("Saving a copy…").font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else if file.cancellable == true {
                                 Button(file.cancelTitle, role: .destructive) { cancelling = file }
                                     .buttonStyle(.borderless)
                             }
@@ -120,6 +125,9 @@ struct ActivityView: View {
         } message: { file in
             Text(file.cancelMessage + " Open them from Activity or Settings.")
         }
+        #if DRIVE_TEST && targetEnvironment(simulator)
+        .onChange(of: drive.simulatedCancel?.id) { cancelling = drive.simulatedCancel }
+        #endif
         .sheet(item: $review) { ticket in
             NavigationStack {
                 List {

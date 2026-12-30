@@ -112,6 +112,7 @@ impl Index {
             CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY CHECK(id=1), json BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS files(id BLOB PRIMARY KEY, json BLOB NOT NULL) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS location_files(scope BLOB, id BLOB, json BLOB NOT NULL, PRIMARY KEY(scope,id)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS kept(intent INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT,time INTEGER NOT NULL, kind TEXT NOT NULL,path TEXT NOT NULL,bytes INTEGER NOT NULL,detail TEXT NOT NULL);")?;
         // The item an entry is about. Older versions ignore this column.
         let known = c
@@ -394,6 +395,19 @@ impl Index {
             self.2.set(true);
         }
         Ok(changed)
+    }
+    /// Queued writes whose content was already copied to Recovered Files
+    /// because this device may never send them. The SDK never reuses an ID.
+    pub fn kept(&self) -> Result<BTreeSet<u64>> {
+        let mut stmt = self.0.prepare("SELECT intent FROM kept")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let ids: rusqlite::Result<_> = rows.map(|id| Ok(id? as u64)).collect();
+        Ok(ids?)
+    }
+    pub fn keep(&self, intent: u64) -> Result<()> {
+        self.0
+            .execute("INSERT OR IGNORE INTO kept VALUES(?)", [intent as i64])?;
+        Ok(())
     }
     /// Wait for an empty verified outbox, including after an offline restart,
     /// before reporting that uploads have reached Drive. Entries of discarded

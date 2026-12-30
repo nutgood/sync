@@ -15,6 +15,7 @@ struct RecoveredFilesView: View {
     @Environment(DriveStore.self) private var drive
     @State private var files: [RecoveredFile] = []
     @State private var loading = true
+    @State private var failure: String?
     @State private var opened: RecoveredFile?
     @State private var removal: RecoveredFile?
 
@@ -24,6 +25,10 @@ struct RecoveredFilesView: View {
 
     var body: some View {
         List {
+            // Rows from an earlier load may be outdated, but still open.
+            if let failure, !files.isEmpty {
+                Label(failure, systemImage: "exclamationmark.triangle").font(.subheadline).foregroundStyle(.orange)
+            }
             Section {
                 ForEach(files) { file in row(file) }
             } footer: {
@@ -34,7 +39,15 @@ struct RecoveredFilesView: View {
         }
         .overlay {
             if loading { ProgressView() }
-            else if files.isEmpty {
+            else if let failure, files.isEmpty {
+                ContentUnavailableView {
+                    Label("Can’t open Recovered Files", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("Copies may still be there. " + failure)
+                } actions: {
+                    Button("Try again") { Task { await load() } }
+                }
+            } else if files.isEmpty {
                 ContentUnavailableView("No recovered files", systemImage: "arrow.uturn.backward.circle",
                     description: Text("Drive keeps a copy here when you cancel an upload or when a file leaves the offline folder."))
             }
@@ -84,7 +97,7 @@ struct RecoveredFilesView: View {
                 Text(file.name).lineLimit(2).truncationMode(.middle)
                 HStack(spacing: 5) {
                     if let date = file.modified { Text(date.formatted(date: .abbreviated, time: .shortened)) }
-                    if !file.folder { Text("· " + fileSize(file.size)) }
+                    if !file.folder, let size = file.size { Text("· " + fileSize(size)) }
                 }.font(.caption).foregroundStyle(.secondary)
             }
         } icon: {
@@ -94,13 +107,17 @@ struct RecoveredFilesView: View {
 
     private func load() async {
         defer { loading = false }
-        guard let folder else { files = []; return }
+        guard let folder else { files = []; failure = nil; return }
         let top = path.isEmpty
         do {
             files = try await Task.detached(priority: .userInitiated) {
                 try RecoveredFile.list(in: folder, top: top)
             }.value
-        } catch { drive.error = error.localizedDescription }
+            failure = nil
+        } catch { failure = error.localizedDescription }
+        #if DRIVE_TEST && targetEnvironment(simulator)
+        Simulation.recovered = failure == nil ? files.map(\.name) : nil
+        #endif
     }
 
     private func delete(_ file: RecoveredFile) async {

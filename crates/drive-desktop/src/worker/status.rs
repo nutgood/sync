@@ -68,6 +68,17 @@ impl Worker {
             self.revision += 1;
             self.library()?;
         }
+        // Warn about these before anyone disconnects.
+        self.unsaved = match &self.conn {
+            Some(sync) if self.stranded() => {
+                if sync.status().pending_batches > 0 {
+                    self.unsaved().await.ok()
+                } else {
+                    Some(0)
+                }
+            }
+            _ => None,
+        };
         if !matches!(self.phase, "folder" | "ready") {
             return Ok(());
         }
@@ -117,7 +128,7 @@ impl Worker {
             })
             .or_else(|| self.control.progress());
         let busy = self.scanning
-            || self.cancelling
+            || self.exporting.is_some()
             || self.refreshing
             || self.linking
             || self.scheduled.is_some_and(|i| i <= Instant::now());
@@ -199,6 +210,8 @@ impl Worker {
             "uploadRate":upload,"downloadRate":download,"verified":self.verified,"lastGood":self.last_good,
             "review":self.review,"issues":self.issues,"used":self.usage.map(|(used,_)|used),"quota":self.usage.map(|(_,quota)|quota),
         });
+        next["cancelling"] = json!(self.cancelling());
+        next["unsaved"] = json!(self.unsaved);
         next["storage"] = json!({
             "confidentiality":privacy,
             "readableLogin":policy.is_some_and(|p| p.plaintext_login),

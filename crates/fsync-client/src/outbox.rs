@@ -223,71 +223,102 @@ impl crate::Sync {
     /// each file. The sink receives the zero-based file index and at least one
     /// chunk per file (possibly empty). It must discard output on error and
     /// must not re-enter this space. No membership or network is required.
+    ///
+    /// The contents of a file can take minutes to copy, so other operations in
+    /// the space continue meanwhile. A write that settles or is discarded
+    /// before its last byte was read may fail with `NotFound`.
     pub async fn stream_pending_files(
         &self,
         space: SpaceId,
         intent: u64,
         mut sink: impl AsyncFnMut(usize, &[u8]) -> Result<(), Error>,
     ) -> Result<Vec<(String, u64)>, Error> {
-        use crate::objects::read::{Reader, open_object};
         let inner = &self.inner;
         let cell = inner.space_cell(&space).ok_or(Error::NotFound)?;
-        let _guard = cell.state.lock().await;
-        let row = load_intent(inner, &space, intent)
-            .await?
-            .ok_or(Error::NotFound)?;
         let mut files = Vec::new();
-        if crate::streams::pending::has_draft(&row) {
-            let file = crate::streams::pending::export(inner, &cell, &row, sink).await?;
-            return Ok(vec![file]);
-        }
-        if crate::document::has_draft(&row) {
-            let (name, bytes) = crate::document::export_draft(inner, &space, intent).await?;
-            sink(0, &bytes).await?;
-            files.push((name, bytes.len() as u64));
-        }
-        for (idx, op) in row.ops.iter().enumerate() {
-            let ("version", Some(node)) = (op.kind.as_str(), op.node_id) else {
-                continue;
-            };
-            // Address the staged record directly. A concurrent version can replace the index.
-            let key = version_key(&space, &node, crate::objects::local_seq(intent), idx as u32);
-            let v = inner
-                .db
-                .get_rec::<crate::store::VersionRecord>(table::VERSION, &key)
+        let mut staged = Vec::new();
+        {
+            let _guard = cell.state.lock().await;
+            let row = load_intent(inner, &space, intent)
                 .await?
                 .ok_or(Error::NotFound)?;
-            let manifest_id = v.manifest_id.ok_or(Error::NotFound)?;
-            if !row.uploads.contains(&manifest_id) {
-                continue;
+            if crate::streams::pending::has_draft(&row) {
+                let file = crate::streams::pending::export(inner, &cell, &row, sink).await?;
+                return Ok(vec![file]);
             }
-            let m = crate::objects::Material {
-                version_id: v.version_id,
-                manifest_id,
-                edges_hash: v.edges_hash.ok_or(Error::NotFound)?,
-                fk: fsync_crypto::secret::FileKey::from_bytes(v.fk.ok_or(Error::KeyUnavailable)?),
-                name: v.name,
-                size: v.size,
-                mtime: v.mtime_ms as i64,
-                media_type: v.media_type,
-            };
-            let opened = open_object(inner, &space, cell.base(), &m).await?;
-            let mut reader = Reader::new(space, cell.base(), opened, (0, m.size));
-            let inline = reader.inline().unwrap_or_default();
-            let mut size = inline.len() as u64;
-            sink(files.len(), inline).await?;
-            while !reader.done() {
-                for piece in reader.next_group(inner).await? {
-                    size += piece.len() as u64;
-                    sink(files.len(), &piece).await?;
+            if crate::document::has_draft(&row) {
+                let (name, bytes) = crate::document::export_draft(inner, &space, intent).await?;
+                sink(0, &bytes).await?;
+                files.push((name, bytes.len() as u64));
+            }
+            for (idx, op) in row.ops.iter().enumerate() {
+                let ("version", Some(node)) = (op.kind.as_str(), op.node_id) else {
+                    continue;
+                };
+                // Address the staged record directly. A concurrent version can replace the index.
+                let key = version_key(&space, &node, crate::objects::local_seq(intent), idx as u32);
+                let v = inner
+                    .db
+                    .get_rec::<crate::store::VersionRecord>(table::VERSION, &key)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                let manifest_id = v.manifest_id.ok_or(Error::NotFound)?;
+                if !row.uploads.contains(&manifest_id) {
+                    continue;
                 }
+                staged.push(crate::objects::Material {
+                    version_id: v.version_id,
+                    manifest_id,
+                    edges_hash: v.edges_hash.ok_or(Error::NotFound)?,
+                    fk: fsync_crypto::secret::FileKey::from_bytes(
+                        v.fk.ok_or(Error::KeyUnavailable)?,
+                    ),
+                    name: v.name,
+                    size: v.size,
+                    mtime: v.mtime_ms as i64,
+                    media_type: v.media_type,
+                });
             }
-            if size != m.size {
-                return Err(Error::Protocol("pending file size mismatch".into()));
+        }
+        for m in staged {
+            if let Err(e) = self.stream_staged(&cell, &m, files.len(), &mut sink).await {
+                // Its chunks go with it, which reads as a missing object.
+                return Err(match load_intent(inner, &space, intent).await? {
+                    None => Error::NotFound,
+                    Some(_) => e,
+                });
             }
             files.push((m.name, m.size));
         }
         Ok(files)
+    }
+
+    /// Read one staged object. It is immutable and verified on the way, so
+    /// this needs no lock.
+    async fn stream_staged(
+        &self,
+        cell: &SpaceCell,
+        m: &crate::objects::Material,
+        index: usize,
+        sink: &mut impl AsyncFnMut(usize, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        use crate::objects::read::{Reader, open_object};
+        let inner = &self.inner;
+        let opened = open_object(inner, &cell.id, cell.base(), m).await?;
+        let mut reader = Reader::new(cell.id, cell.base(), opened, (0, m.size));
+        let inline = reader.inline().unwrap_or_default();
+        let mut size = inline.len() as u64;
+        sink(index, inline).await?;
+        while !reader.done() {
+            for piece in reader.next_group(inner).await? {
+                size += piece.len() as u64;
+                sink(index, &piece).await?;
+            }
+        }
+        if size != m.size {
+            return Err(Error::Protocol("pending file size mismatch".into()));
+        }
+        Ok(())
     }
 }
 

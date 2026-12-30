@@ -54,6 +54,10 @@ struct SignIn: View {
                         step(status)
                     } else { ProgressView() }
                     if submitting { ProgressView() }
+                    if drive.disconnecting { ProgressView("Disconnecting…") }
+                    if let warning = drive.status?.unsavedWarning {
+                        Text(warning).font(.subheadline).foregroundStyle(.secondary)
+                    }
                     // Keep the file name and the text itself off this screen.
                     if drive.draft?.edited == true {
                         VStack(spacing: 10) {
@@ -66,11 +70,13 @@ struct SignIn: View {
                         Text("Drive kept the text you hadn’t saved. Sign in again to open it.")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
-                    // This device can't open Drive again. Disconnecting is
-                    // the only step left, and it deletes these copies.
-                    if (phase == "removed" || phase == "restricted") && drive.holdsRecovered {
+                    // Disconnecting deletes these copies, and this screen is
+                    // the only way to reach them. Skip it while Drive opens.
+                    if drive.status?.hasProfile == true, !drive.starting, drive.recovered != .empty {
                         VStack(spacing: 10) {
-                            Text("Some changes exist only on this device. Save a copy before you disconnect.")
+                            Text(drive.recovered == .present
+                                 ? "Recovered Files exist only on this device. Save copies before you disconnect."
+                                 : "Drive couldn’t check Recovered Files. They may have copies that exist only on this device.")
                                 .font(.subheadline).foregroundStyle(.secondary)
                             Button("Open Recovered Files", systemImage: "arrow.uturn.backward.circle") { recovering = true }
                                 .buttonStyle(.bordered)
@@ -102,7 +108,7 @@ struct SignIn: View {
                         }
                     } else if status.hasProfile {
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button("Disconnect") { forget = true }.disabled(submitting)
+                            Button("Disconnect") { forget = true }.disabled(submitting || drive.disconnecting)
                         }
                     }
                 }
@@ -118,7 +124,7 @@ struct SignIn: View {
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Close") { recovering = false } }
                     }
-            }
+            }.driveErrors()
         }
         .task(id: phase) {
             if phase == "folder" { await drive.prepareOfflineDirectory() }
@@ -277,14 +283,36 @@ struct Verification: View {
 private struct DisconnectDialog: ViewModifier {
     @Environment(DriveStore.self) private var drive
     @Binding var presented: Bool
-    func body(content: Content) -> some View {
-        content.confirmationDialog("Disconnect this device?", isPresented: $presented, titleVisibility: .visible) {
-            Button("Disconnect", role: .destructive) { Task { await drive.disconnect() } }
-        } message: {
-            Text("Drive will remove the account, its keys and its offline copies from this device. Your files stay on the server."
-                 + (drive.drafts.unsaved ? " Your unsaved text will be lost." : "")
-                 + (drive.holdsRecovered ? " Recovered Files will be deleted, and only this device has them. Save copies first." : ""))
+    @State private var held: HeldChanges?
+
+    private var message: String {
+        var parts = ["Drive will remove the account, its keys and its offline copies from this device. Your files stay on the server."]
+        if let warning = drive.status?.unsavedWarning { parts.append(warning) }
+        if drive.drafts.unsaved { parts.append("Your unsaved text will be lost.") }
+        switch drive.recovered {
+        case .empty: break
+        case .present: parts.append("Recovered Files will be deleted, and only this device has them. Save copies first.")
+        case .unreadable: parts.append("Drive couldn’t check Recovered Files. Any copies there will be deleted.")
         }
+        return parts.joined(separator: " ")
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog("Disconnect this device?", isPresented: $presented, titleVisibility: .visible) {
+                Button("Disconnect", role: .destructive) { leave() }
+            } message: { Text(message) }
+            .alert(held?.title ?? "", isPresented: Binding(get: { held != nil }, set: { if !$0 { held = nil } }),
+                   presenting: held) { result in
+                if result.incomplete { Button("Disconnect anyway", role: .destructive) { leave(discard: true) } }
+                Button(result.incomplete ? "Not now" : "OK", role: .cancel) {}
+            } message: { result in
+                Text(result.message)
+            }
+    }
+
+    private func leave(discard: Bool = false) {
+        Task { held = await drive.disconnect(discard: discard) }
     }
 }
 

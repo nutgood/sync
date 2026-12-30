@@ -1137,3 +1137,288 @@ fn an_upload_can_be_cancelled_while_a_download_is_paused() {
         assert!(fs::read(desk.folder().join("video.bin")).unwrap() == video);
     });
 }
+
+impl Desk {
+    async fn disconnect(&mut self) -> Value {
+        self.ok(json!({"action":"disconnect"})).await
+    }
+
+    /// Another device removes this one while it still has queued changes.
+    async fn remove_from(&mut self, web: &TestDevice) {
+        let AccountStatus::Ready { device_id, .. } = self.sync().account_status() else {
+            panic!("not enrolled");
+        };
+        web.sync.devices().revoke(device_id).await.unwrap();
+        self.until("removal", |w| w.phase == "removed").await;
+    }
+
+    /// Check the promise made before anything is deleted, then disconnect.
+    async fn leaves_with(&mut self, files: Vec<Vec<u8>>) {
+        let count = files.len();
+        self.until("a warning", |w| w.unsaved == Some(count)).await;
+        let held = self.disconnect().await;
+        assert_eq!(held["held"]["saved"], count, "{held}");
+        assert_eq!(held["held"]["failed"], 0, "{held}");
+        assert_ne!(self.worker.phase, "disconnected");
+        assert!(self.recovered() == sorted(files.clone()));
+        self.until("no warning", |w| w.unsaved == Some(0)).await;
+        assert_eq!(self.disconnect().await, json!({}));
+        assert_eq!(self.worker.phase, "disconnected");
+        assert!(self.recovered() == sorted(files), "saved twice");
+    }
+}
+
+/// Drafts that only the queue has. The account is too full to send them.
+async fn unsent(env: &Rc<TestEnv>, web: &TestDevice) -> (Desk, Vec<Vec<u8>>) {
+    let mut desk = Desk::online_only(env.clone(), web).await;
+    leave_free(env, web, 1 << 20).await;
+    let (first, second) = (noise(21, 3 << 20), noise(22, 2 << 20));
+    let item = desk.create(fsync_tree::ROOT, "new.bin", &first).await;
+    desk.blocked().await;
+    desk.overwrite(&item, &second).await;
+    desk.until("a quiet worker", |w| {
+        !w.scanning && w.finder_jobs.is_empty()
+    })
+    .await;
+    (desk, vec![first, second])
+}
+
+#[test]
+fn a_removed_device_saves_its_queue_before_disconnecting() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let (mut desk, files) = unsent(&env, &web).await;
+        desk.remove_from(&web).await;
+        desk.leaves_with(files).await;
+    });
+}
+
+#[test]
+fn a_removal_and_its_queue_survive_a_relaunch() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let (mut desk, files) = unsent(&env, &web).await;
+        desk.pause(true).await;
+        desk.pause(false).await;
+        desk.remove_from(&web).await;
+        let mut desk = desk.reopen().await;
+        assert_eq!(desk.worker.phase, "removed");
+        // The app can also stop between the copy and the second attempt.
+        desk.until("a warning", |w| w.unsaved == Some(2)).await;
+        assert_eq!(desk.disconnect().await["held"]["saved"], 2);
+        let mut desk = desk.reopen().await;
+        desk.until("a status", |w| w.unsaved == Some(0)).await;
+        assert!(desk.recovered() == sorted(files));
+        assert_eq!(desk.disconnect().await, json!({}));
+        assert_eq!(desk.worker.phase, "disconnected");
+    });
+}
+
+#[test]
+fn an_expired_session_saves_its_queue_and_can_still_send_it() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        let (mut desk, files) = unsent(&env, &web).await;
+        desk.worker.creds.requested.set(true);
+        desk.until("sign-in", |w| w.phase == "login").await;
+        desk.until("a warning", |w| w.unsaved == Some(2)).await;
+        assert_eq!(desk.disconnect().await["held"]["saved"], 2);
+        assert!(desk.recovered() == sorted(files.clone()));
+        // Signing in again instead keeps every change.
+        env.server.set_account_quota(web.account().0, 1 << 30).await;
+        desk.worker.creds.requested.set(false);
+        desk.sign_in().await;
+        assert_eq!(desk.worker.phase, "ready");
+        desk.ok(json!({"action":"retry"})).await;
+        desk.drained().await;
+        web.flush().await;
+        let sent = home.node("/new.bin").await.unwrap().unwrap();
+        assert!(sent.read_all().await.unwrap() == files[1]);
+        assert_eq!(desk.worker.unsaved, None);
+    });
+}
+
+#[test]
+fn a_copy_that_fails_needs_consent_before_disconnecting() {
+    run_local(async {
+        use std::os::unix::fs::PermissionsExt;
+        let (env, web, _home) = environment(false).await;
+        let (mut desk, files) = unsent(&env, &web).await;
+        desk.remove_from(&web).await;
+        let private = desk.folder().join(crate::disk::PRIVATE);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o500)).unwrap();
+        let held = desk.disconnect().await;
+        assert_eq!(held["held"]["failed"], 2, "{held}");
+        assert_eq!(held["held"]["saved"], 0, "{held}");
+        assert!(held["held"]["reason"].is_string());
+        assert_eq!(desk.worker.phase, "removed");
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        // The queue still has everything, so trying again works.
+        assert_eq!(desk.disconnect().await["held"]["saved"], 2);
+        assert!(desk.recovered() == sorted(files));
+
+        let (mut desk, _) = unsent(&env, &web).await;
+        desk.remove_from(&web).await;
+        fs::rename(desk.folder(), desk.tmp.path().join("Away")).unwrap();
+        assert_eq!(desk.disconnect().await["held"]["failed"], 2);
+        desk.ok(json!({"action":"disconnect","discard":true})).await;
+        assert_eq!(desk.worker.phase, "disconnected");
+    });
+}
+
+#[test]
+fn a_connected_device_never_discards_its_queue() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let (mut desk, _) = unsent(&env, &web).await;
+        let leave = json!({"action":"disconnect","discard":true});
+        let error = desk.call(leave).await.unwrap_err();
+        assert!(error.contains("Activity"), "{error}");
+        assert_eq!(desk.queued().await.len(), 2);
+    });
+}
+
+#[test]
+fn an_offline_copy_only_replaces_a_recovered_one_if_it_stays() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        for stays in [true, false] {
+            let mut desk = Desk::pair(env.clone(), &web).await;
+            desk.worker.keeps_folder = stays;
+            desk.until("mirror", |w| w.last_good.is_some()).await;
+            leave_free(&env, &web, 1 << 20).await;
+            let draft = noise(23, 3 << 20);
+            fs::write(desk.folder().join("draft.bin"), &draft).unwrap();
+            desk.ok(json!({"action":"changed"})).await;
+            desk.blocked().await;
+            desk.until("a quiet worker", |w| !w.scanning && !w.refreshing)
+                .await;
+            desk.remove_from(&web).await;
+            if stays {
+                assert_eq!(desk.disconnect().await, json!({}));
+                assert!(desk.recovered().is_empty());
+                assert!(fs::read(desk.folder().join("draft.bin")).unwrap() == draft);
+            } else {
+                desk.leaves_with(vec![draft]).await;
+            }
+            env.server.set_account_quota(web.account().0, 1 << 30).await;
+        }
+    });
+}
+
+#[test]
+fn cancelling_a_new_file_while_paused_recovers_it_at_once() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        let mut desk = Desk::pair(env.clone(), &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        leave_free(&env, &web, 1 << 20).await;
+        let folder = desk.folder().join("Trip");
+        fs::create_dir(&folder).unwrap();
+        let video = noise(24, 3 << 20);
+        fs::write(folder.join("video.bin"), &video).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        let row = desk.blocked().await;
+        desk.until("a quiet worker", |w| !w.scanning && !w.refreshing)
+            .await;
+        desk.pause(true).await;
+        desk.cancel(&row).await.unwrap();
+        // Disconnecting is possible from here on, and deletes the folder on iOS.
+        assert!(desk.recovered() == [video.clone()]);
+        assert!(!folder.join("video.bin").exists());
+        assert!(desk.queued().await.is_empty());
+        desk.pause(false).await;
+        desk.until("a finished pass", |w| w.last_good.is_some() && !w.scanning)
+            .await;
+        desk.drained().await;
+        web.flush().await;
+        assert!(home.node("/Trip/video.bin").await.unwrap().is_none());
+        assert!(desk.recovered().contains(&video));
+    });
+}
+
+#[test]
+fn a_repeated_cancel_gets_the_same_answer_while_other_work_continues() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let (mut desk, files) = unsent(&env, &web).await;
+        let intent = desk.queued().await[0];
+        for id in [901, 902] {
+            let cancel = Command::CancelUpload { intent };
+            assert!(desk.worker.handle(id, cancel).await.unwrap().is_none());
+        }
+        assert!(desk.worker.exporting.is_some());
+        desk.worker.emit_status(true).unwrap();
+        assert_eq!(desk.worker.prev["cancelling"], json!([intent]));
+        let error = desk
+            .worker
+            .handle(903, Command::Disconnect { discard: false });
+        assert!(
+            error
+                .await
+                .unwrap_err()
+                .public()
+                .contains("Recovered Files")
+        );
+        desk.output.0.borrow_mut().clear();
+        // Commands in the same space don't wait for the copy.
+        let folder = json!({"action":"createFolder","parent":fsync_tree::ROOT,"name":"Trip"});
+        let folder: Command = serde_json::from_value(folder).unwrap();
+        desk.worker.handle(904, folder).await.unwrap();
+        assert!(desk.worker.exporting.is_some(), "the copy finished first");
+        for id in [901, 902] {
+            assert_eq!(desk.reply(id).await, Ok(json!({})));
+        }
+        assert_eq!(desk.worker.prev["cancelling"], json!([]));
+        assert!(desk.recovered() == sorted(files));
+    });
+}
+
+#[test]
+fn a_removed_device_saves_document_text() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        home.doc("/Journal").await.unwrap();
+        web.flush().await;
+        let mut desk = Desk::online_only(env.clone(), &web).await;
+        let node = desk.id("Journal.txt").unwrap();
+        let version = desk.item("Journal.txt").await["version"].clone();
+        let opened = desk
+            .ok(json!({"action":"openText","node":node,"version":version}))
+            .await;
+        leave_free(&env, &web, 0).await;
+        let text = hex::encode(noise(25, 40_000));
+        desk.ok(json!({"action":"saveText","node":node,"token":opened["token"],"text":text}))
+            .await;
+        desk.blocked().await;
+        desk.until("a quiet worker", |w| !w.scanning && !w.refreshing)
+            .await;
+        desk.remove_from(&web).await;
+        let mut desk = desk.reopen().await;
+        desk.leaves_with(vec![text.into_bytes()]).await;
+        assert!(desk.recovered_names()[0].ends_with(" Journal.txt"));
+    });
+}
+
+#[test]
+fn cancelling_a_new_file_edited_since_keeps_both_versions() {
+    run_local(async {
+        let (env, web, _home) = environment(false).await;
+        let mut desk = Desk::pair(env.clone(), &web).await;
+        desk.until("mirror", |w| w.last_good.is_some()).await;
+        leave_free(&env, &web, 1 << 20).await;
+        let file = desk.folder().join("draft.bin");
+        let queued = noise(26, 3 << 20);
+        fs::write(&file, &queued).unwrap();
+        desk.ok(json!({"action":"changed"})).await;
+        let row = desk.blocked().await;
+        desk.until("a quiet worker", |w| !w.scanning && !w.refreshing)
+            .await;
+        desk.pause(true).await;
+        fs::write(&file, b"edited later").unwrap();
+        desk.cancel(&row).await.unwrap();
+        assert!(desk.recovered() == [queued]);
+        assert_eq!(fs::read(&file).unwrap(), b"edited later");
+        assert!(desk.queued().await.is_empty());
+    });
+}

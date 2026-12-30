@@ -350,6 +350,61 @@ extension DriveKitTests {
         XCTAssertEqual(rows.map(\.folder), [true, false, false, false])
         XCTAssertEqual(rows[1].size, 4)
         XCTAssertEqual(try RecoveredFile.list(in: folder, top: false)[1].name, "a1b2c3d4e5f6 My notes.txt")
+        // One file the system can't describe must not hide the others.
+        let partial = try RecoveredFile.list(in: folder) { url in
+            guard !url.lastPathComponent.hasSuffix("My notes.txt") else { throw CocoaError(.fileReadCorruptFile) }
+            return try url.resourceValues(forKeys: RecoveredFile.keys)
+        }
+        XCTAssertEqual(partial.map(\.name), ["Photos", "partial-0123", "Two words", "My notes.txt"])
+        XCTAssertNil(partial.last?.size)
+    }
+
+    func testAnUnreadableRecoveryFolderIsNotEmpty() throws {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertEqual(RecoveredFiles.check(folder), .empty)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer {
+            try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+            try? files.removeItem(at: folder)
+        }
+        XCTAssertEqual(RecoveredFiles.check(folder), .empty)
+        try Data("Keep".utf8).write(to: folder.appendingPathComponent("a1b2c3d4e5f6 Plan.md"))
+        XCTAssertEqual(RecoveredFiles.check(folder), .present)
+        try files.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
+        XCTAssertThrowsError(try RecoveredFile.list(in: folder))
+        XCTAssertEqual(RecoveredFiles.check(folder), .unreadable)
+    }
+
+    @MainActor
+    func testSavingACopyMayTakeLongerThanTheReplyLimit() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let script = folder.appendingPathComponent("helper")
+        try Data((#"""
+        #!/bin/sh
+        while IFS= read -r line; do
+            id=${line##*'"id":'}
+            id=${id%%[!0-9]*}
+            case "$line" in
+                *'"action":"cancelUpload"'* | *'"action":"disconnect"'*)
+                    sleep 1
+                    printf '{"id":%s,"result":{}}
+' "$id" ;;
+            esac
+        done
+        """# + "\n").utf8).write(to: script)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let worker = try Worker(executable: script, directory: folder)
+        worker.replyLimit = .milliseconds(200)
+        try await worker.call("cancelUpload", ["intent": 1])
+        try await worker.call("disconnect")
+        do {
+            try await worker.call("refresh")
+            XCTFail("A command without an answer never ended")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("answered")) }
+        await worker.waitForExit()
     }
 
     func testCancellingNamesWhatHappensToTheContents() throws {

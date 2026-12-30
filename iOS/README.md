@@ -82,7 +82,12 @@ existing client or use your recovery file for encrypted spaces.
   **Cancel upload** next to a change the server refuses. Drive first saves
   contents that exist only on this device to **Recovered Files**. Open them
   from Activity or Settings to share a copy or save it to Files.
-  **Settings** includes Trash, device approval, storage and publication.
+- If another device removes this one, or you're signed out, Drive can't
+  send its queue. **Disconnect** then saves contents that exist only here
+  to **Recovered Files** and stops, so that you can share them first. The
+  sign-in screen opens them. Disconnect again to delete everything. If a
+  copy fails, you decide whether to disconnect without it.
+- **Settings** includes Trash, device approval, storage and publication.
   Resume the app to refresh after suspension. This preview makes no
   guarantee of continuous uploads while iOS suspends the process.
 

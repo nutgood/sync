@@ -144,7 +144,9 @@ struct ActivityView: View {
                                 Spacer()
                                 Text(change.explanation).foregroundStyle(.secondary)
                                 Text(Format.bytes(change.bytes)).monospacedDigit()
-                                if change.cancellable == true {
+                                if status.isCancelling(change) {
+                                    ProgressView("Saving a copy…").controlSize(.small)
+                                } else if change.cancellable == true {
                                     Button(change.cancelTitle + "…") { cancelling = change }
                                 }
                             }
@@ -175,7 +177,7 @@ struct ActivityView: View {
         .alert(cancelling?.cancelQuestion ?? "Cancel this upload?", isPresented: Binding(get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }),
                presenting: cancelling) { change in
             Button(change.recovery == true ? "Not now" : "Keep waiting", role: .cancel) {}
-            Button(change.cancelTitle, role: .destructive) { model.send("cancelUpload", ["intent": change.id]) }
+            Button(change.cancelTitle, role: .destructive) { model.cancelUpload(change) }
         } message: { change in
             Text(change.cancelMessage)
         }

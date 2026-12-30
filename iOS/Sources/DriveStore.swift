@@ -53,12 +53,13 @@ final class DriveStore {
     var simulateCompact = false
     var simulateSearch = false
     var simulatedTextSize: DynamicTypeSize?
+    var simulatedCancel: PendingChange?
     #endif
     var searches: [Area: String] = [:]
     var error: String?
     @ObservationIgnored var downloadID: UUID?
     @ObservationIgnored private var worker: Worker?
-    @ObservationIgnored private var disconnecting = false
+    private(set) var disconnecting = false
     @ObservationIgnored private var preparing: Task<Void, Never>?
 
     var privacy: SpacePrivacy? { status?.storage?.confidentiality }
@@ -67,10 +68,7 @@ final class DriveStore {
     }
 
     /// Disconnecting deletes these copies, and nothing else has them.
-    var holdsRecovered: Bool {
-        guard let folder = profile?.recovered else { return false }
-        return (try? RecoveredFile.list(in: folder))?.isEmpty == false
-    }
+    var recovered: RecoveredFiles { profile.map { RecoveredFiles.check($0.recovered) } ?? .empty }
 
     func start() async {
         guard !starting, worker == nil else { return }
@@ -237,17 +235,23 @@ final class DriveStore {
     func simulate(_ event: Event) { receive(event) }
     #endif
 
-    func disconnect() async {
-        guard let worker, let profile, !disconnecting else { return }
+    /// Saving a large file first can take a while. Returns what kept Drive
+    /// from disconnecting. `discard` agrees to lose what couldn't be saved.
+    @discardableResult
+    func disconnect(discard: Bool = false) async -> HeldChanges? {
+        guard let worker, let profile, !disconnecting else { return nil }
         guard !transferring else {
             error = "Finish or cancel the current transfer before disconnecting."
-            return
+            return nil
         }
         disconnecting = true
         defer { disconnecting = false }
         drafts.withdraw()
         do {
-            try await worker.call("disconnect")
+            if let held = try await worker.call("disconnect", discard ? ["discard": true] : [:]).held {
+                drafts.putBack()
+                return held
+            }
             drafts.signedOut()
             await worker.waitForExit()
             self.worker = nil
@@ -260,5 +264,6 @@ final class DriveStore {
             if self.worker == nil { startError = error.localizedDescription }
             else { self.error = error.localizedDescription }
         }
+        return nil
     }
 }

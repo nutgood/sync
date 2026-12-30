@@ -18,6 +18,8 @@ import SwiftUI
     static weak var player: AVPlayer?
     static var displayedText: String?
     static var displayedRoute: BrowserRoute?
+    /// The names on screen, or nil if Recovered Files couldn't be loaded.
+    static var recovered: [String]? = []
     static var mediaBytes = 0
     static var didReadTail = false
 
@@ -232,8 +234,12 @@ import SwiftUI
             app.trails[.settings] = []
             try await Task.sleep(for: .milliseconds(550))
         }
+        try await recover(app)
+        try await confirmCancel(app)
+        try await losesAccess(app)
         displayedRoute = nil
         app.area = .offline
+        app.trails[.offline] = [.folder(design.id)]
         try await wait("return to folder") { displayedRoute == .folder(design.id) }
         if UIDevice.current.userInterfaceIdiom == .pad {
             // Exercise both sides of the adaptive layout while a folder is open.
@@ -251,6 +257,69 @@ import SwiftUI
         try checkDraftOwners(try item("Costs.csv"))
         // The harness ends the process next, without any lifecycle callback.
         try await leaveDraft(try item("Costs.csv"), app: app)
+    }
+
+    /// Show and export one recovered copy, then make its folder unreadable.
+    private static func recover(_ app: DriveStore) async throws {
+        stage = "recovered file"
+        guard let folder = app.profile?.recovered else { throw Failure.check }
+        let file = folder.appendingPathComponent("a1b2c3d4e5f6 Packing list.txt")
+        try Data("Boots and maps".utf8).write(to: file)
+        guard app.recovered == .present else { throw Failure.check }
+        app.trails[.settings] = [.recovered([])]
+        try await wait("recovered list") { recovered?.contains("Packing list.txt") == true }
+        try await shot("recovered")
+        app.trails[.settings] = []
+        try await Task.sleep(for: .milliseconds(550))
+        stage = "export recovered file"
+        guard let row = try RecoveredFile.list(in: folder).first(where: { $0.name == "Packing list.txt" })
+            else { throw Failure.check }
+        let copy = try PreparedFile.recoveredCopy(row)
+        guard copy.url.lastPathComponent == "Packing list.txt", copy.textPreview() == "Boots and maps",
+              fm.fileExists(atPath: file.path) else { throw Failure.check }
+
+        stage = "unreadable recovered files"
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path) }
+        guard app.recovered == .unreadable else { throw Failure.check }
+        app.trails[.settings] = [.recovered([])]
+        try await wait("recovered failure") { recovered == nil }
+        try await shot("recovered-failure")
+        app.trails[.settings] = []
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        try fm.removeItem(at: file)
+        guard app.error == nil else { throw Failure.check }
+        try await Task.sleep(for: .milliseconds(550))
+    }
+
+    private static func confirmCancel(_ app: DriveStore) async throws {
+        stage = "cancel confirmation"
+        app.area = .activity
+        try await Task.sleep(for: .milliseconds(650))
+        let row = #"""
+        {"id":1,"name":"Holiday.mov","state":"blocked","blocked":"quota_exceeded","bytes":9000000,"time":1,"cancellable":true}
+        """#
+        app.simulatedCancel = try JSONDecoder().decode(PendingChange.self, from: Data(row.utf8))
+        try await shot("cancel-upload")
+        app.simulatedCancel = nil
+        try await Task.sleep(for: .milliseconds(650))
+    }
+
+    /// The server still accepts this device, so only the app sees a removal.
+    private static func losesAccess(_ app: DriveStore) async throws {
+        stage = "removed device"
+        let removed = #"""
+        {"phase":"removed","state":"removed","label":"Simulator","unverified":false,"local":true,"hasProfile":true,
+         "busy":false,"paused":false,"askBeforeDelete":false,"realtime":false,"online":false,"uploadRate":0,
+         "downloadRate":0,"pendingBytes":9,"verified":0,"pending":2,"unsaved":2,"issues":[],"queue":[]}
+        """#
+        app.simulate(.status(try JSONDecoder().decode(Status.self, from: Data(removed.utf8))))
+        guard app.status?.unsavedWarning?.contains("2 changes") == true else { throw Failure.check }
+        try await shot("removed")
+        // Every reply is preceded by the worker's real status.
+        _ = try await app.request("library")
+        try await wait("return after removal") { app.status?.ready == true && !app.library.items.isEmpty }
+        guard app.error == nil else { throw Failure.check }
     }
 
     private static let typed = "\nLisbon hotel,212"

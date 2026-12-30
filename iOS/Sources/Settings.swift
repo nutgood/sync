@@ -42,7 +42,7 @@ struct SettingsView: View {
                 }
                 Section {
                     Button("Disconnect this device", role: .destructive) { disconnect = true }
-                        .disabled(drive.transferring)
+                        .disabled(drive.transferring || drive.disconnecting)
                 } footer: {
                     Text("Drive removes downloaded copies from this device when you disconnect. Export any files you want to keep, including Recovered Files, first.")
                 }

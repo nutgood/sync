@@ -172,6 +172,34 @@ fn staged_stream_handles_empty_files_and_interruption() {
 }
 
 #[test]
+fn a_space_stays_usable_while_a_staged_file_is_copied() {
+    let (_, a, space) = setup("copying@drive.invalid");
+    put(&space, "/draft", &data(7, 600_000));
+    let id = block_on(a.pending_writes()).unwrap()[0].1.intent;
+    let mut made = false;
+    let mut size = 0;
+    block_on(a.stream_pending_files(space.id(), id, async |_, chunk| {
+        if !made {
+            space.mkdir("/meanwhile").await?;
+            made = true;
+        }
+        size += chunk.len();
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(size, 600_000);
+    assert_eq!(block_on(a.pending_writes()).unwrap().len(), 2);
+    // A write that disappears halfway never looks like a complete copy.
+    let result = block_on(a.stream_pending_files(space.id(), id, async |_, chunk| {
+        if chunk.is_empty() {
+            a.discard_pending_write(space.id(), id).await?;
+        }
+        Ok(())
+    }));
+    assert!(matches!(result, Err(crate::Error::NotFound)), "{result:?}");
+}
+
+#[test]
 fn scoped_flush_is_independent_of_unrelated_outboxes() {
     let (_, a, space) = setup("scope@drive.invalid");
     let other = block_on(a.space("different")).unwrap();
@@ -238,6 +266,26 @@ fn removed_device_can_export_its_own_staged_bytes_after_reopen() {
     assert_eq!(recovered[0].0, "work.bin");
     assert_eq!(recovered[0].1, body);
     assert_eq!(recovered[1], ("draft.txt".into(), b"draft".to_vec()));
+}
+
+/// The server may have this write already. Without its answer, this device
+/// still has the only copy it knows of.
+#[test]
+fn removed_device_can_export_an_unconfirmed_write() {
+    let (server, a, space) = setup("unconfirmed@drive.invalid");
+    let body = data(15, 700_000);
+    put(&space, "/work.bin", &body);
+    server.set_break_after(|req| {
+        req.url.ends_with("/log") && req.method == crate::host::Method::Post
+    });
+    assert!(block_on(space.flush()).is_err());
+    let row = block_on(space.pending()).unwrap().remove(0);
+    assert_eq!(row.state, "sent");
+    block_on(crate::account::wipe_identity(&a.inner)).unwrap();
+    assert_eq!(
+        block_on(a.export_pending_files(space.id(), row.intent)).unwrap(),
+        vec![("work.bin".to_owned(), body)]
+    );
 }
 
 /// An HTTP rejection arrives after a parallel catch-up has already

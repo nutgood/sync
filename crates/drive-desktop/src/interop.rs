@@ -35,7 +35,7 @@ fn native_mac_finder() {
 fn native_ios_roundtrip() {
     fsync_e2e::run_local(async {
         // The app checks each UI transition and screenshot separately.
-        // Bound hung host tools, allowing for up to 29 captures on a busy VM.
+        // Bound hung host tools, allowing for up to 33 captures on a busy VM.
         timeout(Duration::from_secs(900), run(FixtureClient::Phone))
             .await
             .expect("iOS test timeout");

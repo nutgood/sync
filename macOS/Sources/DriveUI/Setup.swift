@@ -110,6 +110,8 @@ struct SetupView: View {
                                     }
                                 }
                                 .buttonStyle(.link).foregroundStyle(.secondary).disabled(model.authorizing || model.blocked)
+                                if model.disconnecting { ProgressView("Disconnecting…").controlSize(.small) }
+                                RecoveredFilesButton().buttonStyle(.link).foregroundStyle(.secondary)
                             }
                         } else {
                             ProgressView("Opening Drive…").frame(maxWidth: .infinity)

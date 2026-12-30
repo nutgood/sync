@@ -41,6 +41,14 @@ final class DisconnectTests: XCTestCase {
                     printf '{"id":%s,"error":"Wait for pending changes to finish before disconnecting."}\n' "$id"
                     continue
                 fi
+                if [ -e held ]; then
+                    case "$line" in
+                        *'"discard":true'*) ;;
+                        *)
+                            printf '{"id":%s,"result":{"held":%s}}\n' "$id" "$(cat held)"
+                            continue ;;
+                    esac
+                fi
                 cat disconnected
                 printf '{"id":%s,"result":{}}\n' "$id"
                 exit 0 ;;
@@ -65,14 +73,15 @@ final class DisconnectTests: XCTestCase {
         for key in ["DriveFinderOff.", "DriveSignedOut."] { UserDefaults.standard.removeObject(forKey: key + id) }
     }
 
-    private func writeStatus(_ phase: String, paused: Bool = false, to name: String = "status") throws {
+    private func writeStatus(_ phase: String, paused: Bool = false, to name: String = "status",
+                             adding extra: [String: Any] = [:]) throws {
         let fields: [String: Any] = [
             "event": "status", "phase": phase, "state": "synced", "label": "Mac", "unverified": false, "local": true,
             "hasProfile": true, "busy": false, "paused": paused, "askBeforeDelete": false, "realtime": true,
             "online": true, "uploadRate": 0, "downloadRate": 0, "pendingBytes": 0, "verified": 0, "pending": 0,
             "issues": [String](), "queue": [String](),
         ]
-        let line = try JSONSerialization.data(withJSONObject: fields) + Data([10])
+        let line = try JSONSerialization.data(withJSONObject: fields.merging(extra) { $1 }) + Data([10])
         try line.write(to: folder.appendingPathComponent(name))
     }
 
@@ -243,6 +252,71 @@ final class DisconnectTests: XCTestCase {
         XCTAssertTrue(model.disconnectMessage.contains("Drive is paused"))
         XCTAssertTrue(model.disconnectMessage.contains("will stay on this Mac"))
         await model.stop()
+    }
+
+    func testEveryStepThatStopsSyncingWarnsAboutMissedChanges() async throws {
+        let model = makeModel()
+        try await connect(model)
+        XCTAssertFalse(model.finderRemovalMessage.contains("may not have reached Drive"))
+        unsent = true
+        await model.checkUnsentChanges()
+        XCTAssertTrue(model.finderRemovalMessage.contains("Finder may not have reached Drive"))
+        XCTAssertTrue(model.finderRemovalMessage.contains("keep downloaded files"))
+        unsent = false
+        await model.checkUnsentChanges()
+        try writeStatus("ready", paused: true)
+        await model.run("refresh", quiet: true)
+        XCTAssertTrue(model.finderRemovalMessage.contains("Drive is paused"))
+        // The system can't tell what it missed since the session ended.
+        for (phase, hint) in [("login", "sign in again"), ("removed", "lost access"), ("restricted", "lost access")] {
+            try writeStatus(phase, adding: ["unsaved": 1])
+            await model.run("refresh", quiet: true)
+            XCTAssertEqual(model.status?.phase, phase)
+            XCTAssertTrue(model.disconnectMessage.contains(hint), phase)
+            XCTAssertTrue(model.disconnectMessage.contains("may not have reached Drive"), phase)
+            XCTAssertTrue(model.disconnectMessage.contains("1 change hasn’t reached Drive"), phase)
+        }
+        await model.stop()
+    }
+
+    func testAnUnreadableRecoveryFolderStillWarns() async throws {
+        let model = makeModel()
+        try await connect(model)
+        XCTAssertFalse(model.disconnectMessage.contains("Recovered Files"))
+        let missing: [String: Any] = ["path": folder.appendingPathComponent("Missing").path, "inode": 1,
+                                      "marker": String(repeating: "a", count: 48)]
+        try writeStatus("ready", adding: ["binding": missing])
+        await model.run("refresh", quiet: true)
+        XCTAssertTrue(model.disconnectMessage.contains("couldn’t check Recovered Files"))
+        await model.stop()
+    }
+
+    func testDisconnectKeepsTheAccountUntilItsChangesAreSafe() async throws {
+        try writeStatus("removed", adding: ["unsaved": 2])
+        let model = makeModel()
+        try await connect(model)
+        let held = folder.appendingPathComponent("held")
+        try Data(#"{"saved":2,"failed":0,"reason":null}"#.utf8).write(to: held)
+        let first = await model.disconnect()
+        XCTAssertEqual(first?.saved, 2)
+        XCTAssertEqual(first?.incomplete, false)
+        XCTAssertTrue(first?.message.contains("2 unsent changes") == true)
+        // Losing something always takes a second, explicit decision.
+        try Data(#"{"saved":1,"failed":1,"reason":"The disk is full."}"#.utf8).write(to: held)
+        let second = await model.disconnect()
+        XCTAssertEqual(second?.incomplete, true)
+        XCTAssertTrue(second?.message.contains("you lose them") == true)
+        XCTAssertTrue(second?.message.contains("The disk is full.") == true)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(removals, 0)
+        XCTAssertFalse(profileRemoved)
+        XCTAssertFalse(model.disconnecting)
+        XCTAssertNotNil(model.worker)
+        let last = await model.disconnect(discard: true)
+        XCTAssertNil(last)
+        XCTAssertEqual(removals, 1)
+        XCTAssertTrue(profileRemoved)
+        XCTAssertTrue(model.disconnected)
     }
 
     func testDisconnectRemovesALocationThisLaunchNeverOpened() async throws {

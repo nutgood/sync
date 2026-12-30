@@ -12,7 +12,13 @@ struct FinderSettings: View {
         Section("Finder Locations") {
             Toggle("Add Drive to Finder Locations", isOn: Binding(
                 get: { state.registered },
-                set: { enable in if enable { model.enableFinder() } else { removeFinder = true } }
+                set: { enable in
+                    if enable { model.enableFinder(); return }
+                    Task {
+                        await model.checkUnsentChanges()
+                        removeFinder = true
+                    }
+                }
             )).disabled(state.busy)
             if state.needsApproval {
                 Label("Enable Drive in System Settings", systemImage: "switch.2")
@@ -116,8 +122,9 @@ struct Preferences: View {
                                 await model.checkUnsentChanges()
                                 disconnect = true
                             }
-                        }
+                        }.disabled(model.disconnecting)
                     }
+                    if !status.ready { RecoveredFilesButton() }
                 }
             }
             if model.error != nil { Section { ErrorBanner() } }
@@ -127,7 +134,7 @@ struct Preferences: View {
             Button("Cancel", role: .cancel) {}
             Button("Remove Location") { model.disableFinder() }
         } message: {
-            Text("macOS will keep downloaded files on this Mac. The offline folder, synced locations and files in Drive won’t be removed.")
+            Text(model.finderRemovalMessage)
         }
         .sheet(isPresented: $choose) {
             ChooseFiles(initial: model.status?.selection ?? Selection(all: false)) { next in
@@ -141,15 +148,50 @@ struct Preferences: View {
     }
 }
 
+/// For every screen that offers to disconnect without showing all settings.
+struct RecoveredFilesButton: View {
+    @EnvironmentObject private var model: DriveModel
+    var body: some View {
+        if model.status?.binding != nil {
+            Button("Show Recovered Files") { model.showFolder(recovered: true) }
+        }
+    }
+}
+
+private struct DisconnectAlert: ViewModifier {
+    @ObservedObject var model: DriveModel
+    @Binding var shown: Bool
+    /// The window that asked also shows the answer. Settings and the main
+    /// window share one model.
+    @State private var held: HeldChanges?
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Disconnect this Mac?", isPresented: $shown) {
+                Button("Cancel", role: .cancel) {}
+                Button("Disconnect", role: .destructive) { leave() }
+            } message: {
+                Text(model.disconnectMessage)
+            }
+            .alert(held?.title ?? "", isPresented: Binding(get: { held != nil }, set: { if !$0 { held = nil } }),
+                   presenting: held) { result in
+                if result.saved > 0 { Button("Show Recovered Files") { model.showFolder(recovered: true) } }
+                if result.incomplete { Button("Disconnect anyway", role: .destructive) { leave(discard: true) } }
+                Button("Not now", role: .cancel) {}
+            } message: { result in
+                Text(result.message)
+            }
+    }
+
+    private func leave(discard: Bool = false) {
+        Task { held = await model.disconnect(discard: discard) }
+    }
+}
+
 extension View {
     @MainActor
     func disconnectAlert(_ shown: Binding<Bool>, model: DriveModel) -> some View {
-        alert("Disconnect this Mac?", isPresented: shown) {
-            Button("Cancel", role: .cancel) {}
-            Button("Disconnect", role: .destructive) { Task { await model.disconnect() } }
-        } message: {
-            Text(model.disconnectMessage)
-        }
+        modifier(DisconnectAlert(model: model, shown: shown))
     }
 }
 

@@ -85,6 +85,10 @@ package final class Worker {
     private var waiting: [UInt64: CheckedContinuation<Reply, Error>] = [:]
     private var timers: [UInt64: Task<Void, Never>] = [:]
     private var nextID: UInt64 = 0
+    /// These can move or copy whole files. A slow one is still working.
+    private static let unlimited: Set<String> = ["download", "upload", "copyEntry", "previewLocation", "addLocation",
+                                                 "finder", "cancelUpload", "disconnect"]
+    package var replyLimit = Duration.seconds(90)
     private var closed = false
     private var quitting = false
     private var inputClosed = false
@@ -188,11 +192,12 @@ package final class Worker {
         let line = try JSONSerialization.data(withJSONObject: request) + Data([10])
         guard line.count <= 1024 * 1024 else { throw DriveError.message("Choose fewer folders at once.") }
         let sink = self.sink
+        let limit = replyLimit
         return try await withCheckedThrowingContinuation { continuation in
             waiting[id] = continuation
-            if !["download", "upload", "copyEntry", "previewLocation", "addLocation", "finder"].contains(action) {
+            if !Self.unlimited.contains(action) {
                 timers[id] = Task { [weak self] in
-                    do { try await ActiveTime.wait(.seconds(90), clock: ContinuousClock()) } catch { return }
+                    do { try await ActiveTime.wait(limit, clock: ContinuousClock()) } catch { return }
                     self?.timers.removeValue(forKey: id)
                     self?.waiting.removeValue(forKey: id)?.resume(throwing:
                         DriveError.message("Drive hasn’t answered. Check the current state before trying again."))
