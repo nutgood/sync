@@ -1053,8 +1053,14 @@ test("the history list can recover on refresh or retry without a new transaction
   await setFailure(true);
   await button(page,"Refresh database").click();
   await expect(error).toContainText("History unavailable");
+  const retry=button(page,"Retry history");
+  // A repeated failure must not remove and reannounce the alert.
+  const notice=await error.evaluateHandle(el=>el);
+  await retry.click();
+  await expect(retry).toBeEnabled();
+  expect(await notice.evaluate(el=>el.isConnected)).toBe(true);
   await setFailure(false);
-  await button(page,"Retry history").click();
+  await retry.click();
   await expect(first).toBeEnabled();
   await expect(error).toHaveCount(0);
   await expect(grid(page)).toContainText("Lago di Braies");

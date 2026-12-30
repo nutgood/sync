@@ -39,7 +39,7 @@
   let snapshot=$state.raw<Snapshot>(start);
   let revision=$state(0);
   let historyRevision=$state(0);
-  let historyFailure=$state("");
+  let historyNeedsRetry=$state(false);
   let error=$state("");
   let recent=$state(start.recovered?"This database already had data. Opened the existing copy without importing or overwriting anything.":"");
   let listed=$state(start.listed??true);
@@ -63,7 +63,7 @@
   function update(s:Snapshot,manual=false) {
     // A status refresh replaces the snapshot even when the verified log
     // hasn't changed. Retry failed reads, but leave a healthy list alone.
-    if(manual || historyFailure || s.historyCount!==snapshot.historyCount || s.rejectedCount!==snapshot.rejectedCount ||
+    if(manual || historyNeedsRetry || s.historyCount!==snapshot.historyCount || s.rejectedCount!==snapshot.rejectedCount ||
         s.generation!==snapshot.generation || s.floor!==snapshot.floor) historyRevision++;
     if(s.transactions!==snapshot.transactions || s.through!==snapshot.through || s.conflictCount!==snapshot.conflictCount) revision++;
     if(s.generation!==snapshot.generation || s.needsPublication!==snapshot.needsPublication) {
@@ -330,7 +330,7 @@
     {/if}
   {:else if tab==="History"}
     <Timeline {api} {handle} {busy} {download} revision={historyRevision}
-      bind:listFailure={historyFailure} retry={()=>historyRevision++}
+      bind:retryNeeded={historyNeedsRetry} retry={()=>historyRevision++}
       initial={trip?tripQuery:preview(start.tables[0])} tables={start.tables} count={snapshot.historyCount} pending={snapshot.pending}/>
   {:else if tab==="Conflicts"}
     {#if snapshot.blockedCount}

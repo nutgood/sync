@@ -7,9 +7,9 @@
   import DataGrid from "./DataGrid.svelte";
   import { type Change, type Client, type Historical, type Table, preview } from "./api";
 
-  let {api, handle, revision, listFailure=$bindable(), retry, count, pending, tables, busy, download, initial}:{
+  let {api, handle, revision, retryNeeded=$bindable(), retry, count, pending, tables, busy, download, initial}:{
     api:Client; handle:number; revision:number; count:number; pending:number; tables:Table[]; busy:boolean;
-    listFailure:string; retry:()=>void; initial:string; download:(seq:number,written:boolean)=>void;
+    retryNeeded:boolean; retry:()=>void; initial:string; download:(seq:number,written:boolean)=>void;
   }=$props();
   let entries=$state.raw<Change[]>([]);
   let cursors=$state.raw<number[]>([]);
@@ -20,6 +20,7 @@
   let reading=$state(false);
   let loading=$state(false);
   let failure=$state("");
+  let listFailure=$state("");
   let nextRequest=0;
   const locked=$derived(busy||reading||loading);
 
@@ -54,16 +55,20 @@
     const size=untrack(()=>count);
     const before=cursors.at(-1);
     let live=true;
-    loading=true; listFailure="";
+    // Keep the alert mounted while retrying. A slow read must finish
+    // before a later status update can retry it.
+    loading=true; retryNeeded=false;
     const load=async()=>{
       const page=size?await api.send("history",{handle,before}):[];
       if(!live)return;
       entries=page;
-      loading=false;
+      listFailure="";loading=false;
       if(!page.length){entry=undefined;result=undefined;}
       else if(!page.some(c=>c.seq===entry?.seq))select(page[0]);
     };
-    void load().catch(e=>{if(live){listFailure=message(e);loading=false;}});
+    void load().catch(e=>{
+      if(live){listFailure=message(e);loading=false;retryNeeded=true;}
+    });
     return ()=>{live=false;};
   });
 </script>
