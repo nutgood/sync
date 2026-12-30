@@ -2983,9 +2983,11 @@ clears a device that restarted or was offline and never learned the date.
 reports `AccountStatus::Reset` while a reset is pending. Use `Sync::device_status()`
 for enrollment decisions. An enrolled device can keep syncing and a primary holder
 can cancel the reset. The date is kept in memory. Every `GET /v1/me` sets or clears
-it, and a change emits `StatusChanged`. While one is remembered,
-the client asks again on each connect and space-list refresh, since a notification can be
-lost and long polling has none.
+it, and a change emits `StatusChanged`. Check on every connection, including after a
+restart. Either notice may have been missed. Also check at each periodic space-list
+refresh while long polling, while a date is known or when the previous check failed.
+Long polling carries no reset notices. A failed check leaves the date alone and sync
+can continue.
 
 **Mixed versions.**
 

@@ -481,6 +481,13 @@ fn pending_reset_still_allows_sync_and_cancellation() {
         assert_eq!(desk.worker.phase, "ready");
         desk.worker.emit_status(true).unwrap();
         assert_eq!(desk.worker.prev["resetAt"], reset.effective_at.0 * 1000);
+        // A normal restart reopens the saved profile without signing in.
+        // Any remembered date and previous notices are gone.
+        let mut desk = desk.reopen().await;
+        assert_eq!(desk.worker.phase, "ready");
+        desk.until("reset after restart", |w| w.prev["resetAt"].is_number())
+            .await;
+        assert_eq!(desk.worker.prev["resetAt"], reset.effective_at.0 * 1000);
         assert!(desk.worker.prev["account"].is_string());
         put(&web, &home, "/during.txt", b"still syncing").await;
         desk.until("edit during reset", |w| {

@@ -38,6 +38,7 @@ where
         polling: BTreeSet::new(),
         backoffs: BTreeMap::new(),
         redirected: BTreeSet::new(),
+        checked_reset: false,
     };
     pulls.refresh().await?;
     // Either side can finish first. The session can release its senders
@@ -65,6 +66,7 @@ pub(super) struct Pulls<'a> {
     polling: BTreeSet<SpaceId>,
     backoffs: BTreeMap<SpaceId, Backoff>,
     redirected: BTreeSet<SpaceId>,
+    checked_reset: bool,
 }
 
 pub(super) async fn list(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
@@ -117,10 +119,15 @@ async fn retry(
 impl<'a> Pulls<'a> {
     pub(super) async fn refresh(&mut self) -> Result<(), Error> {
         let inner = self.inner;
-        // C-18.11: long polling gets no notifications, and one sent while disconnected is
-        // lost. Ask only while a reset is remembered. A failure leaves it for the next time.
-        if inner.status.borrow().reset_at_ms.is_some() {
-            let _ = crate::account::onboard::me(inner).await;
+        // C-18.11: a disconnected device may have missed either the
+        // start or cancellation of a reset. Long polls have no notices.
+        // After a failed check, keep syncing and retry on the next refresh.
+        let check_reset = {
+            let status = inner.status.borrow();
+            !self.checked_reset || !status.realtime || status.reset_at_ms.is_some()
+        };
+        if check_reset {
+            self.checked_reset = crate::account::onboard::me(inner).await.is_ok();
         }
         let listed = list(inner)
             .await?
@@ -255,5 +262,64 @@ impl<'a> Pulls<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::memory::MemoryStore;
+    use crate::testing::flows::{open, problem_resp, report_reset, server, signed_up};
+
+    #[test]
+    fn a_missed_reset_is_discovered_on_connect_and_when_polling() {
+        let srv = server();
+        let sync = open(&srv, &MemoryStore::new(), "travel@example.org", "laptop");
+        signed_up(&sync);
+        let (sync, srv) = (&sync, &srv);
+        let inner = &*sync.inner;
+        let at = Some(1_900_000_000_000);
+        for live in [true, false] {
+            inner.update_status(|s| s.realtime = live);
+            // A reset began while this replica was closed. There is
+            // no date in memory and no notification to wait for.
+            report_reset(srv, at);
+            pollster::block_on(super::run(inner, |mut pulls| async move {
+                assert_eq!(sync.status().reset_at_ms, at);
+                report_reset(srv, None);
+                pulls.refresh().await?;
+                assert_eq!(sync.status().reset_at_ms, None);
+                let before = srv.state.borrow().log.len();
+                report_reset(srv, at);
+                pulls.refresh().await?;
+                // Only polling needs an extra check on every refresh.
+                assert_eq!(sync.status().reset_at_ms, if live { None } else { at });
+                let reads = srv.state.borrow().log[before..]
+                    .iter()
+                    .filter(|(_, path)| path.ends_with("/me"))
+                    .count();
+                assert_eq!(reads, usize::from(!live));
+                report_reset(srv, None);
+                pulls.refresh().await
+            }))
+            .unwrap();
+        }
+
+        // Failed discovery leaves the connection usable and retries
+        // at the next refresh even if realtime is now available.
+        inner.update_status(|s| s.realtime = true);
+        srv.set_intercept(|req| {
+            req.url
+                .ends_with("/v1/me")
+                .then(|| problem_resp(crate::ProtoErrorCode::Unavailable))
+        });
+        pollster::block_on(super::run(inner, |mut pulls| async move {
+            assert_eq!(sync.status().reset_at_ms, None);
+            srv.set_intercept(|_| None);
+            report_reset(srv, at);
+            pulls.refresh().await?;
+            assert_eq!(sync.status().reset_at_ms, at);
+            Ok(())
+        }))
+        .unwrap();
     }
 }

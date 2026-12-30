@@ -857,7 +857,7 @@ fn refused(status: u16, code: fsync_proto::ErrorCode, kind: &str) -> crate::host
 }
 
 /// `GET /v1/me` reports a reset that takes effect at `ms`, or none.
-fn report_reset(srv: &FakeServer, ms: Option<u64>) {
+pub(crate) fn report_reset(srv: &FakeServer, ms: Option<u64>) {
     srv.set_tamper(move |req, resp| {
         if req.url.ends_with("/v1/me") && resp.status == 200 {
             let mut me: fsync_proto::api::Me = serde_json::from_slice(&resp.body).unwrap();
