@@ -1,7 +1,8 @@
 //! Reconcile ordinary directory entries with stable Sync IDs. A readdir miss
 //! alone never deletes an entry. Confirm each removal relative to the same
 //! still-mounted directory. I/O errors leave the previous view intact.
-use std::collections::HashSet;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 
 use fsync_proto::filesystem::{Kind, ROOT, SkipReason, Skipped, Target};
@@ -22,6 +23,45 @@ impl Stamp {
     }
     fn reliable_inode(&self) -> bool {
         !self.identity.ends_with(":0:0")
+    }
+}
+
+/// The names in a directory, and the rows which lead to one of its entries
+/// under another spelling, by the identity of that entry.
+struct Listing {
+    names: Vec<String>,
+    respelled: OnceCell<HashMap<String, u64>>,
+    smb_names: OnceCell<HashMap<String, Option<usize>>>,
+}
+impl Listing {
+    /// Use the exact on-disk spelling on a case-insensitive SMB mount.
+    /// Looking up an alternate spelling can invalidate file IDs. Avoid a
+    /// directory walk per rename and refuse ambiguous aliases.
+    fn inspect(&self, dir: &File, name: &str, smb: bool) -> Result<Option<Stamp>> {
+        if smb && !self.contains(name) {
+            let spellings = self.smb_names.get_or_init(|| {
+                let mut index = HashMap::new();
+                for (i, n) in self.names.iter().enumerate() {
+                    index
+                        .entry(n.to_ascii_lowercase())
+                        .and_modify(|v| *v = None)
+                        .or_insert(Some(i));
+                }
+                index
+            });
+            match spellings.get(&name.to_ascii_lowercase()) {
+                Some(Some(i)) => return paths::inspect(dir, &self.names[*i]),
+                Some(None) => return Err(Fault::Conflict),
+                None => {}
+            }
+        }
+        paths::inspect(dir, name)
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names
+            .binary_search_by(|n| n.as_str().cmp(name))
+            .is_ok()
     }
 }
 
@@ -214,8 +254,7 @@ impl Catalog {
     /// inode, kind, size, mtime and mode all match the vacated item.
     /// A live row is more certain than a deleted one, and the last row to
     /// change is more certain than one which held the inode before it.
-    /// `names` is the current listing of `parent`.
-    fn relocated(&self, stamp: &Stamp, parent: u64, names: &[String]) -> Result<Option<Item>> {
+    fn relocated(&self, stamp: &Stamp, parent: u64) -> Result<Option<Item>> {
         let mut stmt = self.db.prepare_cached(&format!(
             "SELECT {FIELDS} FROM items WHERE identity IN (?1,?2) AND trash IS NULL
             ORDER BY deleted IS NULL DESC,identity=?1 DESC,revision DESC LIMIT 16"
@@ -241,14 +280,8 @@ impl Catalog {
                 match self.directory(e.parent) {
                     Ok(old) => match paths::inspect(&old, &e.name) {
                         Err(Fault::Missing) => {}
-                        Ok(Some(other)) if other.identity == stamp.identity => {
-                            // The file is still under its old name, unless
-                            // the filesystem ignores case and only the
-                            // spelling of the name has changed.
-                            if e.parent != parent || names.binary_search(&e.name).is_ok() {
-                                return Ok(None);
-                            }
-                        }
+                        // The file is still under its old name.
+                        Ok(Some(other)) if other.identity == stamp.identity => return Ok(None),
                         // An application kept the previous file as a backup
                         // and saved a new one. The history belongs to the
                         // name in use, however the backup's name is sorted.
@@ -256,6 +289,8 @@ impl Catalog {
                             continue;
                         }
                         Ok(Some(_)) => {}
+                        // People leave a symlink behind for old paths.
+                        Ok(None) if paths::vacated(&old, &e.name)? => {}
                         Ok(None) => continue,
                         Err(e) => return Err(e),
                     },
@@ -269,6 +304,86 @@ impl Catalog {
             return Ok(Some(found));
         }
         Ok(None)
+    }
+
+    /// On storage that ignores case, a name missing from the listing can
+    /// still lead to an entry with another spelling. As with an exact name,
+    /// a file keeps its history when it was replaced as well, but a folder
+    /// has to be the same one.
+    fn respelled(
+        &self,
+        parent: u64,
+        dir: &File,
+        listing: &Listing,
+    ) -> Result<HashMap<String, u64>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id,name FROM items WHERE parent=? AND deleted IS NULL ORDER BY revision DESC",
+        )?;
+        let mut unlisted = Vec::new();
+        for row in stmt.query_map([parent], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (id, name): (u64, String) = row?;
+            if !listing.contains(&name) {
+                unlisted.push((id, name));
+            }
+        }
+        let mut found = Vec::new();
+        for (id, name) in unlisted {
+            match listing.inspect(dir, &name, self.smb_aliases) {
+                Ok(Some(stamp)) => found.push((id, name, stamp)),
+                Ok(None) | Err(Fault::Missing | Fault::Conflict | Fault::Io(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let mut rows = HashMap::new();
+        if found.is_empty() {
+            return Ok(rows);
+        }
+        // The old name may just have reappeared.
+        let latest = paths::list(dir)?.0;
+        for (id, name, stamp) in found {
+            let old = self.item(id)?;
+            if latest.binary_search(&name).is_ok() || old.stamp.kind != stamp.kind {
+                continue;
+            }
+            // An older index can hold several spellings of one file.
+            if old.stamp.matches_identity(&stamp) {
+                rows.insert(stamp.identity, id);
+            } else if stamp.kind == Kind::File {
+                rows.entry(stamp.identity).or_insert(id);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The item which this entry replaced or renamed by changing only the
+    /// spelling. Look at every row once per scan, however many names are new.
+    fn spelled_before(
+        &self,
+        parent: u64,
+        dir: &File,
+        stamp: &Stamp,
+        listing: &Listing,
+    ) -> Result<Option<Item>> {
+        let rows = match listing.respelled.get() {
+            Some(rows) => rows,
+            None => {
+                let rows = self.respelled(parent, dir, listing)?;
+                listing.respelled.get_or_init(|| rows)
+            }
+        };
+        let Some(id) = rows.get(&stamp.identity) else {
+            return Ok(None);
+        };
+        // An earlier entry of this scan may have taken the row.
+        let old = self.item(*id)?;
+        let e = &old.entry;
+        let same = e.deleted.is_none()
+            && e.parent == parent
+            && !listing.contains(&e.name)
+            && listing
+                .inspect(dir, &e.name, self.smb_aliases)?
+                .is_some_and(|s| s.identity == stamp.identity);
+        Ok(same.then_some(old))
     }
 
     /// An atomic save hands the temporary file's inode to the item it
@@ -378,7 +493,7 @@ impl Catalog {
         dir: &File,
         name: &str,
         stamp: &Stamp,
-        names: &[String],
+        listing: &Listing,
         checks: &mut super::checks::Batch,
     ) -> Result<u64> {
         let mut current = self.named(parent, name)?;
@@ -420,7 +535,10 @@ impl Catalog {
             current = None;
         }
         if current.is_none() {
-            current = self.relocated(stamp, parent, names)?;
+            current = match self.spelled_before(parent, dir, stamp, listing)? {
+                Some(old) => Some(old),
+                None => self.relocated(stamp, parent)?,
+            };
             moved = current.is_some();
         }
         let mut changed = stamp.kind == Kind::File;
@@ -495,8 +613,13 @@ impl Catalog {
         let dir = self.directory(parent)?;
         let (names, mut skipped) = paths::list(&dir)?;
         let mut seen = HashSet::with_capacity(names.len());
+        let listing = Listing {
+            names,
+            respelled: OnceCell::new(),
+            smb_names: OnceCell::new(),
+        };
         self.atomic(|| {
-            for name in &names {
+            for name in &listing.names {
                 if self.info.ignored(name) {
                     self.skip(parent, name, &mut seen)?;
                     notice(name, SkipReason::Ignored);
@@ -505,7 +628,7 @@ impl Catalog {
                 }
                 let observed = match paths::inspect(&dir, name) {
                     Ok(Some(stamp)) => {
-                        self.observe_slot(parent, &dir, name, &stamp, &names, checks)
+                        self.observe_slot(parent, &dir, name, &stamp, &listing, checks)
                     }
                     Ok(None) => {
                         if let Some(item) = self.named(parent, name)?
@@ -551,7 +674,7 @@ impl Catalog {
                     continue;
                 }
                 let old = self.item(id)?;
-                match paths::inspect(&dir, &old.entry.name) {
+                match listing.inspect(&dir, &old.entry.name, self.smb_aliases) {
                     Err(Fault::Missing) => self.removed(&old, None)?,
                     Ok(None) => {
                         self.visibility(&old, true)?;
@@ -562,7 +685,7 @@ impl Catalog {
                     // that the old one did not just reappear, and keep its
                     // history in Trash.
                     Ok(Some(found))
-                        if names.binary_search(&old.entry.name).is_err()
+                        if !listing.contains(&old.entry.name)
                             && self.spelled_again(&old, &found)?
                             && !relisted(&mut latest, &dir)?.contains(&old.entry.name) =>
                     {

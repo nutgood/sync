@@ -140,9 +140,24 @@ impl Catalog {
             return Ok(false);
         }
         paths::name(name)?;
-        Ok(self.named(parent, name)?.is_none()
-            && super::journal::at(&self.directory(parent)?, name)?
-                .is_some_and(|found| found.identity == item.stamp.identity))
+        if self.named(parent, name)?.is_some() {
+            return Ok(false);
+        }
+        let dir = self.directory(parent)?;
+        if self.smb_aliases
+            && item.entry.kind == Kind::Folder
+            && name.eq_ignore_ascii_case(&item.entry.name)
+        {
+            // Use the actual name, not an unlisted SMB directory alias. The
+            // journal will check the source again before moving it.
+            let (names, _) = paths::list(&dir)?;
+            return Ok(names.binary_search(&item.entry.name).is_ok()
+                && !names
+                    .iter()
+                    .any(|n| n != &item.entry.name && n.eq_ignore_ascii_case(name)));
+        }
+        Ok(super::journal::at(&dir, name)?
+            .is_some_and(|found| found.identity == item.stamp.identity))
     }
 
     /// Linux does nothing when both names of a rename resolve to one file.

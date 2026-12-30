@@ -808,6 +808,88 @@ fn a_backup_made_by_an_atomic_save_leaves_the_history_with_the_original() {
 }
 
 #[test]
+fn a_file_or_folder_moved_behind_a_symlink_keeps_its_history() {
+    for (case, (history, old_first)) in [
+        ("managed", false),
+        ("managed", true),
+        ("full", false),
+        ("full", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (t, cfg) = setup();
+        let d = t.path();
+        let db = open(d, &cfg.replace("full", history), ManualClock::new(100)).unwrap();
+        let root = d.join("photos");
+        let sub = db.mkdir(0, "Archive".into()).unwrap().node;
+        let user = &[1; 48];
+        let save = |name: &str| {
+            let key = start(&db, name, 5, None);
+            db.part(user, key.clone(), 0, b"first").unwrap();
+            let first = db.finish(user, key, None).unwrap();
+            let key = start(&db, name, 6, Some(&first));
+            db.part(user, key.clone(), 0, b"second").unwrap();
+            (first, db.finish(user, key, None).unwrap())
+        };
+        let scan = || {
+            for id in if old_first { [0, sub] } else { [sub, 0] } {
+                db.scan(id).unwrap();
+            }
+        };
+        // The second one stays in the same folder, on either side of the
+        // symlink in the listing.
+        let beside = if old_first { "z.txt" } else { "a.txt" };
+        for (name, target) in [("report.txt", "Archive/report.txt"), ("notes.txt", beside)] {
+            let context = format!("{history} {old_first} {target}");
+            let (first, second) = save(name);
+            fs::rename(root.join(name), root.join(target)).unwrap();
+            symlink(target, root.join(name)).unwrap();
+            scan();
+            let moved = db.item(first.node).unwrap().entry;
+            assert_eq!(root.join(target).file_name().unwrap(), &*moved.name);
+            assert_eq!(moved.version, second.version, "{context}");
+            assert_eq!(content(&db, &moved), "second");
+            assert!(db.retained(first.node, first.version).is_ok());
+            assert_eq!(
+                db.retained(first.node, second.version).is_ok(),
+                history == "full"
+            );
+            // The symlink is neither listed nor followed.
+            assert!(db.named(0, name).unwrap().is_none(), "{context}");
+            fs::remove_file(root.join(name)).unwrap();
+            scan();
+            let kept = db.item(first.node).unwrap().entry;
+            assert_eq!((kept.deleted, kept.revision), (None, moved.revision));
+        }
+
+        let album = db.mkdir(0, "Album".into()).unwrap();
+        fs::rename(root.join("Album"), root.join("Archive/Album")).unwrap();
+        symlink("Archive/Album", root.join("Album")).unwrap();
+        scan();
+        let moved = db.item(album.node).unwrap().entry;
+        assert_eq!((moved.parent, moved.deleted), (sub, None));
+
+        // A second link can belong to a save which has yet to finish. The
+        // history stays with the name, as it does for any other backup.
+        let name = format!("draft {case}");
+        let (first, _) = save(&name);
+        fs::write(d.join("new"), "third save").unwrap();
+        fs::rename(root.join(&name), root.join("Archive/draft.bak")).unwrap();
+        fs::hard_link(d.join("new"), root.join(&name)).unwrap();
+        scan();
+        let backup = db.named(sub, "draft.bak").unwrap().unwrap().entry;
+        assert_ne!(backup.node, first.node);
+        fs::remove_file(d.join("new")).unwrap();
+        scan();
+        let live = db.named(0, &name).unwrap().unwrap().entry;
+        assert_eq!(live.node, first.node);
+        assert_eq!(content(&db, &live), "third save");
+        assert!(db.retained(first.node, first.version).is_ok());
+    }
+}
+
+#[test]
 #[ignore = "set FSYNC_CASEFOLD_DIR to an empty directory that ignores case"]
 fn a_new_spelling_keeps_the_item_on_storage_that_ignores_case() {
     let base = std::env::var_os("FSYNC_CASEFOLD_DIR").unwrap();
@@ -815,12 +897,20 @@ fn a_new_spelling_keeps_the_item_on_storage_that_ignores_case() {
         let (t, cfg) = setup();
         let folded = tempfile::tempdir_in(&base).unwrap();
         let d = folded.path();
-        fs::create_dir(d.join("data")).unwrap();
         fs::create_dir(d.join("photos")).unwrap();
+        // Only the exported directory and its private sibling are on the
+        // mount. Keep the SQLite index on the local filesystem.
         let cfg = cfg
-            .replace(t.path().to_str().unwrap(), d.to_str().unwrap())
-            .replace("full", history);
-        let db = open(d, &cfg, ManualClock::new(100)).unwrap();
+            .replace(
+                &format!("{}/photos", t.path().display()),
+                &format!("{}/photos", d.display()),
+            )
+            .replace(
+                &format!("{}/state", t.path().display()),
+                &format!("{}/state", d.display()),
+            )
+            .replace("history=\"full\"", &format!("history=\"{history}\""));
+        let db = open(t.path(), &cfg, ManualClock::new(100)).unwrap();
         let root = d.join("photos");
         fs::write(root.join("IMG.JPG"), "a photo").unwrap();
         assert!(
@@ -877,21 +967,101 @@ fn a_new_spelling_keeps_the_item_on_storage_that_ignores_case() {
         assert_eq!(db.scan(0).unwrap(), 0);
         assert_eq!(names(), ["Img.jpg", "album"]);
 
-        // An index from an earlier server holds both spellings.
-        fs::rename(root.join("Img.jpg"), root.join("between")).unwrap();
-        fs::rename(root.join("between"), root.join("IMG.JPG")).unwrap();
+        // Another application changes the spelling and saves over the file
+        // before the next scan, which may already know the temporary file.
+        let mut photo = photo;
+        for (spelling, backup, indexed) in [
+            ("IMG.jpg", None, false),
+            ("img.JPG", None, true),
+            ("Img.JPG", Some("a backup"), false),
+            ("imG.jpg", Some("z backup"), true),
+        ] {
+            let contents = format!("saved as {spelling}");
+            fs::write(root.join("temporary"), &contents).unwrap();
+            if indexed {
+                assert_eq!(db.scan(0).unwrap(), 0);
+            }
+            fs::rename(root.join(&photo.name), root.join("between")).unwrap();
+            fs::rename(root.join("between"), root.join(spelling)).unwrap();
+            if let Some(backup) = backup {
+                fs::rename(root.join(spelling), root.join(backup)).unwrap();
+            }
+            fs::rename(root.join("temporary"), root.join(spelling)).unwrap();
+            assert!(listed().iter().any(|n| n == spelling));
+            assert_eq!(db.scan(0).unwrap(), 0);
+            let saved = db.named(0, spelling).unwrap().unwrap().entry;
+            assert_eq!(saved.node, photo.node, "{history} {spelling}");
+            assert!(saved.version > photo.version);
+            assert_eq!(content(&db, &saved), contents);
+            assert_eq!(
+                db.retained(photo.node, photo.version).is_ok(),
+                history == "full"
+            );
+            let mut expected = vec![spelling, "album"];
+            if let Some(backup) = backup {
+                expected.push(backup);
+            }
+            expected.sort();
+            assert_eq!(names(), expected);
+            if let Some(backup) = backup {
+                fs::remove_file(root.join(backup)).unwrap();
+                assert_eq!(db.scan(0).unwrap(), 0);
+            }
+            photo = saved;
+        }
+        // A different folder with the same letters is a new item.
+        fs::remove_dir_all(root.join("album")).unwrap();
+        fs::create_dir(root.join("ALBUM")).unwrap();
+        assert_eq!(db.scan(0).unwrap(), 0);
+        assert_eq!(names(), ["ALBUM", "imG.jpg"]);
+        assert!(db.item(folder.node).unwrap().entry.deleted.is_some());
+        let folder = db.named(0, "ALBUM").unwrap().unwrap().entry;
+        assert_ne!(folder.node, album.node);
+        // A symlink under the new spelling hides the file.
+        fs::rename(root.join("imG.jpg"), d.join("aside")).unwrap();
+        match symlink(d.join("aside"), root.join("IMG.JPG")) {
+            Ok(()) => {
+                db.scan(0).unwrap();
+                assert_eq!(names(), ["ALBUM"]);
+                assert!(db.item(photo.node).unwrap().entry.deleted.is_none());
+                fs::remove_file(root.join("IMG.JPG")).unwrap();
+            }
+            // A share can support renames but have no symlink support.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(e) => panic!("creating test symlink: {e}"),
+        }
+        fs::rename(d.join("aside"), root.join("IMG.JPG")).unwrap();
+        assert_eq!(db.scan(0).unwrap(), 0);
+        let photo = db.named(0, "IMG.JPG").unwrap().unwrap().entry;
+        assert_eq!(content(&db, &photo), "saved as imG.jpg");
+
+        // An index from an earlier server holds both spellings. The one
+        // which last held the file is the one to keep.
+        db.db
+            .execute(
+                "INSERT INTO items(parent,name,folder,identity,stamp,mode,size,modified,revision,version)
+                SELECT parent,'img.jpg',folder,identity,stamp,mode,size,modified,revision,version
+                FROM items WHERE id=?",
+                [photo.node],
+            )
+            .unwrap();
+        let current = db.db.last_insert_rowid() as u64;
         db.db
             .execute("UPDATE items SET identity='1:2:3' WHERE id=?", [photo.node])
             .unwrap();
+        fs::rename(root.join("IMG.JPG"), root.join("between")).unwrap();
+        fs::rename(root.join("between"), root.join("Img.jpg")).unwrap();
         assert_eq!(db.scan(0).unwrap(), 0);
-        assert_eq!(names(), ["IMG.JPG", "album"]);
+        assert_eq!(names(), ["ALBUM", "Img.jpg"]);
+        let kept = db.named(0, "Img.jpg").unwrap().unwrap().entry;
+        assert_eq!(kept.node, current);
         let old = db.item(photo.node).unwrap().entry;
         assert!(old.deleted.is_some());
         assert_eq!(old.recoverable, history == "full");
         // Nothing is left to stop the folder from moving to Trash.
         assert_eq!(db.scan(folder.node).unwrap(), 0);
         db.delete(folder.target()).unwrap();
-        assert_eq!(listed(), ["IMG.JPG"]);
+        assert_eq!(listed(), ["Img.jpg"]);
     }
 }
 

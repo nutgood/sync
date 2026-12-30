@@ -23,6 +23,7 @@ pub(super) const FIELDS: &str = "id,parent,name,folder,identity,stamp,mode,size,
 pub(super) struct Catalog {
     pub db: Connection,
     pub dirs: Dirs,
+    pub smb_aliases: bool,
     pub info: Arc<Mapping>,
     pub clock: Arc<dyn Clock>,
     pub ticket: std::cell::Cell<Option<super::receipts::Ticket>>,
@@ -259,10 +260,13 @@ impl Catalog {
             CREATE TEMP TABLE capturing(node INTEGER NOT NULL, version INTEGER NOT NULL,
             key TEXT NOT NULL UNIQUE, size INTEGER NOT NULL, PRIMARY KEY(node,version)) WITHOUT ROWID;",
         )?;
+        let smb_aliases = crate::pools::mount_kind(&dirs.root)? == crate::pools::Mount::Smb
+            && paths::ascii_aliases(&dirs.state, "space.id")?;
         Ok(Self {
             db,
             info,
             dirs,
+            smb_aliases,
             clock,
             ticket: std::cell::Cell::new(None),
             link_uid: std::cell::OnceCell::new(),

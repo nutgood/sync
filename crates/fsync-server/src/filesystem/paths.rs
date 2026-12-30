@@ -162,6 +162,32 @@ pub(super) fn current(parent: &File, path: &str) -> Result<Option<Stamp>> {
         Err(e) => Err(e),
     }
 }
+/// On Linux a second spelling of an SMB directory can disable server file
+/// IDs across the mount. Detect aliases using a private regular file.
+pub(super) fn ascii_aliases(dir: &File, marker: &str) -> Result<bool> {
+    let actual = current(dir, marker)?.ok_or(Fault::Conflict)?;
+    match current(dir, &marker.to_ascii_uppercase()) {
+        Ok(Some(other)) => Ok(actual.identity == other.identity),
+        Ok(None) | Err(Fault::Missing) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether nothing at this name can be an ordinary file or folder: it is
+/// missing, or a symlink or special file on the same mount. A file with
+/// several links can be part of an unfinished save, and a nested mount
+/// covers whatever is below it.
+pub(super) fn vacated(parent: &File, path: &str) -> Result<bool> {
+    match within(parent, path, OFlags::PATH) {
+        Ok(file) => {
+            let kind = file.metadata()?.file_type();
+            Ok(!kind.is_file() && !kind.is_dir())
+        }
+        Err(Fault::Missing) => Ok(true),
+        Err(Fault::Conflict | Fault::Bad(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 pub(super) fn regular(parent: &File, path: &str, expected: &Stamp) -> Result<File> {
     if expected.kind != Kind::File {
         return Err(Fault::Conflict);

@@ -12,14 +12,7 @@ pub(super) struct Smb(Mutex<BTreeMap<String, Option<String>>>);
 
 impl Smb {
     pub(super) fn detect(dir: &File, marker: &str) -> Checked<Option<Self>> {
-        let actual = paths::current(dir, marker)?.ok_or(Failure::Identity)?;
-        match paths::current(dir, &marker.to_ascii_uppercase()) {
-            Ok(Some(other)) if actual.identity == other.identity => {
-                Ok(Some(Self(Mutex::default())))
-            }
-            Ok(_) | Err(Fault::Missing) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        Ok(paths::ascii_aliases(dir, marker)?.then(|| Self(Mutex::default())))
     }
 
     // A hint only. Confirm the exact spelling in this parent every time.
