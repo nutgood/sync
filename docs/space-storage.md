@@ -213,6 +213,12 @@ under **External files**, and the operator sees them in Sync Admin. Other
 members only see that something needs attention. A first import still needs a
 complete listing, so fix these items before you review it.
 
+An outside change that doesn't fit in the owner's quota is listed the same
+way. After a refusal, Sync only tries much smaller items in that check, and the
+rest wait too. Both copies stay as they are. Deletions, renames and changes from
+Drive continue. Sync tries again by itself, so freeing space or raising the
+quota is enough.
+
 ### Share a mounted folder with everyone
 
 You can give everyone on a Sync server access to the same folder, including

@@ -323,7 +323,7 @@ async fn items_which_need_the_host_are_tried_less_often() {
     for (why, seq) in [
         (Failure::Ownership, 0),
         (Failure::Permissions, 0),
-        (Failure::Ownership, 0),
+        (Failure::Quota, 0),
         (Failure::Ownership, 0),
         (Failure::Ownership, 0),
         // Other items keep their interval, and so does a space in use.

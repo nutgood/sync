@@ -38,6 +38,8 @@ pub(crate) enum Failure {
     Name,
     /// The immutable Sync bytes of one item could not be read.
     Content,
+    /// The owner's quota has no room for the content of one item.
+    Quota,
     /// Progress could not be saved in the metadata store.
     Database,
     /// A failed replacement still owns the publication journal.
@@ -69,6 +71,7 @@ impl Failure {
                 | Self::Protection
                 | Self::Name
                 | Self::Content
+                | Self::Quota
         )
     }
 
@@ -88,7 +91,7 @@ impl Failure {
         if matches!(self, Self::Ownership | Self::Permissions) {
             return true;
         }
-        false
+        self == Self::Quota
     }
 
     /// Advice for the owner or operator about a single path.
@@ -151,6 +154,9 @@ impl Failure {
             Self::Collision => "Multiple items have the same external path. Rename one in Drive.",
             Self::Name => "An item's name cannot be used on both sides. Rename it.",
             Self::Content => "A file could not be read from the object store.",
+            Self::Quota => {
+                "This item doesn't fit in the owner's storage quota. Free up space or raise the quota. Sync will try again."
+            }
             Self::Database => "The server could not save its progress. Sync will try again.",
             Self::Interrupted => {
                 "An interrupted file replacement could not be recovered. Check the mount and its permissions."

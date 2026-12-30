@@ -44,6 +44,62 @@ impl Native {
         }
     }
 
+    /// A reviewed import of a prepared mount, with its staging directory
+    /// inside the shared folder.
+    async fn imported() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, env, device, space, source) = import_review::offered(&temp).await;
+        let plan = space.review_native().await.unwrap();
+        space.adopt_native(plan).await.unwrap();
+        published(&env, &space).await;
+        Self {
+            space,
+            device,
+            env,
+            root: source.root,
+            _temp: temp,
+        }
+    }
+
+    /// Change the owner's quota to what is used now and `more`.
+    async fn quota(&self, more: u64) {
+        let used = self.device.sync.usage().await.unwrap().account.used;
+        let owner = self.device.account().0;
+        self.env.server.set_account_quota(owner, used + more).await;
+    }
+
+    /// Identifies the writer's local replica, which a damaged queue replaces.
+    fn replica(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let writers = self
+            .env
+            .server
+            .server()
+            .state()
+            .cfg
+            .data_dir
+            .join("native-replicas")
+            .join(self.space.id().to_hex());
+        let mut dirs = fs::read_dir(writers).unwrap();
+        let ino = dirs.next().unwrap().unwrap().metadata().unwrap().ino();
+        assert!(dirs.next().is_none(), "left over replica");
+        ino
+    }
+
+    fn staging(&self) -> Vec<String> {
+        let mount = self.root.join(".sync-staging");
+        let dir = if mount.exists() {
+            mount
+        } else {
+            self.root.with_file_name("publication")
+        };
+        let names = fs::read_dir(dir).unwrap();
+        names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "space.id")
+            .collect()
+    }
+
     fn write(&self, path: &str, bytes: &[u8]) {
         let path = self.root.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -388,97 +444,241 @@ fn give_away(path: &std::path::Path) -> bool {
 
 #[test]
 fn an_item_sync_cannot_replace_only_holds_up_itself() {
-    run_local(async {
-        let n = Native::start().await;
-        for path in ["Team/seen.txt", "a.sh", "gone.txt", "old.txt", "plan.txt"] {
-            n.write(path, path.as_bytes());
+    run_local(async { irreplaceable(Native::start().await).await });
+}
+
+#[test]
+fn an_item_sync_cannot_replace_only_holds_up_itself_in_an_import() {
+    run_local(async { irreplaceable(Native::imported().await).await });
+}
+
+async fn irreplaceable(n: Native) {
+    for path in ["Team/seen.txt", "a.sh", "gone.txt", "old.txt", "plan.txt"] {
+        n.write(path, path.as_bytes());
+    }
+    n.published().await;
+    // Another NAS user adds or takes over files after the import.
+    let script = n.root.join("a.sh");
+    fs::set_permissions(&script, Permissions::from_mode(0o4755)).unwrap();
+    let foreign = give_away(&n.root.join("plan.txt"));
+    if foreign {
+        let team = n.root.join("Team");
+        assert!(give_away(&team));
+        let status = std::process::Command::new("unshare")
+            .args(["--map-auto", "--map-root-user", "chmod", "2777"])
+            .arg(&team)
+            .status();
+        assert!(status.unwrap().success());
+    } else {
+        eprintln!("skipped foreign owners: no subordinate user IDs");
+    }
+    let mut before = n.published().await;
+
+    put(&n.space, "/a.sh", b"edited in Drive").await;
+    put(&n.space, "/z.txt", b"from Drive").await;
+    let old = n.space.node("/old.txt").await.unwrap().unwrap();
+    old.rename("new.txt").await.unwrap();
+    let gone = n.space.node("/gone.txt").await.unwrap().unwrap();
+    gone.delete().await.unwrap();
+    let mut expected = vec!["a.sh"];
+    if foreign {
+        put(&n.space, "/plan.txt", b"edited in Drive").await;
+        // Its setgid bit asks for a group which Sync can't give.
+        put(&n.space, "/Team/New/deep.txt", b"from Drive").await;
+        expected = vec!["Team/New", "a.sh", "plan.txt"];
+    }
+    for pass in 0..3 {
+        n.write("nas.txt", format!("pass {pass}").as_bytes());
+        let status = n.scan().await;
+        assert_eq!(status.state, Publication::Failed, "{status:?}");
+        assert_eq!(paths(&status), expected, "{status:?}");
+        for issue in &status.issues {
+            let want = if issue.path == "a.sh" {
+                "keep its permissions"
+            } else {
+                "owner or group"
+            };
+            assert!(issue.reason.contains(want), "{issue:?}");
         }
-        n.published().await;
-        // Another NAS user adds or takes over files after the import.
-        let script = n.root.join("a.sh");
-        fs::set_permissions(&script, Permissions::from_mode(0o4755)).unwrap();
-        let foreign = give_away(&n.root.join("plan.txt"));
+        assert_eq!(status.published, before.published, "still the last one");
+        assert_eq!(n.external("z.txt").unwrap(), b"from Drive");
+        assert_eq!(n.external("new.txt").unwrap(), b"old.txt");
+        assert!(n.external("old.txt").is_none() && n.external("gone.txt").is_none());
+        assert_eq!(
+            n.drive("/nas.txt").await.unwrap(),
+            format!("pass {pass}").as_bytes()
+        );
+        // The original stays as it was, and so does the edit in Drive.
+        assert_eq!(n.external("a.sh").unwrap(), b"a.sh");
+        assert_eq!(n.drive("/a.sh").await.unwrap(), b"edited in Drive");
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o7777,
+            0o4755
+        );
         if foreign {
-            let team = n.root.join("Team");
-            assert!(give_away(&team));
+            assert_eq!(n.external("plan.txt").unwrap(), b"plan.txt");
+            assert!(!n.root.join("Team/New").exists());
+        }
+        assert!(n.staging().is_empty(), "{:?}", n.staging());
+    }
+
+    // The host corrects the access. Nothing else is needed.
+    fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
+    if foreign {
+        for path in ["plan.txt", "Team"] {
             let status = std::process::Command::new("unshare")
-                .args(["--map-auto", "--map-root-user", "chmod", "2777"])
-                .arg(&team)
+                .args(["--map-auto", "--map-root-user", "chown", "0:0"])
+                .arg(n.root.join(path))
                 .status();
             assert!(status.unwrap().success());
-        } else {
-            eprintln!("skipped foreign owners: no subordinate user IDs");
         }
-        let mut before = n.published().await;
+    }
+    n.scan().await;
+    before = n.published().await;
+    assert_eq!(before.published, Some(before.head));
+    assert_eq!(n.external("a.sh").unwrap(), b"edited in Drive");
+    if foreign {
+        assert_eq!(n.external("plan.txt").unwrap(), b"edited in Drive");
+        assert_eq!(n.external("Team/New/deep.txt").unwrap(), b"from Drive");
+    }
+}
 
-        put(&n.space, "/a.sh", b"edited in Drive").await;
-        put(&n.space, "/z.txt", b"from Drive").await;
-        let old = n.space.node("/old.txt").await.unwrap().unwrap();
-        old.rename("new.txt").await.unwrap();
-        let gone = n.space.node("/gone.txt").await.unwrap().unwrap();
-        gone.delete().await.unwrap();
-        let mut expected = vec!["a.sh"];
-        if foreign {
-            put(&n.space, "/plan.txt", b"edited in Drive").await;
-            // Its setgid bit asks for a group which Sync can't give.
-            put(&n.space, "/Team/New/deep.txt", b"from Drive").await;
-            expected = vec!["Team/New", "a.sh", "plan.txt"];
+#[test]
+fn an_oversized_file_does_not_hold_up_smaller_changes() {
+    run_local(async { oversized(Native::start().await).await });
+}
+
+#[test]
+fn an_oversized_file_does_not_hold_up_smaller_changes_in_an_import() {
+    run_local(async { oversized(Native::imported().await).await });
+}
+
+async fn oversized(n: Native) {
+    for path in ["edit.txt", "gone.txt", "old.txt", "trash.txt"] {
+        n.write(path, path.as_bytes());
+    }
+    let before = n.published().await;
+    let large = data("larger than the quota", 3_000_000);
+    n.quota(400_000).await;
+    n.write("a-large.bin", &large);
+    n.write("edit.txt", b"edited on the NAS");
+    // The first group fits. The second has a member which doesn't.
+    for (folder, size) in [("b", 100), ("c", 900_000)] {
+        n.write(&format!("{folder}/1.txt"), folder.as_bytes());
+        n.write(&format!("{folder}/2.bin"), &data(folder, size));
+        n.write(&format!("{folder}/3.txt"), b"small");
+    }
+    fs::remove_file(n.root.join("gone.txt")).unwrap();
+    let old = n.space.node("/old.txt").await.unwrap().unwrap();
+    old.rename("new.txt").await.unwrap();
+    let trash = n.space.node("/trash.txt").await.unwrap().unwrap();
+    trash.delete().await.unwrap();
+    let replica = n.replica();
+    for pass in 0..3 {
+        let status = n.scan().await;
+        assert_eq!(status.state, Publication::Failed, "{status:?}");
+        assert_eq!(paths(&status), ["a-large.bin", "c/2.bin"], "{status:?}");
+        assert!(status.issues.iter().all(|i| i.reason.contains("quota")));
+        assert_eq!(status.published, before.published, "still the last one");
+        assert_eq!(n.external("new.txt").unwrap(), b"old.txt");
+        assert!(n.external("old.txt").is_none() && n.external("trash.txt").is_none());
+        assert_eq!(n.drive("/gone.txt").await.is_some(), pass == 0);
+        assert!(n.external("gone.txt").is_none());
+        assert_eq!(n.drive("/edit.txt").await.unwrap(), b"edited on the NAS");
+        for path in ["b/1.txt", "b/2.bin", "b/3.txt", "c/1.txt", "c/3.txt"] {
+            assert_eq!(n.drive(&format!("/{path}")).await, n.external(path));
         }
-        for pass in 0..3 {
-            n.write("nas.txt", format!("pass {pass}").as_bytes());
+        for path in ["/a-large.bin", "/c/2.bin"] {
+            assert!(n.space.node(path).await.unwrap().is_none(), "{path}");
+        }
+        assert!(n.external("a-large.bin").unwrap() == large);
+        assert_eq!(n.replica(), replica, "the replica was built again");
+    }
+    n.quota(1 << 30).await;
+    n.published().await;
+    assert!(n.drive("/a-large.bin").await.unwrap() == large);
+    assert!(n.drive("/c/2.bin").await == n.external("c/2.bin"));
+}
+
+/// Every import waits here. No copy may win over another in the meantime,
+/// and a file seen again is not one that was missing twice in a row.
+#[test]
+fn a_full_quota_keeps_competing_edits_and_restarts_confirmations() {
+    run_local(async {
+        let n = Native::start().await;
+        for path in ["both.txt", "flaky.txt", "gone.txt", "same.txt"] {
+            n.write(path, path.as_bytes());
+        }
+        n.write("dir/inner.txt", b"inner");
+        n.published().await;
+        put(&n.space, "/both.txt", b"edited in Drive").await;
+        put(&n.space, "/created.txt", b"created in Drive").await;
+        n.device.flush().await;
+        n.write("both.txt", b"edited on the NAS");
+        n.write("created.txt", b"created on the NAS");
+        n.write("same.txt", b"only edited on the NAS");
+        n.write("dir/new.txt", b"new on the NAS");
+        for path in ["flaky.txt", "gone.txt"] {
+            fs::remove_file(n.root.join(path)).unwrap();
+        }
+        n.quota(0).await;
+        let dir = n.space.node("/dir").await.unwrap().unwrap();
+        dir.rename("moved").await.unwrap();
+        let waiting = ["both.txt", "created.txt", "dir/new.txt", "same.txt"];
+        let untouched = async |flaky: bool| {
+            assert_eq!(n.external("both.txt").unwrap(), b"edited on the NAS");
+            assert_eq!(n.drive("/both.txt").await.unwrap(), b"edited in Drive");
+            assert_eq!(n.external("created.txt").unwrap(), b"created on the NAS");
+            assert_eq!(n.drive("/created.txt").await.unwrap(), b"created in Drive");
+            assert_eq!(n.external("same.txt").unwrap(), b"only edited on the NAS");
+            assert_eq!(n.drive("/same.txt").await.unwrap(), b"same.txt");
+            assert_eq!(n.external("dir/new.txt").unwrap(), b"new on the NAS");
+            assert_eq!(n.external("moved/inner.txt").unwrap(), b"inner");
+            assert_eq!(n.drive("/flaky.txt").await.is_some(), flaky);
+        };
+        let status = n.scan().await;
+        assert_eq!(paths(&status), waiting, "{status:?}");
+        untouched(true).await;
+        assert!(n.drive("/gone.txt").await.is_some());
+
+        n.write("flaky.txt", b"back with other content");
+        let status = n.scan().await;
+        assert_eq!(status.issue_count, 5, "{status:?}");
+        untouched(true).await;
+        assert!(n.drive("/gone.txt").await.is_none(), "second scan");
+
+        fs::remove_file(n.root.join("flaky.txt")).unwrap();
+        for flaky in [true, false] {
             let status = n.scan().await;
-            assert_eq!(status.state, Publication::Failed, "{status:?}");
-            assert_eq!(paths(&status), expected, "{status:?}");
-            for issue in &status.issues {
-                let want = if issue.path == "a.sh" {
-                    "keep its permissions"
-                } else {
-                    "owner or group"
-                };
-                assert!(issue.reason.contains(want), "{issue:?}");
-            }
-            assert_eq!(status.published, before.published, "still the last one");
-            assert_eq!(n.external("z.txt").unwrap(), b"from Drive");
-            assert_eq!(n.external("new.txt").unwrap(), b"old.txt");
-            assert!(n.external("old.txt").is_none() && n.external("gone.txt").is_none());
-            assert_eq!(
-                n.drive("/nas.txt").await.unwrap(),
-                format!("pass {pass}").as_bytes()
-            );
-            // The original stays as it was, and so does the edit in Drive.
-            assert_eq!(n.external("a.sh").unwrap(), b"a.sh");
-            assert_eq!(n.drive("/a.sh").await.unwrap(), b"edited in Drive");
-            assert_eq!(
-                fs::metadata(&script).unwrap().permissions().mode() & 0o7777,
-                0o4755
-            );
-            if foreign {
-                assert_eq!(n.external("plan.txt").unwrap(), b"plan.txt");
-                assert!(!n.root.join("Team/New").exists());
-            }
-            let work = n.root.with_file_name("publication");
-            assert_eq!(fs::read_dir(work).unwrap().count(), 0, "staging is empty");
+            assert_eq!(paths(&status), waiting, "{status:?}");
+            untouched(flaky).await;
         }
 
-        // The host corrects the access. Nothing else is needed.
-        fs::set_permissions(&script, Permissions::from_mode(0o755)).unwrap();
-        if foreign {
-            for path in ["plan.txt", "Team"] {
-                let status = std::process::Command::new("unshare")
-                    .args(["--map-auto", "--map-root-user", "chown", "0:0"])
-                    .arg(n.root.join(path))
-                    .status();
-                assert!(status.unwrap().success());
-            }
-        }
+        n.quota(1 << 30).await;
         n.scan().await;
-        before = n.published().await;
-        assert_eq!(before.published, Some(before.head));
-        assert_eq!(n.external("a.sh").unwrap(), b"edited in Drive");
-        if foreign {
-            assert_eq!(n.external("plan.txt").unwrap(), b"edited in Drive");
-            assert_eq!(n.external("Team/New/deep.txt").unwrap(), b"from Drive");
+        n.published().await;
+        assert_eq!(
+            n.drive("/same.txt").await.unwrap(),
+            b"only edited on the NAS"
+        );
+        let both = n.space.node("/both.txt").await.unwrap().unwrap();
+        let mut versions = Vec::new();
+        for head in both.conflicts().await.unwrap() {
+            versions.push(both.at(head.id).await.unwrap().read_all().await.unwrap());
         }
+        versions.sort();
+        assert_eq!(
+            versions,
+            [b"edited in Drive".to_vec(), b"edited on the NAS".to_vec()]
+        );
+        let mut found = Vec::new();
+        for entry in fs::read_dir(&n.root).unwrap() {
+            found.extend(fs::read(entry.unwrap().path()));
+        }
+        for copy in ["created in Drive", "created on the NAS"] {
+            assert!(found.iter().any(|b| b == copy.as_bytes()), "lost: {copy}");
+        }
+        assert_eq!(n.drive("/dir/new.txt").await.unwrap(), b"new on the NAS");
     });
 }
 

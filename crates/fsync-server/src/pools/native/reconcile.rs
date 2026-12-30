@@ -227,6 +227,9 @@ struct Pass<'a> {
     previous: History,
     view: View,
     blocked: Blocked,
+    /// Set once the quota refused an import. Only try much smaller items
+    /// after that, so a full account costs a pass few attempts.
+    limit: Option<u64>,
     /// Another pass can make progress without any new outside change.
     recheck: bool,
 }
@@ -310,12 +313,17 @@ impl Pass<'_> {
         // example while it saves a checkpoint. The queued write stays
         // valid, so a long import only has to wait for its turn.
         let mut turns = 6;
+        let mut refused = false;
         while let Err(e) = self.space.flush().await {
             let fsync_client::Error::Server {
                 code: ErrorCode::LeaseHeld | ErrorCode::RateLimited,
                 problem,
             } = &e
             else {
+                if self.withdraw().await? {
+                    refused = true;
+                    continue;
+                }
                 return Err(e.into());
             };
             if turns == 0 {
@@ -329,14 +337,38 @@ impl Pass<'_> {
         if !self.space.pending().await?.is_empty() {
             return Err(Failure::Replica);
         }
+        if refused {
+            return Err(Failure::Quota);
+        }
         Ok(())
+    }
+
+    /// Cancel the write that the quota refused. It would hold up every later
+    /// change. The volume and the receipts still describe it, so another
+    /// pass finds it again. Writes behind it stay queued.
+    async fn withdraw(&self) -> Checked<bool> {
+        let queued = self.space.pending().await?;
+        let Some(write) = queued.iter().find(|w| w.blocked.is_some()) else {
+            return Ok(false);
+        };
+        if write.blocked != Some(ErrorCode::QuotaExceeded) {
+            return Ok(false);
+        }
+        self.space.cancel_pending(write.intent).await?;
+        Ok(true)
     }
 
     /// Wait for the queued operation, then bring the view up to date with
     /// it. The full tree is loaded only if someone else committed as well.
     /// Returns whether the view was extended in place.
     async fn committed(&mut self, changed: &[(&str, NodeId)]) -> Checked<bool> {
-        self.flush().await?;
+        if let Err(e) = self.flush().await {
+            // The rest of the pass still needs the current tree.
+            if e == Failure::Quota && self.space.verified_info()?.seq != self.view.seq {
+                self.view = View::load(&self.space, self.lease).await?;
+            }
+            return Err(e);
+        }
         let seq = self.space.verified_info()?.seq;
         if seq == self.view.seq + 1
             && let Some(rows) = self.reread(changed).await?
@@ -554,6 +586,12 @@ impl Pass<'_> {
         Ok(())
     }
 
+    /// Too large to try again after what the quota already refused.
+    fn full(&self, ext: &Revision) -> bool {
+        let size = if ext.folder { 0 } else { ext.size };
+        self.limit.is_some_and(|limit| size >= limit)
+    }
+
     /// Coalesce only genuinely new siblings. Replacements, moves and
     /// conflicts need their individual base revisions. Keep open files
     /// and SDK staging bounded even for a directory of very large files.
@@ -565,6 +603,7 @@ impl Pass<'_> {
             let ext = &self.disk[path];
             if ext.folder
                 || ext.size > remaining
+                || self.full(ext)
                 || self.covers(path)
                 || self.view.taken(path)
                 || self.previous.contains_key(path)
@@ -636,7 +675,17 @@ impl Pass<'_> {
             })
             .collect();
         let changed: Vec<_> = receipts.iter().map(|r| (r.path.as_str(), r.node)).collect();
-        self.committed(&changed).await?;
+        match self.committed(&changed).await {
+            Ok(_) => {}
+            Err(Failure::Quota) => {
+                // Nothing of the group was saved. Some may fit by themselves.
+                for receipt in receipts {
+                    self.import_or_isolate(&receipt.path).await?;
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
         self.lease.record_group(&receipts).await?;
         for receipt in receipts {
             self.previous.insert(receipt.path.clone(), receipt);
@@ -667,15 +716,24 @@ impl Pass<'_> {
     async fn import_or_isolate(&mut self, path: &str) -> Checked<()> {
         match self.import_item(path).await {
             Ok(()) => Ok(()),
-            Err(e) => self.isolate(path, e).await,
+            Err(e) => {
+                if e == Failure::Quota {
+                    let ext = &self.disk[path];
+                    self.limit = Some(if ext.folder { 0 } else { ext.size / 2 });
+                }
+                self.isolate(path, e).await
+            }
         }
     }
 
     async fn import_item(&mut self, path: &str) -> Checked<()> {
         let ext = self.disk[path].clone();
         let prior = self.previous.get(path).cloned();
+        // It exists, even if its new content can't be imported now. A later
+        // deletion needs two scans of its own.
+        self.set_missing(path, false).await?;
         if prior.as_ref().is_some_and(|old| old.external == ext) {
-            return self.set_missing(path, false).await;
+            return Ok(());
         }
         let remote = self.view.live.get(path).cloned();
         if remote
@@ -685,12 +743,19 @@ impl Pass<'_> {
         {
             return Err(Failure::Collision);
         }
+        if ext.folder
+            && let Some(folder) = &remote
+        {
+            return self.remember(path, folder.id, None, ext, [0; 32]).await;
+        }
+        if self.full(&ext) {
+            // Both copies stay as they are until there is room.
+            self.recheck = true;
+            self.blocked.insert(path, Some(Failure::Quota));
+            return Ok(());
+        }
         if ext.folder {
-            if let Some(folder) = remote {
-                self.remember(path, folder.id, None, ext, [0; 32]).await?;
-            } else {
-                self.ensure_parent(path).await?;
-            }
+            self.ensure_parent(path).await?;
             return Ok(());
         }
         let bytes = self.tree.read(path, &ext).await?;
@@ -841,21 +906,30 @@ impl Pass<'_> {
             let (parent, _) = tree::parts(path)?;
             if !candidates.contains(parent) {
                 match self.tree.confirm_missing(path).await {
-                    Ok(()) => selected.push(self.previous[path].node),
+                    Ok(()) => selected.push((path, self.previous[path].node)),
                     Err(e) => self.isolate(path, e).await?,
                 }
             }
         }
         if !selected.is_empty() {
             self.lease.fence().await?;
+            let nodes: Vec<_> = selected.iter().map(|(_, id)| *id).collect();
             if !self
                 .space
-                .trash_if_current(&self.view.listing, &selected)
+                .trash_if_current(&self.view.listing, &nodes)
                 .await?
             {
                 return Err(Failure::Changed);
             }
-            self.flush().await?;
+            match self.flush().await {
+                // Never recreate what someone deleted outside.
+                Err(Failure::Quota) => {
+                    for (path, _) in selected {
+                        self.isolate(path, Failure::Quota).await?;
+                    }
+                }
+                result => result?,
+            }
             self.view = View::load(&self.space, self.lease).await?;
         }
         Ok(())
@@ -1106,6 +1180,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         unsettled: first.unsettled,
         unnamed: first.unnamed,
         blocked: first.problems.clone(),
+        limit: None,
         previous,
         view,
     };

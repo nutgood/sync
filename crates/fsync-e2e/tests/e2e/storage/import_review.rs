@@ -60,8 +60,8 @@ fn missing<T: std::fmt::Debug>(result: Result<T, Error>) {
     );
 }
 
-struct Source {
-    root: PathBuf,
+pub(super) struct Source {
+    pub(super) root: PathBuf,
     lock: PathBuf,
 }
 
@@ -73,7 +73,7 @@ impl Source {
     }
 }
 
-async fn offered(
+pub(super) async fn offered(
     temp: &tempfile::TempDir,
 ) -> (TestOptions, TestEnv, fsync_e2e::TestDevice, Space, Source) {
     let mut opts = native_options(temp);
