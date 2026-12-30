@@ -267,3 +267,58 @@ fn poll_session_honors_the_outbox_retry_hint_between_wakes() {
     assert!(attempts[1] - attempts[0] >= 30_000, "{attempts:?}");
     assert_eq!(sync.status().pending_batches, 0);
 }
+
+#[test]
+fn long_poll_refresh_checks_each_admin_space_once() {
+    let (srv, sync, files) = setup("poll-admin@example.org");
+    let other = block_on(sync.create_space("other")).unwrap();
+    block_on(sync.flush()).unwrap();
+    // One open invitation is due for the minute retry as well as the refresh.
+    block_on(files.share(
+        "/",
+        crate::invites::tests::opts(
+            "poll-reader@example.org",
+            true,
+            crate::Delivery::SelfDelivered,
+        ),
+    ))
+    .unwrap();
+    let count = |space: &crate::Space| {
+        let url = format!("/v1/spaces/{}/invites", space.id().to_hex());
+        srv.state
+            .borrow()
+            .log
+            .iter()
+            .filter(|(m, p)| *m == Method::Get && *p == url)
+            .count()
+    };
+    // Hold the long polls open so only the timer advances the test clock.
+    srv.set_stall(|req| req.url.contains("&wait="));
+    let baseline = (count(&files), count(&other));
+    let (send, rx) = futures::channel::mpsc::unbounded();
+    block_on(async {
+        let mut task = Box::pin(resume::run(&sync.inner, |pulls| {
+            poll_spaces(&sync.inner, rx, pulls)
+        }));
+        // Each HTTP response yields once. The clock advances only once the
+        // session has handled the timer and is sleeping until the next one.
+        let refresh = SPACE_LIST_REFRESH_MS / TICK_MS;
+        for minute in 0..=refresh + 1 {
+            let before = srv.clock.now.get();
+            for _ in 0..100 {
+                assert!(futures::poll!(&mut task).is_pending());
+                if srv.clock.now.get() != before {
+                    break;
+                }
+            }
+            assert_eq!(srv.clock.now.get(), before + TICK_MS);
+            assert_eq!(
+                (count(&files) - baseline.0, count(&other) - baseline.1),
+                (1 + minute as usize, 1 + (minute / refresh) as usize),
+                "minute {minute}"
+            );
+        }
+        send.unbounded_send(Wake::Shutdown).unwrap();
+        task.await.unwrap();
+    });
+}

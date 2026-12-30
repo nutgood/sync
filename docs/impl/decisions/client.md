@@ -2278,12 +2278,13 @@ wrap and cannot complete it (C-13.4 step 3).
 
 ### C-13.4 Completing (admin device)
 
-Triggered by `NOTIFY invite_accepted`, by `GET /v1/spaces/{id}/invites` on each space-list
-refresh for spaces where this client is admin, or by `complete_invite`.
+Triggered by `NOTIFY invite_accepted`, by `GET /v1/spaces/{id}/invites` at startup and on each
+scheduled space-list refresh for spaces where this client is admin, or by `complete_invite`.
 
 Between refreshes the one-minute retry visits only followed admin spaces with
-an open, unexpired invitation in the local keyring. A notification or a full
-refresh also checks spaces where the invitation has yet to arrive. If a device
+an open, unexpired invitation in the local keyring. A notification or a scheduled
+refresh also checks spaces where the invitation has yet to arrive. A refresh
+that coincides with a retry checks each admin space only once. If a device
 misses both the invitation and its notification, it may wait for the next
 space-list refresh (normally within five minutes while online).
 

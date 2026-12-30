@@ -697,8 +697,8 @@ pub(crate) async fn complete_pending(inner: &Inner) -> Result<(), Error> {
 }
 
 /// Between full refreshes, retry invitations that may still need our signature.
-/// A notification or a space-list refresh always checks the server, even if the
-/// local keyring has not caught up with another administrator's invitation.
+/// Notifications and scheduled refreshes also check spaces where the local
+/// keyring has not caught up with another administrator's invitation.
 pub(crate) async fn retry_pending(inner: &Inner) -> Result<(), Error> {
     poll_invites(inner, Poll::KnownOpen).await
 }

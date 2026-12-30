@@ -437,10 +437,30 @@ async fn unsent_snapshots(inner: &Inner) -> Result<bool, Error> {
     Ok(false)
 }
 
+/// A full invitation check on a scheduled refresh also satisfies the minute
+/// retry. The two timers can fire together on either transport.
+async fn scheduled_maintenance(
+    inner: &Inner,
+    now: u64,
+    last_tick: &mut u64,
+    refreshed: bool,
+) -> Result<(), Error> {
+    let due = now >= *last_tick + TICK_MS;
+    if refreshed {
+        complete_invites(inner).await?;
+    } else if due {
+        crate::invites::retry_pending(inner).await?;
+    }
+    if due {
+        *last_tick = now;
+        periodic(inner).await?;
+    }
+    Ok(())
+}
+
 /// Periodic work of `run()` (C-15.6), every `TICK_MS`: checkpoint cadence (C-12.1),
 /// history-break duties (C-5.3 item 5), an unfinished revocation and pending admin
-/// rotations (C-14.4), invite
-/// completion (C-13.4) and cache eviction (C-5.5). Only store errors are returned.
+/// rotations (C-14.4) and cache eviction (C-5.5). Only store errors are returned.
 pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
     fn keep(r: Result<(), Error>) -> Result<(), Error> {
         match r {
@@ -466,7 +486,6 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
             .await
             .map(|_| ()),
     )?;
-    keep(crate::invites::retry_pending(inner).await)?;
     // Last: once a new master key is issued, spaces wait for its ceremony.
     keep(crate::account::onboard::resume_master_key(inner).await)?;
     inner.pins.wake();
@@ -1475,10 +1494,10 @@ async fn realtime_session<'a>(
                             prove_id: None,
                         });
                     }
-                    if now >= last_refresh + SPACE_LIST_REFRESH_MS {
+                    let refresh = now >= last_refresh + SPACE_LIST_REFRESH_MS;
+                    if refresh {
                         last_refresh = now;
                         pulls.refresh().await?;
-                        complete_invites(inner).await?;
                     }
                     if now >= last_quota + QUOTA_RETRY_MS {
                         last_quota = now;
@@ -1488,10 +1507,7 @@ async fn realtime_session<'a>(
                         retry_at = None;
                         want_flush = true;
                     }
-                    if now >= last_tick + TICK_MS {
-                        last_tick = now;
-                        periodic(inner).await?;
-                    }
+                    scheduled_maintenance(inner, now, &mut last_tick, refresh).await?;
                 }
             }
             Ok::<Option<bool>, Error>(None)
@@ -1795,7 +1811,8 @@ async fn poll_spaces(
             Tick::Poll(s, r) => pulls.repoll(s, r).await?,
             Tick::Timer => {
                 let now = inner.now_ms();
-                if now >= last_refresh + SPACE_LIST_REFRESH_MS {
+                let refresh = now >= last_refresh + SPACE_LIST_REFRESH_MS;
+                if refresh {
                     last_refresh = now;
                     // Pick up missed keyring changes without issuing a
                     // second request for every unchanged space.
@@ -1807,10 +1824,7 @@ async fn poll_spaces(
                     last_quota = now;
                     crate::outbox::unblock_quota(inner).await?;
                 }
-                if now >= last_tick + TICK_MS {
-                    last_tick = now;
-                    periodic(inner).await?;
-                }
+                scheduled_maintenance(inner, now, &mut last_tick, refresh).await?;
             }
             Tick::Frame(_) | Tick::Flushed(..) => {}
         }

@@ -904,7 +904,7 @@ fn periodic_invitation_checks_only_visit_spaces_with_open_invites() {
     };
     let tick = || {
         polls();
-        block_on(crate::sync_loop::periodic(&owner.inner)).unwrap();
+        block_on(crate::invites::retry_pending(&owner.inner)).unwrap();
         polls()
     };
     assert!(tick().is_empty());
@@ -937,14 +937,36 @@ fn periodic_invitation_checks_only_visit_spaces_with_open_invites() {
     srv.clock.advance(11_000);
     assert!(tick().is_empty());
 
-    // A notification may arrive before a new invitation is in the local view.
+    block_on(crate::invites::complete_pending(&owner.inner)).unwrap();
+    assert_eq!(polls().len(), 2);
+}
+
+#[test]
+fn notification_can_arrive_before_the_invitation_is_in_the_local_keyring() {
+    let email = "owner@example.org";
+    let (srv, owner, files) = setup(email);
+    let second = crate::testing::flows::second_device(&srv, &owner, email);
+    let remote = block_on(second.space_by_id(files.id())).unwrap();
+    let link = block_on(remote.share(
+        "/",
+        opts("reader@example.org", true, Delivery::SelfDelivered),
+    ))
+    .unwrap();
+    let reader = invitee(&srv, "reader@example.org", false);
+    block_on(reader.accept_invite(&link.link, None)).unwrap();
+
+    let cell = owner.inner.space_cell(&files.id()).unwrap();
+    let view = cell.view().unwrap();
+    assert!(
+        view.state
+            .invite_at(view.state.len(), &link.invite_id)
+            .is_none()
+    );
     block_on(crate::sync_loop::handle_notify(
         &owner.inner,
         "invite_accepted",
         "",
     ))
     .unwrap();
-    assert_eq!(polls().len(), 2);
-    block_on(crate::invites::complete_pending(&owner.inner)).unwrap();
-    assert_eq!(polls().len(), 2);
+    assert_eq!(block_on(files.members()).unwrap().len(), 2);
 }
