@@ -444,10 +444,14 @@ fn overlapping_albums() {
 }
 
 // One shared collection growing by a single object or by a full import.
-// Compare the two negotiated formats against exactly the same graph cut.
+// Compare the negotiated formats against exactly the same graph cut.
 #[test]
 #[ignore = "opt-in signed reader cost for one growing album"]
 fn adding_photos() {
+    use fsync_proto::{
+        from_slice,
+        references::{FollowWithReferences, VERSION},
+    };
     run_local(async {
         let n: usize = std::env::var("FSYNC_REF_PHOTOS")
             .map(|s| s.parse().unwrap())
@@ -459,23 +463,33 @@ fn adding_photos() {
         let env = TestEnv::start(options()).await;
         let owner = device(&env, "owner").await;
         let old = device(&env, "v1").await;
+        let complete = device(&env, "v2").await;
         let current = device(&env, "current").await;
         env.advance(Duration::from_secs(31 * 86400));
-        let family = space(&owner, "Family", &[&old, &current]).await;
+        let family = space(&owner, "Family", &[&old, &complete, &current]).await;
         let quiet = DeviceOpts {
             run: false,
             ..Default::default()
         };
-        old.net
-            .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
-                let mut doc: fsync_proto::api::InstanceDocument =
-                    serde_json::from_slice(&resp.body).unwrap();
-                assert_eq!(doc.limits.shared_ref_additions.take(), Some(2));
-                assert_eq!(doc.limits.shared_ref_preparing.take(), Some(3));
-                resp.body = serde_json::to_vec(&doc).unwrap();
-                Action::Done
-            });
+        for (guest, version) in [
+            (&old, VERSION),
+            (&complete, FollowWithReferences::ADDITIONS),
+        ] {
+            guest
+                .net
+                .on_http(Matcher::any("/.well-known/fsync.json"), move |_, resp| {
+                    let mut doc: fsync_proto::api::InstanceDocument =
+                        serde_json::from_slice(&resp.body).unwrap();
+                    assert_eq!(doc.limits.shared_ref_preparing.take(), Some(3));
+                    if version == VERSION {
+                        assert_eq!(doc.limits.shared_ref_additions.take(), Some(2));
+                    }
+                    resp.body = serde_json::to_vec(&doc).unwrap();
+                    Action::Done
+                });
+        }
         let old = old.stop().await.start_with(&env, quiet.clone()).await;
+        let complete = complete.stop().await.start_with(&env, quiet.clone()).await;
         let current = current.stop().await.start_with(&env, quiet).await;
         let add = |first: usize, last: usize| {
             format!("
@@ -499,7 +513,11 @@ fn adding_photos() {
         let (mut lib, policy) = super::sql::approve(&owner, &plan).await;
         let mut db = Binding::publisher(conn, &lib, policy, plan).unwrap();
         let mut readers = Vec::new();
-        for (v, guest) in [(1, &old), (2, &current)] {
+        for (expected, guest) in [
+            (VERSION, &old),
+            (FollowWithReferences::ADDITIONS, &complete),
+            (FollowWithReferences::PREPARING, &current),
+        ] {
             let reader = guest.sync.reference_library(lib.scope()).unwrap();
             let conn = Connection::open_in_memory().unwrap();
             conn.execute_batch(SCHEMA).unwrap();
@@ -511,7 +529,8 @@ fn adding_photos() {
                 &[family],
             )
             .unwrap();
-            readers.push((v, guest, reader, binding));
+            let calls = crate::util::capture(&guest.net, Matcher::any("/v1/references/follow"));
+            readers.push((expected, guest, reader, binding, calls));
         }
 
         let mut total = 0;
@@ -528,7 +547,8 @@ fn adding_photos() {
             );
             lib.checkpoint().await.unwrap();
             total += count;
-            for (v, guest, reader, binding) in &mut readers {
+            for (expected, guest, reader, binding, calls) in &mut readers {
+                calls.borrow_mut().clear();
                 let (mut pages, mut items, mut paths, mut hidden) = (0, 0, 0, false);
                 let at = start(guest, if initial { 0 } else { delay });
                 loop {
@@ -554,22 +574,29 @@ fn adding_photos() {
                         .rows,
                     vec![vec![Value::Integer(total as i64)]]
                 );
-                let expected = if *v == 2 && !initial { count } else { total };
-                assert_eq!((items, paths), (expected, expected));
                 if initial {
+                    assert_eq!((items, paths), (total, total));
                     continue;
                 }
-                if *v == 2 {
-                    assert_eq!((pages, hidden), (1, false));
+                // The first request negotiates additions. Continuations use
+                // the base format. Report what this reader actually sent.
+                let version = from_slice::<FollowWithReferences>(&calls.borrow()[0].body)
+                    .unwrap()
+                    .version;
+                assert_eq!(version, *expected);
+                if version >= FollowWithReferences::ADDITIONS {
+                    assert_eq!((pages, hidden, items, paths), (1, false, count, count));
+                } else {
+                    assert_eq!((items, paths), (total, total));
                 }
                 let row = serde_json::json!({
-                    "before":total-count, "added":count, "format":*v, "rttMs":delay,
+                    "before":total-count, "added":count, "format":version, "rttMs":delay,
                     "pages":pages, "items":items, "paths":paths, "hidden":hidden,
                     "requests":traffic.requests, "received":traffic.received, "elapsedMs":ms,
                 });
                 println!("ALBUM {row}");
             }
-            readers.reverse();
+            readers.rotate_left(1);
         }
     });
 }
