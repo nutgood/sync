@@ -2149,6 +2149,69 @@ fn added_links_commit_and_replay_as_one_verified_page() {
 }
 
 #[test]
+fn added_links_renew_an_aging_cursor_even_if_every_poll_brings_a_photo() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Family").await.unwrap();
+        let first = lib.create(b"First").await.unwrap();
+        lib.link(policy, &album, &first, b"Caption", vec![])
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut views = [None, Some(album.id)]
+            .map(|filter| Subscription::new(reader.scope(), filter, [family]));
+        let big = 1_048_576;
+        for view in &mut views {
+            let snapshot = view
+                .poll_with(&reader, big, |_| Ok::<_, fsync_client::Error>(()))
+                .await
+                .unwrap();
+            assert!(snapshot.complete);
+            assert_eq!((snapshot.items, snapshot.paths), (1, 1));
+        }
+        // Each reader opens the app twice a day. Neither polls an idle
+        // library. Polls 2 and 4 must renew even when proofs are absent.
+        for n in 1..=5u8 {
+            env.advance(Duration::from_secs(11 * 3600));
+            let photo = lib.create(&[n]).await.unwrap();
+            lib.link(policy, &album, &photo, b"Caption", vec![])
+                .await
+                .unwrap();
+            if n != 2 {
+                lib.checkpoint().await.unwrap();
+            }
+            for (index, view) in views.iter_mut().enumerate() {
+                let step = view
+                    .poll_guarded(
+                        &reader,
+                        big,
+                        || panic!("view {index}, poll {n} suspended a current view"),
+                        |p| {
+                            assert!(p.added_links && !p.replace);
+                            Ok::<_, fsync_client::Error>(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(step.complete);
+                assert_eq!((step.items, step.paths), (1, 1));
+                assert_eq!(view.catalog().unwrap().links.len(), usize::from(n) + 1);
+            }
+        }
+    });
+}
+
+#[test]
 fn added_links_require_negotiation_and_respect_the_collection_filter() {
     use fsync_client::HttpResponse;
     use fsync_e2e::{Action, Matcher, Pre};

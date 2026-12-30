@@ -842,7 +842,6 @@ fn follow_inner(
             }
             if !unchanged
                 && matches!(mode, Mode::Additions)
-                && !c.renewal_due(req.now)
                 && let Some(page) = c.added_page(tx, &req, &lib, budget)?
             {
                 return Ok(page);
@@ -948,6 +947,18 @@ impl Cursor {
             .filter(|f| matches!(f, Frame::Path(_) | Frame::Repeated(_)));
         if !page.done || paths.count() != expected {
             return Ok(None);
+        }
+        // A reader may see new links on every visit. Renew the whole
+        // subscription here too, after accounting for every transition.
+        // Start afresh if an earlier renewal belonged to the old head.
+        // Never extend access using only the audiences in the new paths.
+        if next.renewal_due(req.now) {
+            next.renewal = None;
+            next.renew(tx, req, lib)?;
+            if next.renewal.is_some() {
+                // The membership scan did not fit this transaction.
+                return Ok(None);
+            }
         }
         page.cursor = next.issue(tx)?;
         Ok(Some(page))
