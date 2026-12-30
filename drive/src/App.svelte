@@ -266,6 +266,9 @@
       catch {rescued = null;}
       exportError = "";
       discarding = false;
+      // The URL was cleared on entry. Keep the link in this page only so a
+      // viewer can start another worker without sharing the secret again.
+      if (e.type === "fatal" && session?.viewer && session.link) retryLink = session.link;
       reset(e.message, e.type === "signedOut" ? session?.account : undefined);
     }
     if (e.type === "resumed" && session) {

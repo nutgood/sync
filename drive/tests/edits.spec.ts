@@ -2,7 +2,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { inspectWorker, expect, register, test } from "./fixtures";
-import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
+import type { Page } from "@playwright/test";
+import { action, add, button, bytes, createLink, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 
 declare global { interface Window { previewVersions:(string|undefined)[] } }
 
@@ -155,9 +156,9 @@ test("Back while creating a file or folder cannot redirect the write",async ({dr
   }
 });
 
-test("a worker failure locks the replica but the current draft can be rescued",async ({drive,page}) => {
+async function allowWorkerCrash(page:Page) {
   await inspectWorker(page);
-  // Simulate a fatal dedicated-worker error with a real editor and account.
+  // Simulate a fatal dedicated-worker error after a session opens.
   await page.addInitScript(() => {
     const NativeWorker = window.Worker;
     window.Worker = class extends NativeWorker {
@@ -167,6 +168,29 @@ test("a worker failure locks the replica but the current draft can be rescued",a
       }
     };
   });
+}
+
+test("a worker failure lets a viewer retry without putting the shared link back in the URL",async ({drive,page,context}) => {
+  await register(page,drive.setup,"inez");
+  await add(page,"shared.txt","Trip plans");
+  const viewer=await context.newPage();
+  await allowWorkerCrash(viewer);
+  await viewer.goto(await createLink(page,"shared.txt"));
+  const preview=viewer.getByRole("region",{name:"File preview"});
+  await expect(preview).toContainText("Trip plans");
+  await viewer.evaluate(()=>window.dispatchEvent(new Event("fail-drive-worker")));
+  await expect(heading(viewer,"Link unavailable")).toBeVisible();
+  await expect(preview).toHaveCount(0);
+  expect(new URL(viewer.url()).hash).toBe("");
+  const retry=button(viewer,"Try again");
+  await expect(retry).toBeVisible({timeout:3000});
+  await retry.click();
+  await expect(preview).toContainText("Trip plans");
+  expect(new URL(viewer.url()).hash).toBe("");
+});
+
+test("a worker failure locks the replica but the current draft can be rescued",async ({drive,page}) => {
+  await allowWorkerCrash(page);
   await register(page,drive.setup,"austin");
   await add(page,"memo.txt","old");
   await open(page,"memo.txt").click();
