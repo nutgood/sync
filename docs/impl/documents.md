@@ -303,6 +303,12 @@ and can be retried. WebAssembly cannot recover from a panic and ends instead.
 
 ### Compatibility with earlier builds
 
+`fsync_document::RULES` numbers everything in this section that can change a
+verdict. A change of the engine version, a limit or a check has to raise it, so
+that devices [replay what they stored](document-checkpoints.md#after-an-upgrade).
+A test compares a set of verdicts with recorded ones and fails otherwise. It
+cannot cover every update, so raise the number when in doubt.
+
 The engine version stays at 1 and no signed bytes change. A new version could
 not settle updates on which clients already disagreed. Update every device
 before writing documents close to the limits.
@@ -310,7 +316,7 @@ before writing documents close to the limits.
 | Earlier build | Difference |
 |---|---|
 | 96 MiB engine budget, where reaching it was an invalid update | Everything it could load fits the new cost budget. That includes the last update it accepted before a document closed. Encoded size is a separate limit. Native builds reached the budget at 55–100% of the cost at which browsers did, and new builds follow the browsers. |
-| 512 MiB engine budget without a cost limit | It accepts updates over the cost limit, which are now rejected. Ordinary editing does not produce them. |
+| 512 MiB engine budget without a cost limit | It accepts updates over the cost limit, which are now rejected. Ordinary editing does not produce them. If a checkpoint already contains such a history, it can still be read and copied, and a grant without history restarts it. New edits to it are rejected. |
 | Cost limit with a margin for the order of dependencies | It added up to 16 bytes for each dependency of a change that follows several authors. With ten authors who edit at the same time, it rejected every change from about 25,000 on, far below the real size limit. It also added the cost of an update to that of its history. New builds accept both. |
 | Any | For changes that follow several authors, the order of dependencies affects how well their counters compress. With a long history the difference can reach many kilobytes. A snapshot can cross the 4,000,000-byte limit in either direction. Earlier builds could also disagree on size. |
 

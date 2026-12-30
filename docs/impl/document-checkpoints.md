@@ -67,16 +67,24 @@ only has its log read, and a new device never replays anything twice.
 
 | Situation | Behavior |
 |---|---|
-| An update is valid now | It appears in the document, and the next checkpoint matches a fresh replay. |
+| An update is valid now | It appears in the document, and the next checkpoint matches a fresh replay. If it was this device's own edit and was listed as a conflict, that entry is settled. Entries of documents in Trash stay, because their text is not in view. |
 | An update is invalid now | It leaves the shared document on every device. This device keeps what it showed before as a private version named **Before update**, also offline. |
 | Queued edits | They stay queued. An edit that depends on a dropped update becomes a `document_conflict` with a recoverable draft. |
 | Offline, out of memory, an engine failure or a crash | The old tree stays readable and the replay starts over. The space sends and receives nothing in between. |
 | Long history since the last checkpoint | It is read 64 records at a time, but the whole replay is one commit. Memory grows with the documents it changes, as when verifying a checkpoint. |
-| The server released the base | The client moves to a retained checkpoint without objections first, as any returning device does. It compares the documents before it lets go of the old tree. |
+| The server released the base | The client moves to a retained checkpoint without objections first, as any returning device does. It compares the documents on this device before it lets go of the old tree. |
 | Every replacement of a released base is disputed | The client refuses them and keeps the old tree. |
 | The server also removed records this device never saw | It starts from the newest checkpoint, as in C-9.7, and reports the space as disputed if that one is. It compares the documents here too. |
-| Log records, keys or objects are missing on this device | Sync continues on the old tree. The device cannot verify checkpoints and refuses to write any. Pairing it again with a clean store solves this. |
+| Log records, keys or objects are missing or damaged on this device | Sync continues on the old tree and other spaces are not affected. The space is listed in `Status::history_incomplete`. The device cannot verify checkpoints and refuses to write any. It tries again after a minute, then at growing intervals of up to 32 minutes, and at once when a key, keyring entry or base is new. Pairing it again with a clean store solves this. |
+| The old version of a document does not open any more | The replay goes on. The old bytes are kept as **Before update**. |
 | An older build used the same store afterwards | The next start of the new build replays again. |
+
+The replacement of a base is compared even when the rules did not change. The
+device that wrote the new checkpoint may have judged an update differently, and
+text that only this device still holds then becomes a **Before update** version
+too. This compares every document stored on this device, not only recent ones,
+and can download snapshots of those that changed. A document that someone erased
+from Trash is not kept.
 
 A replay never goes below the base. If an older build already put its verdict
 into a checkpoint, that verdict stands for every device that starts from it. A
@@ -91,7 +99,13 @@ that an old build caused the difference, because the client cannot know that.
 **Before update** versions follow the rules of the private archives below. They
 are not uploaded, not counted against offline storage and not removed
 automatically. If the new build cannot open the old history at all, the version
-is listed and its bytes are kept, but reading it fails.
+is listed and its bytes are kept, but reading it fails. When the client cannot
+tell whether text would be lost, it keeps a copy, so a version can turn out to
+hold nothing new.
+
+A device that runs out of memory while it checks the checkpoint of another
+device has already verified the log. It reports the problem and tries again
+later, and edits are sent in the meantime.
 
 ## Grants without history
 

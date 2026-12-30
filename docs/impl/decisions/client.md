@@ -768,7 +768,8 @@ impl Sync {
 pub struct Status { pub online: bool, pub realtime: bool, pub pending_batches: u64,
     pub pending_bytes: u64, pub blocked: Vec<(SpaceId, u64, ErrorCode)>, pub faulted: Vec<SpaceId>,
     pub update_required: BTreeSet<SpaceId>, pub waiting_for_memory: BTreeSet<SpaceId>,
-    pub document_errors: BTreeSet<SpaceId>, pub storage_full: bool }
+    pub document_errors: BTreeSet<SpaceId>, pub history_incomplete: BTreeSet<SpaceId>,
+    pub storage_full: bool }
 impl EventStream { pub async fn next(&mut self) -> Option<Event>; }
 pub enum Event {
     SpaceUpdated { space: SpaceId, seq: u64 },
@@ -824,6 +825,10 @@ pub enum Error {
 // syncs other spaces and tries again after a minute. Catching up clears
 // a replay warning. A local edit that stopped before signing keeps its
 // warning until it can proceed or is discarded. Unfollowing clears both.
+//
+// history_incomplete lists spaces that could not be replayed after an
+// upgrade because something is missing on this device (C-12.5). They keep
+// syncing, but this device neither checks nor writes checkpoints of them.
 //
 // storage_full is set only by run(), after a commit failed even with the
 // cache evicted. A pass that stores everything clears it. Nothing from the
@@ -2109,16 +2114,19 @@ On `NOTIFY checkpoint_objection`, or when `GET .../checkpoints` lists objections
 `CheckpointObjection` (spec 6.7 "clients MUST report").
 
 A document stop of this device (`DocumentMemory`, `DocumentEngine`) during this replay is
-no verdict either. The pull returns it after committing the new log records, and the space
+no verdict either. The pull commits the new log records first, and queued edits are still
+sent. `flush()` then returns the stop, and the space
 appears in `Status::waiting_for_memory` or `Status::document_errors`. The entry is tried
 again by the next `flush()` or after `DOCUMENT_RETRY_MS`. Later records do not clear the
 warning. `checkpoint_now()` still succeeds if its own entry was already published.
 
 ### C-12.5 Trees folded by another build
 
-Two builds can judge the same document update differently. `rules::DOCUMENT_RULES` numbers
+Two builds can judge the same document update differently. `fsync_document::RULES` numbers
 the rules. Raise it with every change that can alter the verdict on a document update, a
-document snapshot or the copy made at a history break.
+document snapshot or the copy made at a history break. The test
+`verdicts_change_only_together_with_the_rules` fails if the engine version, a limit or one
+of its recorded verdicts changes without that.
 
 Every commit that moves the verified tree writes a `document-rules` row in `meta` with the
 rules, `space.seq` and the base checkpoint ID. The tree is current only if all three match.
@@ -2133,9 +2141,26 @@ After any bootstrap or base replacement, and before new records, signing or seal
 2. Fold it onto the same base, and commit the overlay, documents, private copies and row
    together. A failure or crash leaves the previous tree, and the next pull starts over.
 
-A rebuild that stops is reported and retried like C-12.4. Until then the old tree stays
-readable and edits are queued. If the replay lacks an epoch key, a log record or an
-object, the device keeps its tree, continues to sync and refuses to write checkpoints.
+The commit also settles `write_conflict` entries of edits that the new tree contains. The
+operation IDs of the edit decide, or those noted before a history break copied the content.
+Entries of documents outside the live tree stay.
+
+When a base is replaced by a checkpoint that this device did not verify by replay, every
+document row on this device is compared with it, whatever the rules. Text that the
+replacement lacks becomes a private copy. A comparison that fails keeps a copy and never
+stops the replacement.
+
+A document stop during a rebuild is reported and retried like C-12.4, but the old tree
+must not be extended. It stays readable, and edits are queued. If the replay lacks an epoch
+key, a log record or an object, or finds a damaged one, the device keeps its tree, lists
+the space in `Status::history_incomplete`, continues to sync and refuses to write
+checkpoints. It tries again after `DOCUMENT_RETRY_MS`, doubling up to 32 times that, or at
+once after a new keyring entry, key or base. `checkpoint_now()` always tries.
+
+Every commit that moves the tree goes through `log::commit_tree`. If the caller is dropped
+while it waits, the next holder of the space mutex reloads `SpaceRecord` and the tree from
+the store. This never clears a fault or moves its pinned position (C-9.4).
+
 See [upgrades](../document-checkpoints.md#after-an-upgrade).
 
 ---
