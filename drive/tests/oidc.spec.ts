@@ -949,3 +949,40 @@ test("an OIDC device resumes a sealed offline upload after a browser process res
     }
   }
 });
+
+test("Use another account asks the provider again in both entry points, even after going back",async({page,context})=>{
+  const {drive,provider,close}=await start({only:true,open:true});
+  try {
+    const first=provider.email;
+    await enroll(page,drive.origin);
+    expect(provider.lastAuthorization!.has("prompt")).toBe(false);
+    const menu=page.getByRole("button",{name:"Account menu for "+first});
+    await menu.click();
+    const opening=context.waitForEvent("page");
+    await page.getByRole("menuitem",{name:"Use another account"}).click();
+    const second=await opening;
+    provider.subject="second";
+    provider.email="second@example.org";
+    await second.getByRole("checkbox",{name:/Require a browser password/}).check();
+    await authButton(second).click();
+    await expect(heading(second,"Protect this browser")).toBeVisible();
+    expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
+    await button(second,"Back to sign in").click();
+    await authButton(second).click();
+    await finishSetup(second);
+    expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
+    await expect(second.getByRole("button",{name:"Account menu for "+provider.email})).toBeVisible();
+
+    const third=await context.newPage();
+    await third.goto(drive.origin);
+    await expect(heading(third,"Choose a drive")).toBeVisible();
+    await button(third,"Use another account").click();
+    provider.subject="third";
+    provider.email="third@example.org";
+    await authButton(third).click();
+    await finishSetup(third);
+    expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
+    await expect(third.getByRole("button",{name:"Account menu for "+provider.email})).toBeVisible();
+    await expect(menu).toBeVisible();
+  } finally {await close();}
+});

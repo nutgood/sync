@@ -434,7 +434,7 @@
     </Modal>
   {/if}
 {:else}
-  <Auth {takeHandoff} bind:invite {join} {notice} {rejoin} {retryAttach} onReady={signedIn}
+  <Auth chooseAccount={separate} {takeHandoff} bind:invite {join} {notice} {rejoin} {retryAttach} onReady={signedIn}
     onOpen={separate ? undefined : id=>void openBrowser(undefined,id)}/>
 {/if}
 

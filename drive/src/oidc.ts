@@ -124,7 +124,7 @@ export function abandonSignIn() {
   deliver(channel!,{error:"Sign-in was cancelled. Try again."});
 }
 
-export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|null> {
+export async function finishSignIn(params:URLSearchParams):Promise<{grant:OidcGrant;fresh:boolean}|null> {
   const saved=sessionStorage.getItem(storageKey);
   sessionStorage.removeItem(storageKey);
   if (!saved) throw new Error("This sign-in has expired. Start again in the same tab.");
@@ -139,7 +139,7 @@ export async function finishSignIn(params:URLSearchParams):Promise<OidcGrant|nul
     const grant=await request<OidcGrant>("oidc/finish",{code:params.get("code"),state,browser,iss:params.get("iss")});
     grant.expires=Date.now()+grant.lifetime-5000;
     grant.requestPassword=requestPassword===true;
-    if (!channel) return grant;
+    if (!channel) return {grant,fresh:fresh===true};
     deliver(channel,{grant});
     return null;
   } catch(e) {

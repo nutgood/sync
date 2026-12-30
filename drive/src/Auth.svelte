@@ -15,8 +15,8 @@
   import { Bridge, WorkerStartError, message } from "./bridge";
   import type { Phase, OidcGrant } from "./types";
 
-  let {invite = $bindable(),join,notice,rejoin,retryAttach,onReady,onOpen,takeHandoff}: {
-    invite:string; join:string | null; notice:string;
+  let {invite = $bindable(),chooseAccount,join,notice,rejoin,retryAttach,onReady,onOpen,takeHandoff}: {
+    invite:string; chooseAccount:boolean; join:string | null; notice:string;
     takeHandoff:()=>URL|null;
     rejoin?:string;
     retryAttach?:string;
@@ -79,7 +79,7 @@
   // The provider's response, until this page starts to redeem it. Its code
   // works once, so a failure before that point must not lose it.
   let callback=$state.raw<URL|null>(null);
-  let refused=false;
+  let askAgain=false;
   async function load(first=false) {
     error="";
     loading=true;
@@ -99,11 +99,14 @@
       callback=null;
       if (url) {
         if (options.oidc && (appCallback=nativeReturn(url.searchParams,options.oidc.issuer))) return;
-        const grant=await finishSignIn(url.searchParams);
-        if (grant) await prepare(grant);
-        else returned=true;
+        const result=await finishSignIn(url.searchParams);
+        if (result) {
+          // Back to sign in should still offer a choice after a full redirect.
+          askAgain=result.fresh;
+          await prepare(result.grant);
+        } else returned=true;
       }
-    } catch(e){ error=message(e); refused=e instanceof AccountRefused; }
+    } catch(e){ error=message(e); askAgain||=e instanceof AccountRefused; }
     finally { loading=redirecting; }
   }
   onMount(()=>{
@@ -144,16 +147,16 @@
     error=password="";
     busy=true;
     // A new setup link can admit the account that was refused without one.
-    const fresh=refused && !invite;
+    const fresh=chooseAccount || (askAgain && !invite);
     try {
       if (join) {
         popup=new AbortController();
         await prepare({...await connectInWindow(popup.signal,fresh),requestPassword:extra});
-        refused=false;
+        askAgain=fresh;
       } else {
         await redirectToProvider(invite,undefined,extra,fresh);
       }
-    } catch(e) {error=message(e);refused||=e instanceof AccountRefused;}
+    } catch(e) {error=message(e);askAgain||=e instanceof AccountRefused;}
     finally {popup=undefined;busy=false;}
   }
 
