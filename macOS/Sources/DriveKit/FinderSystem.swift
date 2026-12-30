@@ -82,6 +82,16 @@ package struct FinderRetry {
     }
 }
 
+package struct FinderRetryKey: Hashable, Sendable {
+    private let operation: String
+    private let item: String?
+
+    package init(_ operation: String, item: String?) {
+        self.operation = operation
+        self.item = item
+    }
+}
+
 /// A request can fail while Drive stays connected, for example after a brief
 /// server problem. No status change follows, so release held work after a
 /// delay. A cause that persists is tried less and less often.
@@ -89,7 +99,10 @@ package struct FinderRetry {
 package final class FinderRelease {
     private let pause: @MainActor (Duration) async throws -> Void
     private let release: @MainActor () -> Void
-    private var retry = FinderRetry()
+    // macOS releases a whole error category at once. Remember delays
+    // for recent requests separately, with a bound for items the system
+    // never retries (for example a file that disappeared).
+    private var recent: [(key: FinderRetryKey, retry: FinderRetry)] = []
     private var waiting: Task<Void, Never>?
 
     package init(pause: @escaping @MainActor (Duration) async throws -> Void,
@@ -99,9 +112,15 @@ package final class FinderRelease {
     }
 
     /// Requests refused before the next release share it.
-    package func refused() {
+    package func refused(_ key: FinderRetryKey) {
         guard waiting == nil else { return }
+        var retry = FinderRetry()
+        if let index = recent.firstIndex(where: { $0.key == key }) {
+            retry = recent.remove(at: index).retry
+        }
         let delay = retry.next()
+        if recent.count == 64 { recent.removeFirst() }
+        recent.append((key, retry))
         let pause = self.pause
         waiting = Task { [weak self] in
             do { try await pause(delay) } catch { return }
@@ -112,13 +131,16 @@ package final class FinderRelease {
     }
 
     /// A long transfer might fail twice many minutes apart. Only a
-    /// successful transfer resets the delay. Preserve any pending release.
-    package func succeeded() { retry = FinderRetry() }
+    /// success for this item and operation resets its delay. Preserve
+    /// any pending release, as other requests may still depend on it.
+    package func succeeded(_ key: FinderRetryKey) {
+        recent.removeAll { $0.key == key }
+    }
 
     package func reset() {
         waiting?.cancel()
         waiting = nil
-        retry = FinderRetry()
+        recent.removeAll()
     }
 }
 

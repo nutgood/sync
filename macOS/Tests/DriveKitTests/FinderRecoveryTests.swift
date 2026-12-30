@@ -175,25 +175,30 @@ final class FinderRecoveryTests: XCTestCase {
             self.delays.append(delay)
             try await Task.sleep(for: .milliseconds(40))
         }, release: { self.releases += 1 })
+        let request = FinderRetryKey("fetch", item: "a")
         // Requests that fail together share one release.
-        held.refused()
-        held.refused()
+        held.refused(request)
+        held.refused(request)
         try await wait("release") { releases == 1 }
         XCTAssertEqual(delays, [.seconds(2)])
-        held.refused()
+        // Neither a neighbor's download nor getting metadata for
+        // this item makes the same fetch succeed.
+        held.succeeded(FinderRetryKey("fetch", item: "b"))
+        held.succeeded(FinderRetryKey("item", item: "a"))
+        held.refused(request)
         try await wait("second release") { releases == 2 }
         XCTAssertEqual(delays.last, .seconds(4))
         // No timeout resets the delay in the middle of a long transfer.
-        held.refused()
-        held.succeeded()
+        held.refused(request)
+        held.succeeded(request)
         try await wait("third release") { releases == 3 }
         XCTAssertEqual(delays.last, .seconds(8))
         // Success restarts the delay without losing a pending release.
-        held.refused()
+        held.refused(request)
         try await wait("fourth release") { releases == 4 }
         XCTAssertEqual(delays.last, .seconds(2))
         // Coming back online releases everything, so nothing is left to do.
-        held.refused()
+        held.refused(request)
         held.reset()
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(releases, 4)

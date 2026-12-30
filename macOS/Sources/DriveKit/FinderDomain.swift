@@ -149,11 +149,11 @@ package final class FinderDomain {
                     Task { @MainActor in
                         guard let self, self.requestID == request else { return }
                         switch result {
-                        case .serverUnavailable: self.held.refused()
-                        case .keyUnavailable: self.heldForKey.refused()
-                        case .succeeded:
-                            self.held.succeeded()
-                            self.heldForKey.succeeded()
+                        case .serverUnavailable(let key): self.held.refused(key)
+                        case .keyUnavailable(let key): self.heldForKey.refused(key)
+                        case .succeeded(let key):
+                            self.held.succeeded(key)
+                            self.heldForKey.succeeded(key)
                         }
                     }
                 }) { ticket, bytes, total in

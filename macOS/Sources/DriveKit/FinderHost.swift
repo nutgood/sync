@@ -17,7 +17,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
 
     private let changed: @Sendable () -> Void
     package enum Outcome: Sendable {
-        case serverUnavailable, keyUnavailable, succeeded
+        case serverUnavailable(FinderRetryKey), keyUnavailable(FinderRetryKey), succeeded(FinderRetryKey)
     }
 
     private let outcome: @Sendable (Outcome) -> Void
@@ -69,6 +69,9 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
         let failed = Data(#"{"fault":"unavailable"}"#.utf8)
         let query = request.count < 512 * 1024
             ? (try? JSONDecoder().decode(FinderQuery.self, from: request)) : nil
+        // A create has no Drive node yet. Use the system's stable item
+        // identifier so a retry can be matched even with a new ticket.
+        let key = FinderRetryKey(query?.op ?? "unknown", item: query?.node ?? query?.source ?? query?.parent)
         let accepted = lock.withLock {
             guard active, jobs[ticket] == nil, jobs.count < 48, UUID(uuidString: ticket) != nil,
                   let query, let worker else { return false }
@@ -83,10 +86,10 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                     reply(try JSONEncoder().encode(answer))
                     // Pausing Drive cancels requests the system still wants.
                     switch answer.fault {
-                    case "unavailable": outcome(.serverUnavailable)
-                    case "cancelled" where !Task.isCancelled: outcome(.serverUnavailable)
-                    case "key": outcome(.keyUnavailable)
-                    case nil where query.downloads || query.changesTree: outcome(.succeeded)
+                    case "unavailable": outcome(.serverUnavailable(key))
+                    case "cancelled" where !Task.isCancelled: outcome(.serverUnavailable(key))
+                    case "key": outcome(.keyUnavailable(key))
+                    case nil: outcome(.succeeded(key))
                     default: break
                     }
                 } catch is CancellationError {
@@ -95,7 +98,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                     reply(Data(#"{"fault":"diskFull"}"#.utf8))
                 } catch {
                     reply(failed)
-                    outcome(.serverUnavailable)
+                    outcome(.serverUnavailable(key))
                 }
             }
             jobs[ticket] = Job(task: task, saves: query.changesTree)
@@ -103,7 +106,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
         }
         if !accepted {
             reply(failed)
-            outcome(.serverUnavailable)
+            outcome(.serverUnavailable(key))
         }
     }
 
