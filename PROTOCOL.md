@@ -2400,9 +2400,10 @@ from the draft calls. Omitting it retains ordinary private replication.
 A server advertises `limits.shared_refs = 1` for indexed relationships.
 `shared_ref_grants = 1` additionally allows read grants. `shared_ref_batch`
 is the maximum number of import rows, at most 32. `shared_ref_pages = 1`
-permits repeated records within a feed page. `shared_ref_additions = 2`
-also permits a single page of added links. `shared_ref_query = 1` enables
-comparisons. A missing option confers no support. Reject unsupported versions,
+permits repeated records within a feed page. `shared_ref_additions` gives
+the highest supported wrapper for adding links. Version 2 requires a
+completed key delivery. Version 3 also accepts links awaiting delivery.
+`shared_ref_query = 1` enables comparisons. A missing option confers no support. Reject unsupported versions,
 unknown command tags and undeclared clear fields. Require a separate explicit
 owner decision before disclosing a graph or expanding a declaration.
 
@@ -2556,11 +2557,12 @@ head.
 ### Adding links to a complete view
 
 A reader with a complete view, a current cursor and both page options
-may send `FollowWithReferences` version 2 to `follow`. The nested
-`Follow.minimum` stays at 1. The server may then return an ordinary page
-or `AddedLinks` (kind 4). Never send kind 4 for a plain request, version 1
-or `compact`. If an older server rejects version 2 as an invalid request
-during a rollout, retry once at version 1 with the same cursor.
+may send `FollowWithReferences` version 2 or 3 to `follow` if both sides
+support that version. The nested `Follow.minimum` stays at 1. The server
+may then return an ordinary page or `AddedLinks` (kind 4). Never send
+kind 4 for a plain request, version 1 or `compact`. If an older server
+rejects the wrapper as an invalid request during a rollout, retry once
+at version 1 with the same cursor.
 
 An `AddedLinks` page starts at the reader's last complete cut. It has
 `part = 0`, `done = true` and `catch_up = false`. It covers 1 to 32 new
@@ -2569,8 +2571,18 @@ remaining events may only create private objects or record checkpoints.
 The server checks the entire interval and any intervening deliveries.
 Every link must match the filter and pass the usual access checks. The
 whole batch, including any new proofs, must fit one page. If any link is
-hidden, needs key material or fails these checks, use a snapshot. Never
-send a prefix as a finished batch.
+hidden or fails these checks, use a snapshot. Never send a prefix as a
+finished batch. A renewal due at this cut must check the full subscription
+before extending the cursor. If that needs more than one scan, use a
+snapshot.
+
+For version 2, also use a snapshot if any link lacks required key
+material. Version 3 may deliver that link as `Preparing`. Verify all of
+its statements before committing the page. Withhold unavailable content
+and dependent rows until ordinary delivery makes them available. A key
+for the same signed revision on another live path remains usable.
+Delivery advances the publication position even without a new journal
+event.
 
 Verify each path as usual, including the complete signed object revision.
 Allow only new link IDs into existing collections. Require the same

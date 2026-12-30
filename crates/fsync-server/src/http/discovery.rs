@@ -78,7 +78,7 @@ pub fn instance_document(st: &AppState) -> InstanceDocument {
             shared_ref_additions: st
                 .cfg
                 .shared_ref_grants
-                .then_some(fsync_proto::references::FollowWithReferences::ADDITIONS),
+                .then_some(fsync_proto::references::FollowWithReferences::PREPARING),
             shared_ref_query: st
                 .cfg
                 .shared_refs

@@ -241,6 +241,30 @@ async fn default_install_cannot_enroll() {
 }
 
 #[tokio::test]
+async fn addition_formats_are_only_valid_on_follow() {
+    let g = Graph::start(TestOptions::default()).await;
+    for version in [
+        FollowWithReferences::ADDITIONS,
+        FollowWithReferences::PREPARING,
+    ] {
+        let bytes = FollowWithReferences {
+            version,
+            request: Follow {
+                library: ID,
+                minimum: VERSION,
+                filter: None,
+                cursor: None,
+                budget: 1_048_576,
+            },
+        }
+        .to_cbor();
+        g.h.scbor(&g.session, "/v1/references/compact", bytes)
+            .await
+            .expect(400, "invalid_request");
+    }
+}
+
+#[tokio::test]
 async fn only_approved_disclosure_is_indexed() {
     let mut g = Graph::start(TestOptions::default()).await;
     let mut add = g.link(8, 3, 1);

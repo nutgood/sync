@@ -192,7 +192,12 @@ impl LinkBatch {
         }))
     }
 
-    fn record(&mut self, catalog: &Catalog, row: &FeedPath, readable: bool) -> Result<(), Error> {
+    fn record(
+        &mut self,
+        catalog: &Catalog,
+        row: &FeedPath,
+        require_material: bool,
+    ) -> Result<(), Error> {
         let s = &row.approval.statement;
         let Action::Link(link) = &s.action else {
             return Err(invalid());
@@ -200,7 +205,7 @@ impl LinkBatch {
         if row.item.is_none()
             || row.attributes.is_some()
             || link.audience != row.audience
-            || (!readable && row.material.is_none())
+            || (require_material && row.material.is_none())
             || catalog.links.contains_key(&link.key.id)
             || catalog.objects.get(&row.object.id).is_some_and(|old| {
                 old.object != row.object
@@ -903,7 +908,13 @@ impl Subscription {
         Ok(())
     }
 
-    async fn apply(&mut self, lib: &Library, page: Page, size: usize) -> Result<Progress, Error> {
+    async fn apply(
+        &mut self,
+        lib: &Library,
+        page: Page,
+        size: usize,
+        require_ready: bool,
+    ) -> Result<Progress, Error> {
         self.device = Some(self.check_device(lib)?);
         if page.library != self.scope.library
             || page.cursor.0.len() != 40
@@ -966,7 +977,7 @@ impl Subscription {
                 Frame::Path(_) | Frame::Repeated(_) => {
                     let row = records.decode_path(&frame).ok_or_else(invalid)?;
                     if let Some(batch) = &mut additions {
-                        batch.record(&self.catalog, &row, lib.readable())?;
+                        batch.record(&self.catalog, &row, require_ready && !lib.readable())?;
                     }
                     self.path(lib, row, &mut stats, &mut checks).await?
                 }
@@ -1065,7 +1076,9 @@ impl Subscription {
             return Err(invalid());
         }
         self.applying = true;
-        let result = self.apply(lib, page, bytes.len()).await;
+        // A saved page may have arrived while the publisher was still
+        // sending keys. Replay the full chain even after a server rollback.
+        let result = self.apply(lib, page, bytes.len(), false).await;
         self.applying = false;
         let stats = match result {
             Ok(s) if !s.idle => s,
@@ -1102,22 +1115,21 @@ impl Subscription {
         };
         let mut compact = self.compact();
         let reuse = lib.page_references()?;
-        let mut additions = reuse
-            && self.progress.complete
-            && !self.restart
-            && lib.inner.api.instance()?.limits.shared_ref_additions
-                == Some(FollowWithReferences::ADDITIONS);
+        let mut version = if reuse && self.progress.complete && !self.restart {
+            match lib.inner.api.instance()?.limits.shared_ref_additions {
+                Some(v @ (FollowWithReferences::ADDITIONS | FollowWithReferences::PREPARING)) => v,
+                _ => VERSION,
+            }
+        } else {
+            VERSION
+        };
         let result = loop {
             let method = if compact { "compact" } else { "follow" };
             let response = if reuse {
                 lib.request::<_, Page>(
                     method,
                     &FollowWithReferences {
-                        version: if additions && !compact {
-                            FollowWithReferences::ADDITIONS
-                        } else {
-                            VERSION
-                        },
+                        version: if compact { VERSION } else { version },
                         request: q.clone(),
                     },
                 )
@@ -1126,10 +1138,14 @@ impl Subscription {
                 lib.request::<_, Page>(method, &q).await
             };
             match response {
-                Err(e) if additions && !compact && e.code() == Some(&ErrorCode::InvalidRequest) => {
+                Err(e)
+                    if version != VERSION
+                        && !compact
+                        && e.code() == Some(&ErrorCode::InvalidRequest) =>
+                {
                     // Discovery and follow can reach different API versions
                     // during a rollout. Retry the same cursor once on v1.
-                    additions = false;
+                    version = VERSION;
                 }
                 Err(e) if e.code() == Some(&ErrorCode::CursorExpired) && q.cursor.is_some() => {
                     // Compaction requires a matching global control head.
@@ -1142,7 +1158,7 @@ impl Subscription {
                     self.invalidate();
                     suspend(self).await?;
                     q.cursor = None;
-                    additions = false;
+                    version = VERSION;
                 }
                 result => break result,
             }
@@ -1155,7 +1171,7 @@ impl Subscription {
         let bytes = page.to_cbor();
         if bytes.len() > budget as usize
             || bytes.len() > 1_048_576
-            || (page.kind == FeedKind::AddedLinks && (!additions || compact))
+            || (page.kind == FeedKind::AddedLinks && (version == VERSION || compact))
             || (!reuse && page.frames.iter().any(|f| matches!(f, Frame::Repeated(_))))
         {
             self.invalidate();
@@ -1173,7 +1189,14 @@ impl Subscription {
         // Cancellation during verification must not expose partial data
         // through catalog() or reuse an uncommitted cursor.
         self.applying = true;
-        let result = self.apply(lib, page, bytes.len()).await;
+        let result = self
+            .apply(
+                lib,
+                page,
+                bytes.len(),
+                version == FollowWithReferences::ADDITIONS,
+            )
+            .await;
         self.applying = false;
         let stats = result.inspect_err(|e| {
             self.suspend |= Self::invalidates_view(e);

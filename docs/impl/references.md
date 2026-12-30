@@ -310,21 +310,39 @@ photo through another album, the adapter reuses its local ID. Custom
 projections should accept new object rows when `Applied::added_links`
 is true. Keep checking `progress().verified` for a fresh checkpoint.
 
-This works for up to 32 links to distinct photos in one page. Each link
-must be visible to that reader. The album and its members must stay the
-same. A removal, a change in membership anywhere in the library, or a
-batch that does not fit can still hide a finished view and start a fresh
-snapshot. A link change in an unrelated audience can usually be skipped.
-Keep polling while the view is hidden. Show a loading message and leave
-the source rows alone.
+The reader can add up to 32 links to different photos at once. A reader
+on version 3 can receive a link before its key. It keeps the other photos
+visible and marks the new one as `Preparing` until the key arrives. A
+version 2 reader needs the key with the link.
 
-A page can scan at most 128 records. If a reader is still loading a large
-album, another access change can restart the work. Group imports into
-batches and give readers time to catch up between bursts. Older clients
-and servers still use a replacement snapshot for visible additions.
-The current SDK can read an old journal and keep working after a server
-rollback. An older SDK cannot replay a local journal containing kind 4.
-Keep that in mind before rolling back an app with offline changes.
+Use a **1 MiB page budget** if possible. In [one test](benchmarks/references.md#add-photos-to-an-album-that-a-reader-already-has),
+one photo needed about 23 KB of responses and 32 needed about 342 KB.
+The limit covers all the proofs too. Each scan can check up to 128
+records. A checkpoint can use some of that space to check groups,
+including groups outside the reader's view.
+
+The server may have to send a fresh snapshot. This can briefly hide an
+album even if the reader has a complete copy. Common reasons include
+
+- The owner removed a link, changed access or added the same photo to two
+  albums before the next poll.
+- A new link arrived with another change, such as an edit to a private
+  photo, a new album or a link the reader cannot see.
+- A reader follows one album and another album in the same group changed.
+  A change in an unrelated group can often be skipped when it happens
+  on its own.
+- The approvals, access checks or links do not fit in one page.
+
+Keep polling while the view is hidden. Show a loading message and leave
+the source rows alone. If a reader is still loading a large album, another
+access change can restart the work. Group imports into batches and give
+readers time to catch up between bursts.
+
+Older clients and servers use snapshots for visible additions when they
+cannot agree on a page format. The current SDK can replay earlier pages
+and keep working after a server rollback. Before rolling back an app,
+save any unsent changes. SDKs that predate link additions cannot replay
+kind 4. Version 2 cannot replay an addition that is still waiting for a key.
 
 When an owner trashes a photo, the server checks up to 64 album links and
 64 direct grants. It remembers the last affected position for up to 64

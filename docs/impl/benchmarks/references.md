@@ -20,6 +20,9 @@ Two readers have the same access and the same starting view. The first
 uses version 1 of the page format. The second asks for
 [version 2](../../../PROTOCOL.md#adding-links-to-a-complete-view). We add
 one photo and let both readers catch up. Then we add 32 more together.
+The publisher delivers the keys before each poll. The measurements use
+`c6f48760`. Current readers also support version 3, which uses the same
+pages for these completed deliveries.
 
 | Photos before | Added | Requests, v1 | Requests, v2 | Response bytes, v1 | Response bytes, v2 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -27,6 +30,8 @@ one photo and let both readers catch up. Then we add 32 more together.
 | 101 | 32 | 4 | 2 | 1,392,150 | 341,560 |
 | 1,000 | 1 | 12 | 2 | 10,385,665 | 22,855 |
 | 1,001 | 32 | 13 | 2 | 10,723,468 | 341,658 |
+| 10,000 | 1 | 102 | 2 | 103,708,063 | 22,855 |
+| 10,001 | 32 | 102 | 2 | 104,037,186 | 341,694 |
 
 With version 1 the reader had to hide its copy between pages, then
 verify every photo again. With version 2 the reader verified the new

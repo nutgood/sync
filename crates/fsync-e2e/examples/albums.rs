@@ -89,9 +89,10 @@ impl Reader {
     }
 
     async fn check(&mut self, name: &str, title: &str, captions: &[&str]) -> Result<()> {
-        // Keep the last complete view while reading a replacement in pages.
+        // Leave room for a batch of new links and their proofs. Keep
+        // polling a replacement until the verified rows are available.
         for _ in 0..32 {
-            if self.db.follow(&self.library, 32_768).await?.complete {
+            if self.db.follow(&self.library, 1_048_576).await?.complete {
                 let status = self.db.status()?;
                 assert!(status.ready);
                 assert_eq!(

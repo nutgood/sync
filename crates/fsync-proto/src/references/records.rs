@@ -7,7 +7,8 @@ record! {
     /// Opt into page-local references on follow and compact. An old request
     /// always gets a page containing only the original three frame types.
     FollowWithReferences {
-        /// VERSION for page references, or ADDITIONS on a negotiated follow.
+        /// VERSION for page references. On follow, use ADDITIONS for
+        /// complete deliveries or PREPARING to accept pending ones too.
         version: u16,
         /// The ordinary byte budget and last durably committed cursor.
         /// Supplying a continuation also acknowledges its previous page.
@@ -19,6 +20,8 @@ impl FollowWithReferences {
     /// Version for readers that also accept [FeedKind::AddedLinks] on follow.
     /// The underlying feed and signed records keep their original version.
     pub const ADDITIONS: u16 = 2;
+    /// Also accepts new links whose key material has not yet arrived.
+    pub const PREPARING: u16 = 3;
 }
 
 record! {

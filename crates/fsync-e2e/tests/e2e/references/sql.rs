@@ -568,7 +568,8 @@ fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
         let third = db.object(&[0x30]).unwrap();
         interrupt_delivery(&owner, &mut db, &mut lib, "/v1/references/deliver").await;
         let cut = lib.position();
-        consume(&mut view, &reader).await;
+        let page = view.follow(&reader, 1_048_576).await.unwrap();
+        assert_eq!((page.complete, page.items, page.paths), (true, 1, 1));
         let status = view.status().unwrap();
         assert!(status.ready && !status.verified);
         if encrypted(&lib) {
@@ -601,6 +602,29 @@ fn interrupted_delivery_only_withholds_rows_that_need_the_key() {
         assert_eq!(view.status().unwrap().preparing, 0);
         assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(5));
         assert_eq!(scalar(&view, "SELECT count(*) FROM assets"), V::Integer(3));
+
+        // Remove the only path, consume that replacement, then add the
+        // same object lifetime back. Its local ID is now inactive.
+        let evening = "SELECT id FROM assets WHERE title='Evening'";
+        let original = scalar(&view, evening);
+        change(&mut db, "DELETE FROM album_assets WHERE asset_id=x'30'");
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        consume(&mut view, &reader).await;
+        assert_eq!(
+            scalar(&view, "SELECT count(*) FROM assets WHERE title='Evening'"),
+            V::Integer(0)
+        );
+        change(
+            &mut db,
+            "INSERT INTO album_assets VALUES(x'01',x'30',4,'Family only')",
+        );
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        lib.checkpoint().await.unwrap();
+        let page = view.follow(&reader, 1_048_576).await.unwrap();
+        assert!(page.complete && page.verified);
+        assert_eq!((page.items, page.paths), (1, 1));
+        assert_eq!(scalar(&view, evening), original);
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(5));
     })
 }
 

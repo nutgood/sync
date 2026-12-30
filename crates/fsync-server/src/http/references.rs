@@ -162,7 +162,11 @@ async fn attest(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
 fn feed_request(st: &AppState, a: &Authed, follow: bool) -> ApiResult<(Follow, Option<u16>)> {
     if let Ok(request) = body::<FollowWithReferences>(st, a) {
         if request.version != VERSION
-            && !(follow && request.version == FollowWithReferences::ADDITIONS)
+            && !(follow
+                && matches!(
+                    request.version,
+                    FollowWithReferences::ADDITIONS | FollowWithReferences::PREPARING
+                ))
         {
             return Err(ApiError::invalid("unsupported reference page format"));
         }
@@ -174,8 +178,8 @@ fn feed_request(st: &AppState, a: &Authed, follow: bool) -> ApiResult<(Follow, O
 async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     let (d, version) = feed_request(&st, &a, true)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
-        if version == Some(FollowWithReferences::ADDITIONS) {
-            references::follow_additions(&st, tx, &a.principal, &d)
+        if let Some(v) = version.filter(|v| *v != VERSION) {
+            references::follow_additions(&st, tx, &a.principal, &d, v)
         } else {
             references::follow(&st, tx, &a.principal, &d, version.is_some())
         }

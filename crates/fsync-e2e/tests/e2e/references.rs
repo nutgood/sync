@@ -2212,6 +2212,191 @@ fn added_links_renew_an_aging_cursor_even_if_every_poll_brings_a_photo() {
 }
 
 #[test]
+fn added_links_keep_the_view_while_a_new_photo_waits_for_delivery() {
+    use fsync_e2e::{Action, Matcher};
+    use fsync_proto::{from_slice, references::FollowWithReferences};
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        let old = device(&env, "older").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest, &old]).await;
+        old.net
+            .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
+                let mut doc: fsync_proto::api::InstanceDocument =
+                    serde_json::from_slice(&resp.body).unwrap();
+                doc.limits.shared_ref_additions = Some(FollowWithReferences::ADDITIONS);
+                resp.body = serde_json::to_vec(&doc).unwrap();
+                Action::Done
+            });
+        let old = old.restart(&env).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Family").await.unwrap();
+        let one = lib.create(b"One").await.unwrap();
+        lib.link(policy, &album, &one, b"First", vec![])
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = reader.subscribe(None, [family]).await.unwrap();
+        let big = 1_048_576;
+        assert!(reader.follow(&mut view, big).await.unwrap().verified);
+        let legacy = old.sync.reference_library(lib.scope()).unwrap();
+        let mut prior = legacy.subscribe(None, [family]).await.unwrap();
+        assert!(legacy.follow(&mut prior, big).await.unwrap().verified);
+        let two = lib.create(b"Two").await.unwrap();
+        let draft = lib
+            .prepare_link(policy, &album, &two, b"Second", vec![])
+            .await
+            .unwrap();
+        lib.authorize(&draft).await.unwrap();
+        let page = reader.follow(&mut view, big).await.unwrap();
+        assert_eq!(view.stored_pages(), 2);
+        assert!(page.complete && !page.verified);
+        assert_eq!((page.items, page.paths), (1, 1));
+        drop(view);
+        let mut view = reader.subscribe(None, [family]).await.unwrap();
+        let catalog = view.catalog().unwrap();
+        assert_eq!(catalog.links.len(), 2);
+        assert!(catalog.objects[&one.id].content.is_some());
+        assert_eq!(catalog.objects[&two.id].content.is_none(), encrypted(&lib));
+        // V2 still requires a snapshot if delivery is incomplete.
+        let calls = crate::util::capture(&old.net, Matcher::any("/v1/references/follow"));
+        let page = legacy.follow(&mut prior, big).await.unwrap();
+        assert_eq!(
+            from_slice::<FollowWithReferences>(&calls.borrow()[0].body)
+                .unwrap()
+                .version,
+            FollowWithReferences::ADDITIONS
+        );
+        assert_eq!(page.items, if encrypted(&lib) { 2 } else { 1 });
+        lib.submit(draft).await.unwrap();
+        lib.checkpoint().await.unwrap();
+        let delivery = reader.follow(&mut view, big).await.unwrap();
+        assert!(delivery.complete && delivery.verified);
+        assert!(delivery.items <= 1);
+        let catalog = view.catalog().unwrap();
+        assert!(catalog.objects[&two.id].content.is_some());
+        assert_eq!(catalog.links.len(), 2);
+        if encrypted(&lib) {
+            // The pending photo's delivery and a different addition
+            // arrive in the same poll interval. Neither may be lost.
+            let three = lib.create(b"Three").await.unwrap();
+            let draft = lib
+                .prepare_link(policy, &album, &three, b"Third", vec![])
+                .await
+                .unwrap();
+            lib.authorize(&draft).await.unwrap();
+            assert_eq!(reader.follow(&mut view, big).await.unwrap().items, 1);
+            assert!(view.catalog().unwrap().objects[&three.id].content.is_none());
+            lib.submit(draft).await.unwrap();
+            let four = lib.create(b"Four").await.unwrap();
+            lib.link(policy, &album, &four, b"Fourth", vec![])
+                .await
+                .unwrap();
+            assert_eq!(follow(&reader, &mut view, big).await, (4, 4, 1));
+            let catalog = view.catalog().unwrap();
+            assert!(catalog.objects[&three.id].content.is_some());
+            assert!(catalog.objects[&four.id].content.is_some());
+        }
+    });
+}
+
+#[test]
+fn added_links_replace_the_view_when_a_batch_cannot_account_for_every_change() {
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let travel = space(&owner, "Trips", &[&guest]).await;
+        let hidden = space(&owner, "Private", &[]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let home = lib.collection(family, b"Home").await.unwrap();
+        let trips = lib.collection(travel, b"Trips").await.unwrap();
+        let other = lib.collection(hidden, b"Personal").await.unwrap();
+        let secret = lib.create(b"Personal photo").await.unwrap();
+        let one = lib.create(b"One").await.unwrap();
+        lib.link(policy, &home, &one, b"First", vec![])
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = Subscription::new(reader.scope(), None, [family, travel]);
+        let big = 1_048_576;
+        view.poll_with(&reader, big, |_| Ok::<_, fsync_client::Error>(()))
+            .await
+            .unwrap();
+        for round in 0..4u8 {
+            let next = lib.create(&[round]).await.unwrap();
+            match round {
+                0 => {
+                    lib.update(&secret, b"Private edit").await.unwrap();
+                }
+                1 => {
+                    lib.link(policy, &other, &secret, b"Hidden", vec![])
+                        .await
+                        .unwrap();
+                }
+                2 => {
+                    lib.link(policy, &trips, &next, b"Trip", vec![])
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    owner
+                        .sync
+                        .space_by_id(travel)
+                        .await
+                        .unwrap()
+                        .remove_member(guest.account())
+                        .await
+                        .unwrap();
+                    owner.flush().await;
+                    lib.refresh().await.unwrap();
+                }
+            }
+            lib.link(policy, &home, &next, b"New", vec![])
+                .await
+                .unwrap();
+            let mut suspended = false;
+            let page = view
+                .poll_guarded(
+                    &reader,
+                    big,
+                    || {
+                        suspended = true;
+                        Ok(())
+                    },
+                    |p| {
+                        assert!(p.replace && !p.added_links, "round {round}");
+                        Ok::<_, fsync_client::Error>(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(suspended && page.complete);
+            let catalog = view.catalog().unwrap();
+            let visible = usize::from(round) + 2;
+            assert_eq!(catalog.objects.len(), visible);
+            assert!(!catalog.objects.contains_key(&secret.id));
+            assert_eq!(catalog.links.len(), visible + usize::from(round == 2));
+            assert_eq!(catalog.collections.contains_key(&trips.id), round != 3);
+        }
+    });
+}
+
+#[test]
 fn added_links_require_negotiation_and_respect_the_collection_filter() {
     use fsync_client::HttpResponse;
     use fsync_e2e::{Action, Matcher, Pre};
@@ -2265,7 +2450,7 @@ fn added_links_require_negotiation_and_respect_the_collection_filter() {
             }))
         });
         assert_eq!(follow(&reader, &mut view, big).await, (2, 2, 1));
-        assert_eq!(versions(), [FollowWithReferences::ADDITIONS, VERSION]);
+        assert_eq!(versions(), [FollowWithReferences::PREPARING, VERSION]);
         lib.link(policy, &other, &new, b"Other", vec![])
             .await
             .unwrap();
@@ -2288,7 +2473,7 @@ fn added_links_require_negotiation_and_respect_the_collection_filter() {
                     serde_json::from_slice(&resp.body).unwrap();
                 assert_eq!(
                     doc.limits.shared_ref_additions.take(),
-                    Some(FollowWithReferences::ADDITIONS)
+                    Some(FollowWithReferences::PREPARING)
                 );
                 resp.body = serde_json::to_vec(&doc).unwrap();
                 Action::Done

@@ -605,6 +605,7 @@ impl Scan<'_> {
         c: &mut Cursor,
         page: &mut Page,
         budget: usize,
+        require_ready: bool,
     ) -> ApiResult<()> {
         // Allow room for the frame array's length prefix to grow.
         let mut bytes = page.to_cbor().len() + 2;
@@ -626,8 +627,8 @@ impl Scan<'_> {
             for (k, v) in rows {
                 left -= 1;
                 if let Some(frame) = self.frame(tx, c, &k, &v, first_ready).or_else(hidden)? {
-                    if page.kind == FeedKind::AddedLinks && c.stage == 2 && !self.usable {
-                        // A pending delivery must take the normal snapshot path.
+                    if require_ready && c.stage == 2 && !self.usable {
+                        // A version 2 reader needs a snapshot for this delivery.
                         return Ok(());
                     }
                     let size = frame.to_cbor().len();
@@ -716,7 +717,7 @@ pub fn follow(
 
 enum Mode {
     Follow,
-    Additions,
+    Additions(u16),
     Compact,
 }
 
@@ -725,8 +726,9 @@ pub(crate) fn follow_additions(
     tx: &mut dyn WriteTx,
     p: &Principal,
     q: &Follow,
+    version: u16,
 ) -> ApiResult<Page> {
-    follow_inner(state, tx, p, q, Mode::Additions, true)
+    follow_inner(state, tx, p, q, Mode::Additions(version), true)
 }
 
 /// Rebuild a complete subscriber's local journal under unchanged authority.
@@ -841,8 +843,8 @@ fn follow_inner(
                 });
             }
             if !unchanged
-                && matches!(mode, Mode::Additions)
-                && let Some(page) = c.added_page(tx, &req, &lib, budget)?
+                && let Mode::Additions(version) = mode
+                && let Some(page) = c.added_page(tx, &req, &lib, budget, version)?
             {
                 return Ok(page);
             }
@@ -896,12 +898,7 @@ fn follow_inner(
             renewal,
         },
     };
-    let kind = if c.delta.is_some() {
-        FeedKind::Delta
-    } else {
-        FeedKind::Snapshot
-    };
-    let mut page = c.page(tx, &req, &lib, budget, reuse, kind)?;
+    let mut page = c.page(tx, &req, &lib, budget, reuse, None)?;
     page.cursor = c.issue(tx)?;
     Ok(page)
 }
@@ -913,6 +910,7 @@ impl Cursor {
         req: &Request<'_>,
         lib: &Library,
         budget: usize,
+        version: u16,
     ) -> ApiResult<Option<Page>> {
         let Some(added) = self.additions(tx, lib)? else {
             return Ok(None);
@@ -934,13 +932,13 @@ impl Cursor {
             ack: false,
             ..self.clone()
         };
-        let mut page = match next.page(tx, req, lib, budget, true, FeedKind::AddedLinks) {
+        let mut page = match next.page(tx, req, lib, budget, true, Some(version)) {
             Ok(page) => page,
             Err(e) if e.code() == &ErrorCode::BatchTooLarge => return Ok(None),
             Err(e) => return Err(e),
         };
-        // A filtered, partial or still-preparing page cannot prove that
-        // no removal intervened. Fall back before issuing any cursor.
+        // A filtered or partial page cannot prove that no removal
+        // intervened. Fall back before issuing any cursor.
         let paths = page
             .frames
             .iter()
@@ -1039,8 +1037,15 @@ impl Cursor {
         lib: &Library,
         budget: usize,
         reuse: bool,
-        kind: FeedKind,
+        additions: Option<u16>,
     ) -> ApiResult<Page> {
+        let kind = if additions.is_some() {
+            FeedKind::AddedLinks
+        } else if self.delta.is_some() {
+            FeedKind::Delta
+        } else {
+            FeedKind::Snapshot
+        };
         let id = self.library;
         let checkpoint = (self.part == 0
             && self.published == lib.published
@@ -1081,7 +1086,13 @@ impl Cursor {
             records: reuse.then(PageRecords::default),
             expires: self.expires,
         };
-        scan.fill(tx, self, &mut page, budget)?;
+        scan.fill(
+            tx,
+            self,
+            &mut page,
+            budget,
+            additions == Some(FollowWithReferences::ADDITIONS),
+        )?;
         self.expires = scan.expires;
         let caught_up = self.cut == lib.cut && self.published == lib.published;
         page.done = self.stage == COMPLETE && caught_up;
