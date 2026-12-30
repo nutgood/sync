@@ -6,6 +6,10 @@ use futures::channel::{mpsc, oneshot};
 
 type Request = (Rc<SpaceCell>, oneshot::Sender<Result<(), Error>>);
 
+// C-18.11. A socket can outlive several sessions and a notice can be lost
+// without a disconnect. Check again during an existing space-list refresh.
+const RESET_RECHECK_MS: u64 = 3_600_000;
+
 // A catch-up can hold the space mutex while waiting for HTTP. Drive these
 // requests alongside the entire session, including any handler waiting for
 // that mutex. Sleeping retries consume no request slots. When a session
@@ -38,7 +42,7 @@ where
         polling: BTreeSet::new(),
         backoffs: BTreeMap::new(),
         redirected: BTreeSet::new(),
-        checked_reset: false,
+        reset_checked_at: None,
     };
     pulls.refresh().await?;
     // Either side can finish first. The session can release its senders
@@ -66,7 +70,7 @@ pub(super) struct Pulls<'a> {
     polling: BTreeSet<SpaceId>,
     backoffs: BTreeMap<SpaceId, Backoff>,
     redirected: BTreeSet<SpaceId>,
-    checked_reset: bool,
+    reset_checked_at: Option<u64>,
 }
 
 pub(super) async fn list(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
@@ -126,7 +130,7 @@ impl<'a> Pulls<'a> {
         if kind == "reset_started" {
             // Keep this connection alive on failure, but retry the account
             // read at the next refresh even if we have no remembered date.
-            self.checked_reset = result.is_ok();
+            self.reset_checked_at = result.ok().map(|_| self.inner.now_ms());
         }
     }
 
@@ -146,11 +150,19 @@ impl<'a> Pulls<'a> {
         // start or cancellation of a reset. Long polls have no notices.
         // After a failed check, keep syncing and retry on the next refresh.
         let check_reset = {
+            let age = self
+                .reset_checked_at
+                .and_then(|at| inner.now_ms().checked_sub(at));
             let status = inner.status.borrow();
-            !self.checked_reset || !status.realtime || status.reset_at_ms.is_some()
+            !status.realtime
+                || status.reset_at_ms.is_some()
+                || age.is_none_or(|ms| ms >= RESET_RECHECK_MS)
         };
         if check_reset {
-            self.checked_reset = crate::account::onboard::me(inner).await.is_ok();
+            self.reset_checked_at = crate::account::onboard::me(inner)
+                .await
+                .ok()
+                .map(|_| inner.now_ms());
         }
         let listed = list(inner)
             .await?
@@ -290,6 +302,7 @@ impl<'a> Pulls<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::Event;
     use crate::store::memory::MemoryStore;
     use crate::testing::flows::{open, problem_resp, report_reset, server, signed_up};
 
@@ -318,6 +331,53 @@ mod tests {
                 assert_eq!(sync.status().reset_at_ms, at);
                 previous = at;
             }
+            Ok(())
+        }))
+        .unwrap();
+    }
+
+    #[test]
+    fn a_live_connection_recovers_a_missing_reset_notice() {
+        let srv = server();
+        let sync = open(&srv, &MemoryStore::new(), "travel@example.org", "laptop");
+        signed_up(&sync);
+        let inner = &*sync.inner;
+        inner.update_status(|s| s.realtime = true);
+        let (sync, srv) = (&sync, &srv);
+        pollster::block_on(super::run(inner, |mut pulls| async move {
+            // Another device starts a reset. The socket stays up but its
+            // notification never arrives, so there is no failed read to retry.
+            let at = 1_900_000_000_000;
+            report_reset(srv, Some(at));
+            let mut events = sync.events();
+            let before = srv.state.borrow().log.len();
+            let reads = || {
+                srv.state.borrow().log[before..]
+                    .iter()
+                    .filter(|(_, path)| path.ends_with("/me"))
+                    .count()
+            };
+            srv.clock.advance(3_600_000 - 1);
+            pulls.refresh().await?;
+            assert_eq!(reads(), 0);
+            srv.clock.advance(1);
+            pulls.refresh().await?;
+            assert_eq!(reads(), 1);
+            assert_eq!(sync.status().reset_at_ms, Some(at));
+            assert!(std::iter::from_fn(|| events.try_next()).any(
+                |e| matches!(e, Event::ResetStarted { effective_at_ms } if effective_at_ms == at)
+            ));
+
+            // While a date is known, catch a missed cancellation at the
+            // next ordinary refresh. That confirmation starts a new hour.
+            report_reset(srv, None);
+            srv.clock.advance(super::SPACE_LIST_REFRESH_MS);
+            pulls.refresh().await?;
+            assert_eq!(reads(), 2);
+            assert_eq!(sync.status().reset_at_ms, None);
+            srv.clock.advance(super::SPACE_LIST_REFRESH_MS);
+            pulls.refresh().await?;
+            assert_eq!(reads(), 2);
             Ok(())
         }))
         .unwrap();

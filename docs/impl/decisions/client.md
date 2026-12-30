@@ -3010,11 +3010,14 @@ does not repeat the alert. Cancellation clears the date and emits `StatusChanged
 If two responses overlap and disagree, the client checks the account again.
 
 Check on every connection. After a restart the client has forgotten the date,
-so it alerts the user again if a reset is still pending. Either notice may
-have been missed. Also check at each periodic space-list
-refresh while long polling, while a date is known or when the previous check failed.
-Long polling carries no reset notices. A failed check leaves the date alone and sync
-can continue.
+so it alerts the user again if a reset is still pending. While long polling,
+while a date is known or after a failed check, check again at each periodic
+space-list refresh. Long polling carries no reset notices.
+
+A live connection can also miss a notice without closing. When no date is
+known, check at the first space-list refresh after an hour has passed since
+the last successful check on this connection. A failed check leaves the
+date alone and sync can continue.
 
 **Mixed versions.**
 
