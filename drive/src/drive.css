@@ -275,6 +275,13 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
   .grid .thumb { width:calc(100% - 10px); margin:5px 5px 0; border-radius:8px; aspect-ratio:1.37 }
   .grid .file .kebab { bottom:12px }
   .kebab { right:1px }
+  /* In mixed results, keep the storage label clear of the menu's tap target. */
+  .grid .file:has(.privacy) .entry-line { padding-right:36px }
+  .grid .folder:has(.privacy) .entry-line { flex-direction:column; align-items:flex-start; padding:6px 9px 9px; gap:4px }
+  .grid .folder:has(.privacy) .folder-icon { height:30px; margin-left:25px }
+  .grid .folder:has(.privacy) .entry-name { max-width:100% }
+  .grid .folder:has(.privacy) .select-item { top:11px; left:9px; width:20px; height:20px }
+  .grid .folder:has(.privacy) .kebab { top:5px }
   .entry-sub { font-size:11px }
   .text-mini,.sheet-mini { font-size:7px }
   .text-mini b { margin-bottom:4px }

@@ -701,17 +701,20 @@ test("an admin offers a mount and the owner shares it with current and future us
   }
 });
 
-test("small screens identify the open space and label mixed search results individually", async ({page}) => {
+test("small screens identify the open space and label mixed search results individually", async ({browser}) => {
   const {drive, close} = await host();
+  const page = await browser.newPage({hasTouch:true});
   try {
     await readable(page, drive.origin);
+    await newFolder(page, "Receipts for 2026");
     await add(page, "Receipt.txt", "For the team");
     await button(page, "Unlock encrypted spaces").click();
     await finishSetup(page, true);
     await create(page, "Private records", true);
+    await newFolder(page, "Receipts for 2026");
     await add(page, "Receipt.txt", "For me");
     const privacy = page.locator(".privacy");
-    await page.setViewportSize({width:340, height:780});
+    await page.setViewportSize({width:320, height:780});
     await expect(privacy).toBeVisible();
     await expect(privacy).toHaveText("End-to-end encrypted");
     await button(page, "Open navigation").click();
@@ -724,14 +727,27 @@ test("small screens identify the open space and label mixed search results indiv
     const search = page.getByRole("searchbox");
     await search.fill("Receipt");
     await expect(open(page, "Receipt.txt")).toHaveCount(2);
+    await expect(open(page, "Receipts for 2026")).toHaveCount(2);
     await expect(page.locator(".heading .privacy")).toHaveCount(0);
     for (const layout of ["Grid view", "List view"]) {
-      await button(page, layout).click();
+      await button(page, layout).tap();
       for (const label of ["End-to-end encrypted", "Server-readable"]) {
-        const match = open(page,"Receipt.txt").filter({hasText:label});
-        await expect(match).toHaveAccessibleDescription(label);
-        await expect(match.locator(".privacy")).toBeVisible();
-        expect(await match.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+        for (const name of ["Receipts for 2026", "Receipt.txt"]) {
+          const match = open(page,name).filter({hasText:label});
+          await expect(match).toHaveAccessibleDescription(label);
+          const badge = match.locator(".privacy");
+          await expect(badge).toBeVisible();
+          expect(await match.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+          expect(await badge.evaluate(el => {
+            const entry = el.closest(".entry")!;
+            const card = entry.getBoundingClientRect();
+            const box = el.getBoundingClientRect();
+            const menu = entry.querySelector(".kebab")!.getBoundingClientRect();
+            return el.scrollWidth <= el.clientWidth &&
+              box.left >= card.left && box.right <= card.right && box.top >= card.top && box.bottom <= card.bottom &&
+              (box.right <= menu.left || box.top >= menu.bottom || box.bottom <= menu.top);
+          })).toBe(true);
+        }
       }
       expect(await page.locator(".scroller").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     }
@@ -744,5 +760,19 @@ test("small screens identify the open space and label mixed search results indiv
     await page.setViewportSize({width:1200, height:780});
     await expect(page.locator(".sidebar .privacy")).toBeVisible();
     await expect(privacy).toHaveText("Server-readable");
-  } finally { await close(); }
+    await page.setViewportSize({width:320, height:780});
+    await search.fill("Receipt");
+    await button(page, "Grid view").tap();
+    const folder = page.locator(".entry.folder").filter({hasText:"End-to-end encrypted"});
+    await folder.getByRole("checkbox").tap();
+    await expect(folder.getByRole("checkbox")).toBeChecked();
+    await button(page, "Clear selection").tap();
+    await folder.getByRole("button", {name:"More actions for Receipts for 2026"}).tap();
+    await choose(page, "Details");
+    await expect(dialog(page).locator(".privacy")).toHaveText("End-to-end encrypted");
+    await button(page, "Close").tap();
+    await folder.getByRole("button", {name:"Open Receipts for 2026"}).tap();
+    await expect(heading(page, "Receipts for 2026")).toBeVisible();
+    await expect(page.locator(".heading .privacy")).toHaveText("End-to-end encrypted");
+  } finally { await page.close(); await close(); }
 });
