@@ -392,6 +392,21 @@ test("a failed ZIP member leaves no partial archive and the next download succee
   } finally { await peer.close(); }
 });
 
+test("a reachable local server recovers without a browser online event",async({page,drive})=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"lake");
+  await sync(page);
+  await expect(page.locator(".storage")).not.toContainText("Checking space");
+  const status=page.locator("#sync-status");
+  await expect(status).toHaveText("Synced");
+  // A LAN can be reachable while the browser still reports no Internet.
+  // Do not send a matching online event or click Sync now.
+  await page.evaluate(()=>window.dispatchEvent(new Event("offline")));
+  await expect(status).toHaveText("Offline");
+  await expect(status).toHaveText("Synced",{timeout:10_000});
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
 test("a response from before a disconnect cannot clear the offline indicator",async({page,drive})=>{
   await inspectWorker(page);
   await page.addInitScript(()=>{

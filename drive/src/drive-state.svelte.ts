@@ -265,8 +265,24 @@ export class DriveState {
           void this.sync();
         }
       };
-      const disconnect = () => { this.disconnectedAt = transferTime(); };
-      const reconnect = () => { this.disconnectedAt = undefined; discover(); visible(); };
+      // A browser may report no Internet while a local Sync server is
+      // reachable. Try once after the network settles. Only a new response
+      // can clear the offline indicator if no online event arrives.
+      let networkCheck: ReturnType<typeof setTimeout> | undefined;
+      const disconnect = () => {
+        this.disconnectedAt = transferTime();
+        clearTimeout(networkCheck);
+        if (!viewer) networkCheck = setTimeout(() => {
+          if (!disposed && this.disconnectedAt !== undefined && document.visibilityState === "visible")
+            void this.sync();
+        }, 2500);
+      };
+      const reconnect = () => {
+        clearTimeout(networkCheck);
+        this.disconnectedAt = undefined;
+        discover();
+        visible();
+      };
       const unsubscribe = bridge.transfers.subscribe(traffic => {
         if (this.disconnectedAt !== undefined && traffic.lastConfirmedStart > this.disconnectedAt)
           this.disconnectedAt = undefined;
@@ -282,6 +298,7 @@ export class DriveState {
         off();
         clearTimeout(timer);
         clearTimeout(usageTimer);
+        clearTimeout(networkCheck);
         clearInterval(poll);
         removeEventListener("popstate",back);
         unsubscribe();
