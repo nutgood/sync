@@ -1042,3 +1042,43 @@ async fn benchmark_large_directory() {
     drop(users);
     host.clear().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_renews_an_overdue_reset_window() {
+    use crate::admin::actions::{Change, update};
+    use fsync_server::domain::accounts::RESET_DELAY_MS;
+
+    let host = Host::new(DatabaseConfig::default()).await;
+    let id = person_id(2);
+    let requested = NOW - 9 * 86_400_000;
+    host.write(move |tx| {
+        let mut row = person(2);
+        row.status = AccountStatus::Suspended;
+        row.reset_requested_ms = Some(requested);
+        row.reset_effective_ms = Some(requested + RESET_DELAY_MS);
+        account(tx, id, &row);
+    })
+    .await;
+    let _ = update(
+        State(host.admin.clone()),
+        Extension(Operator {
+            key: [1; 32],
+            label: "Operator".into(),
+        }),
+        Path(hex::encode(id)),
+        Json(Change::Restore),
+    )
+    .await
+    .unwrap();
+    let row = host
+        .read(move |tx, _| t::account::T.get(tx, &id))
+        .await
+        .unwrap();
+    assert_eq!(row.status, AccountStatus::Active);
+    assert_eq!(row.reset_requested_ms, Some(requested));
+    assert_eq!(row.reset_effective_ms, Some(NOW + RESET_DELAY_MS));
+    assert_eq!(
+        host.detail(id).await.unwrap()["user"]["resetAt"],
+        NOW + RESET_DELAY_MS
+    );
+}

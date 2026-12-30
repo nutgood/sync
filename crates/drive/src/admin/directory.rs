@@ -221,6 +221,8 @@ struct User {
     #[serde(serialize_with = "hex_owner")]
     owner: Option<Id>,
     status: AccountStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reset_at: Option<Ms>,
     revoked: bool,
     owner_suspended: bool,
     created: Ms,

@@ -60,6 +60,8 @@ Use **Refresh data** for new totals and search results. Individual accounts and 
 
 **End session** closes one connection's session. A device with a valid sign-in window can reconnect. **End sessions** also clears that window for the account and requires fresh sign-in. Services use independent keys and can reconnect automatically. **Block device** prevents a specific device from reconnecting. **Suspend** stops access for an account and its services. Restoring an account leaves device blocks and signed revocations in place.
 
+If the owner has requested a reset, their account page shows when they will lose access to their data. Suspending the account puts that reset on hold. When you restore access, the owner has at least seven days to cancel from a device with their primary key. Sync sends the new deadline to the verified email address and records it in the audit log.
+
 Server holds cannot retract previously downloaded copies, remove signed devices or recover encrypted keys. Use the account's own device and sharing controls for cryptographic revocation. The console displays operational metadata, including device and service labels. It has no file browser, password recovery or decryption key.
 
 ### Inspect one user’s namespaces

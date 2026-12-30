@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { loopbackPorts } from "./ports";
-import { credentials, diagnose, expect, Instance, register, test } from "./fixtures";
+import { credentials, diagnose, expect, inspectWorker, Instance, register, test } from "./fixtures";
 import { action, add, button, bytes, field, heading, newFolder, reloadDocument, screenshot, sync } from "./actions";
 import type { Detail, StorageSample, Summary, UserPage } from "../src/admin/api";
 
@@ -625,5 +625,38 @@ test("an operator can review and verify a space move and set future assignments"
     await owner.close();
     await drive.cleanup();
     rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test("a pending reset is visible and pauses while access is suspended",async ({browser,page})=>{
+  const {drive,key}=instance();
+  const owner=await browser.newPage();
+  try {
+    await drive.start();
+    await inspectWorker(owner);
+    const created=owner.context().waitForEvent("response",r=>new URL(r.url()).pathname==="/v1/identity/login" && r.request().method()==="POST");
+    await register(owner,drive.setup,"autumn");
+    const {token}=await (await created).json();
+    const started=await owner.request.post(drive.origin+"/v1/me/reset",{data:{id_token:token}});
+    expect(started.ok()).toBe(true);
+    await admin(page,drive,key);
+    await page.getByRole("navigation").getByRole("link",{name:"Users"}).click();
+    await page.getByRole("link",{name:"Details for autumn"}).click();
+    const message=page.locator(".op-profile .op-warning");
+    await expect(message).toContainText("Account reset pending");
+    await expect(message).toContainText(/On .+\d.+ the owner/);
+    await button(page,"Suspend").click();
+    await expect(page.getByRole("dialog")).toContainText("pause the account reset");
+    await button(page,"Confirm suspension").click();
+    await expect(message).toContainText("Account reset on hold");
+    await button(page,"Restore access").click();
+    await expect(page.getByRole("dialog")).toContainText(/reset scheduled for .+\d.+at least seven days/);
+    await screenshot(page,"admin-reset-hold");
+    await button(page,"Restore account").click();
+    await expect(message).toContainText("Account reset pending");
+    await expect(message).toContainText("cancel the reset");
+  } finally {
+    await owner.close();
+    await drive.cleanup();
   }
 });

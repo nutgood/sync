@@ -1725,7 +1725,10 @@ every account key it held" (SI-28).
 
 - Start: `reset_requested_ms = now`, `reset_effective_ms = now + 7*DAY` (idempotent while
   pending: return the existing pair). Effects: `NOTIFY reset_started` to the account's
-  connections, mail to the account email.
+  connections, mail to the verified account email.
+- Suspension takes a pending reset out of the deadline index. Restore keeps the original
+  request time, sets the deadline to `max(reset_effective_ms, now + 7*DAY)`, reindexes
+  it and records the audit event together. Repeat the start notifications after commit.
 - Cancel: primary-key holder; clears both fields; mail "reset cancelled". When a reset was
   pending, `NOTIFY reset_started` again in the same transaction. The kind is reused because
   devices only read `/v1/me` on it, and a new one could not be decoded by a replica that

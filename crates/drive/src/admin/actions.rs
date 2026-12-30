@@ -2,7 +2,7 @@
 //! live connections only after commit so retries cannot leak side effects.
 use axum::extract::Path;
 use fsync_server::{
-    WriteTx,
+    Effect, WriteTx,
     auth::session,
     hub::KillSelector,
     store::{
@@ -47,11 +47,11 @@ fn update_access(
     row: &mut AccountRow,
     change: &Change,
     now: Ms,
-) -> Result<(&'static str, String, Vec<KillSelector>)> {
+) -> Result<(&'static str, String, Vec<Effect>)> {
     if row.status == AccountStatus::Reset {
         return Err(bad("This account has been reset."));
     }
-    let mut kill = Vec::new();
+    let mut effects = Vec::new();
     let (action, detail) = match change {
         Change::Quota { bytes } => {
             if row.kind != AccountKind::Person
@@ -85,7 +85,7 @@ fn update_access(
                 row.status = AccountStatus::Suspended;
             }
             session::require_signin(tx, &id, None, now)?;
-            kill.push(KillSelector::Account(id));
+            effects.push(Effect::Kill(KillSelector::Account(id)));
             // Machines have independent session keys. End them as well when
             // putting their owner on hold, including the live WebSockets.
             if suspend
@@ -95,7 +95,7 @@ fn update_access(
                 for (account, reg) in chain.machines() {
                     if reg.revoked_n.is_none() {
                         session::require_signin(tx, &account.0, None, now)?;
-                        kill.push(KillSelector::Account(account.0));
+                        effects.push(Effect::Kill(KillSelector::Account(account.0)));
                     }
                 }
             }
@@ -112,11 +112,16 @@ fn update_access(
             }
         }
         Change::Restore => {
-            if row.status != AccountStatus::Suspended {
-                return Err(bad("Account is not suspended."));
-            }
-            row.status = AccountStatus::Active;
-            ("Restored account", "Removed the server hold".into())
+            effects = fsync_server::domain::accounts::restore_suspended(id, row, now)
+                .ok_or_else(|| bad("Account is not suspended."))?;
+            let detail = match row.reset_effective_ms {
+                Some(at) => format!(
+                    "Removed the server hold. Account reset scheduled for {}",
+                    fsync_server::ids::format_time(at)
+                ),
+                None => "Removed the server hold".into(),
+            };
+            ("Restored account", detail)
         }
         Change::BlockDevice { device } | Change::AllowDevice { device } => {
             let device = parse::<16>(device)?;
@@ -128,7 +133,7 @@ fn update_access(
             let block = matches!(change, Change::BlockDevice { .. });
             session::set_device_blocked(tx, &id, &device, block, now)?;
             if block {
-                kill.push(KillSelector::Device(id, device));
+                effects.push(Effect::Kill(KillSelector::Device(id, device)));
             }
             (
                 if block {
@@ -171,11 +176,11 @@ fn update_access(
             let (key, hash) = found.ok_or(MISSING)?;
             tables::session::T.delete(tx, &hash)?;
             tables::session_by_device::T.delete(tx, &key)?;
-            kill.push(KillSelector::Session(hash));
+            effects.push(Effect::Kill(KillSelector::Session(hash)));
             ("Ended session", "Revoked one session".into())
         }
     };
-    Ok((action, detail, kill))
+    Ok((action, detail, effects))
 }
 
 pub(super) async fn update(
@@ -191,7 +196,7 @@ pub(super) async fn update(
         .write_effects(move |tx| -> Result<_> {
             let now = state.now_ms();
             let mut row = tables::account::T.get(tx, &id)?.ok_or(MISSING)?;
-            let (action, detail, kill) = update_access(&state, tx, id, &mut row, &change, now)?;
+            let (action, detail, effects) = update_access(&state, tx, id, &mut row, &change, now)?;
             if matches!(
                 change,
                 Change::Quota { .. } | Change::Plan { .. } | Change::Suspend | Change::Restore
@@ -199,10 +204,7 @@ pub(super) async fn update(
                 tables::account::T.put(tx, &id, &row)?;
             }
             journal::Event::new(&op, now, action, Some(id), detail)?.record(tx)?;
-            Ok((
-                (),
-                kill.into_iter().map(fsync_server::Effect::Kill).collect(),
-            ))
+            Ok(((), effects))
         })
         .await?;
     admin.directory.invalidate();

@@ -937,6 +937,38 @@ pub async fn put_blob(state: &AppState, ctx: &SessionCtx, blob: Vec<u8>) -> ApiR
 // Reset (S-9.10.2, S-10.3.11, S-10.3.12)
 // ---------------------------------------------------------------------------------------
 
+fn reset_notices(account: [u8; 32], row: &AccountRow, effective: Ms) -> Vec<Effect> {
+    let mut effects = vec![Effect::notify(
+        account,
+        NotifyKind::ResetStarted,
+        hex::encode(account),
+    )];
+    if let Some(to) = verified_email(row) {
+        effects.push(Effect::Mail(messages::reset_started(
+            &to,
+            &crate::ids::format_time(effective),
+        )));
+    }
+    effects
+}
+
+/// Restore access only for a suspended account. The caller must save the row
+/// in the same transaction and dispatch the returned effects after commit.
+/// A suspended owner could not sign in to cancel a reset. Give them the full
+/// cancellation window again, without changing when the request was made.
+pub fn restore_suspended(account: [u8; 32], row: &mut AccountRow, now: Ms) -> Option<Vec<Effect>> {
+    if row.status != AccountStatus::Suspended {
+        return None;
+    }
+    row.status = AccountStatus::Active;
+    let Some(old) = row.reset_effective_ms else {
+        return Some(Vec::new());
+    };
+    let effective = old.max(now.saturating_add(RESET_DELAY_MS));
+    row.reset_effective_ms = Some(effective);
+    Some(reset_notices(account, row, effective))
+}
+
 /// `POST /v1/me/reset`: idempotent while pending.
 pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<ResetResponse> {
     let st = state.clone();
@@ -966,23 +998,14 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
                 receipt.json(tx, &response)?;
                 return Ok((response, vec![]));
             }
+            let effective = now.saturating_add(RESET_DELAY_MS);
             row.reset_requested_ms = Some(now);
-            row.reset_effective_ms = Some(now + RESET_DELAY_MS);
+            row.reset_effective_ms = Some(effective);
             tables::account::T.put(tx, &tables::account::key(&account), &row)?;
-            let mut effects = vec![Effect::notify(
-                account,
-                NotifyKind::ResetStarted,
-                hex::encode(account),
-            )];
-            if let Some(to) = verified_email(&row) {
-                effects.push(Effect::Mail(messages::reset_started(
-                    &to,
-                    &crate::ids::format_time(now + RESET_DELAY_MS),
-                )));
-            }
+            let effects = reset_notices(account, &row, effective);
             let response = ResetResponse {
                 requested_at: wire_time(now),
-                effective_at: wire_time(now + RESET_DELAY_MS),
+                effective_at: wire_time(effective),
             };
             receipt.json(tx, &response)?;
             Ok((response, effects))

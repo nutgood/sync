@@ -860,7 +860,7 @@ Authentication answers four separate questions: who the person is (OIDC), which 
 - **First sign-in.** With no account bound to the identity, the device creates its keys and the primary account key, writes account chain entry 0, binds the identity, and has the person save the master key (section 4.6).
 - **New device.** Sign-in plus an enrollment entry signed by an existing device, approved on the same machine or from another by QR code or short code. Sign-in alone never enrolls a device.
 - **Recovery.** The master key lets a new device take the primary key and enroll itself (section 4.6).
-- **Reset.** With no device and no master key, the person MAY reset the account: a new chain and new keys, with all earlier data unreadable. A reset takes effect after 7 days, notifies every device and the account’s email address, and can be cancelled by any primary-key holder. The instance records the reset time against the account.
+- **Reset.** With no device and no master key, the person MAY reset the account: a new chain and new keys, with all earlier data unreadable. A reset has a 7-day waiting period. It notifies every device and the account’s verified email address. Any primary-key holder can cancel it. Suspension puts the reset on hold. When access resumes, the instance MUST allow at least 7 more days for cancellation and notify the owner of the new date. The instance records the reset time against the account.
 - **Machine accounts** hold no OIDC identity. They open a session with the device signature alone; the instance checks that the account is registered and not revoked in its owner’s chain.
 - **Share links** authenticate read requests on their one space with the bearer token derived from the link secret (section 7.6).
 - The verified email claim is used for invitations (section 7.4) and display only.
@@ -1595,7 +1595,7 @@ interface MasterBlobPut { blob: B64 }
 
 ## `POST /v1/me/reset`
 
-Starts an account reset, for a person with no device and no master key. It takes effect 7 days later and notifies every device and the account’s email address. After that the identity is unbound, `POST /v1/accounts` creates a fresh account, and the old account’s spaces are deleted 30 days later.
+Starts an account reset, for a person with no device and no master key. The instance sets `effective_at` to 7 days after `requested_at` and notifies every device and the verified email address. A suspended account cannot reset. On restoration, the instance keeps `requested_at`, moves `effective_at` to at least 7 days after restoration and sends the notifications again. The current date is available from `GET /v1/me`. Once the reset takes effect, the identity is unbound, `POST /v1/accounts` creates a fresh account, and the old account’s spaces are deleted 30 days later.
 
 From then on `GET /v1/accounts/{account_id}/chain` with an ID token of that identity fails with `unauthorized` and the `type` `urn:fsync:error:unauthorized:account_reset`. Only this answer proves that the reset took effect. A device MUST NOT delete its keys because the time of a reset has passed or because another call was refused: the reset may have been cancelled, or access may be suspended.
 

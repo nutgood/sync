@@ -23,6 +23,8 @@
   const choices=[{name:"MiB",size:1024**2},{name:"GiB",size:1024**3},{name:"TiB",size:1024**4}] as const;
   const desired=$derived(isDefault ? (data?.user.planQuota??0) : Math.round((quota??0)*unit));
   const person=$derived(data?.user.kind==="person");
+  const resetHold=$derived(data?.user.resetAt==null ? "" :
+    "The reset scheduled for "+timestamp(data.user.resetAt)+" is on hold. After you restore access, the owner will have at least seven days to cancel it.");
   const locked=$derived(data?.user.revoked||data?.user.status==="reset");
   $effect(()=>{
     void summary.at;
@@ -68,7 +70,7 @@
       <div class="op-actions">
         {#if !locked}
           {#if u.status==="suspended"}
-            <Button icon={ShieldCheck} onclick={()=>prompt={title:"Restore access",description:"This account can sign in again. Device blocks and revoked keys stay in effect.",confirm:"Restore account",change:{action:"restore"}}}>Restore access</Button>
+            <Button icon={ShieldCheck} onclick={()=>prompt={title:"Restore access",description:"This account can sign in again. Device blocks and revoked keys stay in effect."+(resetHold?" "+resetHold:""),confirm:"Restore account",change:{action:"restore"}}}>Restore access</Button>
           {:else}
             <Button icon={LogOut} disabled={!person&&!u.sessions} onclick={()=>prompt={
               title:"End all sessions",description:person ?
@@ -77,7 +79,8 @@
               confirm:"End sessions",danger:true,change:{action:"endSessions"}}}>End sessions</Button>
             <Button icon={Ban} class="red" onclick={()=>prompt={
               title:"Suspend account",description:person?
-                "Stop sign-in and disconnect every device and owned service. Shared copies and stored files remain intact. This action is reversible." :
+                "Stop sign-in and disconnect every device and owned service. Shared copies and stored files remain intact. This action is reversible."+
+                (u.resetAt!=null?" This will also pause the account reset scheduled for "+timestamp(u.resetAt)+".":"") :
                 "Disconnect the service and prevent it from signing in. Access already granted by its owner will resume if you restore it.",
               confirm:"Confirm suspension",danger:true,change:{action:"suspend"}}}>Suspend</Button>
           {/if}
@@ -85,6 +88,15 @@
       </div>
     </div>
     <div class="op-id"><code>{u.id}</code><CopyButton class="small" label="Copy ID" text={u.id}/></div>
+    {#if u.resetAt!=null}
+      <div class="op-warning" role="status">
+        {#if u.status==="suspended"}
+          <span><strong>Account reset on hold.</strong> {resetHold}</span>
+        {:else}
+          <span><strong>Account reset pending.</strong> On {timestamp(u.resetAt)} the owner will lose access to their data. They can cancel the reset from a device with their primary key.</span>
+        {/if}
+      </div>
+    {/if}
     {#if data.owner}<p>Owner <a class="op-link" href={"#users/"+data.owner.id}><bdi>{data.owner.name}</bdi></a></p>{/if}
   </section>
 

@@ -257,6 +257,9 @@ impl<'a> Reader<'a> {
             kind: row.kind,
             owner: row.owner,
             status: row.status,
+            reset_at: row
+                .reset_effective_ms
+                .filter(|_| row.status != AccountStatus::Reset),
             revoked: false,
             owner_suspended: false,
             created: row.created_ms,

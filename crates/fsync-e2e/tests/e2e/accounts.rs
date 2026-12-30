@@ -633,6 +633,82 @@ fn reset_cancel_and_effect() {
     });
 }
 
+/// Time spent suspended cannot count towards a reset deadline. Exercise the
+/// maintenance index both when the owner intervenes and when no one does.
+#[test]
+fn reset_after_operator_hold() {
+    use fsync_server::domain::accounts::{RESET_DELAY_MS, restore_suspended};
+    use fsync_server::store::tables::{self, AccountStatus as Row};
+    use fsync_server::{Effect, StoreError};
+    use std::time::Duration;
+
+    run_local(async {
+        for cancel in [true, false] {
+            let env = TestEnv::default_env().await;
+            let alice = env.person("alice@example.org");
+            let a = env.account(&alice, "A", DeviceOpts::default()).await;
+            let account = a.account().0;
+            let first = a.sync.recovery().start_reset().await.unwrap();
+            a.net.set_offline(true);
+            env.advance(Duration::from_secs(86_400));
+            let server = env.server.server();
+            let state = server.state();
+            let held = state.now_ms();
+            fsync_server::run_write(state.meta.clone(), move |tx| {
+                let mut row = tables::account::T.get(tx, &account)?.unwrap();
+                row.status = Row::Suspended;
+                fsync_server::auth::session::require_signin(tx, &account, None, held)?;
+                tables::account::T.put(tx, &account, &row)?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+            env.advance(Duration::from_secs(8 * 86_400));
+            env.server.run_maintenance_once().await;
+
+            let now = state.now_ms();
+            let effective = now + RESET_DELAY_MS;
+            state.write_effects(move |tx| {
+                let mut row = tables::account::T.get(tx, &account)?.unwrap();
+                let effects = restore_suspended(account, &mut row, now).expect("still on hold");
+                assert_eq!(row.reset_effective_ms, Some(effective));
+                assert!(effects.iter().any(|e| matches!(e, Effect::Notify(id, _) if *id == account)));
+                assert!(effects.iter().any(|e| matches!(e, Effect::Mail(mail)
+                    if mail.to == "alice@example.org" && mail.text.contains(&fsync_server::ids::format_time(effective)))));
+                tables::account::T.put(tx, &account, &row)?;
+                Ok::<_, StoreError>(((), effects))
+            }).await.unwrap();
+            env.server.run_maintenance_once().await;
+            a.net.set_offline(false);
+            let reset = a.sync.me().await.expect("restored").reset.unwrap();
+            assert_eq!(reset.requested_at, first.requested_at);
+            assert_eq!(
+                reset.effective_at.0,
+                u64::try_from(effective / 1000).unwrap()
+            );
+
+            env.advance(Duration::from_secs(6 * 86_400));
+            env.server.run_maintenance_once().await;
+            assert!(a.sync.me().await.unwrap().reset.is_some());
+            if cancel {
+                a.sync.recovery().cancel_reset().await.unwrap();
+            }
+            env.advance(Duration::from_secs(2 * 86_400));
+            env.server.run_maintenance_once().await;
+            let row = fsync_server::run_read(state.meta.clone(), move |tx| {
+                tables::account::T.get(tx, &account)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(row.status, if cancel { Row::Active } else { Row::Reset });
+            if cancel {
+                assert_eq!(row.reset_effective_ms, None);
+            }
+        }
+    });
+}
+
 /// Regression for E-07 (C-18.11): after another device cancelled a reset, losing access past
 /// the old date locks this device without deleting its keys. It works again once access is
 /// restored, whether or not the cancellation reached it.
