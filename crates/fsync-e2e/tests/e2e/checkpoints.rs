@@ -441,9 +441,12 @@ async fn stored_position(
 
 async fn drive_recovery(reopen: bool) {
     let env = TestEnv::default_env().await;
-    // Drive sync explicitly so the returning replica stops at a known verified head.
+    // Foreground flushes also run the checkpoint timer. After the 91-day
+    // jump a short random delay could add a third checkpoint between the
+    // two this test publishes, and the returning device would retain it.
     let opts = DeviceOpts {
         compact_pages: true,
+        checkpoint_every_ms: u64::MAX,
         run: false,
         ..DeviceOpts::http_only()
     };

@@ -90,6 +90,8 @@ pub struct DeviceOpts {
     pub namespace: String,
     /// Checkpoint every this many batches (default 1000).
     pub checkpoint_every_batches: u64,
+    /// Time threshold for automatic checkpoints. Defaults to the SDK policy.
+    pub checkpoint_every_ms: u64,
     /// Invite completion policy (default `VerifiedOnly`).
     pub auto_complete: AutoComplete,
     /// Which spaces to follow.
@@ -107,6 +109,7 @@ impl Default for DeviceOpts {
             skew_ms: 0,
             namespace: NAMESPACE.into(),
             checkpoint_every_batches: 1000,
+            checkpoint_every_ms: SyncPolicy::default().checkpoint_every_ms,
             auto_complete: AutoComplete::VerifiedOnly,
             follow: Follow::Namespace,
             run: true,
@@ -191,6 +194,7 @@ impl TestEnv {
             default_confidentiality: Self::default_confidentiality(),
             compact_pages: opts.compact_pages,
             checkpoint_every_batches: opts.checkpoint_every_batches,
+            checkpoint_every_ms: opts.checkpoint_every_ms,
             auto_complete_invites: opts.auto_complete,
             follow: opts.follow,
             use_realtime: opts.realtime,
