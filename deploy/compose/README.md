@@ -47,7 +47,7 @@ FSYNC_SHUTDOWN_TIMEOUT_SECS=280
 SYNC_STOP_GRACE_PERIOD=300s
 ```
 
-Drive runs under Docker's init process. A container that is still waiting for its database stops at once.
+In a cluster, the HAProxy gateway uses the same two limits when it stops or restarts. Leave enough time for the gateway and the API containers to stop in sequence. Drive runs under Docker's init process. A container that is still waiting for its database stops at once.
 
 ### Upload limits
 

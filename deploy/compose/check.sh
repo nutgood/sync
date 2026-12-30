@@ -53,8 +53,9 @@ check '(.postgres.ports | not) and (.postgres.networks | keys == ["database"]) a
     any(.drive.volumes[]; .source == "objects" and .target == "/app/drive-data")'
 check '.drive.init and .drive.stop_grace_period == "1m0s" and
     .drive.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "40"'
-SYNC_STOP_GRACE_PERIOD=10m FSYNC_SHUTDOWN_TIMEOUT_SECS=580 render
-check '.drive.stop_grace_period == "10m0s" and .drive.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "580"'
+SYNC_STOP_GRACE_PERIOD=10m FSYNC_SHUTDOWN_TIMEOUT_SECS=580 render \
+    -f deploy/compose/split.yaml -f deploy/compose/s3.yaml -f deploy/compose/cluster.yaml
+check 'all(.drive, .gateway; .stop_grace_period == "10m0s" and .environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "580")'
 docker compose --project-name sync-check --env-file "$tmp/example" -f compose.drive.yaml config --format json >"$tmp/config"
 check '.drive.init and .drive.stop_grace_period == "1m0s" and
     .drive.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "40"'
@@ -138,6 +139,8 @@ check '(.drive.ports | not) and .drive.deploy.replicas == 3 and
     .drive.environment.FSYNC_CLUSTER == "true" and
     .drive.environment.FSYNC_S3_ENDPOINT == "https://objects.example.org" and
     .gateway.environment.SYNC_API_REPLICAS == "3" and
+    .gateway.stop_grace_period == "1m0s" and
+    .gateway.environment.FSYNC_SHUTDOWN_TIMEOUT_SECS == "40" and
     .gateway.ports[0].host_ip == "127.0.0.1" and
     (.gateway.networks | has("database") | not) and
     (.["drive-web"].networks | has("database") | not) and
