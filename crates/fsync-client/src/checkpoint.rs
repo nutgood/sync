@@ -24,6 +24,7 @@ use fsync_tree::checkpoint::{self, CheckpointRoot};
 use fsync_tree::{OpPos, StateParts, TreeState, tree_keys};
 
 use crate::config::PAGE_CACHE_BYTES;
+use crate::document::history::{self, Scope};
 use crate::error::{Error, TamperCheck, TamperReport};
 use crate::events::Event;
 use crate::host::{BlobKind, WriteBatch};
@@ -423,6 +424,7 @@ async fn adopt(
                     cp_id: c.info.manifest_id,
                     epoch: c.epoch,
                 }),
+                Scope::Base,
             )
             .await?;
         } else {
@@ -728,10 +730,8 @@ async fn install(
     rec.tree_last = None;
     rec.pending_docs = Vec::new();
     let mut b = WriteBatch::default();
-    if !rules::current(inner, cell).await? {
-        let folded = crate::document::fold::Fold::default();
-        crate::document::history::keep_replaced(inner, cell, &tree.state, &folded, &mut b).await?;
-    }
+    let folded = crate::document::fold::Fold::default();
+    history::keep_replaced(inner, cell, &tree.state, &folded, Scope::Base, &mut b).await?;
     for t in [table::DEV_SEQ, table::TREE_OVERLAY, table::BATCH_LOG] {
         for (k, _) in inner.db.scan_prefix(t, &s.0).await? {
             b.delete(t, k);
@@ -1055,13 +1055,15 @@ fn future_compact_version_neither_rebases_nor_objects() {
 /// Rebase (C-11.2, C-12.2 step 7, C-12.3): the verified tree becomes checkpoint `(seq, m)`
 /// plus the retained tail `(seq, space.seq]` folded onto it; `tree_base`, the overlay rows,
 /// `tree_last` and `batch_log` rows `<= seq` change in one commit. The base may
-/// also be the one it had, to fold the tail again (C-12.5).
+/// also be the one it had, to fold the tail again (C-12.5). `scope` says where the
+/// result can differ from the stored tree if that is not known to be equal.
 async fn rebase(
     inner: &Inner,
     cell: &SpaceCell,
     st: &mut SpaceState,
     mut t: VerifiedTree,
     base: Option<TreeBase>,
+    scope: Scope,
 ) -> Result<(), Error> {
     let s = cell.id;
     let mut rec = cell.rec();
@@ -1069,8 +1071,8 @@ async fn rebase(
     let base_seq = base.map_or(0, |b| b.seq);
     let documents = fold(inner, cell, &view, &mut t.state, base_seq, rec.seq).await?;
     let mut b = WriteBatch::default();
-    if !rules::current(inner, cell).await? {
-        crate::document::history::keep_replaced(inner, cell, &t.state, &documents, &mut b).await?;
+    if !rules::current(inner, cell).await? || scope == Scope::Base {
+        history::keep_replaced(inner, cell, &t.state, &documents, scope, &mut b).await?;
     }
     documents.persist(&mut b, s);
     b.delete_range(
@@ -1165,7 +1167,9 @@ pub(crate) async fn process(
                         cp_id: body.manifest_id,
                         epoch: keys.epoch,
                     };
-                    rebase(inner, cell, st, VerifiedTree { state }, Some(base)).await?;
+                    // Verified against a replay, so nothing differs.
+                    let tree = VerifiedTree { state };
+                    rebase(inner, cell, st, tree, Some(base), Scope::Suffix).await?;
                 }
                 Verdict::Bad(why) => object(inner, cell, n, &why).await?,
                 Verdict::Skip => return Ok(false),

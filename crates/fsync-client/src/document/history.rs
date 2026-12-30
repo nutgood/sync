@@ -1,6 +1,7 @@
 //! A grant without history cuts all Loro dependencies at the signed log
 //! anchor. Only the old members applying the log see the input to this step.
 //! New members bootstrap from a checkpoint of the fresh images.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use fsync_document::Replica;
@@ -150,14 +151,17 @@ fn replaced_key(space: SpaceId, node: NodeId, state: &[u8]) -> Vec<u8> {
     [&space.0[..], &node.0, &[4], state].concat()
 }
 
-/// Whether `next` still has every change of the `old` replica, so that
-/// nothing is lost by replacing it.
-fn contains(next: &Replica, old: &snapshot::Stored) -> Result<bool, Error> {
-    let Some(prior) = super::verdict(Replica::restore_accepted(&old.snapshot, old.state.0))? else {
-        // These rules no longer open it. Keep the bytes.
-        return Ok(false);
+/// Whether replacing the `old` replica by `next` loses nothing that someone
+/// could read. Being unable to tell never blocks the replacement: a private
+/// copy too many does no harm.
+fn contains(next: &Replica, old: &snapshot::Stored) -> bool {
+    let Ok(prior) = Replica::restore_accepted(&old.snapshot, old.state.0) else {
+        return false;
     };
-    Ok(super::verdict(next.version_hash(&prior.content().frontier))? == Some(old.state.0))
+    let (now, before) = (next.content(), prior.content());
+    let same = now.runs == before.runs && now.fields == before.fields && now.items == before.items;
+    let empty = before.runs.is_empty() && before.fields.is_empty() && before.items.is_empty();
+    same || empty || next.version_hash(&before.frontier) == Ok(old.state.0)
 }
 
 /// Another build accepted changes which these rules reject. The shared
@@ -182,62 +186,97 @@ async fn keep(
     Ok(())
 }
 
+/// Which documents of the stored tree its replacement can differ in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The base stays. Only the log after it is judged again.
+    Suffix,
+    /// Another checkpoint takes the place of the base, possibly one by a
+    /// device that judged earlier changes differently.
+    Base,
+}
+
+/// The document of `next` as this fold produced it, or as its tree names it.
+/// `None` if there is none, or if this device cannot open it now.
+async fn replica_in<'a>(
+    inner: &Inner,
+    cell: &SpaceCell,
+    node: NodeId,
+    record: &NodeRecord,
+    folded: &'a super::fold::Fold,
+) -> Result<Option<(Cow<'a, Replica>, bool)>, Error> {
+    if let Some(replica) = folded.replica(node) {
+        return Ok(Some((Cow::Borrowed(replica), false)));
+    }
+    let Some(doc) = &record.doc else {
+        return Ok(None);
+    };
+    match snapshot::verified(inner, cell, node, doc).await {
+        Ok((replica, fetched)) => Ok(Some((Cow::Owned(replica), fetched))),
+        Err(e) if e.is_document_stop() || crate::checkpoint::rules::missing(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Compare the documents of the stored tree with those of `next`, which is
 /// about to replace it, and add what must survive to the same commit. Reads
-/// the stored overlay only, because the pages of its base may be released.
+/// local rows only, because the pages of the old base may be released.
 pub(crate) async fn keep_replaced(
     inner: &Inner,
     cell: &SpaceCell,
     next: &TreeState<ClientPages>,
     folded: &super::fold::Fold,
+    scope: Scope,
     out: &mut WriteBatch,
 ) -> Result<(), Error> {
     let s = cell.id;
-    let corrupt = |e: String| Error::Store(StoreError::Corrupt(format!("overlay: {e}")));
-    for (key, value) in inner.db.scan_prefix(table::TREE_OVERLAY, &s.0).await? {
-        let Ok(Key::Node(node)) = keys::parse(&key[16..]) else {
-            continue;
-        };
-        let Some(record) = decode_overlay_value(&value).map_err(|e| corrupt(e.to_string()))? else {
-            continue;
-        };
-        let record = NodeRecord::decode(&record).map_err(|e| corrupt(e.to_string()))?;
-        let Some(old) = record.doc else {
-            continue;
-        };
-        let now = next.record(node).await.map_err(terr)?.and_then(|r| r.doc);
-        if now.as_ref().is_some_and(|d| d.state == old.state) {
-            continue;
-        }
-        // Content that never reached this device cannot be lost here.
-        let Some(old) = inner
-            .db
-            .get_rec::<snapshot::Stored>(table::DOCUMENT, &snapshot::key(s, node))
-            .await?
-            .filter(|row| row.state.0 == old.state)
-        else {
-            continue;
-        };
-        let fetched;
-        let replica = match (folded.replica(node), &now) {
-            (Some(replica), _) => Some(replica),
-            (None, None) => None,
-            (None, Some(doc)) => match snapshot::verified(inner, cell, node, doc).await {
-                Ok((replica, _)) => {
-                    // Reading this document must keep working offline.
-                    snapshot::persist(out, s, node, &replica);
-                    fetched = replica;
-                    Some(&fetched)
+    match scope {
+        Scope::Suffix => {
+            let corrupt = |e: String| Error::Store(StoreError::Corrupt(format!("overlay: {e}")));
+            for (key, value) in inner.db.scan_prefix(table::TREE_OVERLAY, &s.0).await? {
+                let Ok(Key::Node(node)) = keys::parse(&key[16..]) else {
+                    continue;
+                };
+                let Some(record) =
+                    decode_overlay_value(&value).map_err(|e| corrupt(e.to_string()))?
+                else {
+                    continue;
+                };
+                let record = NodeRecord::decode(&record).map_err(|e| corrupt(e.to_string()))?;
+                // Content that never reached this device cannot be lost here.
+                if let Some(doc) = record.doc
+                    && let Some(old) = inner
+                        .db
+                        .get_rec::<snapshot::Stored>(table::DOCUMENT, &snapshot::key(s, node))
+                        .await?
+                        .filter(|row| row.state.0 == doc.state)
+                {
+                    keep_document(inner, cell, next, folded, node, &old, out).await?;
                 }
-                Err(e) if crate::checkpoint::rules::missing(&e) => None,
-                Err(e) => return Err(e),
-            },
-        };
-        if match replica {
-            Some(replica) => !contains(replica, &old)?,
-            None => true,
-        } {
-            keep(inner, out, s, node, &old).await?;
+            }
+        }
+        Scope::Base => {
+            // One row can be 4 MB. Do not hold all of them at once.
+            let end = crate::store::prefix_end(&s.0);
+            let mut from = s.0.to_vec();
+            loop {
+                let rows = inner
+                    .db
+                    .scan(table::DOCUMENT, &from, end.as_deref(), 8)
+                    .await?;
+                let Some((last, _)) = rows.last() else {
+                    break;
+                };
+                from = [last, &[0][..]].concat();
+                for (key, value) in rows {
+                    let node = key.get(16..).and_then(NodeId::from_bytes);
+                    // A damaged row holds nothing to save. Reading the
+                    // document later fetches its verified snapshot.
+                    if let (Some(node), Ok(old)) = (node, from_slice(&value)) {
+                        keep_document(inner, cell, next, folded, node, &old, out).await?;
+                    }
+                }
+            }
         }
     }
     // A replay also writes the private copies of a history break again.
@@ -262,13 +301,41 @@ pub(crate) async fn keep_replaced(
         if new.state == old.state {
             continue;
         }
-        let kept = match super::verdict(Replica::restore_accepted(&new.snapshot, new.state.0))? {
-            Some(replica) => contains(&replica, &old)?,
-            None => false,
-        };
+        let kept = Replica::restore_accepted(&new.snapshot, new.state.0)
+            .is_ok_and(|replica| contains(&replica, &old));
         if !kept {
             keep(inner, out, s, node, &old).await?;
         }
+    }
+    Ok(())
+}
+
+async fn keep_document(
+    inner: &Inner,
+    cell: &SpaceCell,
+    next: &TreeState<ClientPages>,
+    folded: &super::fold::Fold,
+    node: NodeId,
+    old: &snapshot::Stored,
+    out: &mut WriteBatch,
+) -> Result<(), Error> {
+    let record = next.record(node).await.map_err(terr)?;
+    if record.as_ref().is_some_and(|r| {
+        // Someone erased this document from Trash. Do not bring it back.
+        crate::trash::discarded(r) || r.doc.as_ref().is_some_and(|d| d.state == old.state.0)
+    }) {
+        return Ok(());
+    }
+    let replica = match &record {
+        Some(record) => replica_in(inner, cell, node, record, folded).await?,
+        None => None,
+    };
+    if let Some((replica, true)) = &replica {
+        // Reading this document must keep working offline.
+        snapshot::persist(out, cell.id, node, replica);
+    }
+    if replica.is_none_or(|(replica, _)| !contains(&replica, old)) {
+        keep(inner, out, cell.id, node, old).await?;
     }
     Ok(())
 }

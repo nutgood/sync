@@ -461,6 +461,106 @@ fn a_document_stop_while_verifying_a_checkpoint_is_shown_and_retried() {
     assert_eq!(cell.rec().tree_base.map(|b| b.seq), Some(cp.seq));
 }
 
+/// The server released every checkpoint but this one, and the log up to it.
+fn retain_only(srv: &FakeServer, space: &Space, cp: &crate::CheckpointInfo) {
+    let kept = cp.keyring_n;
+    srv.set_tamper(move |req, resp| {
+        if req.url.ends_with("/checkpoints") {
+            let mut list: fsync_proto::api::Checkpoints =
+                serde_json::from_slice(&resp.body).unwrap();
+            list.checkpoints.retain(|c| c.keyring_n == kept);
+            resp.body = serde_json::to_vec(&list).unwrap();
+        }
+    });
+    srv.truncate(&space.id(), cp.seq + 1);
+}
+
+/// Another device judged an edit differently and wrote its own checkpoint.
+/// The edit is below the base here, so no replay ever looks at it again.
+#[test]
+fn text_in_a_released_base_stays_readable_when_its_replacement_lacks_it() {
+    for truncated in [false, true] {
+        let (srv, _store, sync, space) = laptop();
+        let doc = block_on(space.doc("/plan")).unwrap();
+        let same = block_on(space.doc("/same")).unwrap();
+        type_text(&doc, "one");
+        type_text(&same, "untouched");
+        block_on(sync.flush()).unwrap();
+        let phone = second_device(&srv, &sync, USER);
+        let there = block_on(phone.space_by_id(space.id())).unwrap();
+        type_text(&doc, "two ");
+        let update = queued(&space);
+        block_on(sync.flush()).unwrap();
+        let released = block_on(space.checkpoint_now()).unwrap();
+        assert_eq!(position(&space).1, Some(released.seq));
+
+        test_reject(update);
+        block_on(phone.flush()).unwrap();
+        assert_eq!(position(&there).2, [released.keyring_n]);
+        type_text(&block_on(there.doc("/same")).unwrap(), "still ");
+        let kept = block_on(there.checkpoint_now()).unwrap();
+        test_reject(Vec::new());
+        assert_eq!(text(&there, "/plan"), "one");
+        if !truncated {
+            // This device saw the log, but not the checkpoint.
+            let seen = (space.id(), kept.keyring_n);
+            sync.inner.ckpt_seen.borrow_mut().insert(seen);
+            block_on(sync.flush()).unwrap();
+            assert!(position(&space).0 >= kept.seq);
+            sync.inner.ckpt_seen.borrow_mut().clear();
+        }
+        assert!(is_current(&space));
+        assert_eq!(text(&space, "/plan"), "two one");
+        retain_only(&srv, &space, &kept);
+        block_on(sync.flush()).unwrap();
+        assert_eq!(position(&space).1, Some(kept.seq), "{truncated}");
+        assert_eq!(text(&space, "/plan"), "one");
+        assert_eq!(state_hash(&space), state_hash(&there));
+
+        srv.set_intercept(|r| panic!("a local version used the network: {}", r.url));
+        assert_eq!(block_on(doc.tags()).unwrap(), ["Before update"]);
+        let old = block_on(doc.at_tag("Before update")).unwrap();
+        assert_eq!(old.text(), "two one");
+        // The replacement has everything that this device had here.
+        assert_eq!(text(&space, "/same"), "still untouched");
+        assert_eq!(block_on(same.tags()).unwrap(), Vec::<String>::new());
+        srv.set_intercept(|_| None);
+    }
+}
+
+/// The comparison only decides about a private copy. It cannot stop a space.
+#[test]
+fn an_old_copy_that_does_not_open_is_kept_and_does_not_block_the_rebuild() {
+    let (srv, store, sync, space) = laptop();
+    let doc = block_on(space.doc("/plan")).unwrap();
+    type_text(&doc, "one");
+    block_on(sync.flush()).unwrap();
+    let long = "two ".repeat(50_000);
+    type_text(&doc, &long);
+    let update = queued(&space);
+    block_on(sync.flush()).unwrap();
+    as_older_build(&space);
+    drop((doc, sync));
+    test_reject(update);
+    let sync = open(&srv, &store, USER, "laptop");
+    let space = block_on(sync.space_by_id(space.id())).unwrap();
+    {
+        // Enough for the document without the long edit only.
+        let _small = fsync_document::test_memory_budget(100_000);
+        assert!(matches!(
+            block_on(async { space.doc("/plan").await?.read().await }),
+            Err(Error::DocumentMemory)
+        ));
+        block_on(sync.flush()).unwrap();
+        assert!(is_current(&space));
+        assert_eq!(text(&space, "/plan"), "one");
+    }
+    test_reject(Vec::new());
+    let doc = block_on(space.doc("/plan")).unwrap();
+    let old = block_on(doc.at_tag("Before update")).unwrap();
+    assert_eq!(old.text(), long + "one");
+}
+
 /// A build without the cost limit let one history grow past anything this one
 /// writes, and it is the base now. New edits end there, not the whole sync.
 #[test]

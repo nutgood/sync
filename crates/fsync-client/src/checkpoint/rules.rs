@@ -6,6 +6,7 @@
 //! checkpoints. A small row names the rules and the exact tree they produced.
 
 use super::{base_state, rebase};
+use crate::document::history::Scope;
 use crate::error::Error;
 use crate::events::Event;
 use crate::host::{StoreError, WriteBatch};
@@ -186,7 +187,8 @@ async fn rebuild(inner: &Inner, cell: &SpaceCell, st: &mut SpaceState) -> Result
         return Ok(());
     }
     let state = base_state(inner, cell).await?;
-    rebase(inner, cell, st, VerifiedTree { state }, rec.tree_base).await?;
+    let tree = VerifiedTree { state };
+    rebase(inner, cell, st, tree, rec.tree_base, Scope::Suffix).await?;
     inner.emit(Event::SpaceUpdated {
         space: cell.id,
         seq: rec.seq,
