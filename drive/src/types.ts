@@ -240,6 +240,7 @@ export type CallMap = {
   wait: [None, Phase];
   recover: [{ key: string }, Phase];
   devices: [None, Devices];
+  cancelReset: [None, void];
   approve: [{ request: PairRequest; key: PairKey }, void];
   decline: [{ request: string }, void];
   revoke: [{ device: Id }, { unrotated: number; withoutHolder?: number; incomplete: number; unrecoverable?: number }];

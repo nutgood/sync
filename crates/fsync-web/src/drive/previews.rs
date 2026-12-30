@@ -51,7 +51,7 @@ impl Drive {
             return miss;
         }
         if publish {
-            let AccountStatus::Ready { account_id, .. } = self.device()?.account_status() else {
+            let AccountStatus::Ready { account_id, .. } = self.device()?.device_status() else {
                 return Err(Error::NoAccount);
             };
             if head.author != account_id {

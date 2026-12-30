@@ -61,7 +61,7 @@ impl Drive {
         let AccountStatus::Ready {
             account_id: owner_id,
             ..
-        } = owner.account_status()
+        } = owner.device_status()
         else {
             return Err(Error::NoAccount);
         };
@@ -326,7 +326,7 @@ impl Drive {
         let AccountStatus::Ready {
             account_id: owner_id,
             ..
-        } = owner.account_status()
+        } = owner.device_status()
         else {
             return Err(Error::NoAccount);
         };

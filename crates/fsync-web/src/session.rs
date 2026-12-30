@@ -10,16 +10,17 @@ pub(crate) fn status(s: &Status) -> Value {
     json!({"online":s.online, "realtime":s.realtime, "pending":s.pending_batches,
            "bytes":s.pending_bytes, "blocked":s.blocked.len(), "faults":s.faulted.len(),
            "updateRequired":s.update_required, "waitingForMemory":s.waiting_for_memory,
-           "documentErrors":s.document_errors, "storageFull":s.storage_full})
+           "documentErrors":s.document_errors, "storageFull":s.storage_full,
+           "resetAt":s.reset_at_ms})
 }
 
 pub(crate) async fn phase(s: &Sync) -> Result<Value, Error> {
-    if s.account_status() == AccountStatus::NoAccount
+    if s.device_status() == AccountStatus::NoAccount
         && let SignUpOutcome::AccountExists { .. } = s.sign_up().await?
     {
         return Ok(json!({"phase":"newDevice"}));
     }
-    match s.account_status() {
+    match s.device_status() {
         AccountStatus::MasterKeyUnconfirmed { .. } => {
             let key = s.master_key_ceremony().ok_or(Error::Rng)?;
             Ok(json!({"phase":"backup", "text":key.text, "groups":key.ask_groups}))
@@ -31,9 +32,7 @@ pub(crate) async fn phase(s: &Sync) -> Result<Value, Error> {
             account_id,
             device_id,
         } => Ok(json!({"phase":"ready", "account":account_id, "device":device_id})),
-        AccountStatus::Reset { .. } => Err(Error::InvalidArgument(
-            "An account reset is pending.".into(),
-        )),
+        AccountStatus::Reset { .. } => unreachable!("device status excludes reset notices"),
         AccountStatus::NoAccount => Err(Error::NoAccount),
     }
 }
@@ -41,7 +40,7 @@ pub(crate) async fn phase(s: &Sync) -> Result<Value, Error> {
 /// Wait for another device to approve this one and return the key it was given. A tab
 /// that asks after another one finished the same request gets the result as well.
 pub(crate) async fn approval(s: &Sync) -> Result<KeyChoice, Error> {
-    if matches!(s.account_status(), AccountStatus::Ready { .. }) && !s.plaintext_only() {
+    if matches!(s.device_status(), AccountStatus::Ready { .. }) && !s.plaintext_only() {
         return Ok(match s.holds_primary_key().await? {
             true => KeyChoice::Primary,
             false => KeyChoice::Own,

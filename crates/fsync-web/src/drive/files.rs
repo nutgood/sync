@@ -11,7 +11,7 @@ const PAGE: usize = 128;
 
 impl Drive {
     fn star_field(&self) -> Option<String> {
-        match self.device().ok()?.account_status() {
+        match self.device().ok()?.device_status() {
             AccountStatus::Ready { account_id, .. } => {
                 Some(format!("{}{account_id}", super::STAR_PREFIX))
             }
@@ -46,7 +46,7 @@ impl Drive {
                 )
             }
             Session::Device(sync) => {
-                let AccountStatus::Ready { account_id, .. } = sync.account_status() else {
+                let AccountStatus::Ready { account_id, .. } = sync.device_status() else {
                     return Err(Error::NoAccount);
                 };
                 let mut spaces = vec![];

@@ -152,6 +152,13 @@ every tab. These calls then reject, as for a declined request.
 fails with a temporary error. It still refuses a device that the server
 rejects, and Sync repeats the check once the server responds.
 
+A pending account reset leaves enrolled browsers ready to sync. Show the
+date in `(await sync.status()).resetAt` and watch status events for changes.
+The value is in Unix milliseconds. It is `null` when no reset is known.
+A device with the primary account key can call `await sync.cancelReset()`
+before that date. Keep drafts until the server confirms a completed reset
+or device removal. A failed sign-in alone does not prove either.
+
 Check `error.name` to decide what to do about a failure.
 
 | `error.name` | Meaning |

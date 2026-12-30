@@ -13,7 +13,7 @@
   import { message } from "./bridge";
   import { load, outdated, OutdatedError } from "./release";
   import Outdated from "./Outdated.svelte";
-  import { short } from "./common";
+  import { date, short } from "./common";
   import { canText, download, downloadZip, samples } from "./content";
   import { DriveState } from "./drive-state.svelte";
   import { anchor, type MenuAnchor, type Order } from "./library";
@@ -526,6 +526,12 @@
       <div class="scroller" bind:this={root}>
         <main class="drive-body">
           {#if $outdated}<Outdated tabs={$tabs} {link}/>{/if}
+          {#if !link && status?.resetAt}
+            <div class="notice error banner" role="alert">
+              <span>Your account will reset on {date(status.resetAt, true)}. You’ll lose access to your files.</span>
+              <button class="text-button" onclick={() => show({kind:"devices"})}>Review reset</button>
+            </div>
+          {/if}
           {#if library && loc.library}
             {#if drive.error}
               <div class="notice error banner" role="alert">
@@ -713,7 +719,7 @@
     {/if}
     {#if dialog?.kind === "createSpace"}<SpaceDialog {...act} {drive} unlock={()=>show({kind:"unlock"})}/>
     {:else if dialog?.kind === "unlock"}<VaultSetup {...act}/>
-    {:else if dialog?.kind === "devices"}<DeviceDialog {...act} {account}/>
+    {:else if dialog?.kind === "devices"}<DeviceDialog {...act} {account} resetAt={status?.resetAt}/>
     {:else if dialog?.kind === "sync" && syncSpace}<SyncDialog {...act} {spaces} space={syncSpace} {status} paused={drive.paused} summary={statusMessage} traffic={$transfers}/>
     {:else if dialog?.kind === "apps" && appSpace}
       {#key appSpace.id}<AppData {...act} space={appSpace} selection={dialog.database} {status}/>{/key}

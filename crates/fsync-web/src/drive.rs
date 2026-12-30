@@ -382,6 +382,7 @@ enum Command {
         key: String,
     },
     Devices,
+    CancelReset,
     Approve {
         request: Box<EnrollmentRequest>,
         key: KeyChoice,
@@ -784,7 +785,7 @@ impl Drive {
                 // A page refresh may reopen an existing device, never enroll
                 // or create one. Check server-side removal before exposing data.
                 let s = self.device()?;
-                if !matches!(s.account_status(), AccountStatus::Ready { .. })
+                if !matches!(s.device_status(), AccountStatus::Ready { .. })
                     || s.devices().removed().await?
                 {
                     return Err(Error::InvalidArgument(
@@ -796,13 +797,13 @@ impl Drive {
             Begin => {
                 let s = self.device()?;
                 if matches!(
-                    s.account_status(),
+                    s.device_status(),
                     AccountStatus::Ready { .. } | AccountStatus::NoAccount
                 ) && s.devices().removed().await?
                 {
                     return Ok(json!({"phase":"removed"}));
                 }
-                if s.account_status() == AccountStatus::NoAccount
+                if s.device_status() == AccountStatus::NoAccount
                     && s.space_policy()?.allow_plaintext
                     && let Some(options) = s.sign_in_options().await?
                     && options.existing_home.unwrap_or(options.policy.home)
@@ -902,7 +903,7 @@ impl Drive {
             }
             Recover { key } => {
                 let sync = self.device()?;
-                if sync.account_status() != AccountStatus::NoAccount {
+                if sync.device_status() != AccountStatus::NoAccount {
                     return Err(Error::InvalidArgument(
                         "This browser is already registered.".into(),
                     ));
@@ -912,6 +913,7 @@ impl Drive {
                 sync.recover(key.trim()).await?;
                 return self.phase().await;
             }
+            CancelReset => self.device()?.recovery().cancel_reset().await?,
             Devices => {
                 let devices = self.device()?.devices();
                 let all = devices.list_with_services().await?;
@@ -1023,7 +1025,7 @@ impl Drive {
                 self.services.borrow_mut().clear();
                 let sync = self.device()?;
                 if matches!(
-                    sync.account_status(),
+                    sync.device_status(),
                     AccountStatus::Ready { .. } | AccountStatus::MasterKeyUnconfirmed { .. }
                 ) {
                     sync.sign_out().await?;

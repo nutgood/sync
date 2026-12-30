@@ -2978,8 +2978,11 @@ clock are never evidence. Another device may have cancelled the reset, and a sus
 account, ended sessions or an outage give the same plain `unauthorized`. The kind also
 clears a device that restarted or was offline and never learned the date.
 
-**The remembered date** is only what `AccountStatus::Reset` reports. It is in memory. Every
-`GET /v1/me` sets or clears it, and a change emits `StatusChanged`. While one is remembered,
+**The remembered date** is available in `Status::reset_at_ms`. The account view
+reports `AccountStatus::Reset` while a reset is pending. Use `Sync::device_status()`
+for enrollment decisions. An enrolled device can keep syncing and a primary holder
+can cancel the reset. The date is kept in memory. Every `GET /v1/me` sets or clears
+it, and a change emits `StatusChanged`. While one is remembered,
 the client asks again on each connect and space-list refresh, since a notification can be
 lost and long polling has none.
 

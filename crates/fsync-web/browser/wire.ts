@@ -23,6 +23,8 @@ export type Status = {
   documentErrors?: string[];
   /** Local storage has no room left. Sync is paused and the worker will retry. */
   storageFull?: boolean;
+  /** Scheduled account reset in Unix milliseconds. Null when none is pending. */
+  resetAt?: number | null;
 };
 export type WriteId = { space: string; intent: string };
 export type Receipt = WriteId & { bytes: number; pendingBytes: number };

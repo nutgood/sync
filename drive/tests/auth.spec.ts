@@ -160,3 +160,25 @@ test("losing the first session reply resumes recovery key setup without another 
   expect(sessions).toBeGreaterThan(1);
   expect({accounts,invitations}).toEqual({accounts:1,invitations:1});
 });
+
+test("an enrolled browser can still open Drive and cancel a scheduled reset", async ({drive, page}) => {
+  await inspectWorker(page);
+  const created = page.context().waitForEvent("response", r => new URL(r.url()).pathname === "/v1/identity/login" && r.request().method() === "POST");
+  await register(page, drive.setup, "reset-test");
+  const {token} = await (await created).json();
+  // This server, identity and replica live only for this test.
+  const reset = await page.request.post(drive.origin + "/v1/me/reset", {data: {id_token: token}});
+  expect(reset.ok()).toBe(true);
+  await page.reload();
+  await expect(heading(page, "My drive")).toBeVisible();
+  const review = button(page, "Review reset");
+  await expect(review).toBeVisible();
+  await review.click();
+  await expect(page.getByText(/Account reset scheduled for/)).toBeVisible();
+  await screenshot(page, "cancel-reset");
+  await button(page, "Cancel account reset").click();
+  await expect(review).toHaveCount(0);
+  await page.reload();
+  await expect(heading(page, "My drive")).toBeVisible();
+  await expect(review).toHaveCount(0);
+});

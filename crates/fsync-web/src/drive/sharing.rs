@@ -46,7 +46,7 @@ impl Drive {
     pub(super) async fn sharing(&self, cmd: Command) -> Result<Value, Error> {
         use Command::*;
         let sync = self.device()?;
-        let AccountStatus::Ready { account_id, .. } = sync.account_status() else {
+        let AccountStatus::Ready { account_id, .. } = sync.device_status() else {
             return Err(Error::NoAccount);
         };
         match cmd {

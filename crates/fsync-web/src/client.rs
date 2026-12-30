@@ -148,6 +148,7 @@ enum Command {
     },
     RequestEnrollment,
     CancelEnrollment,
+    CancelReset,
     AwaitEnrollment,
     Enrollments,
     Approve {
@@ -397,7 +398,7 @@ impl BrowserClient {
 
     /// Reads the local marker only. An existing identity is not checked here.
     async fn is_removed(&self) -> Result<bool, Error> {
-        Ok(self.sync.account_status() == AccountStatus::NoAccount
+        Ok(self.sync.device_status() == AccountStatus::NoAccount
             && self.sync.devices().removed().await?)
     }
 
@@ -415,8 +416,8 @@ impl BrowserClient {
         let s = &self.sync;
         match request {
             Begin => {
-                let established = matches!(s.account_status(), AccountStatus::Ready { .. });
-                if established || s.account_status() == AccountStatus::NoAccount {
+                let established = matches!(s.device_status(), AccountStatus::Ready { .. });
+                if established || s.device_status() == AccountStatus::NoAccount {
                     let mut events = s.events();
                     match s.devices().removed().await {
                         Ok(true) => return Ok(json!({"phase":"removed"})),
@@ -477,13 +478,17 @@ impl BrowserClient {
                 Ok(Value::Null)
             }
             Recover { key } => {
-                if s.account_status() != AccountStatus::NoAccount {
+                if s.device_status() != AccountStatus::NoAccount {
                     return Err(Error::InvalidArgument(
                         "This browser is already registered.".into(),
                     ));
                 }
                 s.recover(key.trim()).await?;
                 state(s).await
+            }
+            CancelReset => {
+                s.recovery().cancel_reset().await?;
+                Ok(Value::Null)
             }
             Status => Ok(status(&s.status())),
             Flush { space: Some(id) } => {

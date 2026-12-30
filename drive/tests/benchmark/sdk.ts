@@ -38,7 +38,22 @@ export async function openAccount(page: Page, storage?: StorageTarget) {
       await window.example.sync.flush();
       return id;
     });
-    return {...host, open, space};
+    // A fresh sign-in on the disposable identity can request a reset even
+    // while the original browser is closed. The token stays in the page.
+    const requestReset = () => page.evaluate(async ({origin, credential}) => {
+      const login = await fetch(origin + "/v1/identity/login", {
+        method: "POST", credentials: "omit", redirect: "error", headers: {"content-type": "application/json"},
+        body: JSON.stringify({username: "sample", credential}),
+      });
+      if (!login.ok) throw new Error("Example sign in failed (" + login.status + ")");
+      const {token} = await login.json();
+      const result = await fetch(origin + "/v1/me/reset", {
+        method: "POST", credentials: "omit", redirect: "error", headers: {"content-type": "application/json"},
+        body: JSON.stringify({id_token: token}),
+      });
+      if (!result.ok) throw new Error("Example reset failed (" + result.status + ")");
+    }, {origin: host.link.origin, credential});
+    return {...host, open, space, requestReset};
   } catch (error) {
     await host.cleanup();
     throw error;

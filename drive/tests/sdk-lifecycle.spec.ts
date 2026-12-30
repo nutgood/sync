@@ -416,6 +416,39 @@ test("a missing sign-in is distinct from a cancelled request and from a broken c
   } finally { await cleanup(); }
 });
 
+test("a pending reset leaves an enrolled browser ready to sync and cancel it", async ({devices}) => {
+  const {page, peer} = devices;
+  const {requestReset, open, cleanup} = await openDevices(page, peer);
+  try {
+    await page.evaluate(async () => {
+      const {sync, space} = window.example;
+      await space.put("/before", new Blob(["saved"]));
+      await sync.flush();
+      await sync.close();
+    });
+    await requestReset();
+    expect(await open(page)).toBe("ready");
+    const when = await page.evaluate(async () => {
+      await window.example.select();
+      const {sync, space} = window.example;
+      await space.put("/during", new Blob(["still working"]));
+      return (await sync.flush()).resetAt;
+    });
+    expect(when).toBeGreaterThan(Date.now());
+    await visible(page, ["before", "during"], 10_000);
+    await visible(peer, ["before", "during"], 10_000);
+    await page.evaluate(() => window.example.sync.cancelReset());
+    for (const tab of [page, peer]) {
+      await expect.poll(() => tab.evaluate(async () => (await window.example.sync.status()).resetAt)).toBeNull();
+    }
+    await page.evaluate(() => window.example.sync.close());
+    expect(await open(page)).toBe("ready");
+    expect(await page.evaluate(async () => (await window.example.sync.status()).resetAt)).toBeNull();
+  } finally {
+    await cleanup();
+  }
+});
+
 test("a removed device exports pending writes, refuses enrollment and starts over once cleared", async ({devices, browserName}) => {
   test.skip(browserName !== "chromium", "Requires routing dedicated worker requests");
   const {page, peer} = devices;

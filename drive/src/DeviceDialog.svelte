@@ -8,12 +8,12 @@
   import Spinner from "./ui/Spinner.svelte";
   import Pairing from "./Pairing.svelte";
   import { DialogTask } from "./dialogTask.svelte";
-  import { short } from "./common";
+  import { date, short } from "./common";
   import { message } from "./bridge";
   import type { Devices, PairKey, PairRequest } from "./types";
   import type { SheetProps } from "./content";
 
-  let { bridge, account, close, success, changed }: SheetProps & { account: string } = $props();
+  let { bridge, account, close, success, changed, resetAt }: SheetProps & { account: string; resetAt?: number | null } = $props();
   let devices = $state.raw<Devices>();
   let revoke = $state.raw<Devices["known"][number]>();
   const task = new DialogTask();
@@ -40,6 +40,13 @@
       changed();
       await load();
     });
+  }
+
+  async function cancelReset() {
+    await bridge.call("cancelReset");
+    success("Account reset cancelled");
+    changed();
+    close();
   }
 
   async function remove() {
@@ -73,6 +80,17 @@
       <Button class="danger" disabled={task.busy} onclick={() => task.run(remove)}>Remove device</Button>
     </div>
   {:else}
+    {#if resetAt}
+      <div class="notice error" role="alert">
+        <strong>Account reset scheduled for {date(resetAt, true)}</strong>
+        <p>You’ll lose access to your files on that date. Cancel the reset to keep your account and files.</p>
+        {#if devices?.canRemove}
+          <Button disabled={task.busy} onclick={() => task.run(cancelReset)}>Cancel account reset</Button>
+        {:else if devices}
+          <p>Open Drive on a device with the primary account key to cancel the reset.</p>
+        {/if}
+      </div>
+    {/if}
     <div class="section-line"><h3>Pairing requests</h3>
       <IconButton label="Refresh devices" disabled={task.busy} onclick={() => task.run(load)}><RefreshCw size={16}/></IconButton>
     </div>

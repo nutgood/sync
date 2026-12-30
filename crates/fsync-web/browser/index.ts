@@ -440,6 +440,8 @@ export async function openSync(options: Options) {
     decline: ({enrollmentId}: Pick<Enrollment, "enrollmentId">) => call<null>("decline", {request: enrollmentId}),
     recover: (key: string) => phase("recover", {key}),
     status: () => call<Status>("status"),
+    /** Cancel a pending reset from a device with the primary account key. */
+    cancelReset: () => call<null>("cancelReset"),
     /** Drive the outbox to completion or a blocked write. Check the returned status. */
     flush: () => call<Status>("flush"),
     retry: () => call<null>("retry"),
