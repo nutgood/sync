@@ -139,9 +139,24 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
     await scrape(1);
     const publicReply = await request.get(api + "/metrics");
     expect((await publicReply.text()).includes("fsync_admitted ")).toBe(false);
-    env.SYNC_API_REPLICAS = "3";
-    up();
-    await healthy(3);
+    const invite = await request.post(admin + "/invitations", {headers, data:{hours:1, label:"Cluster test"}});
+    expect(invite.ok()).toBe(true);
+    const link = (await invite.json()).url;
+    expect(link.startsWith(site + "/#setup=")).toBe(true);
+    const page = await browser.newPage();
+    const recovery = await register(page, link, "casey");
+    await test.step("add two APIs while a Drive tab is subscribed", async () => {
+      const gateway = () => compose("ps", "--status", "running", "--quiet", "gateway");
+      const original = gateway();
+      expect(original).not.toBe("");
+      await expect.poll(async () => (await scrape(1))("fsync_realtime_subscriptions"),
+        {timeout:30000}).toBeGreaterThan(0);
+      env.SYNC_API_REPLICAS = "3";
+      up();
+      expect(gateway()).toBe(original);
+      await healthy(3);
+      expect((await scrape(3))("fsync_realtime_subscriptions")).toBeGreaterThan(0);
+    });
     async function collected(count: number) {
       // DNS discovery and scrape intervals are independent. A stopped target
       // may take two further scrapes to disappear from the query.
@@ -153,12 +168,6 @@ test("split Drive survives losing the elected API behind HAProxy", async ({brows
       }, {timeout:90000, intervals:[500,1000,2500]}).toBe(String(count));
     }
     await test.step("Prometheus sees all three API processes and one worker leader", () => collected(3));
-    const invite = await request.post(admin + "/invitations", {headers, data:{hours:1, label:"Cluster test"}});
-    expect(invite.ok()).toBe(true);
-    const link = (await invite.json()).url;
-    expect(link.startsWith(site + "/#setup=")).toBe(true);
-    const page = await browser.newPage();
-    const recovery = await register(page, link, "casey");
     const files: [string,Buffer][] = [
       ["Before handoff.bin", randomBytes(7_300_007)], ["After handoff.bin", randomBytes(1_250_017)],
     ];

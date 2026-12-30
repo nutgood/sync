@@ -153,7 +153,11 @@ sync_cluster up -d --wait
 sync_cluster ps
 ```
 
-The API listens on host loopback port 8080 and Drive on 8081 by default. Change `SYNC_API_REPLICAS` and rerun `sync_cluster up -d --wait` to resize the server pool and gateway together. Check **API replicas** in Sync admin for a single maintenance leader. Do not scale just the `drive` service. For prebuilt [pinned images](../images/README.md) set `SYNC_API_IMAGE` and `DRIVE_WEB_IMAGE` and use `--no-build` in place of `--build`.
+The API listens on host loopback port 8080 and Drive on 8081 by default. Change `SYNC_API_REPLICAS` and rerun `sync_cluster up -d --wait` to resize the API pool. Docker DNS tells the running gateway which replicas are available. Connections to a replica you remove may reconnect. Check **API replicas** in Sync admin for a single maintenance leader.
+
+HAProxy can route to 32 API replicas by default. If you plan to run more, set `SYNC_GATEWAY_SLOTS` to at least your highest planned replica count before you start. Changing the slot count replaces the gateway. Schedule that change for a maintenance window. Until the old gateway finishes draining, new connections can fail for up to `FSYNC_SHUTDOWN_TIMEOUT_SECS` seconds.
+
+For prebuilt [pinned images](../images/README.md) set `SYNC_API_IMAGE` and `DRIVE_WEB_IMAGE` and use `--no-build` in place of `--build`.
 
 Budget the pool size plus two dedicated connections per clustered API, or plus one for a single server. Leave additional connections for operators, restarts and backups. For a new large database, `FSYNC_DATABASE_PARTITIONS` can pin the layout. Set `SYNC_PG_LOCKS_PER_TX` to at least `4 × partitions + 32` for a partitioned database. Read [the sizing guidance](../../docs/postgresql.md#size-the-metadata-tables) before provisioning. The default is a single partition.
 
@@ -312,4 +316,4 @@ DRIVE_TEST_COMPOSE_TAG=local ./drive.sh test-compose \
   tests/compose-postgres.smoke.ts tests/compose-cluster.smoke.ts
 ```
 
-The cluster test starts one API, scales to three behind HAProxy, uploads from a separate Drive origin and stops the elected maintenance worker. It writes through the two surviving APIs and brings the third back. A fresh browser recovers the account and checks both downloads byte for byte. Prometheus discovers all three targets and checks leadership. The test also checks transfer counters and that the file backup helper refuses S3 scratch storage. It removes the disposable projects and keeps the prebuilt images.
+The cluster test starts one API, opens Drive on a separate origin and adds two API replicas while the tab is subscribed. It checks that HAProxy keeps running, uploads a file and stops the elected maintenance worker. It writes through the two surviving APIs and brings the third back. A fresh browser recovers the account and checks both downloads byte for byte. Prometheus discovers all three targets and checks leadership. The test also checks transfer counters and that the file backup helper refuses S3 scratch storage. It removes the disposable projects and keeps the prebuilt images.

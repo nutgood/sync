@@ -17,7 +17,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     environment:
       FSYNC_SHUTDOWN_TIMEOUT_SECS: ${FSYNC_SHUTDOWN_TIMEOUT_SECS:-40}
-      SYNC_API_REPLICAS: ${SYNC_API_REPLICAS:-2}
+      # Adding or removing replicas must not replace the gateway.
+      SYNC_GATEWAY_SLOTS: ${SYNC_GATEWAY_SLOTS:-32}
     depends_on:
       drive:
         condition: service_healthy
