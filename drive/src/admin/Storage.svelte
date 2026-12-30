@@ -23,7 +23,7 @@
   };
   type Space={
     id:string;namespace:string;confidentiality:Profile;home:boolean;parent:string|null;
-    import?:Selected|null;
+    import?:Selected|null;source_warning?:string|null;
     created_ms:number;assignment:Assignment|null;operation:Operation|null;publication:Publication|null;
   };
   type Page={
@@ -177,7 +177,8 @@
               {mode(s.confidentiality)}
             </span>
             <span class="location"><strong>{name(s.assignment)}</strong>
-              {#if op&&op.stage!=="complete"}<small class={{attention:op.stage==="failed"}}>{stage[op.stage]}</small>
+              {#if s.source_warning}<small class="attention">Check source settings</small>
+              {:else if op&&op.stage!=="complete"}<small class={{attention:op.stage==="failed"}}>{stage[op.stage]}</small>
               {:else if s.publication?.server_sharing && s.publication.server_sharing.access!=="off"}
                 <small>Everyone · {audienceLabel(s.publication.server_sharing)}</small>
               {:else if s.import?.withdraw}<small>Waiting for owner review</small>
@@ -259,12 +260,13 @@
             <div><dt>Published externally</dt><dd>{visible.published===null ? "Waiting" : "Revision "+visible.published}</dd></div>
             {#if visible.checked_ms}<div><dt>Last checked</dt><dd>{timestamp(visible.checked_ms)}</dd></div>{/if}
           </dl>
+          {#if current.source_warning}<p class="op-warning">{current.source_warning}</p>{/if}
           {#if visible.reason}<p class="op-warning">{visible.reason}</p>{/if}
           <StorageIssues status={visible}/>
           {#if visible.state==="awaiting_approval"}<small>Only the owner can approve external file access from Drive.</small>{/if}
           <button class="text-button" onclick={()=>load()} disabled={busy}>Refresh status</button>
         </div>
-        {#if current.confidentiality==="plaintext" && !current.parent && (current.import || (!op && visible.state==="awaiting_approval"))}
+        {#if !current.source_warning && current.confidentiality==="plaintext" && !current.parent && (current.import || (!op && visible.state==="awaiting_approval"))}
           {#key [current.id,current.import?.withdraw,visible.server_sharing?.limit,visible.server_sharing?.access].join("/")}
             <ImportSettings sources={available} selected={current.import} sharing={visible.server_sharing} {busy} workers={page.workers} {submit}/>
           {/key}

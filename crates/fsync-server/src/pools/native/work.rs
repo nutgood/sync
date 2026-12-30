@@ -279,7 +279,7 @@ async fn due(
     st: &AppState,
     now: Ms,
     after: Option<Vec<u8>>,
-) -> Result<Vec<(Vec<u8>, Space, Volume)>, StoreError> {
+) -> Result<Vec<(Vec<u8>, Space, Option<Volume>)>, StoreError> {
     let ctx = st.clone();
     run_read(st.meta.clone(), move |tx| {
         let end = queue_key(DUE, now.saturating_add(1), &[]);
@@ -298,15 +298,17 @@ async fn due(
                 .ok()
                 .flatten()
                 .map_or_else(String::new, |a| a.pool);
-            let mounted = ctx
-                .pools
-                .imports
-                .resolve(tx, &space)
-                .ok()
-                .flatten()
-                .filter(|s| s.mount.is_some())
-                .map(|s| s.root);
-            found.push((key, space, (pool, mounted)));
+            // Keep the row in the page for pagination even when only a
+            // different replica has the selected source. A database error
+            // still goes through the claim's normal retry and reporting.
+            let volume = match ctx.pools.imports.lookup(tx, &space) {
+                Ok(Err(_)) => None,
+                Ok(Ok(source)) => {
+                    Some((pool, source.filter(|s| s.mount.is_some()).map(|s| s.root)))
+                }
+                Err(_) => Some((pool, None)),
+            };
+            found.push((key, space, volume));
         }
         Ok(found)
     })
@@ -368,9 +370,8 @@ fn acquire(
         let Some(source) = source.filter(|s| {
             binding.matches(&space, s) && s.pool == place.pool && state.writer.is_some()
         }) else {
-            state.lease = None;
-            let delay = state.fail(Failure::Identity, 0);
-            state.schedule(tx, &space, Some(now + delay))?;
+            // This replica cannot claim the work. Leave the shared due
+            // time, lease and last result alone for one that can.
             return Ok(None);
         };
         Some(source)
@@ -685,6 +686,7 @@ async fn fill(st: &AppState, limit: usize, started: &mut Vec<Pass>) -> ApiResult
                 return failure.map_or(Ok(()), Err);
             }
             after = Some(key.clone());
+            let Some(volume) = volume else { continue };
             let Some(slot) = Slot::reserve(st, space, volume) else {
                 continue;
             };

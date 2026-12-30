@@ -33,6 +33,7 @@ pub struct OperatorSpace {
     pub assignment: Option<Assignment>,
     pub publication: Option<fsync_proto::native::StorageStatus>,
     pub import: Option<native::sources::ImportInfo>,
+    pub source_warning: Option<&'static str>,
     pub operation: Option<moves::Progress>,
 }
 
@@ -250,16 +251,28 @@ impl Pools {
                 } else {
                     None
                 };
-                let import = if publication.is_some()
+                use native::sources::SourceStatus;
+                let source = if publication.is_some()
                     && row.parent.is_none()
                     && row.confidentiality == Confidentiality::Plaintext
                 {
                     self.imports.info(tx, &space, now)?
                 } else {
-                    None
+                    SourceStatus::Unset
+                };
+                let (import, source_warning) = match source {
+                    SourceStatus::Selected(info) => (Some(info), None),
+                    SourceStatus::Unset => (None, None),
+                    SourceStatus::Unavailable => (
+                        None,
+                        Some(
+                            "This server cannot find the selected source. Check the storage settings on each server, then refresh.",
+                        ),
+                    ),
                 };
                 spaces.push(OperatorSpace {
                     import,
+                    source_warning,
                     home: homes[&row.namespace].as_deref() == Some(space.as_slice()),
                     id: hex::encode(space),
                     namespace: row.namespace,

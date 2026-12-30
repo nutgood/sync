@@ -40,6 +40,12 @@ pub struct ImportInfo {
     review: Option<review::Outline>,
 }
 
+pub(in crate::pools) enum SourceStatus {
+    Unset,
+    Selected(ImportInfo),
+    Unavailable,
+}
+
 impl config::Source {
     fn offer(&self, owner: Account, limit: ServerAccess) -> config::Import {
         config::Import {
@@ -204,11 +210,17 @@ impl Catalog {
         tx: &mut dyn ReadTx,
         space: &Space,
         now: Ms,
-    ) -> Result<Option<ImportInfo>, StoreError> {
-        let Some(import) = self.resolve(tx, space)? else {
-            return Ok(None);
-        };
+    ) -> Result<SourceStatus, StoreError> {
+        // Only the operator view tolerates a missing selection. A worker,
+        // approval or startup check must never substitute another directory.
         let binding = adoption::binding(tx, space)?;
+        let import = match self.lookup(tx, space)? {
+            Ok(Some(source)) if binding.as_ref().is_none_or(|b| b.matches(space, &source)) => {
+                source
+            }
+            Ok(None) if binding.is_none() => return Ok(SourceStatus::Unset),
+            _ => return Ok(SourceStatus::Unavailable),
+        };
         let (withdraw, review) = if binding.is_none() {
             (
                 get::<Selection>(tx, SELECTION, space)?.map(|s| s.id),
@@ -217,7 +229,7 @@ impl Catalog {
         } else {
             (None, None)
         };
-        Ok(Some(ImportInfo {
+        Ok(SourceStatus::Selected(ImportInfo {
             name: import.name,
             limit: binding.map_or(import.initial_server_access, |b| b.limit),
             withdraw,
@@ -410,16 +422,41 @@ mod tests {
         // Only the other space should be scheduled for publication.
         assert_eq!(work::run(&st).await.unwrap(), 1);
         let state = run_read(st.meta.clone(), move |tx| {
+            let old = Catalog::default();
+            assert!(matches!(
+                old.info(tx, &imported, now)?,
+                SourceStatus::Unavailable
+            ));
+            assert!(matches!(old.info(tx, &ordinary, now)?, SourceStatus::Unset));
             get::<State>(tx, STATE, &imported)
         })
         .await
         .unwrap()
         .unwrap();
         assert!(state.enabled && state.lease.is_none());
-        assert_eq!(
-            state.reason.as_deref(),
-            Some(tree::Failure::Identity.reason())
-        );
-        assert!(state.due.is_some_and(|due| due > now));
+        assert!(state.reason.is_none());
+        assert_eq!(state.due, Some(now));
+        // The same rule holds when a fixed source has been removed from
+        // this replica's settings after the owner approved it.
+        run_write(st.meta.clone(), move |tx| {
+            tx.delete(Table::Host, &[SELECTION, &imported].concat())?;
+            let old = Catalog::default();
+            assert!(matches!(
+                old.info(tx, &imported, now)?,
+                SourceStatus::Unavailable
+            ));
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(work::run(&st).await.unwrap(), 0);
+        run_read(st.meta.clone(), move |tx| {
+            let state = get::<State>(tx, STATE, &imported)?.unwrap();
+            assert_eq!(state.due, Some(now));
+            assert!(state.reason.is_none() && state.lease.is_none());
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
     }
 }
