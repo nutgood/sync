@@ -986,3 +986,22 @@ test("Use another account asks the provider again in both entry points, even aft
     await expect(menu).toBeVisible();
   } finally {await close();}
 });
+
+test("a canceled account switch still asks for a choice after pasting a setup link",async({page})=>{
+  const {drive,provider,close}=await start();
+  try {
+    await page.goto(drive.origin+"/?signin");
+    provider.deny=true;
+    await authButton(page).click();
+    await expect(page.getByRole("alert")).toContainText("cancelled");
+    expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
+    provider.deny=false;
+    provider.subject="new-account";
+    await button(page,"Use a setup link").click();
+    await field(page,"Setup link").fill(drive.setup);
+    await button(page,"Continue").click();
+    await authButton(page).click();
+    await finishSetup(page);
+    expect(provider.lastAuthorization!.getAll("prompt")).toEqual(["login"]);
+  } finally {await close();}
+});

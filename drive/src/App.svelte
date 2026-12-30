@@ -4,7 +4,7 @@
   import { arriving, discard, leave, reloadWindow, type Arrival, type Handoff } from "./reload";
   import { ShieldAlert } from "@lucide/svelte";
   import Auth from "./Auth.svelte";
-  import { AccountRefused, connectInWindow } from "./oidc";
+  import { AccountRefused, connectInWindow, pendingAccountChoice } from "./oidc";
   import AuthFrame from "./ui/AuthFrame.svelte";
   import Button from "./ui/Button.svelte";
   import CopyButton from "./ui/CopyButton.svelte";
@@ -29,7 +29,8 @@
   let invite = $state(url.pathname === "/" ? new URLSearchParams(url.hash.slice(1)).get("setup") ?? "" : "");
   let link = url.pathname.startsWith("/link/") ? url.href : null;
   const viewing = !!link;
-  let separate = $state(url.searchParams.has("signin"));
+  let separate = $state(url.searchParams.has("signin") ||
+    (url.pathname==="/drive/oidc/callback" && pendingAccountChoice(url.searchParams)));
   let choices = $state.raw<Awaited<ReturnType<typeof Bridge.describe>>[]>([]);
   let join = $state(url.pathname.startsWith("/join/") ? url.href : null);
   url.hash = url.search = "";

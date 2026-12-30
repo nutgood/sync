@@ -6,7 +6,7 @@ export interface LoginOptions {
   oidc:{name:string; issuer:string; syncClients:number; registration:"invite"|"open"}|null;
 }
 export interface ServerConfig extends LoginOptions {salt:string}
-type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean; fresh?:boolean};
+type Pending = {state:string; browser:string; channel?:string; requestPassword?:boolean; fresh?:boolean; chooseAccount?:boolean};
 type Result = {grant:OidcGrant} | {error:string; refused?:boolean};
 // Drive did not accept the provider's account. Ask for another one until a
 // sign-in succeeds, even if the next attempt is cancelled.
@@ -57,7 +57,9 @@ export function nativeReturn(params:URLSearchParams, issuer:string):{platform:st
 
 // A fresh sign-in lets the user pick another account. Otherwise a provider
 // with an open session can silently return the one Drive just refused.
-export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false,fresh=false) {
+export async function redirectToProvider(invite?:string,channel?:string,requestPassword=false,
+  prompt?:"choose"|"retry") {
+  const fresh=!!prompt;
   const start=(fresh?:true)=>request<Pending & {url:string}>("oidc/start",{invite:invite||undefined,fresh});
   const {url,state,browser}=await start(fresh||undefined).catch(e=>{
     // A split deployment can serve this page before its API is updated.
@@ -71,7 +73,7 @@ export async function redirectToProvider(invite?:string,channel?:string,requestP
   }
   // The binding lives only across this one navigation. Do not store an
   // invitation, join URL, provider token, password or Drive login grant.
-  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel,requestPassword,fresh}));
+  sessionStorage.setItem(storageKey,JSON.stringify({state,browser,channel,requestPassword,fresh,chooseAccount:prompt==="choose"}));
   location.replace(target.href);
 }
 
@@ -86,8 +88,17 @@ export async function connectWindow(target:string) {
   const [,channel,fresh]=/^([a-f0-9]{64})(:fresh)?$/.exec(target) ?? [];
   if (!channel) throw new Error("Start sign-in from Drive.");
   window.opener=null;
-  try { await redirectToProvider(undefined,channel,false,!!fresh); }
+  try { await redirectToProvider(undefined,channel,false,fresh?"retry":undefined); }
   catch (e) { deliver(channel,{error:e instanceof Error?e.message:"Couldn’t reach the provider."}); throw e; }
+}
+
+// Only an explicit switch survives pasting a new setup link. Keep this
+// choice with the short-lived redirect state, out of the callback URL.
+export function pendingAccountChoice(params:URLSearchParams) {
+  try {
+    const pending:Pending|null=JSON.parse(sessionStorage.getItem(storageKey)??"null");
+    return pending?.chooseAccount===true && pending.state===params.get("state");
+  } catch { return false; }
 }
 
 // True in the separate window that signs in on behalf of an open tab.

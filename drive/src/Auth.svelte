@@ -147,14 +147,14 @@
     error=password="";
     busy=true;
     // A new setup link can admit the account that was refused without one.
-    const fresh=chooseAccount || (askAgain && !invite);
+    const prompt=chooseAccount ? "choose" : askAgain && !invite ? "retry" : undefined;
     try {
       if (join) {
         popup=new AbortController();
-        await prepare({...await connectInWindow(popup.signal,fresh),requestPassword:extra});
-        askAgain=fresh;
+        await prepare({...await connectInWindow(popup.signal,!!prompt),requestPassword:extra});
+        askAgain=!!prompt;
       } else {
-        await redirectToProvider(invite,undefined,extra,fresh);
+        await redirectToProvider(invite,undefined,extra,prompt);
       }
     } catch(e) {error=message(e);askAgain||=e instanceof AccountRefused;}
     finally {popup=undefined;busy=false;}
