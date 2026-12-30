@@ -58,6 +58,18 @@ def run():
         if not run_exact(executable, "storage::" + case, env=clean):
             raise SystemExit(f"Failed or missing test storage::{case}")
     failures = []
+    if (share := mounts["smb"]) is not None:
+        # A case-sensitive server can still run the regular matrix. Probe in
+        # a fresh directory and leave the rest of the share alone.
+        with tempfile.TemporaryDirectory(dir=share) as probe:
+            (Path(probe) / "Probe").touch()
+            if (Path(probe) / "pROBE").exists():
+                env = dict(clean, FSYNC_TEST_MOUNT="smb", FSYNC_CASEFOLD_DIR=str(share.resolve()))
+                case = "storage::renames::spellings_on_a_real_volume_that_ignores_case"
+                if not run_exact(executable, case, "--ignored", env=env):
+                    failures.append(case)
+            else:
+                print("SMB is case-sensitive. Skipping the case-only rename check.", flush=True)
     with contextlib.ExitStack() as cleanup:
         tmp = Path(cleanup.enter_context(tempfile.TemporaryDirectory()))
         _, container = containers(tmp, cleanup)

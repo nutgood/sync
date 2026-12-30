@@ -995,6 +995,9 @@ temporary directory inside each mount with support for mode `0700`,
 a separate PostgreSQL database
 for each case and a random prefix in a temporary FoundationDB instance.
 Omit optional flags to mark their combinations as untested.
+If the SMB share ignores case, the script also checks renames such as
+`photos` to `Photos` in both directions. This extra check runs before
+the matrix and prints its result in the terminal.
 
 ```sh
 python3 scripts/test-storage.py --foundationdb \

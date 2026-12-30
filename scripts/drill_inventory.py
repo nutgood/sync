@@ -42,6 +42,8 @@ ELSEWHERE = {
     "e2e::storage::*_external": "scripts/test-storage.py",
     "e2e::storage::legacy_reader": "scripts/test-storage-compat.sh",
     "e2e::storage::native_batch": "benchmark",
+    "e2e::storage::renames::spellings_on_a_real_volume_that_ignores_case":
+        "scripts/test-storage.py --smb on a share that ignores case",
     "failover::promotion_preserves_acknowledged_writes": "both failover drills",
     "failover::files::pending_commit_keeps_file": "scripts/test-postgres-failover.py",
     "failover::files::restart_before_promotion_keeps_file": "scripts/test-postgres-failover.py",
