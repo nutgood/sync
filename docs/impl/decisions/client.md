@@ -1854,8 +1854,9 @@ For each `UploadJob` of the intent, resuming at `uploaded`:
    `POST .../reservations {bytes: Σ len(ciphertext)}` (C-22 SI-19), then
    `PUT .../chunks?reservation=<id>` with body `application/cbor-seq` of
    `[chunk_id, locality, ciphertext]` (ciphertext read from `Pending` blobs). One
-   reservation is used for one answered `PUT` (C-22 SI-20). A `PUT` that was cancelled or
-   failed in transport leaves its reservation open. Remember it in memory for up to 23
+   reservation is used for one completed `PUT` (C-22 SI-20). Cancellation, a transport
+   failure or a temporary response (`internal`, `unavailable` or `rate_limited`) can
+   leave the reservation open. Remember it in memory for up to 23
    hours, and use it for the next group in the space that starts with the same chunk and
    is no larger. Chunks are staged in order, so nothing was consumed while the first one
    is missing. `reservation_exceeded` or `invalid_request` for such a retry → reserve
@@ -3422,9 +3423,9 @@ area X.
   length or chunk bytes? Resolution: the sum of `ciphertext` lengths (what quota counts).
   (→ server.md)
 - **SI-20 Reservation reuse.** Whether one reservation spans several `PUT` requests is not
-  said. Resolution: the client uses each reservation for one `PUT` that is answered, which
-  works either way. The retry of an interrupted `PUT` tries the same reservation first and
-  reserves again if it is refused.
+  specified. The client uses each reservation for one completed `PUT`. After an
+  interruption or a temporary error, it tries the same reservation first and reserves
+  again if the server has released it.
 - **SI-21 Promotion commit.** 7.5 commits "genesis, epoch and checkpoint entries" of `S'`
   with the parent's batch in one transaction, but `POST /v1/spaces` takes only
   `[genesis, epoch0]` and `POST /v1/keyring` appends to existing spaces. Resolution:

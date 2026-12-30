@@ -2220,7 +2220,7 @@ interface Reservation { reservation_id: string; bytes: Bytes; expires_at: Time }
 
 Requests can fail with `not_writer`, `quota_exceeded`, `invalid_request` (`bytes` is 0 or over 1 GiB) or `rate_limited` (the writer’s outstanding reservations would exceed 1 GiB).
 
-An upload that is cut off before the server has read all of it keeps its reservation. Repeat the request with the same reservation instead of reserving again, so that interrupted uploads do not add up to the cap. If the server answers `invalid_request` or `reservation_exceeded`, reserve again. After `rate_limited`, wait for `Retry-After` and retry. Space returns when an upload completes or an old reservation expires. Older servers answer `invalid_request` at the cap.
+An upload that is cut off before the server has read all of it keeps its reservation. A temporary error (`unavailable`, `internal` or `rate_limited`) can also leave it open. Honor `Retry-After` and retry the upload with the same reservation so that interruptions do not add up to the cap. If the server answers the retry with `invalid_request` or `reservation_exceeded`, reserve again. Space returns when an upload completes or an old reservation expires. Older servers answer `invalid_request` at the cap.
 
 ## `POST /v1/spaces/{space_id}/chunks/have`
 

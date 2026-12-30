@@ -327,9 +327,9 @@ async fn receive(
     Ok((out, body_hash))
 }
 
-/// Answers an upload that was not admitted, without touching the disk. Clients
-/// reserve again when they retry, so abandoned reservations would soon reach the
-/// writer's limit. Discard a body of ordinary size to authenticate the request
+/// Answers an upload that was not admitted, without touching the disk. The
+/// client may never retry, leaving bytes counted against the writer's limit.
+/// Discard a body of ordinary size to authenticate the request
 /// and release its reservation. Reading to the end also lets HTTP/1.1 clients
 /// receive the answer instead of a connection reset.
 async fn decline(
@@ -348,7 +348,7 @@ async fn decline(
     }
     // Give a rejected upload a short total deadline, independent of the
     // (resetting) idle timer. Without the full signed body the reservation
-    // must be left alone until it expires.
+    // must be left available for a retry or expiry.
     let discard = async {
         let mut hash = BodyHasher::new();
         while let Some(frame) = body.next().await? {

@@ -29,7 +29,7 @@ struct Reservation {
 pub(crate) struct Open(RefCell<Vec<Reservation>>);
 
 /// A reservation in use by one `PUT`. It is kept for a retry when dropped, including by
-/// cancellation, unless the server answered.
+/// cancellation, until the request succeeds or gets a definitive refusal.
 pub(super) struct Lease<'a> {
     open: &'a Open,
     reservation: Option<Reservation>,
@@ -40,7 +40,8 @@ impl Lease<'_> {
         self.reservation.as_ref().map_or("", |r| &r.id)
     }
 
-    /// The server answered, so it has closed the reservation or refused it.
+    /// Retire a reservation after a definitive response. A temporary response
+    /// can arrive before the server has even read the full request body.
     pub(super) fn close(mut self) {
         self.reservation = None;
     }

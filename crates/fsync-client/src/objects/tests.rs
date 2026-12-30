@@ -1433,6 +1433,50 @@ fn interrupted_uploads_resume_their_reservation() {
     }
 }
 
+/// A stalled body or a busy server may answer before it can authenticate
+/// the whole upload. Only a fully drained decline can return unused bytes.
+#[test]
+fn temporary_upload_responses_reuse_the_open_reservation() {
+    use crate::ProtoErrorCode::{Internal, RateLimited, Unavailable};
+    for (code, drained) in [
+        (Unavailable, false),
+        (RateLimited, false),
+        (Internal, false),
+        (Unavailable, true),
+        (RateLimited, true),
+    ] {
+        let (srv, sync, space) = setup("stalled@example.org");
+        let bytes = data(3, 300_000);
+        let file = put(&space, "/notes.bin", bytes.clone());
+        let busy = std::rc::Rc::new(std::cell::Cell::new(2));
+        let left = busy.clone();
+        let state = srv.state.clone();
+        let refusal = code.clone();
+        srv.set_intercept(move |req| {
+            (req.url.contains("/chunks?reservation=") && left.get() > 0).then(|| {
+                left.set(left.get() - 1);
+                if drained && left.get() == 0 {
+                    state.borrow_mut().reservations.clear();
+                }
+                crate::testing::flows::problem_resp(refusal.clone())
+            })
+        });
+        let start = srv.state.borrow().log.len();
+        block_on(sync.flush()).unwrap();
+        srv.set_intercept(|_| None);
+        assert_eq!(busy.get(), 0);
+        assert!(block_on(space.pending()).unwrap().is_empty());
+        assert_eq!(block_on(file.read_all()).unwrap(), bytes);
+        let state = srv.state.borrow();
+        let reservations = state.log[start..]
+            .iter()
+            .filter(|(_, path)| path.ends_with("/reservations"))
+            .count();
+        assert_eq!(reservations, 1 + usize::from(drained), "{code:?}");
+        assert!(state.reservations.is_empty(), "{code:?}");
+    }
+}
+
 /// C-17.4 `rate_limited`: a full reservation cap delays a write instead of blocking it.
 #[test]
 fn a_full_reservation_cap_delays_the_write() {

@@ -27,6 +27,8 @@ An upload over a limit waits up to five seconds for space. A full waiting queue 
 | 503 `unavailable` | The process is at capacity, the disk is full or the upload stalled. |
 | 413 `batch_too_large` | The request can never fit in the configured spool size. Send fewer chunks, or declare the length. |
 
-The bundled clients keep pending files and retry the first two automatically. Start each retry with a new storage reservation. To return unused quota promptly, the server can spend up to five more seconds reading and authenticating a declined body with a declared length up to 64 MiB. This uses a bounded waiting slot and no scratch disk. An incomplete, oversized or unsigned request cannot authorize a release. In that case unused quota returns when the reservation expires. Clients may see a connection reset if the response arrives before they finish sending the body.
+The bundled clients keep pending files and retry the first two automatically. Retry an interrupted upload with the same storage reservation. Honor `Retry-After` when the server is busy. A temporary error can arrive before the server has read the full request. If the server has already released the reservation, it answers the retry with `invalid_request` or `reservation_exceeded`. Get a new reservation in that case.
+
+To return unused quota promptly, the server can spend up to five more seconds reading and authenticating a declined body with a declared length up to 64 MiB. This uses a bounded waiting slot and no scratch disk. An incomplete, oversized or unsigned request cannot authorize a release. A later upload can use the same reservation. Otherwise unused quota returns when it expires. Clients may see a connection reset if the response arrives before they finish sending the body.
 
 Repeated 503 responses with free disk space suggest slow file or object storage. Each upload keeps its scratch file until its chunks are stored. Check storage latency before raising the limits.

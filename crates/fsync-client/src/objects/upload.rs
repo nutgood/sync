@@ -75,8 +75,8 @@ pub(crate) async fn have(
 }
 
 /// Step 2 for one group: one reservation of exactly `Σ len(ciphertext)` (C-22 SI-19) used for
-/// one answered `PUT` (SI-20). After a request without an answer, the retry first tries the
-/// reservation it left open. Chunks not staged (`failed`) are retried in a new group;
+/// one completed `PUT` (SI-20). A temporary failure can leave the reservation open even
+/// when the server answers. Try it first on retry. Retry unstaged chunks in a new group.
 /// `reservation_exceeded` re-reserves the unstaged rest (C-17.4); a `bad_chunk_id` whose local
 /// blob hashes right is retried, one that hashes wrong is a corrupt store (`Protocol`).
 ///
@@ -114,7 +114,7 @@ pub(crate) async fn put_group(
             .api
             .chunks_put(&t.space, lease.id(), body.into_vec(), t.base.clone())
             .await;
-        if !matches!(result, Err(Error::Offline)) {
+        if !result.as_ref().is_err_and(Error::is_temporary) {
             lease.close();
         }
         let resp = match result {
