@@ -83,6 +83,25 @@ impl Lease {
         .await
     }
 
+    /// Move a bounded batch to new paths. No receipt is lost in between.
+    pub async fn rename_group(&self, moved: &[(String, Receipt)]) -> Checked<()> {
+        let entries = moved
+            .iter()
+            .map(|(old, r)| {
+                let row = encode_row(Table::Host, r)?;
+                Ok((key(&self.space, old), key(&self.space, &r.path), row))
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        self.commit(move |tx| {
+            for (old, new, value) in &entries {
+                tx.delete(Table::Host, old)?;
+                tx.put(Table::Host, new, value)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn forget(&self, path: &str) -> Checked<()> {
         let key = key(&self.space, path);
         self.commit(move |tx| {

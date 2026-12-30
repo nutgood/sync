@@ -4,6 +4,7 @@
 mod access;
 mod mount;
 mod names;
+mod spelling;
 mod unnamed;
 use super::{
     error::{Fault, token},
@@ -566,7 +567,7 @@ impl Files {
 
     /// A listing is only a candidate set. Confirm each absence through a
     /// second lookup. A missing ancestor also confirms a missing descendant.
-    pub fn confirm_missing(&self, path: &str) -> Checked<()> {
+    fn absent(&self, path: &str) -> Checked<bool> {
         self.mounted()?;
         self.check_path(path)?;
         tree::parts(path)?;
@@ -576,15 +577,16 @@ impl Files {
             match paths::current(&dir, name) {
                 Err(Fault::Missing) => {
                     paths::absent(&dir, name)?;
-                    return self.mounted();
+                    self.mounted()?;
+                    return Ok(true);
                 }
                 Ok(Some(s)) if s.kind == Kind::Folder && parts.peek().is_some() => {
                     dir = self.child_dir(&dir, name)?;
                 }
-                _ => return Err(Failure::Incomplete),
+                _ => return Ok(false),
             }
         }
-        Err(Failure::Incomplete)
+        Ok(false)
     }
 
     pub fn read(&self, path: &str, expected: &Revision) -> Checked<Staged> {
@@ -606,21 +608,26 @@ impl Files {
 
     pub fn mkdir(&self, path: &str) -> Checked<Revision> {
         let (dir, name) = self.parent(path)?;
-        self.claim(path, &dir, name)?;
-        if access::in_place(&dir)? {
-            let folder = paths::create_dir(&dir, name)?;
+        self.create_folder(path, &dir, name)
+            .map_err(|e| self.occupied(path, &dir, name, e))
+    }
+
+    fn create_folder(&self, path: &str, dir: &File, name: &str) -> Checked<Revision> {
+        self.claim(path, dir, name)?;
+        if access::in_place(dir)? {
+            let folder = paths::create_dir(dir, name)?;
             return Ok(revision(&Stamp::require(&folder)?));
         }
-        paths::absent(&dir, name)?;
+        paths::absent(dir, name)?;
         // Nobody else can open the folder until it has its final access.
         let folder = paths::create_dir(&self.stage, "incoming")?;
         let created = (|| {
-            access::inherit(&folder, &dir, None)?;
+            access::inherit(&folder, dir, None)?;
             let stamp = Stamp::require(&folder)?;
-            paths::move_exclusive(&self.stage, "incoming", &dir, name, &stamp)?;
+            paths::move_exclusive(&self.stage, "incoming", dir, name, &stamp)?;
             dir.sync_all()?;
             self.stage.sync_all()?;
-            paths::current(&dir, name)?
+            paths::current(dir, name)?
                 .filter(|s| stamp.matches_identity(s))
                 .ok_or(Failure::Changed)
         })();
@@ -826,8 +833,9 @@ impl Files {
             }
             Some(observed)
         } else {
-            self.claim(path, &dir, name)?;
-            paths::absent(&dir, name)?;
+            self.claim(path, &dir, name)
+                .and_then(|()| Ok(paths::absent(&dir, name)?))
+                .map_err(|e| self.occupied(path, &dir, name, e))?;
             None
         };
 

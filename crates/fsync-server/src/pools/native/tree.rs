@@ -211,6 +211,11 @@ impl Blocked {
             .is_some_and(|(p, _)| p.starts_with(&start))
     }
 
+    /// Follow a renamed folder.
+    pub fn relocate(&mut self, old: &str, new: &str) {
+        relocate(&mut self.0, old, new);
+    }
+
     pub fn issues(&self) -> impl Iterator<Item = (&str, Failure)> {
         self.0.iter().filter_map(|(p, f)| Some((p.as_str(), (*f)?)))
     }
@@ -225,6 +230,27 @@ pub(crate) fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 pub(crate) fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
     path.strip_prefix(folder)
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Rename a path and everything inside it. Returns the earlier paths.
+pub(crate) fn relocate<T>(map: &mut BTreeMap<String, T>, old: &str, new: &str) -> Vec<String> {
+    let inside = format!("{old}/");
+    let paths: Vec<_> = map
+        .contains_key(old)
+        .then(|| old.to_owned())
+        .into_iter()
+        .chain(
+            map.range(inside.clone()..)
+                .map(|(path, _)| path.clone())
+                .take_while(|path| path.starts_with(&inside)),
+        )
+        .collect();
+    for path in &paths {
+        if let Some(value) = map.remove(path) {
+            map.insert(format!("{new}{}", &path[old.len()..]), value);
+        }
+    }
+    paths
 }
 
 /// Everything one complete walk could establish. An entry that cannot be
@@ -311,10 +337,14 @@ impl Revision {
         };
         self.folder == earlier.folder
             && self.identity == earlier.identity
-            && (!self.identity.ends_with(":0:0")
+            && (self.has_birth()
                 || !self.folder
                     && self.size == earlier.size
                     && contents(&self.tag) == contents(&earlier.tag))
+    }
+
+    pub fn has_birth(&self) -> bool {
+        !self.identity.ends_with(":0:0")
     }
 }
 
@@ -637,6 +667,38 @@ impl Tree {
             #[cfg(target_os = "linux")]
             Self::Disk(f) => f.confirm_missing(path),
             Self::S3(s) => s.confirm_missing(path).await,
+        }
+    }
+
+    /// Confirm that nothing is left under the old name of a renamed item.
+    pub async fn confirm_renamed(&self, old: &str, new: &str) -> Checked<()> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.confirm_renamed(old, new),
+            Self::S3(s) => s.confirm_missing(old).await,
+        }
+    }
+
+    /// The identity of what a volume finds under a path, whichever way it
+    /// spells the name. Object keys always match exactly.
+    pub async fn occupant(&self, _path: &str) -> Checked<Option<String>> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.occupant(_path),
+            Self::S3(_) => Ok(None),
+        }
+    }
+
+    /// Change only how a volume spells a name. Both names already lead to
+    /// the same item, so this can neither create nor replace another one.
+    pub async fn respell(&self, _old: &str, _new: &str, _expected: &Revision) -> Checked<Revision> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Disk(f) => f.respell(_old, _new, _expected).or_else(|e| {
+                f.recover().map_err(|_| Failure::Interrupted)?;
+                Err(e)
+            }),
+            Self::S3(_) => Err(Failure::Unsupported),
         }
     }
 

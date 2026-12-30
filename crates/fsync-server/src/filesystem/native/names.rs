@@ -121,6 +121,34 @@ impl Names {
         })
     }
 
+    /// A folder and everything inside it now has another name.
+    pub fn relocate(&self, old: &str, new: &str) -> Checked<()> {
+        let moved = |path: &str| Some(format!("{new}{}", tree::below(path, old)?));
+        self.update(|r| {
+            r.kept = std::mem::take(&mut r.kept)
+                .into_iter()
+                .map(|(path, id)| (moved(&path).unwrap_or(path), id))
+                .collect();
+            r.published = std::mem::take(&mut r.published)
+                .into_iter()
+                .map(|path| moved(&path).unwrap_or(path))
+                .collect();
+        })
+    }
+
+    /// Show a kept folder again. Returns whether there was one.
+    pub fn reveal(&self, parent: &str, identity: &str) -> Checked<bool> {
+        let mut found = false;
+        self.update(|r| {
+            r.kept.retain(|path, id| {
+                let same = id == identity && tree::parts(path).is_ok_and(|(p, _)| p == parent);
+                found |= same;
+                !same
+            });
+        })?;
+        Ok(found)
+    }
+
     pub fn keep(&self, path: &str, identity: &str) -> Checked<()> {
         self.update(|r| {
             if !r.published.remove(path) {

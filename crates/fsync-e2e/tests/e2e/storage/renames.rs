@@ -1,6 +1,7 @@
-//! Renames on volumes which don't report creation times. Ordinary
-//! directories emulate them.
-use super::isolation::Native;
+//! Renames on volumes which ignore case or don't report creation times.
+//! Ordinary directories emulate both. Set `FSYNC_CASEFOLD_DIR` to repeat
+//! the first group on a real volume.
+use super::isolation::{Native, paths};
 use super::*;
 use fsync_client::NodeId;
 use fsync_server::testing::{Emulated, emulate};
@@ -9,7 +10,7 @@ use std::fs;
 struct Volume {
     // Close everything before the emulation ends.
     native: Native,
-    _emulated: Emulated,
+    _emulated: Option<Emulated>,
 }
 
 impl std::ops::Deref for Volume {
@@ -28,8 +29,38 @@ impl Volume {
         let volume = emulate(mount.dir.path(), folds, births).unwrap();
         Self {
             native: Native::start_on(Some(mount)).await,
-            _emulated: volume,
+            _emulated: Some(volume),
         }
+    }
+
+    async fn real() -> Self {
+        let base = std::env::var_os("FSYNC_CASEFOLD_DIR").unwrap();
+        let kind = match std::env::var("FSYNC_TEST_MOUNT").as_deref() {
+            Ok("nfs") => "nfs",
+            Ok("smb") => "smb",
+            _ => "local",
+        };
+        let mount = Mounted {
+            kind,
+            dir: tempfile::tempdir_in(base).unwrap(),
+        };
+        let native = Native::start_on(Some(mount)).await;
+        native.write("Probe", b"");
+        assert!(
+            native.root.join("pROBE").exists(),
+            "expected a directory that ignores case"
+        );
+        fs::remove_file(native.root.join("Probe")).unwrap();
+        Self {
+            native,
+            _emulated: None,
+        }
+    }
+
+    /// Another program takes the same two steps.
+    fn respell(&self, from: &str, to: &str) {
+        fs::rename(self.root.join(from), self.root.join("between")).unwrap();
+        fs::rename(self.root.join("between"), self.root.join(to)).unwrap();
     }
 
     fn listed(&self, folder: &str) -> Vec<String> {
@@ -53,6 +84,11 @@ impl Volume {
         node.unwrap_or_else(|| panic!("{path} is missing")).id()
     }
 
+    async fn rename(&self, path: &str, name: &str) {
+        let node = self.space.node(&format!("/{path}")).await.unwrap();
+        node.unwrap().rename(name).await.unwrap();
+    }
+
     async fn trash(&self) -> Vec<String> {
         let directory = self.space.directory().await.unwrap();
         let mut names: Vec<_> = directory
@@ -70,6 +106,160 @@ impl Volume {
         assert_eq!(self.listed(folder), names, "outside");
         assert_eq!(self.names(folder).await, names, "in Drive");
     }
+}
+
+async fn renamed_outside(v: &Volume) {
+    v.write("photos/a.jpg", b"a");
+    v.write("photos/deep/b.jpg", b"b");
+    v.write("IMG.JPG", b"img");
+    v.published().await;
+    let mut ids = vec![];
+    for path in ["photos", "photos/a.jpg", "photos/deep/b.jpg", "IMG.JPG"] {
+        ids.push(v.id(path).await);
+    }
+    v.respell("photos", "Photos");
+    v.respell("Photos/a.jpg", "Photos/A.jpg");
+    v.respell("IMG.JPG", "img.jpg");
+    v.published().await;
+    v.agree("", &["Photos", "img.jpg"]).await;
+    v.agree("Photos", &["A.jpg", "deep"]).await;
+    for (path, id) in ["Photos", "Photos/A.jpg", "Photos/deep/b.jpg", "img.jpg"]
+        .iter()
+        .zip(ids)
+    {
+        assert_eq!(v.id(path).await, id, "{path} keeps its history");
+    }
+    assert!(v.trash().await.is_empty());
+    // Both directions still work inside.
+    v.write("Photos/deep/b.jpg", b"edited outside");
+    put(&v.space, "/Photos/A.jpg", b"edited in Drive").await;
+    v.published().await;
+    assert_eq!(
+        v.drive("/Photos/deep/b.jpg").await.unwrap(),
+        b"edited outside"
+    );
+    assert_eq!(v.external("Photos/A.jpg").unwrap(), b"edited in Drive");
+}
+
+async fn renamed_in_drive(v: &Volume) {
+    v.write("photos/a.jpg", b"a");
+    v.write("photos/deep/b.jpg", b"b");
+    v.write("IMG.JPG", b"img");
+    v.write("note.txt", b"note");
+    v.published().await;
+    let id = v.id("photos/a.jpg").await;
+    v.rename("photos", "Photos").await;
+    v.rename("Photos/a.jpg", "A.jpg").await;
+    v.rename("IMG.JPG", "img.jpg").await;
+    v.rename("note.txt", "Note.txt").await;
+    put(&v.space, "/img.jpg", b"edited in Drive").await;
+    // This edit belongs to the renamed file, not to a new one. Nor does a
+    // link outside of Sync's control hold up its folder.
+    v.write("note.txt", b"edited outside");
+    std::os::unix::fs::symlink("a.jpg", v.root.join("photos/link")).unwrap();
+    let status = v.scan().await;
+    assert_eq!(paths(&status), ["Photos/link"], "{status:?}");
+    fs::remove_file(v.root.join("Photos/link")).unwrap();
+    v.published().await;
+    v.agree("", &["Note.txt", "Photos", "img.jpg"]).await;
+    v.agree("Photos", &["A.jpg", "deep"]).await;
+    assert_eq!(v.id("Photos/A.jpg").await, id);
+    assert_eq!(v.external("Photos/A.jpg").unwrap(), b"a");
+    assert_eq!(v.external("Photos/deep/b.jpg").unwrap(), b"b");
+    assert_eq!(v.external("img.jpg").unwrap(), b"edited in Drive");
+    assert_eq!(v.drive("/Note.txt").await.unwrap(), b"edited outside");
+    assert!(v.trash().await.is_empty());
+}
+
+async fn renamed_on_both_sides(v: &Volume) {
+    v.write("photos/a.jpg", b"a");
+    v.write("one", b"1");
+    v.write("two", b"2");
+    v.published().await;
+    let ids = [v.id("photos/a.jpg").await, v.id("one").await];
+    v.respell("photos", "Photos");
+    v.rename("photos", "PHOTOS").await;
+    // Exchange two names in Drive, each in another spelling.
+    v.rename("one", "between").await;
+    v.rename("two", "ONE").await;
+    v.rename("between", "TWO").await;
+    v.published().await;
+    v.agree("", &["ONE", "PHOTOS", "TWO"]).await;
+    v.agree("PHOTOS", &["a.jpg"]).await;
+    assert_eq!([v.id("PHOTOS/a.jpg").await, v.id("TWO").await], ids);
+    assert_eq!(v.external("TWO").unwrap(), b"1");
+    assert_eq!(v.external("ONE").unwrap(), b"2");
+    assert!(v.trash().await.is_empty());
+}
+
+async fn independent_items(v: &Volume) {
+    v.write("report.txt", b"outside");
+    v.write("gone/x.txt", b"x");
+    v.write("old.txt", b"old");
+    v.published().await;
+    // Drive can hold both names. The volume can't, and keeps what it has.
+    put(&v.space, "/Report.txt", b"other").await;
+    for _ in 0..2 {
+        let status = v.scan().await;
+        assert_eq!(paths(&status), ["Report.txt"], "{status:?}");
+        assert!(status.issues[0].reason.contains("already uses"));
+        assert_eq!(v.listed(""), ["gone", "old.txt", "report.txt"]);
+        assert_eq!(v.external("report.txt").unwrap(), b"outside");
+        assert_eq!(v.drive("/Report.txt").await.unwrap(), b"other");
+        assert_eq!(v.drive("/report.txt").await.unwrap(), b"outside");
+    }
+    v.rename("Report.txt", "Other.txt").await;
+    v.published().await;
+    v.agree("", &["Other.txt", "gone", "old.txt", "report.txt"])
+        .await;
+
+    // A folder that was replaced in Drive, and its file along with it.
+    let gone = v.space.node("/gone").await.unwrap().unwrap();
+    gone.delete().await.unwrap();
+    put(&v.space, "/Gone/X.txt", b"new").await;
+    // A file that was replaced outside. The earlier one was deleted.
+    let old = v.id("old.txt").await;
+    fs::write(v.root.join("new"), b"replaced").unwrap();
+    fs::remove_file(v.root.join("old.txt")).unwrap();
+    fs::rename(v.root.join("new"), v.root.join("Old.txt")).unwrap();
+    v.scan().await;
+    v.published().await;
+    v.agree("", &["Gone", "Old.txt", "Other.txt", "report.txt"])
+        .await;
+    v.agree("Gone", &["X.txt"]).await;
+    assert_eq!(v.external("Gone/X.txt").unwrap(), b"new");
+    assert_eq!(v.drive("/Old.txt").await.unwrap(), b"replaced");
+    assert_ne!(v.id("Old.txt").await, old);
+    assert_eq!(v.trash().await, ["gone", "old.txt"]);
+}
+
+#[test]
+fn a_new_spelling_outside_keeps_the_item() {
+    run_local(async { renamed_outside(&Volume::emulated(true, true).await).await });
+}
+
+#[test]
+fn a_new_spelling_in_drive_reaches_the_volume() {
+    run_local(async { renamed_in_drive(&Volume::emulated(true, true).await).await });
+}
+
+#[test]
+fn different_spellings_from_both_sides_settle_on_one() {
+    run_local(async { renamed_on_both_sides(&Volume::emulated(true, true).await).await });
+}
+
+#[test]
+fn names_that_differ_only_in_case_never_replace_each_other() {
+    run_local(async { independent_items(&Volume::emulated(true, true).await).await });
+}
+
+#[test]
+#[ignore = "set FSYNC_CASEFOLD_DIR to a directory that ignores case, and FSYNC_TEST_MOUNT=smb for a share"]
+fn spellings_on_a_real_volume_that_ignores_case() {
+    run_local(async { renamed_outside(&Volume::real().await).await });
+    run_local(async { renamed_in_drive(&Volume::real().await).await });
+    run_local(async { renamed_on_both_sides(&Volume::real().await).await });
+    run_local(async { independent_items(&Volume::real().await).await });
 }
 
 /// Renaming a file and writing another one over it looks the same as

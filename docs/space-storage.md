@@ -219,6 +219,14 @@ rest wait too. Both copies stay as they are. Deletions, renames and changes from
 Drive continue. Sync tries again by itself, so freeing space or raising the
 quota is enough.
 
+On storage that ignores case, a new spelling of a name keeps the item and its
+history, whichever side changed it. To apply a spelling from Drive, Sync moves
+the item through its private staging directory, so the path is briefly
+missing. If both sides pick a different spelling, the one from Drive wins.
+Drive can hold `Report.txt` beside `report.txt`, but such a volume can't. Sync
+publishes one of them and reports the other until you rename it. It never
+replaces one with the other.
+
 Sync follows an outside rename by the file's identity on disk. Some NFS and SMB
 mounts don't report creation times, and can give the identity of a deleted
 file to a new one. There Sync only follows a file whose size, mode and

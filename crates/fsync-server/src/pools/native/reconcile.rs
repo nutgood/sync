@@ -461,7 +461,7 @@ impl Pass<'_> {
     async fn follow(&mut self, new: &str, old: &str, now: &str) -> Checked<bool> {
         let prior = self.previous[old].clone();
         let ext = self.disk[new].clone();
-        self.tree.confirm_missing(old).await?;
+        self.tree.confirm_renamed(old, new).await?;
         if self.view.live.get(now).is_some_and(|r| r.id == prior.node)
             && !self.view.live.contains_key(new)
         {
@@ -1066,6 +1066,11 @@ impl Pass<'_> {
                     continue;
                 }
                 self.disk.remove(&path);
+                // A name can also be taken by one that differs only in case.
+                self.recheck |= self
+                    .blocked
+                    .issues()
+                    .any(|(_, why)| why == Failure::Collision);
             }
             self.lease.forget(&path).await?;
             self.previous.remove(&path);
@@ -1161,6 +1166,10 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         view,
     };
     pass.moves().await?;
+    if pass.respell().await? {
+        // The new names may match items which were renamed on both sides.
+        pass.moves().await?;
+    }
     pass.import().await?;
     pass.deletions().await?;
     pass.export().await?;
