@@ -68,9 +68,9 @@ impl Worker {
         if self.profile()?.paused {
             return Err(message("Resume sync to request device approval."));
         }
-        let request = match sync.pending_upgrade() {
-            Some(request) => request,
-            None => sync.request_enrollment(KeyChoice::Primary).await?,
+        let Some(request) = sync.request_primary_access().await? else {
+            self.approved().await?;
+            return Ok(json!({"unlocked":true}));
         };
         if self.pairing.is_none() {
             self.wait_for_approval()?;

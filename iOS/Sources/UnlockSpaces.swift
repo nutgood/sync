@@ -107,7 +107,9 @@ struct UnlockSpaces: View {
         defer { busy = false }
         approval = nil
         guard let reply = await drive.run("unlockSpaces") else { return }
-        if let text = reply.backup, let challenge = reply.groups,
+        if reply.unlocked == true {
+            dismiss()
+        } else if let text = reply.backup, let challenge = reply.groups,
            let sheet = RecoverySheet(text: text, challenge: challenge) {
             recovery = sheet
         } else if let code = reply.code, let fingerprint = reply.fingerprint {

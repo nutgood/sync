@@ -336,6 +336,35 @@ fn a_paused_unlock_request_can_be_cancelled_before_resuming() {
 }
 
 #[test]
+fn unlock_again_after_an_approval_races_offline_cancellation() {
+    run_local(async {
+        let (env, web, _home) = environment(true).await;
+        let mut desk = readable(env).await;
+        desk.ok(json!({"action":"unlockSpaces"})).await;
+        desk.pause(true).await;
+        desk.ok(json!({"action":"cancelUnlock"})).await;
+        assert!(desk.sync().pending_upgrade().is_none());
+        // The other device can approve before the decline reaches it.
+        approve(&web).await;
+        desk.pause(false).await;
+        desk.until("resumed scan", |w| {
+            w.last_good.is_some() && !w.refreshing && !w.scanning
+        })
+        .await;
+        assert!(desk.sync().plaintext_only());
+        assert!(!desk.worker.profile().unwrap().has_primary);
+
+        let reply = desk.ok(json!({"action":"unlockSpaces"})).await;
+        assert_eq!(reply["unlocked"], true);
+        assert!(reply.get("code").is_none());
+        assert!(desk.worker.pairing.is_none());
+        assert!(desk.worker.profile().unwrap().has_primary);
+        assert!(desk.sync().holds_primary_key().await.unwrap());
+        assert!(web.sync.devices().pending().await.unwrap().is_empty());
+    });
+}
+
+#[test]
 fn an_approval_during_a_pause_completes_after_resuming() {
     run_local(async {
         let (env, web, _home) = environment(true).await;

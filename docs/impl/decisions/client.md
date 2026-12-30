@@ -536,6 +536,8 @@ impl Sync {
 
     /// Second device asks to be enrolled by an existing one (C-18.2).
     pub async fn request_enrollment(&self, want: KeyChoice) -> Result<PendingEnrollment, Error>;
+    /// Show the returned code, or continue if the device already has approval.
+    pub async fn request_primary_access(&self) -> Result<Option<PendingEnrollment>, Error>;
     /// Polls GET /v1/enrollments/{id} until approved/declined/expired, then finishes.
     pub async fn await_enrollment(&self) -> Result<EnrollmentOutcome, Error>;
     /// Enrolls with a key of its own and no approval (C-18.3).
@@ -4897,6 +4899,13 @@ refused before the removal began leaves no replacement.
   that it is pending or approved and the requested key is the same. A second tab used to
   replace it, which made the first code useless. A request that was declined, has expired
   or asked for another key is replaced.
+- **Cancel while offline.** A device with server-readable access can withdraw its
+  request locally while another device can still approve it. When the user next
+  chooses to unlock encrypted spaces, call `request_primary_access`. Show the
+  code for `Some(request)` and wait for approval. If the server refuses a new
+  request, the client checks the account chain for a grant to this device. Only
+  after verifying the grant and opening the current primary key can it complete
+  the upgrade and return `None`. A refusal by itself leaves the device locked.
 - **Actual access in the browser SDK.** `ready` now has `access`: `primary`, `own` or
   `plaintext`. An approval for the app's own data used to be reported as declined,
   although the device was enrolled and `ready` after a reload. The value comes from the

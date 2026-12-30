@@ -3796,3 +3796,97 @@ fn late_plaintext_upgrade_is_completed() {
         assert!(!b.sync.plaintext_only());
     });
 }
+
+/// An offline withdrawal stops the wait locally. A late grant must not
+/// unlock anything until the user asks again, even after the code expires.
+#[test]
+fn withdrawn_upgrade_can_finish_after_a_late_approval() {
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("withdrawn@example.org");
+        let a = env.account(&p, "primary", DeviceOpts::http_only()).await;
+        let b = env
+            .device(
+                &p,
+                "tablet",
+                DeviceOpts {
+                    run: false,
+                    ..DeviceOpts::http_only()
+                },
+            )
+            .await;
+        b.sync.sign_in_plaintext().await.unwrap();
+        let original = b.sync.account_status();
+        let request = b.sync.request_primary_access().await.unwrap().unwrap();
+        b.net.set_offline(true);
+        assert_eq!(
+            b.sync.request_primary_access().await.unwrap().as_ref(),
+            Some(&request)
+        );
+        assert_eq!(
+            b.sync.withdraw_enrollment().await.unwrap().as_deref(),
+            Some(request.enrollment_id.as_str())
+        );
+        a.sync
+            .devices()
+            .approve(&request.enrollment_id, KeyChoice::Primary)
+            .await
+            .unwrap();
+        assert!(b.sync.request_primary_access().await.is_err());
+        assert!(b.sync.plaintext_only());
+        b.net.set_offline(false);
+        env.advance(std::time::Duration::from_secs(16 * 60));
+        let b = b.restart(&env).await;
+        b.flush().await;
+        assert!(b.sync.plaintext_only());
+        assert!(b.sync.pending_upgrade().is_none());
+        assert!(b.sync.request_primary_access().await.unwrap().is_none());
+        assert!(!b.sync.plaintext_only());
+        assert!(b.sync.holds_primary_key().await.unwrap());
+        assert_eq!(b.sync.account_status(), original);
+        assert!(a.sync.devices().pending().await.unwrap().is_empty());
+        let b = b.restart(&env).await;
+        assert!(!b.sync.plaintext_only());
+        assert!(b.sync.holds_primary_key().await.unwrap());
+        assert_eq!(b.sync.account_status(), original);
+    });
+}
+
+#[test]
+fn refusing_an_upgrade_does_not_grant_access() {
+    use fsync_client::HttpResponse;
+    use fsync_e2e::{Matcher, Pre, calls};
+    use fsync_proto::{ErrorCode, Problem};
+
+    run_local(async {
+        let env = TestEnv::start(plaintext_login_options()).await;
+        let p = env.person("refused@example.org");
+        let a = env.account(&p, "primary", DeviceOpts::http_only()).await;
+        let b = env.device(&p, "tablet", DeviceOpts::http_only()).await;
+        b.sync.sign_in_plaintext().await.unwrap();
+        b.net.on_request(Matcher::call(calls::ENROLL_CREATE), |_| {
+            let problem = Problem::new(ErrorCode::InvalidRequest, "Invalid request");
+            Some(Pre::Respond(HttpResponse {
+                status: 400,
+                headers: vec![],
+                body: serde_json::to_vec(&problem).unwrap(),
+            }))
+        });
+        let error = b.sync.request_primary_access().await.unwrap_err();
+        assert_eq!(error.code(), Some(&ErrorCode::InvalidRequest));
+        assert!(b.sync.plaintext_only());
+        assert!(!b.sync.holds_primary_key().await.unwrap());
+        assert!(b.sync.pending_upgrade().is_none());
+        b.net.clear_rules();
+        let request = b.sync.request_primary_access().await.unwrap().unwrap();
+        a.sync
+            .devices()
+            .decline(&request.enrollment_id)
+            .await
+            .unwrap();
+        b.sync.withdraw_enrollment().await.unwrap();
+        let next = b.sync.request_primary_access().await.unwrap().unwrap();
+        assert_ne!(request.enrollment_id, next.enrollment_id);
+        assert!(b.sync.plaintext_only());
+    });
+}

@@ -827,9 +827,8 @@ impl Drive {
                 if let Some(key) = sync.master_key_ceremony() {
                     return Ok(json!({"phase":"backup","text":key.text,"groups":key.ask_groups}));
                 }
-                let request = match sync.pending_upgrade() {
-                    Some(request) => request,
-                    None => sync.request_enrollment(KeyChoice::Primary).await?,
+                let Some(request) = sync.request_primary_access().await? else {
+                    return self.phase().await;
                 };
                 return Ok(
                     json!({"phase":"pairing","code":request.code,"fingerprint":request.fingerprint}),

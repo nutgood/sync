@@ -422,7 +422,8 @@ export async function openSync(options: Options) {
     grantPlaintext: () => call<null>("grantPlaintext"),
     confirm: (answers: readonly (readonly [number, string])[]) =>
       phase("confirm", {answers: answers.map(([i, answer]) => [i - 1, answer])}),
-    /** Ask for full account access. Returns the request that is already open, if any. */
+    /** Ask for full account access. Show the code for `pairing`. If another device
+     * approved a withdrawn request, the upgrade can return `ready` immediately. */
     requestEnrollment: () => phase("requestEnrollment"),
     /** Ends the request here and every awaitEnrollment call for it. */
     cancelEnrollment: () => phase("cancelEnrollment"),

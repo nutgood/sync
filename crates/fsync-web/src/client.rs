@@ -450,9 +450,8 @@ impl BrowserClient {
                 state(s).await
             }
             RequestEnrollment => {
-                let req = match s.pending_upgrade() {
-                    Some(request) => request,
-                    None => s.request_enrollment(KeyChoice::Primary).await?,
+                let Some(req) = s.request_primary_access().await? else {
+                    return state(s).await;
                 };
                 Ok(json!({"phase":"pairing","code":req.code,"fingerprint":req.fingerprint}))
             }

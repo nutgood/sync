@@ -399,6 +399,7 @@ package struct Reply: Decodable {
     package let finder: FinderReply?
     #endif
     package let url, node: String?
+    package let unlocked: Bool?
     package let backup, code, fingerprint: String?
     package let groups: [Int]?
     package let token, name, text: String?

@@ -631,11 +631,14 @@ connections.listen(ready,(client,data) => {
       const value = op === "sync"
         ? await (syncing ??= meter.check(() => handle(client,data)).finally(() => { syncing = undefined; }))
         : await handle(client,data,controller?.signal);
-      if (profile && ["login","confirm","begin","beginPlaintext","beginPrimary","wait","recover"].includes(op) && value?.phase==="ready") {
+      // An approval that arrived after cancellation can finish on this
+      // call, without a later wait. Refresh the other tabs in that case.
+      const unlocked = op==="vaultSetup" && value?.phase==="ready";
+      if (profile && value?.phase==="ready" && (unlocked || ["login","confirm","begin","beginPlaintext","beginPrimary","wait","recover"].includes(op))) {
         const {display,provider,emailUnverified}=profile;
         active = {phase:value,display,provider,emailUnverified};
       }
-      if (changes.has(op)) connections.notify({event:{type:"changed"}},client);
+      if (unlocked || changes.has(op)) connections.notify({event:{type:"changed"}},client);
       client.send({id:data.id,value},op==="readZip" ? value : []);
     }
     catch (err) {

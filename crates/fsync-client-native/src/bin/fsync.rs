@@ -388,12 +388,14 @@ async fn run_cmd(sync: &Sync, cmd: Cmd, space_name: &str) -> Result<(), String> 
             if let AccountStatus::MasterKeyUnconfirmed { .. } = sync.account_status() {
                 return confirm_ceremony(sync, false).await;
             }
-            let want = if own_key {
-                KeyChoice::Own
+            let p = if own_key {
+                sync.request_enrollment(KeyChoice::Own).await.map_err(e)?
+            } else if let Some(p) = sync.request_primary_access().await.map_err(e)? {
+                p
             } else {
-                KeyChoice::Primary
+                println!("approved ({})", key_label(KeyChoice::Primary));
+                return Ok(());
             };
-            let p = sync.request_enrollment(want).await.map_err(e)?;
             println!("enrollment {}", p.enrollment_id);
             println!("code:        {}", p.code);
             println!("fingerprint: {}", p.fingerprint);

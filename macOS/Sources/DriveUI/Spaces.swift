@@ -276,7 +276,9 @@ struct UnlockSpaces: View {
     }
 
     private func apply(_ reply: Reply) {
-        if let text = reply.backup, let indices = reply.groups,
+        if reply.unlocked == true {
+            dismiss()
+        } else if let text = reply.backup, let indices = reply.groups,
            let recovery = RecoverySheet(text: text, challenge: indices) {
             backup = recovery
         } else if let value = reply.code, let proof = reply.fingerprint {

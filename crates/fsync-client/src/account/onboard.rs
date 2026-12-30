@@ -363,6 +363,40 @@ pub(crate) async fn request_enrollment(
     want: KeyChoice,
 ) -> Result<PendingEnrollment, Error> {
     let _g = inner.account_lock.lock().await;
+    request_enrollment_locked(inner, want).await
+}
+
+/// An offline cancellation forgets the request immediately. Another device
+/// may still approve it before the decline arrives. Only try to finish that
+/// upgrade when the user explicitly asks for primary access again.
+pub(crate) async fn request_primary_access(
+    inner: &Inner,
+) -> Result<Option<PendingEnrollment>, Error> {
+    let _g = inner.account_lock.lock().await;
+    let refused = match request_enrollment_locked(inner, KeyChoice::Primary).await {
+        Ok(request) => return Ok(Some(request)),
+        Err(e) if inner.needs_primary_pairing() && e.code() == Some(&ErrorCode::InvalidRequest) => {
+            e
+        }
+        Err(e) => return Err(e),
+    };
+    // A device that already has a grant cannot request a second one.
+    // A refusal alone says nothing about whether the first one succeeded.
+    let id = inner.ready_identity()?;
+    let token = inner.api.id_token(false).await?;
+    let chain = fetch_chain(inner, &id.account_id(), Auth::IdTokenHeader(token)).await?;
+    if !chain.is_primary_holder(&id.device_id()) {
+        return Err(refused);
+    }
+    open_primary_grant(inner, &id, &chain).await?;
+    finish_enrollment(inner, IdentityState::Ready).await?;
+    Ok(None)
+}
+
+async fn request_enrollment_locked(
+    inner: &Inner,
+    want: KeyChoice,
+) -> Result<PendingEnrollment, Error> {
     let upgrade = inner.plaintext_only();
     if upgrade {
         if want != KeyChoice::Primary || inner.master_pending.borrow().is_some() {
@@ -626,15 +660,7 @@ async fn check_enrollment(
         return Ok(Some(ended));
     };
     let key = if upgrade {
-        refresh_holdings(inner, &id, &chain).await?;
-        let primary = chain.primary_key_id();
-        let generation = chain
-            .current_generation(&primary)
-            .ok_or(Error::KeyUnavailable)?
-            .generation;
-        if id.akey(&primary, generation).is_none() {
-            return Err(Error::KeyUnavailable);
-        }
+        open_primary_grant(inner, &id, &chain).await?;
         KeyChoice::Primary
     } else {
         let id = if id.account_id() == account_id {
@@ -660,6 +686,23 @@ async fn check_enrollment(
     };
     finish_enrollment(inner, IdentityState::Ready).await?;
     Ok(Some(EnrollmentOutcome::Approved { key }))
+}
+
+async fn open_primary_grant(
+    inner: &Inner,
+    id: &Identity,
+    chain: &AccountState,
+) -> Result<(), Error> {
+    refresh_holdings(inner, id, chain).await?;
+    let primary = chain.primary_key_id();
+    let generation = chain
+        .current_generation(&primary)
+        .ok_or(Error::KeyUnavailable)?
+        .generation;
+    if id.akey(&primary, generation).is_none() {
+        return Err(Error::KeyUnavailable);
+    }
+    Ok(())
 }
 
 /// The last commit of an enrollment, once the device holds its key: only now does the

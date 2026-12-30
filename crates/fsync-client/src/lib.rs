@@ -559,9 +559,22 @@ impl Sync {
     }
 
     /// Asks an existing device to enroll this one (C-18.2). Returns the open request for
-    /// the same key if there is one, so two tabs show the same code.
+    /// the same key if there is one, so two tabs show the same code. For an upgrade
+    /// from server-readable access use [`Self::request_primary_access`] instead.
     pub async fn request_enrollment(&self, want: KeyChoice) -> Result<PendingEnrollment, Error> {
         account::onboard::request_enrollment(&self.inner, want).await
+    }
+
+    /// Ask for primary access or complete an upgrade that was already approved.
+    /// Call this on an explicit request to pair or unlock encrypted spaces.
+    /// If another device approved a withdrawn request, this verifies the grant,
+    /// finishes pairing in place and returns [`None`]. Otherwise show the returned
+    /// code and fingerprint and call [`Self::await_enrollment`].
+    pub async fn request_primary_access(&self) -> Result<Option<PendingEnrollment>, Error> {
+        if let Some(request) = self.pending_upgrade() {
+            return Ok(Some(request));
+        }
+        account::onboard::request_primary_access(&self.inner).await
     }
 
     /// Resume an existing device's request to unlock encrypted spaces.
