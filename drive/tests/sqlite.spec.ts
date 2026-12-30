@@ -991,3 +991,33 @@ test("a database refresh during a click keeps the row editor and its confirmatio
   await button(page,"Cancel").click();
   await expect(button(page,"Edit row 1")).toBeVisible();
 });
+
+test("an unchanged database refresh keeps a history query clickable",async ({page,drive})=>{
+  await controlRefresh(page);
+  await register(page,drive.setup,"dara");
+  await sample(page);
+  await button(page,"Close").click();
+  await sync(page);
+  await page.evaluate(()=>{document.documentElement.dataset.refresh="delay";});
+  await sample(page,false);
+  await button(page,"History").click();
+  await expect(page.locator("html")).toHaveAttribute("data-refresh","held");
+  await expect(button(page,"Export this copy")).toBeEnabled();
+  await field(page,"Historical query").fill("SELECT 42");
+  const run=button(page,"Run query");
+  await run.hover();
+  await page.mouse.down();
+  try {
+    // Even a brief disabled state between press and release can swallow the click.
+    const interrupted=await run.evaluateHandle(el=>{
+      let changed=false;
+      const observer=new MutationObserver(()=>{changed=true;});
+      observer.observe(el,{attributes:true,attributeFilter:["disabled"]});
+      window.dispatchEvent(new Event("finish-refresh"));
+      return ()=>{observer.disconnect();return changed;};
+    });
+    await expect(button(page,"Refresh database")).toBeEnabled();
+    expect(await interrupted.evaluate(check=>check())).toBe(false);
+  } finally {await page.mouse.up();}
+  await expect(grid(page).locator("td")).toHaveText(["42"]);
+});

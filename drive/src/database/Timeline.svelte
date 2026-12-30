@@ -7,8 +7,8 @@
   import DataGrid from "./DataGrid.svelte";
   import { type Change, type Client, type Historical, type Table, preview } from "./api";
 
-  let {api, handle, count, pending, tables, busy, download, initial}:{
-    api:Client; handle:number; count:number; pending:number; tables:Table[]; busy:boolean;
+  let {api, handle, revision, count, pending, tables, busy, download, initial}:{
+    api:Client; handle:number; revision:number; count:number; pending:number; tables:Table[]; busy:boolean;
     initial:string; download:(seq:number,written:boolean)=>void;
   }=$props();
   let entries=$state.raw<Change[]>([]);
@@ -51,7 +51,8 @@
     void run();
   }
   $effect(()=>{
-    const size=count;
+    void revision;
+    const size=untrack(()=>count);
     const before=cursors.at(-1);
     let live=true;
     loading=true; listFailure="";

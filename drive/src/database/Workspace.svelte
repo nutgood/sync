@@ -38,6 +38,7 @@
   let tab=$state<Page>(trip?"Planner":"Tables");
   let snapshot=$state.raw<Snapshot>(start);
   let revision=$state(0);
+  let historyRevision=$state(0);
   let error=$state("");
   let recent=$state(start.recovered?"This database already had data. Opened the existing copy without importing or overwriting anything.":"");
   let listed=$state(start.listed??true);
@@ -58,7 +59,11 @@
   const offline=$derived(status?.online===false);
   const issues=$derived(snapshot.conflictCount+snapshot.rejectedCount+snapshot.blockedCount);
 
-  function update(s:Snapshot) {
+  function update(s:Snapshot,manual=false) {
+    // A status refresh replaces the snapshot even when the verified log
+    // hasn't changed. Only reload history for new data or an explicit retry.
+    if(manual || s.historyCount!==snapshot.historyCount || s.rejectedCount!==snapshot.rejectedCount ||
+        s.generation!==snapshot.generation || s.floor!==snapshot.floor) historyRevision++;
     if(s.transactions!==snapshot.transactions || s.through!==snapshot.through || s.conflictCount!==snapshot.conflictCount) revision++;
     if(s.generation!==snapshot.generation || s.needsPublication!==snapshot.needsPublication) {
       confirming=false;
@@ -100,7 +105,7 @@
       const s=await api.send("refresh",{handle});
       if(snapshot!==before) {refreshNeeded=true;return;}
       if(edited || busy){waiting=true;return;}
-      update(s);
+      update(s,manual);
       waiting=false;
     }catch(e){if(snapshot===before) error=message(e);}
     finally {refreshing=false;}
@@ -323,7 +328,7 @@
       </div>
     {/if}
   {:else if tab==="History"}
-    <Timeline {api} {handle} {busy} {download} initial={trip?tripQuery:preview(start.tables[0])} tables={start.tables} count={snapshot.historyCount} pending={snapshot.pending}/>
+    <Timeline {api} {handle} {busy} {download} revision={historyRevision} initial={trip?tripQuery:preview(start.tables[0])} tables={start.tables} count={snapshot.historyCount} pending={snapshot.pending}/>
   {:else if tab==="Conflicts"}
     {#if snapshot.blockedCount}
       {#key snapshot.blocked[0].id}
