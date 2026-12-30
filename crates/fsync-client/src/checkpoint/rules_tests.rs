@@ -729,6 +729,8 @@ fn a_rebuild_that_lacks_an_object_waits_longer_after_each_attempt() {
     let up = rejected_edit_then(|there| {
         block_on(async { there.doc("/plan").await?.tag("draft").await }).unwrap();
     });
+    // Verification of a later checkpoint also needs the missing history.
+    block_on(up.there.checkpoint_now()).unwrap();
     let (sync, space) = up.reopen();
     let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = attempts.clone();
@@ -788,6 +790,8 @@ fn a_rebuild_that_lacks_an_object_waits_longer_after_each_attempt() {
 #[test]
 fn a_damaged_local_log_does_not_stop_other_spaces() {
     let up = rejected_edit();
+    // Verification of a later checkpoint also needs the missing history.
+    block_on(up.there.checkpoint_now()).unwrap();
     let (sync, space) = up.reopen();
     let healthy = block_on(up.phone.create_space("healthy")).unwrap();
     block_on(healthy.mkdir("/photos")).unwrap();

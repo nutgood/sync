@@ -1138,7 +1138,13 @@ pub(crate) async fn process(
     cell: &SpaceCell,
     st: &mut SpaceState,
 ) -> Result<(), Error> {
-    if cell.is_faulted() || !crate::log::ensure_tree(inner, cell, st).await? {
+    // Verification needs the same history as a rebuild. While an upgrade
+    // waits for missing data, let refresh own the retry schedule. Otherwise
+    // each later checkpoint can repeat the failed replay on every write.
+    if cell.is_faulted()
+        || !crate::log::ensure_tree(inner, cell, st).await?
+        || !rules::current(inner, cell).await?
+    {
         return Ok(());
     }
     let Some(view) = cell.view() else {
