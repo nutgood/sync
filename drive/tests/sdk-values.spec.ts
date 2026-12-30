@@ -67,6 +67,13 @@ test("reopening avoids a silent session and later tabs prefer the connected work
   try {
     const closed = await shareWorker(id, life.signal);
     const stale = await shareWorker(id, life.signal);
+    const stillLoading = await shareWorker(id, life.signal, new Set([closed.name]));
+    expect(stillLoading.name).toBe(closed.name);
+    closed.started?.();
+    stale.started?.();
+    stillLoading.started?.();
+    await expect.poll(async () => (await navigator.locks.query()).held!
+      .filter(lock => lock.name?.startsWith("sync-load-"))).toHaveLength(0);
     const replacement = await shareWorker(id, life.signal, new Set([closed.name]));
     expect(stale.name).toBe(closed.name);
     expect(replacement.name).not.toBe(closed.name);
@@ -74,6 +81,7 @@ test("reopening avoids a silent session and later tabs prefer the connected work
     const watch = navigator.locks.request(replacement.lease, () => {});
     await expect.poll(async () => (await navigator.locks.query()).pending!
       .some(lock => lock.name === replacement.lease)).toBe(true);
+    replacement.started?.();
     const peer = await shareWorker(id, life.signal);
     expect(peer.name).toBe(replacement.name);
     life.abort();

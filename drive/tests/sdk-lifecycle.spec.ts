@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { test } from "./benchmark/devices";
-import { openDevices, visible } from "./benchmark/sdk";
+import { openAccount, openDevices, visible } from "./benchmark/sdk";
 import { holdStore, trackWorker } from "./sdk-faults";
 import { expect, inspectWorker } from "./fixtures";
 
@@ -185,6 +185,54 @@ test("a save that outlasts the shutdown limit has an unknown outcome instead of 
     });
     expect(outcome).toEqual({saving: "UnknownOutcomeError", bounded: true});
     expect(await resume(page)).toBe("ready");
+  } finally { await cleanup(); }
+});
+
+test("two tabs opening while the shared worker loads get one replica", async ({devices}) => {
+  const {page} = devices;
+  const {app, cleanup} = await openAccount(page);
+  try {
+    test.skip(!await page.evaluate(() => typeof SharedWorker === "function" && !!navigator.locks.query),
+      "Requires worker sharing and lock inspection");
+    await page.evaluate(() => window.example.sync.close());
+    const other = await page.context().newPage();
+    await Promise.all([page.goto(app), other.goto(app)]);
+    // Hold each connection's first message. The worker hasn't started
+    // watching either lease yet, as when its script is still downloading.
+    const hold = (tab: Page) => tab.evaluateHandle(() => {
+      const waiting: (() => void)[] = [];
+      window.SharedWorker = class extends SharedWorker {
+        constructor(url: string | URL, options?: string | WorkerOptions) {
+          super(url, options);
+          const port = this.port;
+          const send = port.postMessage;
+          port.postMessage = message => {
+            port.postMessage = send;
+            waiting.push(() => port.postMessage(message));
+          };
+        }
+      };
+      return waiting;
+    });
+    await page.clock.install();
+    const a = await hold(page);
+    const b = await hold(other);
+    const first = failure(page);
+    await expect.poll(() => a.evaluate(messages => messages.length)).toBe(1);
+    // Stagger the tabs so only the first times out and reconnects.
+    await page.clock.fastForward(2000);
+    const second = failure(other);
+    await expect.poll(() => b.evaluate(messages => messages.length)).toBe(1);
+    await page.clock.fastForward(2100);
+    await expect.poll(() => a.evaluate(messages => messages.length)).toBe(2);
+    await Promise.all([a, b].map(h => h.evaluate(messages => messages.forEach(send => send()))));
+    expect(await Promise.all([first, second])).toEqual(["ready", "ready"]);
+    const sessions = await page.evaluate(async () => (await navigator.locks.query()).held!
+      .filter(lock => lock.name?.startsWith("sync-tab-")).map(lock => lock.name!.split("/")[1]));
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0]).toBe(sessions[1]);
+    await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held!
+      .filter(lock => lock.name?.startsWith("sync-load-")))).toHaveLength(0);
   } finally { await cleanup(); }
 });
 

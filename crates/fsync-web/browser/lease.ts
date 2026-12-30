@@ -27,23 +27,37 @@ export async function shareWorker(id: string, signal: AbortSignal, silent: Reado
   return navigator.locks.request("sync-join-" + id, {signal: AbortSignal.timeout(5000)}, async () => {
     const prefix = "sync-tab-" + id + "/";
     const {held, pending} = await navigator.locks.query();
-    // Peer.watch waits on each joined tab's lease for the life of the
-    // connection. A busy tab can outlive its worker, but that wait cannot.
-    // Prefer a connected peer. While the script loads, also let new tabs
-    // agree on a name unless that worker already failed to answer us.
+    // Peer.watch waits on the tab lease once a worker has answered.
+    // Until then, the tabs starting a new session mark it as loading.
+    // A leftover tab with neither is worth trying once (older clients),
+    // but must not trap every retry on a dead Firefox worker.
     const watched = new Set(pending?.map(lock => lock.name));
-    let session: string | undefined;
+    const active = new Set(held?.map(lock => lock.name));
+    let connected: string | undefined;
+    let starting: string | undefined;
+    let other: string | undefined;
     for (const {name, mode} of held ?? []) {
       if (mode !== "exclusive" || !name?.startsWith(prefix) || !tabLease(name)) continue;
-      const candidate = name.split("/")[1];
+      const [, candidate, owner] = name.split("/");
       if (watched.has(name)) {
-        session = candidate;
+        connected = candidate;
         break;
       }
-      if (!silent.has("sync-v1-" + candidate)) session ??= candidate;
+      if (active.has("sync-load-" + owner)) starting ??= candidate;
+      else if (!silent.has("sync-v1-" + candidate)) other ??= candidate;
     }
-    session ??= crypto.randomUUID();
+    const session = connected ?? starting ?? other ?? crypto.randomUUID();
     const lease = await holdTab(prefix + session + "/" + tab, signal);
+    if (!connected && (starting || !other)) {
+      // Keep this mark through a silent handoff. The new tab's mark is
+      // acquired under the election lock before the old one is released.
+      const load = new AbortController();
+      const started = () => load.abort();
+      signal.throwIfAborted();
+      signal.addEventListener("abort", started, {once: true, signal: load.signal});
+      await holdTab("sync-load-" + tab, load.signal);
+      return {name: "sync-v1-" + session, lease, started};
+    }
     return {name: "sync-v1-" + session, lease};
   });
 }
