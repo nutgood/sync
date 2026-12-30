@@ -88,6 +88,10 @@ pub struct MachineMember {
     pub expires_at_ms: u64,
     /// Whether the role was inherited from a parent.
     pub inherited: bool,
+    /// Whether this direct grant includes retained versions from before it
+    /// began. For inherited access consult the parent grant (`None` here).
+    /// A service can still hold keys from an earlier grant.
+    pub with_history: Option<bool>,
     /// Permission to sign checkpoints.
     pub checkpointer: bool,
     /// Per-writer quota, if configured.
@@ -106,6 +110,7 @@ impl MachineMember {
             byte_limit: m.byte_limit,
             checkpointer: m.checkpointer,
             inherited: m.inherited,
+            with_history: (!m.inherited).then_some(m.first_epoch == 0),
         })
     }
 }

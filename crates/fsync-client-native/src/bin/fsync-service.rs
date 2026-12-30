@@ -310,7 +310,7 @@ async fn run(cli: Cli) -> Result<Value> {
             let (_, m) = authorized(&sync, info.space_id, profile.account).await?;
             folders.push(json!({"space":info.space_id,"name":info.name,"role":m.role,
                 "expires":m.expires_at_ms,"limit":m.byte_limit,"checkpoint":m.checkpointer,
-                "inherited":m.inherited,"seq":info.seq,"update_required":updates.contains(&info.space_id)}));
+                "inherited":m.inherited,"history":m.with_history,"seq":info.seq,"update_required":updates.contains(&info.space_id)}));
         }
         return Ok(
             json!({"account":profile.account,"origin":profile.origin,"namespace":profile.namespace,"spaces":folders}),

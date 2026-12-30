@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowLeft, Bot, ChevronRight, Clipboard, Folder, FolderPlus, HardDrive, KeyRound, Link2, RefreshCw, ShieldCheck } from "@lucide/svelte";
-  import { date, laterAccess, readable, short } from "./common";
+  import { date, grantHistory, laterAccess, readable, short } from "./common";
   import { materialize, target } from "./model";
   import type { SheetProps } from "./content";
   import type { DialogTask } from "./dialogTask.svelte";
@@ -23,10 +23,16 @@
   let spaces = new Map<Id,Space>();
   const current = $derived(path.at(-1));
   // A renewal extends a narrower grant without adding rights to it.
+  const direct = $derived(new Map(service?.grants.filter(g => !g.inherited).map(g => [g.space,g])));
+  function missingHistory(space: Id) {
+    return service?.policy?.history && direct.get(space)?.history === false;
+  }
   function narrower(space: Id) {
-    const rule = service?.policy, grant = service?.grants.find(g => g.space===space && !g.inherited);
-    return !!rule && !!grant && rule.role==="writer" && (grant.role==="reader" || rule.checkpoint && !grant.checkpoint ||
-      grant.limit!==null && (rule.limit===null || grant.limit<rule.limit));
+    const rule = service?.policy, grant = direct.get(space);
+    if (!rule || !grant) return false;
+    if (missingHistory(space) || rule.checkpoint && !grant.checkpoint) return true;
+    return rule.role === "writer" && (grant.role === "reader" ||
+      grant.limit !== null && (rule.limit === null || grant.limit < rule.limit));
   }
   const exceptions = $derived(service?.policy?.roots.filter(root => root.state !== "current" || narrower(root.space)) ?? []);
   const title = $derived(panel === "connect" ? "Connect a service" : panel === "choose" ? "Choose a folder" :
@@ -152,7 +158,7 @@
           <ul class="exceptions" aria-label="Drives with different access">
             {#each exceptions as root (root.space)}
               <li class={root.state}><strong><bdi>{root.name || "My drive"}</bdi></strong>
-                {#if root.state === "current"}keeps its narrower access. To change it, remove the access and add the folder again.
+                {#if root.state === "current"}keeps its narrower access.{missingHistory(root.space) ? " Earlier versions were not added." : ""} To change it, remove the access and add the folder again.
                 {:else if root.state === "kept"}keeps its own access until {date(root.expires,true)}. It allows more than this rule or was changed later.
                 {:else if root.state === "ended"}isn’t shared. Its access was removed or ended separately. Use Add folder to share it again.
                 {:else if root.state === "pending"}isn’t up to date yet. Drive tries again when it syncs.
@@ -175,6 +181,7 @@
           <strong><bdi>{grant.name || "Shared folder"}</bdi></strong>
           <p>{grant.role === "writer" ? "Can write" : "Can view"}{grant.limit !== null ? " · " + readable(grant.limit) + " limit" : ""}{grant.checkpoint ? " · Signs checkpoints" : ""}</p>
           <p>{grant.expires>now?"Expires":"Expired"} {date(grant.expires,true)}</p>
+          <p>{grantHistory(grant.history)}</p>
           {const later = $derived(laterAccess(grant,now))}
           {#if later}<p>{later}</p>{/if}
           <button class="copy" disabled={task.busy} onclick={() => task.run(() => copy(grant.space))}><Clipboard size={13}/>Copy space ID</button>

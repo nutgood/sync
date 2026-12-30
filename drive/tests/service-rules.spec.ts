@@ -18,17 +18,18 @@ test.beforeAll(async ({ vite }) => {
 });
 
 // Mount the real dialog over a bridge that applies a rule as the test describes.
-async function dialog(page: Page, { rule, roots, error, grants = [] }: {
+async function dialog(page: Page, { rule, roots, error, grants = [], history = true, role = "writer" }: {
+  history?: boolean; role?: "reader" | "writer";
   rule: number | null; roots: Root[]; error?: string; grants?: Record<string, unknown>[];
 }) {
   await page.route(/@lucide\/svelte\/dist\/lucide-svelte\.js/, route => route.fulfill({ contentType: "text/javascript",
     body: "const icon = () => {};" + [...icons].map(name => `export { icon as ${name} };`).join("") }));
-  await page.evaluate(async ({ rule, roots, error, grants }) => {
+  await page.evaluate(async ({ rule, roots, error, grants, role, history }) => {
     const load = (path: string) => import(path);
     const [{ default: Dialog }, { mount }] = await Promise.all([load("/src/MachineDialog.svelte"), load("/@id/svelte")]);
     const calls: { op: string; args: Record<string, unknown> }[] = [], notices: string[] = [];
-    const policy = (expires: number, list: typeof roots) => ({
-      role: "writer", limit: 5 * 1024 * 1024, checkpoint: true, history: true, expires,
+    const policy = (expires: number, list: typeof roots, include = history) => ({
+      role, limit: role === "writer" ? 5 * 1024 * 1024 : null, checkpoint: role === "writer", history: include, expires,
       roots: list.map((root, i) => ({ space: "root" + i, expires: null, ...root })),
     });
     let current = rule && policy(rule, [{ name: "Photos", state: "current" }]);
@@ -38,7 +39,7 @@ async function dialog(page: Page, { rule, roots, error, grants = [] }: {
         { id: "a".repeat(64), label: "Index builder", local: false, grants, policy: current },
       ] };
       if (op === "grantDriveService") {
-        current = policy(Date.now() + Number(args.minutes) * 60_000, roots);
+        current = policy(Date.now() + Number(args.minutes) * 60_000, roots, Boolean(args.history));
         return { error: error ?? null };
       }
       throw new Error("Unexpected " + op);
@@ -47,7 +48,7 @@ async function dialog(page: Page, { rule, roots, error, grants = [] }: {
     mount(Dialog, { target: document.body, props: {
       bridge, close() {}, changed() {}, success: (s: string) => notices.push(s),
     } });
-  }, { rule, roots, error, grants });
+  }, { rule, roots, error, grants, role, history });
   await page.getByRole("button", { name: /Index builder/ }).click();
 }
 const seen = (page: Page) => page.evaluate(() => {
@@ -85,6 +86,23 @@ test("a Drive rule can be renewed early without stopping it", async ({ sources: 
   ] });
 });
 
+for (const role of ["reader", "writer"] as const) test("renewing a " + role + " rule shows where earlier history stays private", async ({ sources: page }) => {
+  await dialog(page, { rule: Date.now() + hour / 2, role, history: false,
+    roots: [{ name: "Photos", state: "current" }, { name: "Trips", state: "current" }],
+    grants: ["Photos", "Trips"].map((name, i) => ({
+      name, space: "root" + i, role, checkpoint: role === "writer", history: i === 1,
+      limit: role === "writer" ? 5 * 1024 * 1024 : null, inherited: false, above: null, expires: Date.now() + 2 * hour,
+    })),
+  });
+  await expect(page.getByLabel("Drives with different access")).toHaveCount(0);
+  await renew(page);
+  await page.getByLabel("Include retained version history").check();
+  await submit(page);
+  const rows = page.getByLabel("Drives with different access").getByRole("listitem");
+  await expect(rows).toHaveText([/^Photos keeps its narrower access\. Earlier versions were not added\./]);
+  expect((await seen(page)).notices).toEqual(["Drive rule saved. Some drives have different access"]);
+});
+
 test("a partial renewal shows what was not renewed", async ({ sources: page }) => {
   await dialog(page, { rule: Date.now() + hour / 2, error: "Could not reach the drive. Check your connection.", roots: [
     { name: "Photos", state: "current" },
@@ -93,7 +111,7 @@ test("a partial renewal shows what was not renewed", async ({ sources: page }) =
     { name: "Work", state: "pending" },
     { name: "Notes", state: "current" },
   ], grants: [
-    { space: "root4", name: "Notes", role: "reader", checkpoint: false, limit: null, inherited: false, above: null, expires: Date.now() + 2 * hour },
+    { space: "root4", name: "Notes", role: "reader", checkpoint: false, limit: null, history: false, inherited: false, above: null, expires: Date.now() + 2 * hour },
   ] });
   await renew(page);
   await submit(page);
@@ -114,7 +132,7 @@ test("a renewal that has not finished syncing reports the error", async ({ sourc
 
 test("a folder shows the access it inherits after its own grant", async ({ sources: page }) => {
   const now = Date.now();
-  const grant = { role: "reader", checkpoint: false, limit: null, inherited: false, above: { role: "writer", expires: now + 48 * hour } };
+  const grant = { role: "reader", checkpoint: false, limit: null, history: false, inherited: false, above: { role: "writer", expires: now + 48 * hour } };
   await dialog(page, { rule: null, roots: [], grants: [
     { ...grant, space: "one", name: "Reports", expires: now + hour },
     { ...grant, space: "two", name: "Invoices", expires: now - hour },

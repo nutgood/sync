@@ -444,6 +444,7 @@ fn inherited_service_limits_and_expiry_apply_to_the_mounted_subtree() {
         let target = agent.space_by_id(child).await.unwrap();
         let inherited = target.machine_members().unwrap()[0];
         assert!(inherited.inherited && inherited.checkpointer);
+        assert_eq!(inherited.with_history, None);
         assert_eq!(inherited.byte_limit, grant.byte_limit);
         assert_eq!(read(&target, "/notes").await.unwrap(), b"Archive");
         let admin = owner.sync.space_by_id(child).await.unwrap();
@@ -698,6 +699,39 @@ fn active_namespace_policy_can_be_renewed_early() {
         owner.flush().await;
         assert!(s.machine_members().unwrap().is_empty());
         assert!(inner.machine_members().unwrap().is_empty());
+    })
+}
+
+/// Renewing a grant can extend its duration without widening the history
+/// boundary. The namespace rule and the actual grants are both observable.
+#[test]
+fn renewed_rule_reports_which_roots_got_history() {
+    run_local(async {
+        let env = TestEnv::default_env().await;
+        let owner = person(&env).await;
+        let old = owner.sync.space("Old").await.unwrap();
+        put(&old, "/log", b"First").await;
+        owner.flush().await;
+        let (_service, account) = service(&env, &owner).await;
+        let registry = owner.sync.machines();
+        let now = env.clock(0).now_ms();
+        let first = MachineGrant::reader(now + 60_000);
+        registry.delegate_namespace(account, first).await.unwrap();
+        owner.flush().await;
+        assert_eq!(old.machine_members().unwrap()[0].with_history, Some(false));
+        let more = MachineGrant {
+            with_history: true,
+            ..MachineGrant::reader(now + 600_000)
+        };
+        let done = registry.delegate_namespace(account, more).await.unwrap();
+        assert_eq!(done.renewed, [(old.id(), account)]);
+        let renewed = old.machine_members().unwrap()[0];
+        assert_eq!(renewed.expires_at_ms, more.expires_at_ms / 1000 * 1000);
+        assert_eq!(renewed.with_history, Some(false));
+        let new = owner.sync.space("New").await.unwrap();
+        owner.flush().await;
+        registry.maintain().await.unwrap();
+        assert_eq!(new.machine_members().unwrap()[0].with_history, Some(true));
     })
 }
 

@@ -24,6 +24,13 @@ export function date(ms: number | null, time = false) {
   return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: time ? "short" : undefined });
 }
 
+/** Direct grants have their own history boundary. Follow an inherited grant up the tree. */
+export function grantHistory(history: boolean | null) {
+  if (history === undefined) return "Earlier access is unknown.";
+  if (history === null) return "History depends on the parent folder.";
+  return history ? "Includes earlier versions." : "This grant excludes earlier versions.";
+}
+
 /** Says what a service keeps through a parent folder after its own grant here. */
 export function laterAccess({ above, expires }: { above: { role: string; expires: number } | null; expires: number }, now: number) {
   if (!above || above.expires <= now) return "";

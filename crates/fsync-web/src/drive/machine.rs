@@ -98,6 +98,7 @@ impl Drive {
                                 "space":info.space_id,"name":name,"role":member.role,
                                 "checkpoint":member.checkpointer,"limit":member.byte_limit,
                                 "inherited":member.inherited,"expires":member.expires_at_ms,
+                                "history":member.with_history,
                                 "above":above(&space, member.account_id)?
                             }));
                         }
@@ -223,6 +224,7 @@ impl Drive {
                     let above = above(&target, m.account_id)?;
                     let registration = registrations.iter().find(|r| r.account_id == m.account_id);
                     Ok(json!({"id":m.account_id,"role":m.role,"inherited":m.inherited,"above":above,
+                        "history":m.with_history,
                         "label":registration.map(|r| &r.label),"checkpoint":m.checkpointer,"limit":m.byte_limit,
                         "expires":m.expires_at_ms,"local":live.get(&m.account_id).is_some_and(|svc| svc.space == space)}))
                 }).collect::<Result<Vec<_>, Error>>()?;

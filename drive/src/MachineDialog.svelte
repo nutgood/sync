@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { Bot, Check, FileText, Folder, ListChecks, Plus, RefreshCw, ShieldCheck } from "@lucide/svelte";
-  import { date, laterAccess, readable, short } from "./common";
+  import { date, grantHistory, laterAccess, readable, short } from "./common";
   import type { SheetProps } from "./content";
   import { DialogTask } from "./dialogTask.svelte";
   import { target } from "./model";
@@ -117,6 +117,7 @@
             <strong><bdi>{service.label || "Service"}</bdi></strong>
             <p title={service.id}>{short(service.id)} · {service.role === "reader" ? "Can view" : "Can write"}{service.role === "writer" && service.limit !== null ? " · " + readable(service.limit) + " limit" : ""}</p>
             <p>{active ? "Expires" : "Expired"} {date(service.expires, true)}</p>
+            <p>{grantHistory(service.history)}</p>
             {const later = $derived(laterAccess(service,now))}
             {#if later}<p>{later}</p>{/if}
           </div>

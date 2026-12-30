@@ -108,7 +108,7 @@ export interface ServiceGrant {
   role: "reader" | "writer"; minutes: number; checkpoint: boolean; limit: number | null; history: boolean;
 }
 // What a parent folder's grant gives once the folder's own grant expires.
-export interface LaterAccess { above: {role: "reader" | "writer"; expires: number} | null }
+export interface LaterAccess { history: boolean | null; above: {role: "reader" | "writer"; expires: number} | null }
 export interface ServiceScope extends LaterAccess {
   space: Id; name: string | null; role: "reader" | "writer"; expires: number;
   checkpoint: boolean; inherited: boolean; limit: number | null;
