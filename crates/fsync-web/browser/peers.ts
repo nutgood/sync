@@ -1,3 +1,4 @@
+import { tabLease } from "./lease";
 import { BrowserPasswordError } from "./password";
 import type { BrowserClient } from "./wasm/sync";
 import { tokenLimit, type Failure, type FromWorker, type ToWorker } from "./wire";
@@ -35,7 +36,7 @@ export class Peer {
   }
   watch(lease: string | undefined, failed: () => void) {
     if (!shared) return;
-    if (!lease || !/^sync-tab-[0-9a-f-]{36}$/.test(lease)) throw new Error("Missing tab lock.");
+    if (!lease || !tabLease(lease)) throw new Error("Missing tab lock.");
     // The browser releases the lock when the tab dies, including after
     // crashes that cannot send an explicit close message.
     void navigator.locks.request(lease, {signal: this.life.signal}, () => this.life.abort())

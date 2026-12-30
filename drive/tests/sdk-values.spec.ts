@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { executeSql } from "../../crates/fsync-web/browser/sqlite-worker";
+import { shareWorker, tabLease } from "../../crates/fsync-web/browser/lease";
 import { join } from "../../crates/fsync-web/browser/tabs";
 import type { SqlParameter } from "../../crates/fsync-web/browser/sqlite";
 import type { ToWorker } from "../../crates/fsync-web/browser/wire";
@@ -38,6 +39,26 @@ test("SQL conflict repairs encode values like parameters and keep the tagged for
   expect(await adjust(...tagged)).toEqual(tagged);
   for (const value of [NaN, Infinity, {real: NaN}, {}, undefined]) await expect(adjust(value)).rejects.toThrow(TypeError);
   await expect(adjust(2 ** 60)).rejects.toThrow("bigint");
+});
+
+test("live tabs agree on a worker and the next session gets a fresh name", async () => {
+  const id = "a".repeat(64);
+  const tabs = Array.from({length: 4}, () => new AbortController());
+  try {
+    const [one, two] = await Promise.all(tabs.slice(0, 2).map(tab => shareWorker(id, tab.signal)));
+    expect(one.name).toBe(two.name);
+    expect(one.lease).not.toBe(two.lease);
+    expect(tabLease(one.lease)).toBe(true);
+    tabs[0].abort();
+    const three = await shareWorker(id, tabs[2].signal);
+    expect(three.name).toBe(two.name);
+    tabs[1].abort();
+    tabs[2].abort();
+    await expect.poll(async () => (await navigator.locks.query()).held!
+      .filter(({name}) => name === two.lease || name === three.lease)).toHaveLength(0);
+    const next = await shareWorker(id, tabs[3].signal);
+    expect(next.name).not.toBe(one.name);
+  } finally { for (const tab of tabs) tab.abort(); }
 });
 
 // Script the first reply of each successive worker. Undefined never replies.

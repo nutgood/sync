@@ -1,4 +1,4 @@
-import { holdTab } from "./lease.js";
+import { shareWorker } from "./lease.js";
 import { replicaName, type DeviceConfig, type FromWorker, type ToWorker } from "./wire.js";
 
 type Link = {host: Worker | SharedWorker; port: Worker | MessagePort; lease?: string; dispose(): void};
@@ -9,8 +9,8 @@ async function launch(config: DeviceConfig): Promise<Link> {
     const life = new AbortController();
     try {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(replicaName(config)));
-      const name = "sync-v1-" + Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2, "0")).join("");
-      const lease = await holdTab("sync-tab-" + crypto.randomUUID(), life.signal);
+      const id = Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2, "0")).join("");
+      const {name, lease} = await shareWorker(id, life.signal);
       const host = new SharedWorker(new URL("./worker.ts", import.meta.url), {type: "module", name});
       return {host, port: host.port, lease, dispose() { life.abort(); host.port.close(); }};
     } catch { life.abort(); } // Sharing may be unavailable in a private window.
