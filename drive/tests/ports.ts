@@ -3,26 +3,35 @@ import type { IncomingMessage } from "node:http";
 import { connect, createServer, type Server } from "node:net";
 import type { Duplex } from "node:stream";
 
-// Keep each socket bound until the whole group has an address. The OS
-// can immediately reuse a closed port for another origin in the same test.
-export async function loopbackPorts(count: number) {
+// A provider or a parallel worker can reuse a port as soon as it closes.
+// Keep each address reserved until its own server is ready to bind it.
+export async function withLoopbackPorts<T>(
+  count: number,
+  run: (ports: { port: string; release: () => Promise<void> }[]) => T | Promise<T>,
+) {
   const listeners: Server[] = [];
+  const release = async (listener: Server) => {
+    if (listener.listening) await new Promise<void>(done => listener.close(() => done()));
+  };
   try {
     for (let i = 0; i < count; i++) {
-      const listener = createServer().listen(0, "127.0.0.1");
+      const listener = createServer(socket => socket.destroy()).listen(0, "127.0.0.1");
       await once(listener, "listening");
       listeners.push(listener);
     }
-    return listeners.map((listener) => {
+    const ports = listeners.map((listener) => {
       const address = listener.address();
       if (!address || typeof address === "string") throw new Error("Missing loopback address");
-      return String(address.port);
+      return { port: String(address.port), release: () => release(listener) };
     });
+    return await run(ports);
   } finally {
-    await Promise.all(listeners.map((listener) =>
-      new Promise<void>((done) => listener.close(() => done())),
-    ));
+    await Promise.all(listeners.map(release));
   }
+}
+
+export function loopbackPorts(count: number) {
+  return withLoopbackPorts(count, ports => ports.map(item => item.port));
 }
 
 export async function loopbackPort() {

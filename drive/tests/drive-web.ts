@@ -16,12 +16,15 @@ export function driveWeb(bin: string, app: string, api: string, root = "dist-dri
     // The static server gets no credentials and no access to the API data.
     const web = spawn(resolve(bin), ["--listen", new URL(app).host, "--web", resolve(root)], {
       env: { PATH: process.env.PATH, DRIVE_PUBLIC_URL: app, FSYNC_PUBLIC_URL: api },
-      stdio: ["ignore", "pipe", "ignore"],
+      stdio: ["ignore", "pipe", "pipe"],
     });
     child = web;
     await new Promise<void>((ok, fail) => {
+      let diagnostics = "";
+      web.stderr.setEncoding("utf8").on("data", chunk => { diagnostics = (diagnostics + chunk).slice(-1000); });
       web.once("error", fail);
-      web.once("exit", () => fail(new Error("The web server exited")));
+      web.once("close", (code, signal) =>
+        fail(new Error(`Drive web exited before listening (${signal ?? code}) ${diagnostics.trim()}`)));
       createInterface({ input: web.stdout }).on("line", line => {
         if (line.startsWith("Drive is listening at ")) ok();
       });

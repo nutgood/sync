@@ -4,10 +4,26 @@ import { expectOfficeDownload } from "./office-download";
 import { button, field, add, bytes, choose, createLink, edit, heading, open, reloadDocument, screenshot, sync } from "./actions";
 import { expect, finishSetup, register, test } from "./fixtures";
 import { split } from "./split";
+import { driveWeb } from "./drive-web";
+import { withLoopbackPorts } from "./ports";
 import { Provider } from "./oidc-provider";
 
 const bin = process.env.DRIVE_WEB_BIN;
 test.skip(!bin, "Run ./drive.sh test for the separate Drive web server");
+
+test("releasing one port keeps the other origin reserved until handoff", async ({ request }) => {
+  await withLoopbackPorts(2, async ([first, second]) => {
+    const app = "http://127.0.0.1:" + second.port;
+    const web = driveWeb(bin!, app, "http://127.0.0.1:" + first.port);
+    try {
+      await first.release();
+      await expect(web.start()).rejects.toThrow(/AddrInUse/);
+      await second.release();
+      await web.start();
+      expect((await request.get(app + "/readyz")).status()).toBe(200);
+    } finally { await web.stop(); }
+  });
+});
 
 test("the static Drive app uses a different Sync host for sign-in, live links and downloads", async ({ page, browser, request }) => {
   const { server, app, api, stop, start, cleanup } = await split();
