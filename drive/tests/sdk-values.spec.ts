@@ -61,6 +61,26 @@ test("live tabs agree on a worker and the next session gets a fresh name", async
   } finally { for (const tab of tabs) tab.abort(); }
 });
 
+test("reopening avoids a silent session and later tabs prefer the connected worker", async () => {
+  const id = "b".repeat(64);
+  const life = new AbortController();
+  try {
+    const closed = await shareWorker(id, life.signal);
+    const stale = await shareWorker(id, life.signal);
+    const replacement = await shareWorker(id, life.signal, new Set([closed.name]));
+    expect(stale.name).toBe(closed.name);
+    expect(replacement.name).not.toBe(closed.name);
+    // Model the worker waiting for its document to disconnect (Peer.watch).
+    const watch = navigator.locks.request(replacement.lease, () => {});
+    await expect.poll(async () => (await navigator.locks.query()).pending!
+      .some(lock => lock.name === replacement.lease)).toBe(true);
+    const peer = await shareWorker(id, life.signal);
+    expect(peer.name).toBe(replacement.name);
+    life.abort();
+    await watch;
+  } finally { life.abort(); }
+});
+
 // Script the first reply of each successive worker. Undefined never replies.
 async function handoff(replies: (boolean | undefined)[]) {
   const locks = navigator.locks;

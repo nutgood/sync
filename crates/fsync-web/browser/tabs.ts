@@ -1,18 +1,18 @@
 import { shareWorker } from "./lease.js";
 import { replicaName, type DeviceConfig, type FromWorker, type ToWorker } from "./wire.js";
 
-type Link = {host: Worker | SharedWorker; port: Worker | MessagePort; lease?: string; dispose(): void};
+type Link = {host: Worker | SharedWorker; port: Worker | MessagePort; lease?: string; name?: string; dispose(): void};
 
-async function launch(config: DeviceConfig): Promise<Link> {
+async function launch(config: DeviceConfig, silent: ReadonlySet<string>): Promise<Link> {
   // Password-protected replicas get an independent unlock every time.
   if (!config.password && typeof SharedWorker === "function" && navigator.locks) {
     const life = new AbortController();
     try {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(replicaName(config)));
       const id = Array.from(new Uint8Array(digest), x => x.toString(16).padStart(2, "0")).join("");
-      const {name, lease} = await shareWorker(id, life.signal);
+      const {name, lease} = await shareWorker(id, life.signal, silent);
       const host = new SharedWorker(new URL("./worker.ts", import.meta.url), {type: "module", name});
-      return {host, port: host.port, lease, dispose() { life.abort(); host.port.close(); }};
+      return {host, port: host.port, name, lease, dispose() { life.abort(); host.port.close(); }};
     } catch { life.abort(); } // Sharing may be unavailable in a private window.
   }
   const host = new Worker(new URL("./worker.ts", import.meta.url), {type: "module", name: "Sync"});
@@ -51,10 +51,11 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
   let leaving: number | undefined;
   let patience = 4000;
   let silent: Link | undefined;
+  const unanswered = new Set<string>();
   for (let refused = 0; ;) {
     let link: Link | undefined;
     try {
-      link = await launch(config);
+      link = await launch(config, unanswered);
       // Connect again before letting go. A worker whose script is still
       // loading would otherwise lose its only document and start over.
       silent?.dispose();
@@ -75,6 +76,7 @@ export async function join(config: DeviceConfig, wasm: string, receive: (message
         if (!link.lease || patience > 30_000) throw new DOMException("Sync did not start in time.", "TimeoutError");
         patience *= 2;
         leaving = undefined;
+        if (link.name) unanswered.add(link.name);
         silent = link;
       }
     } catch (error) {

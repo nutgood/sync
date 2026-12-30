@@ -188,6 +188,42 @@ test("a save that outlasts the shutdown limit has an unknown outcome instead of 
   } finally { await cleanup(); }
 });
 
+test("a stalled tab cannot keep the replica on a dead worker after a crash", async ({devices}) => {
+  const {page, peer} = devices;
+  await trackWorker(page);
+  const {app, cleanup} = await openDevices(page, peer);
+  try {
+    test.skip(!await page.evaluate(() => typeof SharedWorker === "function" && !!navigator.locks.query),
+      "Requires worker sharing and lock inspection");
+    const tab = await page.context().newPage();
+    await tab.goto(app);
+    // Reproduce a busy second tab. It keeps its lease for the same
+    // session until reload, even after the worker has stopped.
+    await tab.evaluate(async () => {
+      const {held} = await navigator.locks.query();
+      const lease = held!.find(lock => lock.name?.startsWith("sync-tab-"))!.name!;
+      const name = lease.slice(0, lease.lastIndexOf("/") + 1) + crypto.randomUUID();
+      await new Promise<void>((resolve, reject) => {
+        navigator.locks.request(name, () => {
+          resolve();
+          return new Promise<void>(() => {});
+        }).catch(reject);
+      });
+    });
+    await page.evaluate(() => window.workerPort.postMessage({id: 12345}));
+    await expect.poll(() => page.evaluate(() => window.example.error?.message)).toBe("Sync worker stopped unexpectedly.");
+    const sessions = () => page.evaluate(async () => (await navigator.locks.query()).held!
+      .filter(lock => lock.name?.startsWith("sync-tab-")).map(lock => lock.name!.split("/")[1]));
+    await expect.poll(sessions).toHaveLength(1);
+    expect(await resume(page)).toBe("ready");
+    await tab.reload();
+    expect(await resume(tab)).toBe("ready");
+    const live = await sessions();
+    expect(live).toHaveLength(2);
+    expect(live[0]).toBe(live[1]);
+  } finally { await cleanup(); }
+});
+
 test("a crashed worker rejects outstanding requests and the replica reopens", async ({devices}) => {
   const {page, peer} = devices;
   await trackWorker(page);

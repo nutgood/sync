@@ -17,7 +17,7 @@ export function tabLease(name: string) {
   return /^sync-tab-(?:[0-9a-f]{64}\/[0-9a-f-]{36}\/)?[0-9a-f-]{36}$/.test(name);
 }
 
-export async function shareWorker(id: string, signal: AbortSignal) {
+export async function shareWorker(id: string, signal: AbortSignal, silent: ReadonlySet<string> = new Set()) {
   const tab = crypto.randomUUID();
   if (!navigator.locks.query) {
     return {name: "sync-v1-" + id, lease: await holdTab("sync-tab-" + tab, signal)};
@@ -26,9 +26,23 @@ export async function shareWorker(id: string, signal: AbortSignal) {
   // the same name. Storage still takes its own exclusive writer lock.
   return navigator.locks.request("sync-join-" + id, {signal: AbortSignal.timeout(5000)}, async () => {
     const prefix = "sync-tab-" + id + "/";
-    const {held} = await navigator.locks.query();
-    const peer = held?.find(({name, mode}) => mode === "exclusive" && name?.startsWith(prefix) && tabLease(name));
-    const session = peer?.name?.split("/")[1] ?? crypto.randomUUID();
+    const {held, pending} = await navigator.locks.query();
+    // Peer.watch waits on each joined tab's lease for the life of the
+    // connection. A busy tab can outlive its worker, but that wait cannot.
+    // Prefer a connected peer. While the script loads, also let new tabs
+    // agree on a name unless that worker already failed to answer us.
+    const watched = new Set(pending?.map(lock => lock.name));
+    let session: string | undefined;
+    for (const {name, mode} of held ?? []) {
+      if (mode !== "exclusive" || !name?.startsWith(prefix) || !tabLease(name)) continue;
+      const candidate = name.split("/")[1];
+      if (watched.has(name)) {
+        session = candidate;
+        break;
+      }
+      if (!silent.has("sync-v1-" + candidate)) session ??= candidate;
+    }
+    session ??= crypto.randomUUID();
     const lease = await holdTab(prefix + session + "/" + tab, signal);
     return {name: "sync-v1-" + session, lease};
   });
