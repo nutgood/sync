@@ -183,14 +183,14 @@ final class FinderRecoveryTests: XCTestCase {
         XCTAssertEqual(delays, [.seconds(2)])
         // Neither a neighbor's download nor getting metadata for
         // this item makes the same fetch succeed.
-        held.succeeded(FinderRetryKey("fetch", item: "b"))
-        held.succeeded(FinderRetryKey("item", item: "a"))
+        held.resolved(FinderRetryKey("fetch", item: "b"))
+        held.resolved(FinderRetryKey("item", item: "a"))
         held.refused(request)
         try await wait("second release") { releases == 2 }
         XCTAssertEqual(delays.last, .seconds(4))
         // No timeout resets the delay in the middle of a long transfer.
         held.refused(request)
-        held.succeeded(request)
+        held.resolved(request)
         try await wait("third release") { releases == 3 }
         XCTAssertEqual(delays.last, .seconds(8))
         // Success restarts the delay without losing a pending release.
@@ -212,7 +212,7 @@ final class FinderRecoveryTests: XCTestCase {
             for key in keys { held.refused(key) }
             try await wait("shared release") { releases == round + 1 }
         }
-        held.succeeded(a)
+        held.resolved(a)
         held.refused(a)
         try await wait("reset a") { releases == 5 }
         held.refused(b)
@@ -230,8 +230,12 @@ final class FinderRecoveryTests: XCTestCase {
             try await wait("large group") { releases == round + 1 }
         }
         XCTAssertEqual(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300].map { .seconds($0) })
-        // Every file eventually arrives without a connection reset.
-        for i in 0..<128 { held.succeeded(FinderRetryKey("fetch", item: String(i))) }
+        // One file disappeared during the outage. All the others arrived.
+        for i in 0..<128 {
+            let key = FinderRetryKey("fetch", item: String(i))
+            let result = FinderHost.Outcome(key, fault: i == 127 ? "missing" : nil, cancelled: false)
+            if case let .resolved(item)? = result { held.resolved(item) }
+        }
         for i in 128..<256 { held.refused(FinderRetryKey("fetch", item: String(i))) }
         try await wait("new group after recovery") { releases == 11 }
         XCTAssertEqual(delays.last, .seconds(2))

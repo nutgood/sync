@@ -17,12 +17,24 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
 
     private let changed: @Sendable () -> Void
     package enum Outcome: Sendable {
-        case serverUnavailable(FinderRetryKey), keyUnavailable(FinderRetryKey), succeeded(FinderRetryKey)
+        case serverUnavailable(FinderRetryKey), keyUnavailable(FinderRetryKey), resolved(FinderRetryKey)
+
+        package init?(_ key: FinderRetryKey, fault: String?, cancelled: Bool) {
+            switch fault {
+            case "unavailable": self = .serverUnavailable(key)
+            // Pausing Drive cancels requests the system still wants.
+            case "cancelled" where !cancelled: self = .serverUnavailable(key)
+            case "key": self = .keyUnavailable(key)
+            // A deleted item still returns noSuchItem to Finder. It no
+            // longer needs a retry and must not delay a later outage.
+            case nil, "missing": self = .resolved(key)
+            default: return nil
+            }
+        }
     }
 
     private let outcome: @Sendable (Outcome) -> Void
-    /// Report transient refusals that can stall the system and successes
-    /// that allow a new failure to start with a short delay.
+    /// Report transient refusals and when the system can stop retrying.
     package init(_ worker: Worker, changed: @escaping @Sendable () -> Void = {},
                  outcome: @escaping @Sendable (Outcome) -> Void = { _ in },
                  progress: @escaping @Sendable (String, Int64, Int64) -> Void = { _, _, _ in }) {
@@ -84,13 +96,8 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                         Task { @MainActor in _ = try? await worker.call("cancelFinder", ["ticket": ticket]) }
                     }
                     reply(try JSONEncoder().encode(answer))
-                    // Pausing Drive cancels requests the system still wants.
-                    switch answer.fault {
-                    case "unavailable": outcome(.serverUnavailable(key))
-                    case "cancelled" where !Task.isCancelled: outcome(.serverUnavailable(key))
-                    case "key": outcome(.keyUnavailable(key))
-                    case nil: outcome(.succeeded(key))
-                    default: break
+                    if let result = Outcome(key, fault: answer.fault, cancelled: Task.isCancelled) {
+                        outcome(result)
                     }
                 } catch is CancellationError {
                     reply(Data(#"{"fault":"cancelled"}"#.utf8))

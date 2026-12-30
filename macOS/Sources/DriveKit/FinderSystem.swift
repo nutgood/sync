@@ -157,10 +157,10 @@ package final class FinderRelease {
         waiting = (delay, task)
     }
 
-    /// A long transfer might fail twice many minutes apart. Only a
-    /// success for this item and operation resets its delay. Preserve
-    /// any pending release, as other requests may still depend on it.
-    package func succeeded(_ key: FinderRetryKey) {
+    /// A long transfer might fail twice many minutes apart. Only reset
+    /// the delay for the resolved item and operation. Preserve any
+    /// pending release, as other requests may still depend on it.
+    package func resolved(_ key: FinderRetryKey) {
         pending.remove(key)
         recent.removeAll { $0.key == key }
         // All remembered requests can recover without another release.

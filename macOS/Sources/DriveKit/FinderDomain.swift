@@ -151,9 +151,9 @@ package final class FinderDomain {
                         switch result {
                         case .serverUnavailable(let key): self.held.refused(key)
                         case .keyUnavailable(let key): self.heldForKey.refused(key)
-                        case .succeeded(let key):
-                            self.held.succeeded(key)
-                            self.heldForKey.succeeded(key)
+                        case .resolved(let key):
+                            self.held.resolved(key)
+                            self.heldForKey.resolved(key)
                         }
                     }
                 }) { ticket, bytes, total in
