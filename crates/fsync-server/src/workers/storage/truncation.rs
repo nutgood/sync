@@ -2,8 +2,9 @@
 //!
 //! For every space whose truncation point may have moved: compute the truncation point, delete log batches at or before
 //! it (≤ 1,000 per transaction), uncharge their bytes, advance `oldest_seq`, then release
-//! checkpoints that are no longer retained (unreferencing their manifests). Runs under the
-//! space's sequencer (S-2.3) because it rewrites `space_head`.
+//! checkpoints that are no longer retained (unreferencing their manifests). Each transaction
+//! runs under the space's sequencer (S-2.3) because it rewrites `space_head`. The sequencer
+//! is free between them, so a long backlog does not hold up commits.
 //!
 //! [`next_visit`] derives from the same rows when that happens again. The last transaction
 //! of a visit reads all of them and schedules the next one, so a concurrent checkpoint,
@@ -21,7 +22,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::deadlines::wake::{self, Queue, Task};
 use crate::store::tables::{self, CheckpointRow, PositionRow, decode_row};
-use crate::store::{Dir, KeyRange, ReadTx, StoreError, Table, WriteTx, run_write};
+use crate::store::{Dir, KeyRange, ReadTx, StoreError, Table, WriteTx};
 
 use super::BATCH;
 
@@ -215,8 +216,25 @@ pub fn truncate_step(
         Dir::Asc,
         16 << 20,
     )?;
+    let sent = rows
+        .iter()
+        .map(|(_, row)| {
+            let b = Batch::decode_canonical(&row.batch).ok()?;
+            Some(tables::devbatch::key(
+                space_id,
+                &b.device_id.0,
+                b.device_seq,
+            ))
+        })
+        .collect::<Vec<_>>();
+    tx.prefetch_for_update(
+        &mut sent
+            .iter()
+            .flatten()
+            .map(|dk| (Table::Devbatch, dk.clone())),
+    )?;
     let mut last = None;
-    for (k, row) in &rows {
+    for ((k, row), dk) in rows.iter().zip(&sent) {
         let seq = tables::log::decode_key(k)?.seq;
         let len = row.batch.len() as u64;
         sub_clamped(
@@ -231,14 +249,12 @@ pub fn truncate_step(
             &tables::writer_used::key(space_id, &row.account_id),
             len,
         )?;
-        if let Ok(b) = Batch::decode_canonical(&row.batch) {
-            let dk = tables::devbatch::key(space_id, &b.device_id.0, b.device_seq);
-            if tables::devbatch::T
-                .get(tx, &dk)?
+        if let Some(dk) = dk
+            && tables::devbatch::T
+                .get(tx, dk)?
                 .is_some_and(|d| d.seq == seq)
-            {
-                tables::devbatch::T.delete(tx, &dk)?;
-            }
+        {
+            tables::devbatch::T.delete(tx, dk)?;
         }
         tx.delete(crate::store::Table::Log, k)?;
         last = Some(seq);
@@ -318,8 +334,8 @@ pub fn release_checkpoints(
     Ok(rows.len() as u64)
 }
 
-/// Truncation for one space under its sequencer: batches, then checkpoint release and
-/// the next visit in the same transaction as the last batch.
+/// Truncation for one space: batches, then checkpoint release and the next visit in the
+/// same transaction as the last batch.
 pub async fn truncate_space(state: &AppState, space: [u8; 16]) -> Result<u64, ApiError> {
     let done = AtomicU64::new(0);
     truncate(state, space, None, &done).await?;
@@ -327,32 +343,37 @@ pub async fn truncate_space(state: &AppState, space: [u8; 16]) -> Result<u64, Ap
 }
 
 /// With a `task`, stop if another process settled it first.
+///
+/// Every page checks the task and computes the truncation point again, so commits, new
+/// positions and objections may come between two pages. A commit that waits for the
+/// sequencer goes first. The transaction owns the sequencer until its outcome is known,
+/// even if this worker is dropped.
 async fn truncate(
     state: &AppState,
     space: [u8; 16],
     task: Option<Task>,
     done: &AtomicU64,
 ) -> Result<(), ApiError> {
-    let _g = state.hub.lock_spaces(&[space]).await;
     loop {
+        let guard = state.hub.lock_spaces(&[space]).await;
         let now = state.now_ms();
         let task = task.clone();
-        let (deleted, released, more) = run_write(state.meta.clone(), move |tx| {
+        let step = move |tx: &mut dyn WriteTx| {
             if let Some(task) = &task
                 && !task.current(tx)?
             {
-                return Ok::<_, StoreError>((0, 0, false));
+                return Ok::<_, StoreError>(((0, 0, false), Vec::new()));
             }
             let (deleted, more) = truncate_step(tx, &space, now)?;
             if more {
-                return Ok((deleted, 0, true));
+                return Ok(((deleted, 0, true), Vec::new()));
             }
             let released = release_checkpoints(tx, &space, now)?;
             let next = next_visit(tx, &space, now)?;
             wake::settle(tx, Queue::Truncation, &space, next)?;
-            Ok((deleted, released, false))
-        })
-        .await?;
+            Ok(((deleted, released, false), Vec::new()))
+        };
+        let (deleted, released, more) = state.write_effects_locked(guard, step).await?;
         done.fetch_add(deleted + released, Relaxed);
         if released > 0 {
             state.kicks.kick(crate::workers::Worker::ManifestDrops);

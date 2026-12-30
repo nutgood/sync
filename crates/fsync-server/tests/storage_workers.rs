@@ -6,7 +6,7 @@ mod common;
 mod storage_util;
 
 use common::{Acct, H};
-use fsync_proto::codec::Bytes as CBytes;
+use fsync_proto::codec::{Bytes as CBytes, Decode, Encode};
 use fsync_proto::ids::{
     AccountId, DeviceId, EdgesHash, Hash32, Head, ManifestId, NodeTag, SpaceId, VersionId,
 };
@@ -19,6 +19,7 @@ use fsync_server::domain::retention::prune_node_versions_none;
 use fsync_server::domain::truncation;
 use fsync_server::store::tables::{self, CheckpointRow, Empty, LogRow, VersionIdRow, VersionRow};
 use fsync_server::testing::TestOptions;
+use fsync_server::workers::storage::truncate_space;
 use serde_json::json;
 use storage_util::*;
 
@@ -545,6 +546,89 @@ async fn truncation_window_and_floor_spec_6_7() {
     assert!(kept, "log_head survives truncation");
     // The newest checkpoint stays referenced (S-9.7.3).
     assert!(mstate_exists(&h, a.id, m).await);
+}
+
+/// S-9.7.2: a long backlog takes several transactions. A commit waiting for the space goes
+/// between two of them, and what it changes counts for the rest.
+#[tokio::test]
+async fn truncation_lets_waiting_commits_in_between_pages() {
+    const N: u64 = 2_500;
+    for objection in [false, true] {
+        let h = H::start().await;
+        let (a, s, space) = setup(&h).await;
+        let (m, _) = manifest(&h, &s, space, 1).await;
+        let l = seed_log(&h, &a, space).await;
+        let (o, d, now) = (l.owner, l.device, h.now_ms());
+        w(&h, move |tx| {
+            for seq in 1..=N {
+                let mut b = batch(vec![op(OpPlain::Meta, 1, 256)]);
+                b.sig = CBytes(vec![1; 65]);
+                b.set_root();
+                b.device_id = DeviceId(d);
+                b.device_seq = seq;
+                Batch::decode_canonical(&b.to_cbor()).unwrap();
+                let row = LogRow {
+                    head: [0; 32],
+                    committed_ms: now,
+                    account_id: o,
+                    device_id: d,
+                    batch: b.to_cbor(),
+                };
+                tables::log::T.put(tx, &tables::log::key(&space, seq), &row)?;
+                // The row of batch 7 belongs to a later batch and must stay.
+                let row = tables::DevbatchRow {
+                    seq: if seq == 7 { N + 1 } else { seq },
+                    head: [0; 32],
+                    batch_hash: [0; 32],
+                };
+                tables::devbatch::T.put(tx, &tables::devbatch::key(&space, &d, seq), &row)?;
+            }
+            let hk = tables::space_head::key(&space);
+            let mut head = tables::space_head::T.get(tx, &hk)?.unwrap();
+            head.seq = N;
+            Ok(tables::space_head::T.put(tx, &hk, &head)?)
+        })
+        .await;
+        checkpoint(&h, &l, 4, N, m).await;
+        h.advance_secs(8 * DAY_S);
+
+        let state = h.srv.server().state().clone();
+        let oldest = || async { log_seqs(&h, space).await.1 };
+        let held = state.hub.lock_spaces(&[space]).await;
+        let mut truncation = std::pin::pin!(truncate_space(&state, space));
+        assert!(futures_util::poll!(&mut truncation).is_pending());
+        let spaces = [space];
+        let mut commit = std::pin::pin!(state.hub.lock_spaces(&spaces));
+        assert!(futures_util::poll!(&mut commit).is_pending());
+        drop(held);
+        let turn = tokio::select! {
+            biased;
+            turn = &mut commit => turn,
+            _ = &mut truncation => panic!("the commit waited for the whole backlog"),
+        };
+        assert_eq!(oldest().await, 1_001);
+        if objection {
+            w(&h, move |tx| {
+                let key = tables::objection::key(&space, 4, 9, &o);
+                Ok(tables::objection::T.put(tx, &key, &Empty {})?)
+            })
+            .await;
+        }
+        drop(turn);
+        let deleted = truncation.await.unwrap();
+        let left = r(&h, move |tx| {
+            let mut buf = Vec::new();
+            let prefix = tables::devbatch::prefix1(&space);
+            let range = fsync_server::KeyRange::prefix(&prefix, &mut buf);
+            let rows = tables::devbatch::T.scan(tx, range, 5_000, fsync_server::Dir::Asc)?;
+            Ok(rows.into_iter().map(|(_, row)| row.seq).collect::<Vec<_>>())
+        })
+        .await;
+        let kept = if objection { 1_001 } else { N + 1 };
+        assert_eq!((deleted, oldest().await), (kept - 1, kept));
+        assert_eq!(left[0], N + 1);
+        assert_eq!(left[1..], (kept..=N).collect::<Vec<_>>());
+    }
 }
 
 /// spec 6.7: "MUST NOT truncate behind a checkpoint that has an objection"; the device
