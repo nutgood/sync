@@ -157,12 +157,14 @@
   let dialog = $state.raw<Dialog | null>(join ? {kind:"join",initial:join} : null);
   const appSpace = $derived(dialog?.kind==="apps" && dialog.database ? spaces.get(dialog.database.space) : syncSpace);
   let menu = $state.raw<Popover>();
-  let toast = $state("");
+  let toast = $state.raw<{text:string}>();
+  let cancelledCopy = $state(false);
   let job = $state("");
   const offlineSaves = new OfflineSaves(bridge);
   let localQueues = $state(0);
   let gathering = $state(0);
   const queued = $derived(Math.max(localQueues,drive.staging.count));
+  const canNotify = $derived(!job && !queued && !offlineSaves.items.length);
   let saving = $state(false);
   let skipped = $state.raw<string[]>([]);
   let grid = $state(true);
@@ -191,13 +193,20 @@
     if (value.kind === "share" || value.kind === "join") drive.invitation = false;
   }
   const close = () => dialog = null;
-  const success = (msg:string) => toast = msg;
+  const success = (text:string) => { toast = {text}; };
   const act = {bridge,close,success,changed:() => { selected = new Set(); drive.changed(); }};
 
   onMount(() => { folders?.setAttribute("webkitdirectory",""); });
+  // A foreground action can finish after a cancellation and keep the
+  // notification hidden until its own confirmation replaces it.
+  $effect(() => {
+    if (!cancelledCopy || !canNotify) return;
+    cancelledCopy = false;
+    success("Offline copy cancelled");
+  });
   $effect(() => {
     if (!toast) return;
-    const t = setTimeout(() => toast = "",3400);
+    const t = setTimeout(() => toast = undefined,3400);
     return () => clearTimeout(t);
   });
   $effect(() => {
@@ -376,8 +385,9 @@
     drive.error = "";
     try {
       const result = await offlineSaves.save(item,name,first);
-      if (!result) success("Offline copy cancelled");
-      else if (result.skipped) success("Saved offline with skipped items. See Offline files for details.");
+      cancelledCopy = !result;
+      if (!result) return;
+      if (result.skipped) success("Saved offline with skipped items. See Offline files for details.");
       else success(result.state === "ready" ? "Available offline in this browser" : "Updating offline copy…");
     } catch (err) { drive.error = message(err); }
     finally { drive.changed(); }
@@ -780,8 +790,8 @@
     <TransferTray {job} saves={offlineSaves.items} cancelSave={cancelOffline} {uploadEncrypted} {privateTransfers} file={drive.staging.file} {queued} {saving} progress={drive.progress}
       download={drive.downloadProgress} {status} traffic={$transfers} paused={drive.paused}
       details={!viewer && syncSpace && !dialog ? () => show({kind:"sync"}) : undefined}/>
-    {#if !job && !queued && !offlineSaves.items.length && toast}
-      <div class="toast" role="status"><Check size={17}/>{toast}</div>
+    {#if canNotify && toast}
+      <div class="toast" role="status"><Check size={17}/>{toast.text}</div>
     {/if}
   </div>
 {/if}

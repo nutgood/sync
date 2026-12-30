@@ -136,6 +136,32 @@ test("a stalled offline save can be cancelled while the drive stays usable",asyn
     await inspectWorker(second);
     await pair(page,second,drive.origin);
     await expect(open(second,"survey.bin")).toBeVisible();
+    // Give the worker the star action immediately. Deliver its reply only
+    // after the offline copy has stopped, which can happen in a busy tab.
+    await second.evaluate(()=>{
+      const state=document.documentElement.dataset;
+      Worker.prototype.postMessage=new Proxy(Worker.prototype.postMessage,{
+        apply(send,worker,args){
+          const {id,request}=args[0]??{};
+          const star=request?.op==="star";
+          if(star || (request?.op==="pin" && request.on)){
+            const reply=(e:MessageEvent)=>{
+              if(e.data?.id!==id || "transferred" in e.data)return;
+              worker.removeEventListener("message",reply,true);
+              if(star){
+                e.stopImmediatePropagation();
+                state.starHeld="yes";
+                window.addEventListener("finish-star",()=>{
+                  worker.dispatchEvent(new MessageEvent("message",{data:e.data}));
+                },{once:true});
+              }else state.copyDone="yes";
+            };
+            worker.addEventListener("message",reply,true);
+          }
+          return Reflect.apply(send,worker,args);
+        },
+      });
+    });
     let stalled = 0;
     let release = () => {};
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -151,13 +177,17 @@ test("a stalled offline save can be cancelled while the drive stays usable",asyn
     await newFolder(second,"Meanwhile");
     await add(second,"note.txt","written during the save");
     await action(second,"note.txt","Add star");
+    await expect(second.locator("html")).toHaveAttribute("data-star-held","yes");
     await expect(cancel).toBeEnabled();
     await screenshot(second,"offline-saving");
     await cancel.click();
     await expect(cancel).toHaveCount(0);
+    await expect(second.locator("html")).toHaveAttribute("data-copy-done","yes");
+    await second.evaluate(()=>window.dispatchEvent(new Event("finish-star")));
     await expect(second.getByRole("alert")).toHaveCount(0);
     await expect(second.getByText("Sign in again")).toHaveCount(0);
     await expect(second.locator(".toast")).toHaveText("Offline copy cancelled");
+    await expect(open(second,"note.txt").locator(".starred")).toBeVisible();
     await expect(saved(second,"survey.bin")).toHaveCount(0);
     release();
     await second.context().unroute("**/chunks/read*");
