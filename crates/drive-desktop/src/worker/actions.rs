@@ -376,11 +376,13 @@ impl Worker {
                 let sync = self.session()?.clone();
                 let space = self.space()?.clone();
                 if self.finder.is_none() {
-                    self.finder = Some(crate::finder::Finder::open(
-                        &self.data,
-                        sync.clone(),
-                        space,
-                    )?);
+                    self.finder = match crate::finder::Finder::open(&self.data, sync.clone(), space)
+                    {
+                        Ok(finder) => Some(finder),
+                        // Even the first request can fail for lack of local
+                        // disk space. Return a Finder fault just as execute does.
+                        Err(e) => return Ok(Some(json!({"finder": crate::finder::failure(&e)}))),
+                    };
                 }
                 let finder = self.finder.clone().ok_or(Error::Detached)?;
                 let transfer = sync.transfer();

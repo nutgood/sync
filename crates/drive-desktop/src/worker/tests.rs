@@ -795,6 +795,29 @@ fn files_queued_behind_a_deleted_one_still_upload() {
 }
 
 #[test]
+fn finder_reports_a_catalog_open_failure_and_can_try_again() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/example.txt", b"available").await;
+        let mut desk = Desk::online_only(env, &web).await;
+        let node = desk.id("example.txt").unwrap();
+        let path = desk.worker.data.join("Finder.sqlite3");
+        fs::create_dir(&path).unwrap();
+        let result = desk
+            .ok(json!({
+                "action": "finder", "ticket": "open",
+                "query": {"op": "item", "node": node}
+            }))
+            .await;
+        assert_eq!(result["finder"]["fault"], "unavailable");
+        assert!(desk.worker.finder.is_none());
+        fs::remove_dir(&path).unwrap();
+        let response = desk.finder(json!({"op":"item","node":node}), None).await;
+        assert_eq!(response["name"], "example.txt");
+    });
+}
+
+#[test]
 fn cancelling_a_blocked_upload_keeps_the_local_content() {
     run_local(async {
         let (env, web, home) = environment(false).await;
