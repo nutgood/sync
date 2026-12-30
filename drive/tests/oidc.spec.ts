@@ -393,6 +393,7 @@ test("public OIDC clients can require provider login, cancel and recover from st
     await admin.getByRole("link",{name:"Details for "+provider.email}).click();
     await expect(admin.getByText(/Unverified email/)).toBeVisible();
     await screenshot(admin,"oidc-account");
+    await expect(page.locator("#sync-status")).toHaveText("Synced");
     await page.getByRole("menuitem",{name:"Sign out",exact:true}).click();
     provider.verified=true;
     await authButton(page).click();
@@ -999,6 +1000,9 @@ test("Use another account asks the provider again in both entry points, even aft
     await expect(current).toBeVisible();
     await expect(menu).toBeVisible();
 
+    // Setup can still be publishing the new home. Signing out then asks
+    // about unsynced changes before it can return to the provider.
+    await expect(third.locator("#sync-status")).toHaveText("Synced");
     // A successful switch consumes the explicit choice, even without a reload.
     await current.click();
     await third.getByRole("menuitem",{name:"Sign out",exact:true}).click();
@@ -1031,6 +1035,7 @@ test("a canceled account switch still asks for a choice after pasting a setup li
     await other.goto(drive.origin);
     const menu=(tab:Page)=>tab.getByRole("button",{name:"Account menu for "+provider.email});
     await expect(menu(other)).toBeVisible();
+    await expect(page.locator("#sync-status")).toHaveText("Synced");
     await signOut(page);
     await expect(authButton(other)).toBeVisible();
     const exchanges=provider.exchanges;
