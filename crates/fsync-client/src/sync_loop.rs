@@ -245,7 +245,9 @@ async fn catch_up_locked(
         let f = crate::keyring::keys::Deriver::new(inner).first_obtainable(&s);
         match f {
             Some(f) => {
-                if !crate::checkpoint::bootstrap(inner, cell, st, f).await? {
+                if !crate::checkpoint::bootstrap_promoted(inner, cell, st, f, summary.oldest_seq)
+                    .await?
+                {
                     return Ok(false);
                 }
             }

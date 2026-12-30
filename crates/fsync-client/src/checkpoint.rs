@@ -298,7 +298,31 @@ pub(crate) async fn bootstrap(
     st: &mut SpaceState,
     f: u32,
 ) -> Result<bool, Error> {
-    adopt(inner, cell, st, f, None).await
+    adopt(inner, cell, st, f, Start::Newest).await
+}
+
+/// Promotion writes the directory structure at sequence zero and the
+/// files in the log. When the entire log is both present and readable,
+/// replay it just as in an ordinary space so the device sees its versions.
+pub(crate) async fn bootstrap_promoted(
+    inner: &Inner,
+    cell: &SpaceCell,
+    st: &mut SpaceState,
+    f: u32,
+    oldest: u64,
+) -> Result<bool, Error> {
+    let start = if f == 0 && oldest <= 1 {
+        Start::Promotion
+    } else {
+        Start::Newest
+    };
+    adopt(inner, cell, st, f, start).await
+}
+
+enum Start {
+    Newest,
+    Promotion,
+    Replace(TreeBase),
 }
 
 /// A checkpoint can disappear during maintenance without a new keyring entry
@@ -340,7 +364,7 @@ pub(crate) async fn recover_base(
     let f = Deriver::new(inner)
         .first_obtainable(&cell.id)
         .ok_or(Error::KeyUnavailable)?;
-    if !adopt(inner, cell, st, f, Some(base)).await? {
+    if !adopt(inner, cell, st, f, Start::Replace(base)).await? {
         return Err(Error::KeyUnavailable);
     }
     if idle && cell.rec.borrow().tree_base == Some(base) {
@@ -354,8 +378,12 @@ async fn adopt(
     cell: &SpaceCell,
     st: &mut SpaceState,
     f: u32,
-    pinned: Option<TreeBase>,
+    start: Start,
 ) -> Result<bool, Error> {
+    let pinned = match start {
+        Start::Replace(base) => Some(base),
+        _ => None,
+    };
     let s = cell.id;
     let Some(view) = cell.view() else {
         return Ok(false);
@@ -363,7 +391,12 @@ async fn adopt(
     let list = inner.api.checkpoints(&s, cell.base()).await?;
     let rec = cell.rec();
     let min_seq = pinned.map_or(rec.seq, |base| base.seq + 1);
-    let (cands, disputed) = choose(&s, &view, &list.checkpoints, min_seq, f)?;
+    let (mut cands, disputed) = choose(&s, &view, &list.checkpoints, min_seq, f)?;
+    if matches!(start, Start::Promotion) && !disputed {
+        // Keep the usual order as fallback if sequence zero was released
+        // or this device cannot load it.
+        cands.sort_by_key(|c| c.info.seq != 0);
+    }
     if let Some(base) = pinned {
         if list
             .checkpoints
