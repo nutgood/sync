@@ -194,7 +194,7 @@ pub(super) fn report(
     row: &t::SpaceRow,
     head: u64,
     now: Ms,
-) -> Result<StorageStatus, StoreError> {
+) -> Result<(StorageStatus, Option<tree::Place>), StoreError> {
     let layout = layout(tx, &space)?;
     let native = layout == Layout::Native;
     let mut state = if native {
@@ -231,24 +231,34 @@ pub(super) fn report(
     } else {
         None
     };
+    // Only a persisted identity tells us which directory actually opened.
+    // The move counter also advances on visits to an unused pool.
+    let place = state
+        .root
+        .as_deref()
+        .filter(|_| state.enabled && binding.is_none())
+        .and_then(|identity| tree::Place::of(identity).ok());
     let ready = state.ready();
-    Ok(StorageStatus {
-        space_id: SpaceId(space),
-        confidentiality: row.confidentiality,
-        layout,
-        head,
-        published: state.published,
-        checked_ms: state.checked_ms,
-        state: publication,
-        reason: state.reason,
-        writer: state.writer,
-        can_activate: false,
-        import: None,
-        imported: binding.is_some(),
-        server_sharing: sharing::status(tx, &space, ready, binding.as_ref())?,
-        issues: Vec::new(),
-        issue_count: 0,
-    })
+    Ok((
+        StorageStatus {
+            space_id: SpaceId(space),
+            confidentiality: row.confidentiality,
+            layout,
+            head,
+            published: state.published,
+            checked_ms: state.checked_ms,
+            state: publication,
+            reason: state.reason,
+            writer: state.writer,
+            can_activate: false,
+            import: None,
+            imported: binding.is_some(),
+            server_sharing: sharing::status(tx, &space, ready, binding.as_ref())?,
+            issues: Vec::new(),
+            issue_count: 0,
+        },
+        place,
+    ))
 }
 
 pub(crate) async fn status(
@@ -260,7 +270,7 @@ pub(crate) async fn status(
     run_read(st.meta.clone(), move |tx| {
         let now = st.now_ms();
         let auth = authorize_space(&st.chains, tx, &principal, space, Need::Read, now)?;
-        let mut result = report(
+        let (mut result, _) = report(
             &st.chains,
             tx,
             space,

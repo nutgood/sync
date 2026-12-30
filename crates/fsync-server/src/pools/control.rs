@@ -34,6 +34,8 @@ pub struct OperatorSpace {
     pub publication: Option<fsync_proto::native::StorageStatus>,
     pub import: Option<native::sources::ImportInfo>,
     pub source_warning: Option<&'static str>,
+    /// Relative to this pool only. Never expose a configured source path.
+    pub native_directory: Option<String>,
     pub operation: Option<moves::Progress>,
 }
 
@@ -238,18 +240,18 @@ impl Pools {
                     homes.insert(row.namespace.clone(), tx.get(Table::Host, &key)?);
                 }
                 let assignment = get::<Assignment>(tx, BINDING, &space)?;
-                let publication = if assignment
+                let (publication, place) = if assignment
                     .as_ref()
                     .is_some_and(|a| a.layout == Layout::Native)
                 {
                     let head = t::space_head::T
                         .get(tx, &t::space_head::key(&space))?
                         .map_or(0, |h| h.seq);
-                    let mut status = native::report(&chains, tx, space, &row, head, now)?;
+                    let (mut status, place) = native::report(&chains, tx, space, &row, head, now)?;
                     native::add_issues(tx, &space, &mut status)?;
-                    Some(status)
+                    (Some(status), place)
                 } else {
-                    None
+                    (None, None)
                 };
                 use native::sources::SourceStatus;
                 let source = if publication.is_some()
@@ -270,11 +272,19 @@ impl Pools {
                         ),
                     ),
                 };
+                let id = hex::encode(space);
+                let native_directory = place
+                    .filter(|_| source_warning.is_none() && import.is_none())
+                    .map(|place| match place.directory() {
+                        Some(dir) => format!("spaces/{id}/{dir}/files/"),
+                        None => format!("spaces/{id}/files/"),
+                    });
                 spaces.push(OperatorSpace {
                     import,
                     source_warning,
+                    native_directory,
                     home: homes[&row.namespace].as_deref() == Some(space.as_slice()),
-                    id: hex::encode(space),
+                    id,
                     namespace: row.namespace,
                     parent: row.parent.map(hex::encode),
                     created_ms: row.created_ms,

@@ -564,6 +564,8 @@ test("an operator can review and verify a space move and set future assignments"
     await expect(status).toContainText("Published",{timeout:35_000});
     await button(page,"Refresh status").click();
     await expect(page.getByText("Published",{exact:true})).toBeVisible();
+    await expect(confirm.getByText("Folder in archive",{exact:true})).toBeVisible();
+    await expect(confirm.getByText(`spaces/${space}/files/`,{exact:true})).toBeVisible();
     const ordinary=join(root,"archive","spaces",space,"files");
     const published=readdirSync(ordinary);
     expect(published).toHaveLength(1);
@@ -578,6 +580,32 @@ test("an operator can review and verify a space move and set future assignments"
     await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
     expect((await list()).spaces[0].assignment).toEqual({pool:"archive",layout:"managed"});
     expect(readdirSync(ordinary)).toEqual(published);
+    await expect(confirm.getByText("Folder in archive",{exact:true})).toHaveCount(0);
+    // Returning to this pool must leave the first publication alone and
+    // tell the operator which directory the worker actually opened.
+    await poolSelect.selectOption("archive");
+    await layoutSelect.selectOption("native");
+    await button(page,"Review move").click();
+    await button(page,"Start move").click();
+    await expect(page.getByText("Move complete",{exact:true})).toBeVisible();
+    await owner.reload();
+    if(native.confidentiality==="plaintext") {
+      await expect(status).toContainText("Review access");
+      await status.click();
+      await button(owner,"Allow external access").click();
+    } else {
+      await sync(owner);
+    }
+    await expect(status).toContainText("Published",{timeout:35_000});
+    await button(page,"Refresh status").click();
+    const folder=confirm.locator(".directory code");
+    await expect(folder).toHaveText(new RegExp(`^spaces/${space}/placement-[1-9][0-9]*/files/$`));
+    const relative=await folder.innerText();
+    expect((await list()).spaces[0].native_directory).toBe(relative);
+    expect(readdirSync(join(root,"archive",relative))).toHaveLength(1);
+    expect(readdirSync(ordinary)).toEqual(published);
+    await expect(button(page,"Copy path")).toBeVisible();
+    await screenshot(page,"admin-placement");
     await button(page,"Close").click();
     await page.setViewportSize({width:390,height:844});
     await section.scrollIntoViewIfNeeded();

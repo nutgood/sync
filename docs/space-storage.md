@@ -634,8 +634,16 @@ their permissions remain in place. Archive them separately. The destination
 has a fresh publication history and a server-readable destination needs
 owner approval. A space that returns to a pool where it still has native
 files gets a new directory, `spaces/<space-id>/placement-<number>/files/`.
-The number identifies the move. Sync neither reads nor changes the earlier
-`files/` directory. Point other applications at the new one. Revoke the old service account if retiring it.
+The number identifies the move. To find the new directory, open the owner's
+page in Sync Admin and choose **Manage storage** for the space. Once the
+worker opens the folder, **Native files** shows its path within the pool.
+Point other applications at this directory. Sync leaves the old `files/`
+directory alone. Revoke the old service account if retiring it.
+
+For imported folders, Sync Admin shows the source name and keeps its
+configured path private. If one server cannot find the selected source,
+check that every server has the same storage settings. Other spaces stay
+visible and a server that knows the source can still publish it.
 
 The operation requires enabled workers. A copied generation is retained at
 its original location for seven days before automatic cleanup. Preserve the

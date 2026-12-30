@@ -4,6 +4,7 @@
   import { binarySize, short } from "../common";
   import { count, errorText, timestamp, type AdminApi, type Summary } from "./api";
   import Button from "../ui/Button.svelte";
+  import CopyButton from "../ui/CopyButton.svelte";
   import ImportSettings, { type ImportChange, type Source, type Selected } from "./ImportSettings.svelte";
   import StorageIssues from "../StorageIssues.svelte";
   import { audienceLabel } from "../serverAccess";
@@ -23,7 +24,7 @@
   };
   type Space={
     id:string;namespace:string;confidentiality:Profile;home:boolean;parent:string|null;
-    import?:Selected|null;source_warning?:string|null;
+    import?:Selected|null;source_warning?:string|null;native_directory?:string|null;
     created_ms:number;assignment:Assignment|null;operation:Operation|null;publication:Publication|null;
   };
   type Page={
@@ -260,11 +261,22 @@
             <div><dt>Published externally</dt><dd>{visible.published===null ? "Waiting" : "Revision "+visible.published}</dd></div>
             {#if visible.checked_ms}<div><dt>Last checked</dt><dd>{timestamp(visible.checked_ms)}</dd></div>{/if}
           </dl>
+          {#if current.native_directory}
+            <div class="directory">
+              <small>Folder in {name(current.assignment)}</small>
+              <code dir="ltr">{#each current.native_directory.split("/") as part}{#if part}{part}/<wbr/>{/if}{/each}</code>
+            </div>
+          {/if}
           {#if current.source_warning}<p class="op-warning">{current.source_warning}</p>{/if}
           {#if visible.reason}<p class="op-warning">{visible.reason}</p>{/if}
           <StorageIssues status={visible}/>
           {#if visible.state==="awaiting_approval"}<small>Only the owner can approve external file access from Drive.</small>{/if}
-          <button class="text-button" onclick={()=>load()} disabled={busy}>Refresh status</button>
+          <div class="op-flex">
+            <button class="text-button" onclick={()=>load()} disabled={busy}>Refresh status</button>
+            {#if current.native_directory}
+              <CopyButton class="small" label="Copy path" text={current.native_directory}/>
+            {/if}
+          </div>
         </div>
         {#if !current.source_warning && current.confidentiality==="plaintext" && !current.parent && (current.import || (!op && visible.state==="awaiting_approval"))}
           {#key [current.id,current.import?.withdraw,visible.server_sharing?.limit,visible.server_sharing?.access].join("/")}
@@ -408,12 +420,13 @@
   .storage-form .op-warning { color:#87510f; margin:0 }
   .identity { gap:5px }
   .identity>div { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap }
-  .identity code { font-size:12px; user-select:all }
+  .directory { display:grid;gap:3px;min-width:0 }
+  .identity code,.directory code { font-size:12px; user-select:all; overflow-wrap:anywhere }
   .report { background:#f6f8fb; border:1px solid var(--line); border-radius:13px; padding:15px; gap:10px }
   .route { color:var(--blue); font-size:14px; gap:9px }
-  dl { gap:7px; font-size:13px }
+  dl { gap:7px; margin:0; font-size:13px }
   dl>div { display:flex; gap:12px; justify-content:space-between }
-  dd { text-align:right; font-variant-numeric:tabular-nums }
+  dd { margin:0; text-align:right; font-variant-numeric:tabular-nums }
   progress { width:100%; height:6px; accent-color:var(--blue) }
   @media(max-width:1020px) {
     .space-row { grid-template-columns:32px minmax(0,1fr) minmax(0,.6fr) 16px; gap:8px 10px }
