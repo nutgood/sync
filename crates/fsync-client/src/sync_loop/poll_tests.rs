@@ -294,31 +294,44 @@ fn long_poll_refresh_checks_each_admin_space_once() {
     };
     // Hold the long polls open so only the timer advances the test clock.
     srv.set_stall(|req| req.url.contains("&wait="));
-    let baseline = (count(&files), count(&other));
-    let (send, rx) = futures::channel::mpsc::unbounded();
-    block_on(async {
-        let mut task = Box::pin(resume::run(&sync.inner, |pulls| {
-            poll_spaces(&sync.inner, rx, pulls)
-        }));
-        // Each HTTP response yields once. The clock advances only once the
-        // session has handled the timer and is sleeping until the next one.
-        let refresh = SPACE_LIST_REFRESH_MS / TICK_MS;
-        for minute in 0..=refresh + 1 {
-            let before = srv.clock.now.get();
-            for _ in 0..100 {
-                assert!(futures::poll!(&mut task).is_pending());
-                if srv.clock.now.get() != before {
-                    break;
+    for drift in [0, 25] {
+        let baseline = (count(&files), count(&other));
+        let (send, rx) = futures::channel::mpsc::unbounded();
+        block_on(async {
+            let mut task = Box::pin(resume::run(&sync.inner, |pulls| {
+                poll_spaces(&sync.inner, rx, pulls)
+            }));
+            // Each HTTP response yields once. The clock advances only once the
+            // session has handled the timer and is sleeping until the next one.
+            let start = srv.clock.now.get();
+            let refresh = SPACE_LIST_REFRESH_MS / TICK_MS;
+            for minute in 0..=refresh + 1 {
+                // A slightly late timer must not schedule another invitation
+                // check just after the full refresh.
+                if minute == 1 {
+                    srv.clock.advance(drift);
                 }
+                let before = srv.clock.now.get();
+                for _ in 0..100 {
+                    assert!(futures::poll!(&mut task).is_pending());
+                    if srv.clock.now.get() != before {
+                        break;
+                    }
+                }
+                let next = if minute + 1 == refresh {
+                    start + SPACE_LIST_REFRESH_MS
+                } else {
+                    before + TICK_MS
+                };
+                assert_eq!(srv.clock.now.get(), next, "minute {minute}, drift {drift}");
+                assert_eq!(
+                    (count(&files) - baseline.0, count(&other) - baseline.1),
+                    (1 + minute as usize, 1 + (minute / refresh) as usize),
+                    "minute {minute}"
+                );
             }
-            assert_eq!(srv.clock.now.get(), before + TICK_MS);
-            assert_eq!(
-                (count(&files) - baseline.0, count(&other) - baseline.1),
-                (1 + minute as usize, 1 + (minute / refresh) as usize),
-                "minute {minute}"
-            );
-        }
-        send.unbounded_send(Wake::Shutdown).unwrap();
-        task.await.unwrap();
-    });
+            send.unbounded_send(Wake::Shutdown).unwrap();
+            task.await.unwrap();
+        });
+    }
 }

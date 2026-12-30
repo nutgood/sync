@@ -1354,10 +1354,10 @@ fn revocation_resumes_after_failure() {
         "the unfinished revocation is durable"
     );
     // Still failing: the duty survives a periodic run.
-    block_on(crate::sync_loop::periodic(&a.inner)).unwrap();
+    block_on(crate::sync_loop::periodic(&a.inner, false)).unwrap();
     assert!(revoke_duty(&a).is_some());
     srv.set_intercept(|_| None);
-    block_on(crate::sync_loop::periodic(&a.inner)).unwrap();
+    block_on(crate::sync_loop::periodic(&a.inner, false)).unwrap();
     let v = c.view().unwrap();
     assert_eq!(v.state.key_at(v.state.len(), &me), Some((pk, 1)));
     assert_eq!(v.state.current_epoch(), Some(e0 + 1));

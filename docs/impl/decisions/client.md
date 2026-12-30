@@ -2283,8 +2283,8 @@ scheduled space-list refresh for spaces where this client is admin, or by `compl
 
 Between refreshes the one-minute retry visits only followed admin spaces with
 an open, unexpired invitation in the local keyring. A notification or a scheduled
-refresh also checks spaces where the invitation has yet to arrive. A refresh
-that coincides with a retry checks each admin space only once. If a device
+refresh also checks spaces where the invitation has yet to arrive. A scheduled
+refresh runs the minute duties once and restarts the minute timer. If a device
 misses both the invitation and its notification, it may wait for the next
 space-list refresh (normally within five minutes while online).
 

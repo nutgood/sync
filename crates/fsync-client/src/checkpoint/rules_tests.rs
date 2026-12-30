@@ -453,10 +453,10 @@ fn a_document_stop_while_verifying_a_checkpoint_is_shown_and_retried() {
     assert!(cell.rec().seq > cp.seq);
     assert!(phone.status().document_errors.contains(&space.id()));
     // The background loop waits a minute before it tries again.
-    block_on(crate::sync_loop::periodic(&phone.inner)).unwrap();
+    block_on(crate::sync_loop::periodic(&phone.inner, false)).unwrap();
     assert_eq!(cell.rec().tree_base, None);
     srv.clock.advance(crate::config::DOCUMENT_RETRY_MS);
-    block_on(crate::sync_loop::periodic(&phone.inner)).unwrap();
+    block_on(crate::sync_loop::periodic(&phone.inner, false)).unwrap();
     assert!(phone.status().document_errors.is_empty());
     assert_eq!(cell.rec().tree_base.map(|b| b.seq), Some(cp.seq));
 }

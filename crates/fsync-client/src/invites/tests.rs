@@ -904,7 +904,7 @@ fn periodic_invitation_checks_only_visit_spaces_with_open_invites() {
     };
     let tick = || {
         polls();
-        block_on(crate::invites::retry_pending(&owner.inner)).unwrap();
+        block_on(crate::sync_loop::periodic(&owner.inner, false)).unwrap();
         polls()
     };
     assert!(tick().is_empty());

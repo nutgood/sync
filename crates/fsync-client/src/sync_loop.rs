@@ -437,31 +437,26 @@ async fn unsent_snapshots(inner: &Inner) -> Result<bool, Error> {
     Ok(false)
 }
 
-/// A full invitation check on a scheduled refresh also satisfies the minute
-/// retry. The two timers can fire together on either transport.
+/// Run the minute duties on a scheduled refresh even if the last tick
+/// arrived late. Otherwise the retry can wake just after the full check.
 async fn scheduled_maintenance(
     inner: &Inner,
     now: u64,
     last_tick: &mut u64,
     refreshed: bool,
 ) -> Result<(), Error> {
-    let due = now >= *last_tick + TICK_MS;
-    if refreshed {
-        complete_invites(inner).await?;
-    } else if due {
-        crate::invites::retry_pending(inner).await?;
-    }
-    if due {
+    if refreshed || now >= *last_tick + TICK_MS {
         *last_tick = now;
-        periodic(inner).await?;
+        periodic(inner, refreshed).await?;
     }
     Ok(())
 }
 
 /// Periodic work of `run()` (C-15.6), every `TICK_MS`: checkpoint cadence (C-12.1),
 /// history-break duties (C-5.3 item 5), an unfinished revocation and pending admin
-/// rotations (C-14.4) and cache eviction (C-5.5). Only store errors are returned.
-pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
+/// rotations (C-14.4), invitation completion (C-13.4) and cache eviction (C-5.5).
+/// Only store errors are returned.
+pub(crate) async fn periodic(inner: &Inner, refreshed: bool) -> Result<(), Error> {
     fn keep(r: Result<(), Error>) -> Result<(), Error> {
         match r {
             Err(Error::Store(e)) => Err(Error::Store(e)),
@@ -486,6 +481,11 @@ pub(crate) async fn periodic(inner: &Inner) -> Result<(), Error> {
             .await
             .map(|_| ()),
     )?;
+    if refreshed {
+        complete_invites(inner).await?;
+    } else {
+        keep(crate::invites::retry_pending(inner).await)?;
+    }
     // Last: once a new master key is issued, spaces wait for its ceremony.
     keep(crate::account::onboard::resume_master_key(inner).await)?;
     inner.pins.wake();

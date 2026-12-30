@@ -79,7 +79,7 @@ fn blocked_upload_does_not_stop_a_due_checkpoint() {
     let cell = overdue(&srv, &sync, &space);
     // Checkpoint pages need space too, so only the file stays refused.
     srv.set_quota(None);
-    block_on(periodic(&sync.inner)).unwrap();
+    block_on(periodic(&sync.inner, false)).unwrap();
     assert!(!due(&sync, &cell));
     assert_eq!(cell.rec().last_ckpt.unwrap().seq, cell.rec().seq);
     assert_eq!(sync.status().blocked.len(), 1);
@@ -94,7 +94,7 @@ fn running_upload_does_not_stop_a_due_checkpoint() {
     // Queued behind the file and not part of the verified tree yet.
     type_text(&doc, "draft");
     let cell = overdue(&srv, &sync, &space);
-    finishes_during_upload(&cell, periodic(&sync.inner));
+    finishes_during_upload(&cell, periodic(&sync.inner, false));
     assert!(!due(&sync, &cell));
     assert_eq!(snapshots_queued(&sync, &cell), 0);
     block_on(sync.flush()).unwrap();
@@ -111,12 +111,12 @@ fn snapshot_waits_for_queued_edits_without_blocking_the_loop() {
     put(&space, "/big", vec![7; 300_000]);
     type_text(&doc, "two ");
     let cell = overdue(&srv, &sync, &space);
-    finishes_during_upload(&cell, periodic(&sync.inner));
+    finishes_during_upload(&cell, periodic(&sync.inner, false));
     // A snapshot behind that edit would already be stale once it lands.
     assert_eq!(snapshots_queued(&sync, &cell), 0);
     assert!(due(&sync, &cell));
     worker_pass(&sync);
-    block_on(periodic(&sync.inner)).unwrap();
+    block_on(periodic(&sync.inner, false)).unwrap();
     assert_eq!(snapshots_queued(&sync, &cell), 1);
     worker_pass(&sync);
     assert!(!due(&sync, &cell));
@@ -192,7 +192,7 @@ fn stale_snapshots_are_not_uploaded_on_every_push() {
     assert_eq!(staged, 1);
     assert!(due(&sync, &cell));
     srv.clock.advance(crate::config::TICK_MS);
-    block_on(periodic(&sync.inner)).unwrap();
+    block_on(periodic(&sync.inner, false)).unwrap();
     worker_pass(&sync);
     assert!(!due(&sync, &cell));
 }
@@ -308,12 +308,12 @@ fn history_break_finishes_in_the_background() {
     // The rewraps landed. A large file and an edit are next in line.
     put(&space, "/big", vec![7; 300_000]);
     type_text(&doc, "after ");
-    finishes_during_upload(&cell, periodic(&sync.inner));
+    finishes_during_upload(&cell, periodic(&sync.inner, false));
     finishes_during_upload(&cell, after_push(&sync.inner, &space.id()));
     assert_eq!(duties(&sync, &space), 1);
     worker_pass(&sync);
     // The snapshot's own batch completes the duty, with no push or tick.
-    block_on(periodic(&sync.inner)).unwrap();
+    block_on(periodic(&sync.inner, false)).unwrap();
     assert_eq!(snapshots_queued(&sync, &cell), 1);
     type_text(&doc, "last ");
     worker_pass(&sync);
@@ -368,7 +368,7 @@ fn stalled_session(realtime: bool, waiting: Waiting) {
     type_text(&doc, "two ");
     let cell = if waiting == Waiting::Invitation {
         let cell = sync.inner.space_cell(&space.id()).unwrap();
-        finishes_during_upload(&cell, periodic(&sync.inner));
+        finishes_during_upload(&cell, periodic(&sync.inner, false));
         assert_eq!(block_on(space.invites()).unwrap()[0].status, "accepted");
         cell
     } else if waiting == Waiting::HistoryBreak {
@@ -437,7 +437,7 @@ fn stalled_session(realtime: bool, waiting: Waiting) {
     srv.state.borrow_mut().stall_uploads = false;
     block_on(sync.flush()).unwrap();
     if waiting == Waiting::Invitation {
-        block_on(periodic(&sync.inner)).unwrap();
+        block_on(periodic(&sync.inner, false)).unwrap();
         assert_eq!(block_on(space.invites()).unwrap()[0].status, "completed");
         block_on(sync.flush()).unwrap();
     }
@@ -445,49 +445,25 @@ fn stalled_session(realtime: bool, waiting: Waiting) {
     assert_eq!(duties(&sync, &space), 0);
 }
 
-/// Someone edits every 30 seconds and nothing else ever runs.
+/// Edits queued behind the snapshot do not prevent the checkpoint.
 #[test]
 fn an_active_document_still_gets_its_checkpoint() {
-    let (srv, sync, space) = setup("ckpt-active@example.org");
-    let doc = block_on(space.doc("/plan")).unwrap();
-    type_text(&doc, "start");
-    worker_pass(&sync);
-    let cell = overdue(&srv, &sync, &space);
-    let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
-    let mut backoff = Backoff::new();
-    let start = srv.clock.now.get();
-    block_on(async {
-        let mut task = Box::pin(long_poll(&sync.inner, &mut rx, &mut backoff, false));
-        let mut next = start;
-        while due(&sync, &cell) {
-            let now = srv.clock.now.get();
-            assert!(now < start + 5 * 60_000, "no checkpoint in five minutes");
-            if now >= next {
-                next = now + 30_000;
-                let edits = [Edit::Splice {
-                    at: 0,
-                    delete: 0,
-                    insert: "x".into(),
-                }];
-                // The session can hold the space while it waits.
-                let mut edit = Box::pin(doc.edit(&edits));
-                loop {
-                    if let Poll::Ready(r) = futures::poll!(&mut edit) {
-                        r.unwrap();
-                        break;
-                    }
-                    assert!(futures::poll!(&mut task).is_pending());
-                }
-            }
-            assert!(futures::poll!(&mut task).is_pending());
-        }
-    });
+    active_document(Editing::SlowSnapshot);
 }
 
-/// Polling a timer and a long poll in the same turn must not advance time
-/// twice. Let the editor set the pace, even while an unlock forces a pull.
 #[test]
 fn unlock_during_edits_does_not_starve_a_checkpoint() {
+    active_document(Editing::Unlock);
+}
+
+enum Editing {
+    SlowSnapshot,
+    Unlock,
+}
+
+/// Advance time from the editor only. Polling the minute timer and an idle
+/// log request in one turn must not add both waits to the clock.
+fn active_document(scenario: Editing) {
     use crate::host::{Clock, Host};
     use crate::store::memory::MemoryStore;
     use crate::testing::flows::{server, signed_up};
@@ -516,24 +492,50 @@ fn unlock_during_edits_does_not_starve_a_checkpoint() {
     type_text(&doc, "start");
     worker_pass(&sync);
     let cell = overdue(&srv, &sync, &space);
-    // An idle poll stays open. The fake server would otherwise add 25s
-    // to the clock each time it replies with an empty log.
-    srv.set_stall(|req| req.url.contains("&wait="));
+    // Keep idle polls open. In the slow case, hold the snapshot upload
+    // for several edits, then let it finish while edits continue.
+    let slow = Rc::new(Cell::new(matches!(scenario, Editing::SlowSnapshot)));
+    let held = slow.clone();
+    srv.set_stall(move |req| {
+        req.url.contains("&wait=")
+            || (held.get() && req.method == Method::Put && req.url.contains("/chunks"))
+    });
     let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
     let mut backoff = Backoff::new();
     let start = srv.clock.now.get();
     block_on(async {
         let mut task = Box::pin(long_poll(&sync.inner, &mut rx, &mut backoff, false));
         for step in 0..10 {
-            if step == 1 {
+            if step == 1 && matches!(scenario, Editing::Unlock) {
                 sync.inner.wake(Wake::Unlocked);
             }
-            type_text(&doc, "x");
+            if step == 6 && slow.replace(false) {
+                assert_eq!(snapshots_queued(&sync, &cell), 1);
+                assert!(sync.status().pending_batches >= 2);
+            }
+            let edits = [Edit::Splice {
+                at: 0,
+                delete: 0,
+                insert: "x".into(),
+            }];
+            // The session can hold the space while it waits.
+            let mut edit = Box::pin(doc.edit(&edits));
+            let mut waits = 0;
+            loop {
+                if let Poll::Ready(r) = futures::poll!(&mut edit) {
+                    r.unwrap();
+                    break;
+                }
+                waits += 1;
+                assert!(waits <= 100, "an edit was blocked");
+                assert!(futures::poll!(&mut task).is_pending());
+            }
             for _ in 0..100 {
                 assert!(futures::poll!(&mut task).is_pending());
             }
             assert_eq!(srv.clock.now.get(), start + step * 30_000);
             if !due(&sync, &cell) {
+                assert!(!slow.get());
                 assert!(step >= 2);
                 return;
             }
