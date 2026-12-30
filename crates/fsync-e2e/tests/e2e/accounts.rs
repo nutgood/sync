@@ -681,7 +681,7 @@ fn cancelled_reset_keeps_other_devices() {
                         let k = tables::account::key(&account);
                         let mut row = tables::account::T.get(tx, &k)?.expect("account");
                         assert_eq!(row.reset_effective_ms, None);
-                        row.status = status.clone();
+                        row.status = status;
                         tables::account::T.put(tx, &k, &row)?;
                         Ok::<_, fsync_server::StoreError>(())
                     })
