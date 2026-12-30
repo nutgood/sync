@@ -144,9 +144,101 @@ pub struct Progress {
     pub verified: bool,
 }
 
-// Only data-only deltas can update a projection in place. Keep the
-// changed identities across parts (including replay after a restart).
-// Access changes and snapshots always take the replacement path.
+// A single complete page may introduce links. Every change to the
+// authority head has to be explained by one of those signed approvals.
+struct LinkBatch {
+    before: Head,
+    after: Head,
+    approvals: BTreeMap<u64, (Hash32, Hash32)>,
+}
+
+impl LinkBatch {
+    fn start(sub: &Subscription, page: &Page) -> Result<Option<Self>, Error> {
+        if page.kind != FeedKind::AddedLinks {
+            return Ok(None);
+        }
+        let steps = page.policy.sequence.saturating_sub(sub.policy.sequence);
+        let span = page.cut.saturating_sub(sub.progress.cut);
+        if !sub.progress.complete
+            || sub.restart
+            || page.part != 0
+            || !page.done
+            || !(1..=u64::from(MAX_IMPORT_ROWS)).contains(&steps)
+            || span < steps + u64::from(page.checkpoint.is_some())
+            || span > 2 * u64::from(MAX_IMPORT_ROWS) + 1
+        {
+            return Err(invalid());
+        }
+        // A checkpoint may bring new proofs for the same audience keys.
+        // Check before begin() clears the old map.
+        for frame in &page.frames {
+            match frame {
+                Frame::Collection(_) => return Err(invalid()),
+                Frame::Audience(m)
+                    if sub
+                        .audience
+                        .get(&m.audience.space)
+                        .is_none_or(|(epoch, _)| *epoch != m.audience) =>
+                {
+                    return Err(invalid());
+                }
+                _ => {}
+            }
+        }
+        Ok(Some(Self {
+            before: sub.policy.clone(),
+            after: page.policy.clone(),
+            approvals: BTreeMap::new(),
+        }))
+    }
+
+    fn record(&mut self, catalog: &Catalog, row: &FeedPath, readable: bool) -> Result<(), Error> {
+        let s = &row.approval.statement;
+        let Action::Link(link) = &s.action else {
+            return Err(invalid());
+        };
+        if row.item.is_none()
+            || row.attributes.is_some()
+            || link.audience != row.audience
+            || (!readable && row.material.is_none())
+            || catalog.links.contains_key(&link.key.id)
+            || catalog.objects.get(&row.object.id).is_some_and(|old| {
+                old.object != row.object
+                    || old.revision != row.revision
+                    || Some(&old.signed) != row.item.as_ref()
+            })
+            || !(self.before.sequence..self.after.sequence).contains(&s.policy.sequence)
+        {
+            return Err(invalid());
+        }
+        if self
+            .approvals
+            .insert(s.policy.sequence, (s.policy.digest, s.digest()))
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        // Paths are sorted by object, independent of approval order.
+        let mut head = self.before;
+        for (sequence, (prior, record)) in self.approvals {
+            if (head.sequence, head.digest) != (sequence, prior) {
+                return Err(invalid());
+            }
+            head = head.advance(record).ok_or_else(invalid)?;
+        }
+        if head != self.after {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+// Data deltas and proven link additions can update a projection in place.
+// Keep the changed identities across parts, including replay after restart.
 #[derive(Default)]
 pub(super) struct Changes {
     pub objects: BTreeSet<RefId>,
@@ -162,6 +254,9 @@ pub struct Applied<'a> {
     pub page: &'a [u8],
     /// First page of a replacement snapshot.
     pub replace: bool,
+    /// A complete batch of links to existing collections. Changed objects
+    /// may have no local row yet. Existing revisions cannot change here.
+    pub added_links: bool,
     /// Position in the local journal.
     pub sequence: u64,
     /// New projection, only on the final page.
@@ -415,7 +510,7 @@ impl Subscription {
                         .then_some((self.progress, previous));
                     self.previous.clear();
                 }
-                FeedKind::Delta
+                FeedKind::Delta | FeedKind::AddedLinks
                     if ((self.progress.complete && !self.restart) || self.catch_up)
                         // A control change confined to other audiences may
                         // advance the policy. It never carries completeness
@@ -423,9 +518,8 @@ impl Subscription {
                         && (self.policy == page.policy || page.cut > self.progress.cut)
                         && page.base == self.progress.cut =>
                 {
-                    // A delta means our own access is unchanged, even if
-                    // the policy advanced for others. Keep the readable cut
-                    // and the exact rows that differ from it.
+                    // Preserve the previous rows. A link batch also needs
+                    // to account for every policy transition in this window.
                     if self.progress.complete {
                         if !page.done {
                             self.retained = Some((self.progress, self.catalog.clone()));
@@ -747,7 +841,7 @@ impl Subscription {
     }
 
     fn coverage(&mut self, stats: &mut Progress) -> Result<(), Error> {
-        if self.kind == FeedKind::Delta && !self.previous.iter().eq(self.audience.keys()) {
+        if self.kind != FeedKind::Snapshot && !self.previous.iter().eq(self.audience.keys()) {
             return Err(invalid());
         }
         let Some(checkpoint) = &self.checkpoint else {
@@ -839,6 +933,7 @@ impl Subscription {
                 ..self.progress
             });
         }
+        let mut additions = LinkBatch::start(self, &page)?;
         self.begin(&page)?;
         if page.kind == FeedKind::Snapshot {
             self.snapshot_pages = u64::from(page.part) + 1;
@@ -869,15 +964,16 @@ impl Subscription {
                         .await?
                 }
                 Frame::Path(_) | Frame::Repeated(_) => {
-                    self.path(
-                        lib,
-                        records.decode_path(&frame).ok_or_else(invalid)?,
-                        &mut stats,
-                        &mut checks,
-                    )
-                    .await?
+                    let row = records.decode_path(&frame).ok_or_else(invalid)?;
+                    if let Some(batch) = &mut additions {
+                        batch.record(&self.catalog, &row, lib.readable())?;
+                    }
+                    self.path(lib, row, &mut stats, &mut checks).await?
                 }
             }
+        }
+        if let Some(batch) = additions {
+            batch.finish()?;
         }
         if page.done {
             self.retained = None;
@@ -922,6 +1018,7 @@ impl Subscription {
             let result = commit(Applied {
                 page: &received.bytes,
                 replace: received.replace,
+                added_links: self.kind == FeedKind::AddedLinks,
                 sequence,
                 catalog: stats.complete.then_some(&self.catalog),
                 changes: self.changes.as_ref(),
@@ -1005,13 +1102,22 @@ impl Subscription {
         };
         let mut compact = self.compact();
         let reuse = lib.page_references()?;
+        let mut additions = reuse
+            && self.progress.complete
+            && !self.restart
+            && lib.inner.api.instance()?.limits.shared_ref_additions
+                == Some(FollowWithReferences::ADDITIONS);
         let result = loop {
             let method = if compact { "compact" } else { "follow" };
             let response = if reuse {
                 lib.request::<_, Page>(
                     method,
                     &FollowWithReferences {
-                        version: VERSION,
+                        version: if additions && !compact {
+                            FollowWithReferences::ADDITIONS
+                        } else {
+                            VERSION
+                        },
                         request: q.clone(),
                     },
                 )
@@ -1020,6 +1126,11 @@ impl Subscription {
                 lib.request::<_, Page>(method, &q).await
             };
             match response {
+                Err(e) if additions && !compact && e.code() == Some(&ErrorCode::InvalidRequest) => {
+                    // Discovery and follow can reach different API versions
+                    // during a rollout. Retry the same cursor once on v1.
+                    additions = false;
+                }
                 Err(e) if e.code() == Some(&ErrorCode::CursorExpired) && q.cursor.is_some() => {
                     // Compaction requires a matching global control head.
                     // The ordinary feed can still advance past changes
@@ -1031,6 +1142,7 @@ impl Subscription {
                     self.invalidate();
                     suspend(self).await?;
                     q.cursor = None;
+                    additions = false;
                 }
                 result => break result,
             }
@@ -1043,6 +1155,7 @@ impl Subscription {
         let bytes = page.to_cbor();
         if bytes.len() > budget as usize
             || bytes.len() > 1_048_576
+            || (page.kind == FeedKind::AddedLinks && (!additions || compact))
             || (!reuse && page.frames.iter().any(|f| matches!(f, Frame::Repeated(_))))
         {
             self.invalidate();

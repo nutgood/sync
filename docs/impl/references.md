@@ -302,18 +302,29 @@ The protocol authenticates history and detects contradictions with locally
 pinned state. A disconnected client cannot learn about a newer head that
 the operator withholds. Coverage does not establish global freshness.
 
-The shared policy head serializes access changes. When a reader learns
-that a link was added to or removed from one of their audiences, the
-client hides even a finished view and loads a fresh snapshot. A membership
-change anywhere in the library has the same effect. A link change in an
-unrelated audience can usually be skipped. Keep polling while the view
-is hidden. Show a loading message and leave the source rows alone.
+When you add a photo to an album, a reader who already has the album
+can usually fetch just the new photo and link. The SDK asks for this
+automatically when the server supports [link additions](../../PROTOCOL.md#adding-links-to-a-complete-view).
+The SQLite adapter adds the rows together. If the reader already has the
+photo through another album, the adapter reuses its local ID. Custom
+projections should accept new object rows when `Applied::added_links`
+is true. Keep checking `progress().verified` for a fresh checkpoint.
 
-A page can scan at most 128 records. A large album can take many requests
-to reload, and each new access change can restart the work. Group imports
-into batches of up to 32 rows and allow time for readers to catch up
-between bursts. If you import continuously, a reader may never see a
-complete view.
+This works for up to 32 links to distinct photos in one page. Each link
+must be visible to that reader. The album and its members must stay the
+same. A removal, a change in membership anywhere in the library, or a
+batch that does not fit can still hide a finished view and start a fresh
+snapshot. A link change in an unrelated audience can usually be skipped.
+Keep polling while the view is hidden. Show a loading message and leave
+the source rows alone.
+
+A page can scan at most 128 records. If a reader is still loading a large
+album, another access change can restart the work. Group imports into
+batches and give readers time to catch up between bursts. Older clients
+and servers still use a replacement snapshot for visible additions.
+The current SDK can read an old journal and keep working after a server
+rollback. An older SDK cannot replay a local journal containing kind 4.
+Keep that in mind before rolling back an app with offline changes.
 
 When an owner trashes a photo, the server checks up to 64 album links and
 64 direct grants. It remembers the last affected position for up to 64

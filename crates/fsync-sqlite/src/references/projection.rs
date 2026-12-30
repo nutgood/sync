@@ -19,6 +19,13 @@ pub(super) fn association(db: &Connection, album: &[u8], asset: &[u8]) -> Result
     .ok_or(Error::Stale)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Projection {
+    Replace,
+    Edit,
+    AddLinks,
+}
+
 fn local_id(db: &Connection, kind: u8, ep: &Endpoint, create: bool) -> Result<Vec<u8>> {
     let row=db.prepare_cached("SELECT local FROM __fsync_ref_map WHERE kind=?1 AND alias=?2 AND incarnation=?3 AND (active=1 OR ?4)")?
         .query_row(params![kind,ep.id.as_ref(),ep.incarnation,create],|r|r.get::<_,Vec<u8>>(0)).optional()?;
@@ -159,15 +166,16 @@ impl Binding {
         lib: &Library,
         rows: impl Iterator<Item = std::result::Result<Row<'a>, fsync_client::Error>>,
     ) -> Result<bool> {
-        self.apply_rows(lib, rows, false)
+        self.apply_rows(lib, rows, Projection::Replace)
     }
 
     pub(super) fn apply_rows<'a>(
         &self,
         lib: &Library,
         rows: impl Iterator<Item = std::result::Result<Row<'a>, fsync_client::Error>>,
-        incremental: bool,
+        mode: Projection,
     ) -> Result<bool> {
+        let incremental = mode != Projection::Replace;
         let db = &self.engine.conn;
         let [assets, albums, links] = self.tables.names();
         if incremental {
@@ -206,7 +214,9 @@ impl Binding {
                     revision,
                     metadata: Some(data),
                 } => {
-                    let id = local_id(db, 1, object, !incremental)?;
+                    // Only an authenticated addition or a full replacement
+                    // can introduce an object or reactivate its local ID.
+                    let id = local_id(db, 1, object, mode != Projection::Edit)?;
                     let (title, value) = payload::read_asset(&data)?;
                     let args = params![id, title, value];
                     if edit_asset.execute(args)? == 0 {

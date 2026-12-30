@@ -442,3 +442,133 @@ fn overlapping_albums() {
         }
     });
 }
+
+// One shared collection growing by a single object or by a full import.
+// Compare the two negotiated formats against exactly the same graph cut.
+#[test]
+#[ignore = "opt-in signed reader cost for one growing album"]
+fn adding_photos() {
+    run_local(async {
+        let n: usize = std::env::var("FSYNC_REF_PHOTOS")
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(1_000);
+        assert!((1..=10_000).contains(&n));
+        let delay = std::env::var("FSYNC_REF_RTT_MS")
+            .map(|s| s.parse().unwrap())
+            .unwrap_or(0);
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let old = device(&env, "v1").await;
+        let current = device(&env, "current").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&old, &current]).await;
+        let quiet = DeviceOpts {
+            run: false,
+            ..Default::default()
+        };
+        old.net
+            .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
+                let mut doc: fsync_proto::api::InstanceDocument =
+                    serde_json::from_slice(&resp.body).unwrap();
+                assert!(doc.limits.shared_ref_additions.take().is_some());
+                resp.body = serde_json::to_vec(&doc).unwrap();
+                Action::Done
+            });
+        let old = old.stop().await.start_with(&env, quiet.clone()).await;
+        let current = current.stop().await.start_with(&env, quiet).await;
+        let add = |first: usize, last: usize| {
+            format!("
+            WITH RECURSIVE nums(i) AS (VALUES({first}) UNION ALL SELECT i+1 FROM nums WHERE i<{last})
+            INSERT INTO assets SELECT CAST(printf('image-%08d',i) AS BLOB),printf('Photo %d',i),x'01' FROM nums;
+            INSERT INTO album_assets SELECT x'01',id,1,'Home' FROM assets
+              WHERE id >= CAST(printf('image-%08d',{first}) AS BLOB);")
+        };
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch("INSERT INTO albums VALUES(x'01','Family');")
+            .unwrap();
+        conn.execute_batch(&add(1, n)).unwrap();
+        let plan = Plan::inspect(
+            &conn,
+            Tables::default(),
+            Access::ReadCurrent,
+            [(vec![1], family)].into(),
+        )
+        .unwrap();
+        let (mut lib, policy) = super::sql::approve(&owner, &plan).await;
+        let mut db = Binding::publisher(conn, &lib, policy, plan).unwrap();
+        let mut readers = Vec::new();
+        for (v, guest) in [(1, &old), (2, &current)] {
+            let reader = guest.sync.reference_library(lib.scope()).unwrap();
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            let binding = Binding::reader(
+                conn,
+                &reader,
+                lib.policy(policy).unwrap(),
+                Tables::default(),
+                &[family],
+            )
+            .unwrap();
+            readers.push((v, guest, reader, binding));
+        }
+
+        let mut total = 0;
+        for count in [n, 1, 32] {
+            let initial = total == 0;
+            if !initial {
+                db.transaction(|t| t.batch(&add(total + 1, total + count)))
+                    .unwrap();
+            }
+            let flushed = db.flush(&mut lib, usize::MAX).await.unwrap();
+            assert_eq!(
+                (flushed.accepted, flushed.pending),
+                (2 * count + usize::from(initial), 0)
+            );
+            lib.checkpoint().await.unwrap();
+            total += count;
+            for (v, guest, reader, binding) in &mut readers {
+                let (mut pages, mut items, mut paths, mut hidden) = (0, 0, 0, false);
+                let at = start(guest, if initial { 0 } else { delay });
+                loop {
+                    let page = binding.follow(reader, 1_048_576).await.unwrap();
+                    pages += 1;
+                    items += page.items;
+                    paths += page.paths;
+                    if page.complete {
+                        assert!(page.verified);
+                        break;
+                    }
+                    hidden |= !binding.status().unwrap().ready;
+                    assert!(pages <= total + 10);
+                }
+                let ms = at.elapsed().as_secs_f64() * 1000.;
+                guest.net.set_round_trip(Duration::ZERO);
+                let traffic = guest.net.take_traffic();
+                assert!(binding.status().unwrap().ready);
+                assert_eq!(
+                    binding
+                        .query("SELECT count(*) FROM album_assets", [])
+                        .unwrap()
+                        .rows,
+                    vec![vec![Value::Integer(total as i64)]]
+                );
+                let expected = if *v == 2 && !initial { count } else { total };
+                assert_eq!((items, paths), (expected, expected));
+                if initial {
+                    continue;
+                }
+                if *v == 2 {
+                    assert_eq!((pages, hidden), (1, false));
+                }
+                let row = serde_json::json!({
+                    "before":total-count, "added":count, "format":*v, "rttMs":delay,
+                    "pages":pages, "items":items, "paths":paths, "hidden":hidden,
+                    "requests":traffic.requests, "received":traffic.received, "elapsedMs":ms,
+                });
+                println!("ALBUM {row}");
+            }
+            readers.reverse();
+        }
+    });
+}

@@ -1986,17 +1986,17 @@ fn unrelated_import_does_not_restart_or_expand_a_reader_snapshot() {
         let (items, paths, _) = follow(&b, &mut sub, budget).await;
         assert_eq!((items, paths), (0, 0));
         assert!(sub.progress().verified);
-        // Adding one link to this reader's album also invalidates an
-        // already complete view. No partial graph is exposed on refresh.
+        // A single new photo in an existing album fits one page, even
+        // when a fresh snapshot of the album would take several pages.
         let added = lib.create(b"One more").await.unwrap();
         lib.link(relation, &album, &added, b"New", vec![])
             .await
             .unwrap();
         lib.checkpoint().await.unwrap();
         let first = b.follow(&mut sub, budget).await.unwrap();
-        assert!(!first.complete && sub.catalog().is_none());
-        let (items, paths, _) = follow(&b, &mut sub, budget).await;
-        assert_eq!((first.items + items, first.paths + paths), (9, 9));
+        assert!(first.complete);
+        assert_eq!((first.items, first.paths), (1, 1));
+        assert_eq!(sub.catalog().unwrap().links.len(), 9);
         assert!(sub.catalog().unwrap().objects.contains_key(&added.id));
         assert!(sub.progress().verified);
         // A removal in the visible audience must force a fresh view.
@@ -2010,6 +2010,241 @@ fn unrelated_import_does_not_restart_or_expand_a_reader_snapshot() {
                 .unwrap()
                 .objects
                 .contains_key(&visible[0].object.id)
+        );
+    });
+}
+
+#[test]
+fn added_links_commit_and_replay_as_one_verified_page() {
+    use fsync_client::references::NewRow;
+    use fsync_proto::{
+        Encode, from_slice,
+        references::{FeedKind, Frame, MAX_IMPORT_ROWS, Page},
+    };
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let collection = lib.collection(family, b"Family").await.unwrap();
+        let original = lib.create(b"Starting photo").await.unwrap();
+        let first = lib
+            .link(policy, &collection, &original, b"Old", vec![])
+            .await
+            .unwrap();
+        lib.checkpoint().await.unwrap();
+        let b = guest.sync.reference_library(lib.scope()).unwrap();
+        let new = || Subscription::new(b.scope(), None, [family]);
+        let mut view = new();
+        let mut initial = vec![];
+        let big = 1_048_576;
+        let base = view
+            .poll_with(&b, big, |part| {
+                initial = part.page.to_vec();
+                Ok::<_, fsync_client::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(base.verified);
+        let mut rows = Vec::new();
+        for i in 0..MAX_IMPORT_ROWS {
+            rows.push(NewRow::Link {
+                policy,
+                collection: collection.clone(),
+                object: lib.create(&i.to_be_bytes()).await.unwrap(),
+                attributes: b"New".to_vec(),
+                public: vec![],
+            });
+        }
+        let mut rest = &rows[..];
+        while rest.len() > 1 {
+            let group = lib.prepare_import(rest).await.unwrap().unwrap();
+            let result = lib.publish_import(&group).await.unwrap().unwrap();
+            result.delivery.unwrap();
+            rest = &rest[result.receipts.len()..];
+        }
+        if let [NewRow::Link { object, .. }] = rest {
+            lib.link(policy, &collection, object, b"New", vec![])
+                .await
+                .unwrap();
+        }
+        lib.checkpoint().await.unwrap();
+        let mut batch = vec![];
+        let part = view
+            .poll_guarded(
+                &b,
+                big,
+                || panic!("a proven addition must not suspend an existing view"),
+                |part| {
+                    assert!(part.added_links && !part.replace);
+                    assert_eq!(part.changed_rows(policy).unwrap().count(), 2 * rows.len());
+                    batch = part.page.to_vec();
+                    Ok::<_, fsync_client::Error>(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(part.complete && part.verified);
+        assert_eq!((part.items, part.paths), (rows.len(), rows.len()));
+        assert_eq!(view.catalog().unwrap().links.len(), rows.len() + 1);
+        assert!(b.follow(&mut view, big).await.unwrap().idle);
+
+        // Offline replay enforces the same chain as a live response. A
+        // missing link must fail even without a signed checkpoint.
+        guest.net.set_offline(true);
+        let mut replay = new();
+        replay.replay(&b, 0, &initial).await.unwrap();
+        assert_eq!(replay.replay(&b, 1, &batch).await.unwrap(), part);
+        let page = from_slice::<Page>(&batch).unwrap();
+        assert_eq!(page.kind, FeedKind::AddedLinks);
+        for variant in 0..4 {
+            let mut damaged = page.clone();
+            damaged.checkpoint = None;
+            damaged.frames.retain(|f| !matches!(f, Frame::Audience(_)));
+            match variant {
+                0 => {
+                    damaged.frames.pop();
+                }
+                1 => damaged.done = false,
+                2 => damaged.policy.digest = Hash32([7; 32]),
+                _ => damaged.kind = FeedKind::Delta,
+            }
+            let mut replay = new();
+            replay.replay(&b, 0, &initial).await.unwrap();
+            assert!(replay.replay(&b, 1, &damaged.to_cbor()).await.is_err());
+            assert!(replay.catalog().is_none());
+        }
+        guest.net.set_offline(false);
+        // If the entire batch cannot fit, do not send an unverifiable prefix.
+        let mut small = new();
+        small.replay(&b, 0, &initial).await.unwrap();
+        let page = small
+            .poll_with(&b, 32_768, |part| {
+                assert!(part.replace && !part.added_links);
+                Ok::<_, fsync_client::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(!page.complete && small.catalog().is_none());
+        // One removal among additions must replace the prior view.
+        lib.unlink(&first).await.unwrap();
+        let extra = lib.create(b"Another").await.unwrap();
+        lib.link(policy, &collection, &extra, b"Last", vec![])
+            .await
+            .unwrap();
+        view.poll_with(&b, big, |part| {
+            assert!(part.replace && !part.added_links);
+            Ok::<_, fsync_client::Error>(())
+        })
+        .await
+        .unwrap();
+        assert!(!view.catalog().unwrap().links.contains_key(&first.id));
+    });
+}
+
+#[test]
+fn added_links_require_negotiation_and_respect_the_collection_filter() {
+    use fsync_client::HttpResponse;
+    use fsync_e2e::{Action, Matcher, Pre};
+    use fsync_proto::{
+        from_slice,
+        references::{FollowWithReferences, VERSION},
+    };
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "owner").await;
+        let guest = device(&env, "reader").await;
+        env.advance(Duration::from_secs(31 * 86400));
+        let family = space(&owner, "Family", &[&guest]).await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(family, b"Family").await.unwrap();
+        let other = lib.collection(family, b"Trip").await.unwrap();
+        let photo = lib.create(b"Starting photo").await.unwrap();
+        lib.link(policy, &album, &photo, b"Start", vec![])
+            .await
+            .unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = reader.subscribe(Some(album.id), [family]).await.unwrap();
+        let big = 1_048_576;
+        let route = Matcher::any("/v1/references/follow");
+        let calls = crate::util::capture(&guest.net, route.clone());
+        let versions = || {
+            calls
+                .take()
+                .iter()
+                .map(|q| from_slice::<FollowWithReferences>(&q.body).unwrap().version)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(follow(&reader, &mut view, big).await, (1, 1, 1));
+        assert_eq!(versions(), [VERSION]);
+        let new = lib.create(b"Next photo").await.unwrap();
+        lib.link(policy, &album, &new, b"New", vec![])
+            .await
+            .unwrap();
+        // Discovery reached an upgraded replica but the next request
+        // went to a server that only understands version 1.
+        guest.net.on_request(route.clone(), |_| {
+            let error = fsync_server::error::ApiError::invalid("unsupported reference page format");
+            Some(Pre::Respond(HttpResponse {
+                status: 400,
+                headers: vec![("content-type".into(), "application/problem+json".into())],
+                body: serde_json::to_vec(error.problem()).unwrap(),
+            }))
+        });
+        assert_eq!(follow(&reader, &mut view, big).await, (2, 2, 1));
+        assert_eq!(versions(), [FollowWithReferences::ADDITIONS, VERSION]);
+        lib.link(policy, &other, &new, b"Other", vec![])
+            .await
+            .unwrap();
+        assert_eq!(follow(&reader, &mut view, big).await, (2, 2, 1));
+        assert_eq!(view.catalog().unwrap().links.len(), 2);
+        let last = lib.create(b"Last").await.unwrap();
+        lib.link(policy, &album, &last, b"New", vec![])
+            .await
+            .unwrap();
+        assert_eq!(follow(&reader, &mut view, big).await, (1, 1, 1));
+        drop(view);
+        drop(reader);
+
+        // Rolling back discovery leaves previously accepted pages readable.
+        // V1 still replaces the view for the next addition.
+        guest
+            .net
+            .on_http(Matcher::any("/.well-known/fsync.json"), |_, resp| {
+                let mut doc: fsync_proto::api::InstanceDocument =
+                    serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(
+                    doc.limits.shared_ref_additions.take(),
+                    Some(FollowWithReferences::ADDITIONS)
+                );
+                resp.body = serde_json::to_vec(&doc).unwrap();
+                Action::Done
+            });
+        let guest = guest.restart(&env).await;
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = reader.subscribe(Some(album.id), [family]).await.unwrap();
+        assert_eq!(view.catalog().unwrap().links.len(), 3);
+        let next = lib.create(b"After rollback").await.unwrap();
+        lib.link(policy, &album, &next, b"Next", vec![])
+            .await
+            .unwrap();
+        let calls = crate::util::capture(&guest.net, route);
+        assert_eq!(follow(&reader, &mut view, big).await, (4, 4, 1));
+        assert_eq!(
+            from_slice::<FollowWithReferences>(&calls.borrow()[0].body)
+                .unwrap()
+                .version,
+            VERSION
         );
     });
 }

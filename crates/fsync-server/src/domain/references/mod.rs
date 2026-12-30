@@ -15,6 +15,7 @@ pub(crate) use archive::retain_entry;
 pub use cleanup::page as cleanup_page;
 pub(crate) use cleanup::{maintain, purge_source};
 pub use delivery::{current, deliver, deliver_batch, deliver_links, fetch, inspect};
+pub(crate) use feed::follow_additions;
 pub use feed::{acknowledge, attest, compact, expire_cursors, follow};
 pub(crate) use query::cursor_key;
 pub use query::query;

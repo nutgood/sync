@@ -37,7 +37,7 @@ async fn consume(binding: &mut Binding, reader: &Library) -> usize {
     panic!("reader did not catch up")
 }
 
-async fn approve(owner: &TestDevice, plan: &Plan) -> (Library, RefId) {
+pub(super) async fn approve(owner: &TestDevice, plan: &Plan) -> (Library, RefId) {
     let source = owner.sync.space("Private library").await.unwrap();
     let mut lib = owner
         .sync
@@ -2049,6 +2049,38 @@ fn a_data_delta_writes_only_changed_rows_across_pages_and_restart() {
             scalar(&view, "SELECT count(*) FROM albums WHERE name='Summer'"),
             V::Integer(1)
         );
+
+        // A new object and its first link get local IDs in the same
+        // transaction. Adding another link must reuse the object.
+        change(
+            &mut db,
+            "INSERT INTO assets VALUES(x'30','Moon',x'01');
+            INSERT INTO album_assets VALUES(x'01',x'30',3,'Night')",
+        );
+        assert_eq!(db.flush(&mut lib, 2).await.unwrap().accepted, 2);
+        lib.checkpoint().await.unwrap();
+        let page = view.follow(&reader, 32_768).await.unwrap();
+        assert!(page.complete && page.verified);
+        assert_eq!((page.items, page.paths), (1, 1));
+        assert_eq!(take(), ["assets", "album_assets"]);
+        let moon = "SELECT id FROM assets WHERE title='Moon'";
+        let original_id = scalar(&view, moon);
+        drop(view);
+        let mut view = Binding::resume(open(), &reader).unwrap();
+        guest.net.set_offline(true);
+        assert!(view.replay(&reader).await.unwrap().verified);
+        assert_eq!(scalar(&view, moon), original_id);
+        guest.net.set_offline(false);
+        change(
+            &mut db,
+            "INSERT INTO album_assets VALUES(x'02',x'30',4,'Waves')",
+        );
+        assert_eq!(db.flush(&mut lib, 1).await.unwrap().accepted, 1);
+        let page = view.follow(&reader, 32_768).await.unwrap();
+        assert!(page.complete && !page.verified);
+        assert_eq!(take(), ["album_assets"]);
+        assert_eq!(scalar(&view, moon), original_id);
+        assert_eq!(scalar(&view, ALBUM_ROWS), V::Integer(6));
     })
 }
 

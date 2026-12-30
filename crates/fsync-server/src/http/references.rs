@@ -159,20 +159,26 @@ async fn attest(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
     Ok(reply(receipt))
 }
 
-fn feed_request(st: &AppState, a: &Authed) -> ApiResult<(Follow, bool)> {
+fn feed_request(st: &AppState, a: &Authed, follow: bool) -> ApiResult<(Follow, Option<u16>)> {
     if let Ok(request) = body::<FollowWithReferences>(st, a) {
-        if request.version != VERSION {
+        if request.version != VERSION
+            && !(follow && request.version == FollowWithReferences::ADDITIONS)
+        {
             return Err(ApiError::invalid("unsupported reference page format"));
         }
-        return Ok((request.request, true));
+        return Ok((request.request, Some(request.version)));
     }
-    Ok((body::<Follow>(st, a)?, false))
+    Ok((body::<Follow>(st, a)?, None))
 }
 
 async fn follow(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
-    let (d, reuse) = feed_request(&st, &a)?;
+    let (d, version) = feed_request(&st, &a, true)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
-        references::follow(&st, tx, &a.principal, &d, reuse)
+        if version == Some(FollowWithReferences::ADDITIONS) {
+            references::follow_additions(&st, tx, &a.principal, &d)
+        } else {
+            references::follow(&st, tx, &a.principal, &d, version.is_some())
+        }
     })
     .await?;
     Ok(reply(receipt))
@@ -188,9 +194,9 @@ async fn query(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
 }
 
 async fn compact(State(st): State<AppState>, a: Authed) -> ApiResult<Response> {
-    let (d, reuse) = feed_request(&st, &a)?;
+    let (d, version) = feed_request(&st, &a, false)?;
     let receipt = run_write(st.meta.clone(), move |tx| {
-        references::compact(&st, tx, &a.principal, &d, reuse)
+        references::compact(&st, tx, &a.principal, &d, version.is_some())
     })
     .await?;
     Ok(reply(receipt))

@@ -41,7 +41,7 @@ struct Detail {
     link: Option<RefId>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 struct Delta {
     albums: Vec<RefId>,
     objects: Vec<RefId>,
@@ -254,7 +254,7 @@ pub fn attest(
     })
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Cursor {
     account: [u8; 32],
     device: [u8; 16],
@@ -606,7 +606,8 @@ impl Scan<'_> {
         page: &mut Page,
         budget: usize,
     ) -> ApiResult<()> {
-        let mut bytes = page.to_cbor().len() + 50;
+        // Allow room for the frame array's length prefix to grow.
+        let mut bytes = page.to_cbor().len() + 2;
         let mut left = tx.maintenance_page(SCAN_LIMIT).clamp(1, SCAN_LIMIT);
         'targets: while c.stage < COMPLETE && left > 0 {
             let first_ready = c.stage == 2
@@ -625,6 +626,10 @@ impl Scan<'_> {
             for (k, v) in rows {
                 left -= 1;
                 if let Some(frame) = self.frame(tx, c, &k, &v, first_ready).or_else(hidden)? {
+                    if page.kind == FeedKind::AddedLinks && c.stage == 2 && !self.usable {
+                        // A pending delivery must take the normal snapshot path.
+                        return Ok(());
+                    }
                     let size = frame.to_cbor().len();
                     if bytes + size > budget {
                         if page.frames.is_empty() {
@@ -706,7 +711,22 @@ pub fn follow(
     q: &Follow,
     reuse: bool,
 ) -> ApiResult<Page> {
-    follow_inner(state, tx, p, q, false, reuse)
+    follow_inner(state, tx, p, q, Mode::Follow, reuse)
+}
+
+enum Mode {
+    Follow,
+    Additions,
+    Compact,
+}
+
+pub(crate) fn follow_additions(
+    state: &AppState,
+    tx: &mut dyn WriteTx,
+    p: &Principal,
+    q: &Follow,
+) -> ApiResult<Page> {
+    follow_inner(state, tx, p, q, Mode::Additions, true)
 }
 
 /// Rebuild a complete subscriber's local journal under unchanged authority.
@@ -719,7 +739,7 @@ pub fn compact(
     q: &Follow,
     reuse: bool,
 ) -> ApiResult<Page> {
-    follow_inner(state, tx, p, q, true, reuse)
+    follow_inner(state, tx, p, q, Mode::Compact, reuse)
 }
 
 fn follow_inner(
@@ -727,7 +747,7 @@ fn follow_inner(
     tx: &mut dyn WriteTx,
     p: &Principal,
     q: &Follow,
-    compact: bool,
+    mode: Mode,
     reuse: bool,
 ) -> ApiResult<Page> {
     if !state.cfg.shared_ref_grants {
@@ -759,7 +779,8 @@ fn follow_inner(
     let mut expires = req.now.saturating_add(TTL);
     let mut renewed = req.now;
     let mut renewal = None;
-    if compact {
+    let budget = (q.budget as usize).min(PAGE_LIMIT);
+    if matches!(mode, Mode::Compact) {
         let old = prior.take().ok_or_else(expired)?;
         if old.filter != q.filter
             || old.stage != COMPLETE
@@ -819,6 +840,13 @@ fn follow_inner(
                     cursor: q.cursor.clone().ok_or_else(expired)?,
                 });
             }
+            if !unchanged
+                && matches!(mode, Mode::Additions)
+                && !c.renewal_due(req.now)
+                && let Some(page) = c.added_page(tx, &req, &lib, budget)?
+            {
+                return Ok(page);
+            }
             if unchanged {
                 let (targets, through) = changes(tx, &lib, c)?;
                 published = through;
@@ -869,61 +897,190 @@ fn follow_inner(
             renewal,
         },
     };
-    let checkpoint = (c.part == 0
-        && c.published == lib.published
-        && c.filter.is_none()
-        && lib.checkpoint == Some(lib.cut))
-    .then(|| signed(tx, id, lib.cut))
-    .transpose()?;
-    // Same authority and expiry. Reuse the already verified memberships
-    // unless new scoped proofs need to be delivered.
-    if c.part == 0 && c.delta.is_some() && checkpoint.is_none() {
-        c.next_stage();
-    }
-    let mut page = Page {
-        library: id,
-        kind: if c.delta.is_some() {
-            FeedKind::Delta
-        } else {
-            FeedKind::Snapshot
-        },
-        part: c.part,
-        base: c.base,
-        cut: c.cut,
-        published: c.published,
-        policy: Head {
-            sequence: c.sequence,
-            digest: c.digest,
-        },
-        checkpoint,
-        frames: Vec::new(),
-        done: false,
-        catch_up: false,
-        cursor: Bytes(Vec::new()),
+    let kind = if c.delta.is_some() {
+        FeedKind::Delta
+    } else {
+        FeedKind::Snapshot
     };
-    let budget = (q.budget as usize).min(PAGE_LIMIT);
-    let mut scan = Scan {
-        req: &req,
-        lib: &lib,
-        epochs: BTreeMap::new(),
-        head: None,
-        usable: false,
-        records: reuse.then(PageRecords::default),
-        expires: c.expires,
-    };
-    scan.fill(tx, &mut c, &mut page, budget)?;
-    c.expires = scan.expires;
-    let caught_up = c.cut == lib.cut && c.published == lib.published;
-    page.done = c.stage == COMPLETE && caught_up;
-    page.catch_up = c.stage == COMPLETE && !caught_up;
+    let mut page = c.page(tx, &req, &lib, budget, reuse, kind)?;
     page.cursor = c.issue(tx)?;
-    if page.to_cbor().len() > budget {
-        return Err(ApiError::new(ErrorCode::BatchTooLarge));
-    }
     Ok(page)
 }
 
 impl Cursor {
+    fn added_page(
+        &self,
+        tx: &mut dyn WriteTx,
+        req: &Request<'_>,
+        lib: &Library,
+        budget: usize,
+    ) -> ApiResult<Option<Page>> {
+        let Some(added) = self.additions(tx, lib)? else {
+            return Ok(None);
+        };
+        let expected = added.objects.len();
+        let mut next = Self {
+            cut: lib.cut,
+            base: self.cut,
+            published: lib.published,
+            sequence: lib.sequence,
+            checked: lib.sequence,
+            digest: lib.digest,
+            delta: Some(added),
+            stage: 0,
+            index: 0,
+            last: Vec::new(),
+            object: None,
+            part: 0,
+            ack: false,
+            ..self.clone()
+        };
+        let mut page = match next.page(tx, req, lib, budget, true, FeedKind::AddedLinks) {
+            Ok(page) => page,
+            Err(e) if e.code() == &ErrorCode::BatchTooLarge => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // A filtered, partial or still-preparing page cannot prove that
+        // no removal intervened. Fall back before issuing any cursor.
+        let paths = page
+            .frames
+            .iter()
+            .filter(|f| matches!(f, Frame::Path(_) | Frame::Repeated(_)));
+        if !page.done || paths.count() != expected {
+            return Ok(None);
+        }
+        page.cursor = next.issue(tx)?;
+        Ok(Some(page))
+    }
+
+    // Read a short, gap-free suffix of the existing owner journal. Only a
+    // signed link can advance authority here. Even one membership event,
+    // annotation, update or removal requires the ordinary replacement.
+    fn additions(&self, tx: &mut dyn WriteTx, lib: &Library) -> DbResult<Option<Delta>> {
+        let id = self.library;
+        let count = lib.cut - self.cut;
+        let limit = u64::from(MAX_IMPORT_ROWS);
+        if self.checked != self.sequence
+            || !(1..=limit).contains(&(lib.sequence - self.sequence))
+            || !(1..=2 * limit + 1).contains(&count)
+        {
+            return Ok(None);
+        }
+        let prefix = key(EVENT, id);
+        let start = event_key(id, self.cut);
+        let mut upper = Vec::new();
+        let range = KeyRange::prefix(prefix.as_slice(), &mut upper)
+            .with_start(std::ops::Bound::Excluded(start.as_slice()));
+        let rows = tx.scan_capped(T, range, count as usize, Dir::Asc, PAGE_LIMIT)?;
+        if rows.len() as u64 != count {
+            return Ok(None);
+        }
+        let mut head = Head {
+            sequence: self.sequence,
+            digest: self.digest,
+        };
+        let mut links = BTreeMap::new();
+        for (offset, (k, data)) in rows.into_iter().enumerate() {
+            if k != event_key(id, self.cut + offset as u64 + 1).as_slice() {
+                return Err(bad());
+            }
+            let Change::Operation(bytes) = decode::<Change>(&data)? else {
+                return Ok(None);
+            };
+            let op = decode::<Signed>(&bytes.0)?.statement;
+            if op.policy != head || op.library != id {
+                return Ok(None);
+            }
+            match &op.action {
+                Action::Create(_) | Action::Checkpoint(_) => {}
+                Action::Link(l) if self.filter.is_none_or(|a| a == l.key.collection.id) => {
+                    if links.insert(l.key.object.id, l.key.id).is_some() {
+                        return Ok(None);
+                    }
+                    head = head.advance(op.digest()).ok_or_else(bad)?;
+                }
+                _ => return Ok(None),
+            }
+        }
+        if head != lib.head() {
+            return Ok(None);
+        }
+        // Deliveries also advance independently of the journal. Never move
+        // past a pending change to an older item or collection.
+        let (other, through) = changes(tx, lib, self)?;
+        if through != lib.published
+            || !other.albums.is_empty()
+            || other.objects.iter().any(|id| !links.contains_key(id))
+        {
+            return Ok(None);
+        }
+        Ok(Some(Delta {
+            objects: links.keys().copied().collect(),
+            captions: links,
+            ..Default::default()
+        }))
+    }
+
+    fn page(
+        &mut self,
+        tx: &mut dyn WriteTx,
+        req: &Request<'_>,
+        lib: &Library,
+        budget: usize,
+        reuse: bool,
+        kind: FeedKind,
+    ) -> ApiResult<Page> {
+        let id = self.library;
+        let checkpoint = (self.part == 0
+            && self.published == lib.published
+            && self.filter.is_none()
+            && lib.checkpoint == Some(lib.cut))
+        .then(|| signed(tx, id, lib.cut))
+        .transpose()?;
+        // Same authority and expiry. Reuse the already verified memberships
+        // unless new scoped proofs need to be delivered.
+        if self.part == 0 && self.delta.is_some() && checkpoint.is_none() {
+            self.next_stage();
+        }
+        let mut page = Page {
+            library: id,
+            kind,
+            part: self.part,
+            base: self.base,
+            cut: self.cut,
+            published: self.published,
+            policy: Head {
+                sequence: self.sequence,
+                digest: self.digest,
+            },
+            checkpoint,
+            frames: Vec::new(),
+            done: false,
+            catch_up: false,
+            // Reserve the exact encoded length. Issue a real cursor only
+            // after the budget and any link batch checks have passed.
+            cursor: Bytes(vec![0; 40]),
+        };
+        let mut scan = Scan {
+            req,
+            lib,
+            epochs: BTreeMap::new(),
+            head: None,
+            usable: false,
+            records: reuse.then(PageRecords::default),
+            expires: self.expires,
+        };
+        scan.fill(tx, self, &mut page, budget)?;
+        self.expires = scan.expires;
+        let caught_up = self.cut == lib.cut && self.published == lib.published;
+        page.done = self.stage == COMPLETE && caught_up;
+        page.catch_up = self.stage == COMPLETE && !caught_up;
+        if page.to_cbor().len() > budget {
+            return Err(ApiError::new(ErrorCode::BatchTooLarge));
+        }
+        Ok(page)
+    }
+
     // Check membership, policy and source barriers before advancing. A reader
     // outside every affected audience can continue a verified snapshot.
     fn check_access(

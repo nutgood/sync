@@ -13,6 +13,40 @@ Choose **Sharing** to replay the [three readers’ views](../references.md#repla
 **SQLite** compares [the later cursor and cleanup changes](#reusing-a-durable-cursor-and-grouping-cleanup-jobs).
 The [large index](reference-index.csv) is a separate storage experiment.
 
+## Add photos to an album that a reader already has
+
+This case reverses the first experiment. One album contains many photos.
+Two readers have the same access and the same starting view. The first
+uses version 1 of the page format. The second asks for
+[version 2](../../../PROTOCOL.md#adding-links-to-a-complete-view). We add
+one photo and let both readers catch up. Then we add 32 more together.
+
+| Photos before | Added | Requests, v1 | Requests, v2 | Response bytes, v1 | Response bytes, v2 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 1 | 4 | 2 | 1,063,152 | 22,845 |
+| 101 | 32 | 4 | 2 | 1,392,150 | 341,560 |
+| 1,000 | 1 | 12 | 2 | 10,385,665 | 22,855 |
+| 1,001 | 32 | 13 | 2 | 10,723,468 | 341,658 |
+
+With version 1 the reader had to hide its copy between pages, then
+verify every photo again. With version 2 the reader verified the new
+links in one page and kept the previous view available until commit.
+The test checks the final row count and the checkpoint in both cases.
+A removal, a mixed edit or a batch too large for one page can still
+require a new snapshot.
+
+These are single runs with an encrypted space, SQLite and a 1 MiB page
+budget. The test counts the reader's HTTP calls and response bodies
+after the owner publishes each change. It excludes photo contents,
+headers, TLS, live notifications and the initial import. The test adds
+50 ms per round trip during catch-up. It runs the client and server on
+one machine. Byte counts can vary slightly across runs.
+
+```sh
+FSYNC_TEST_PROFILE=e2ee FSYNC_REF_PHOTOS=1000 FSYNC_REF_RTT_MS=50 \
+  cargo test --locked -p fsync-e2e --test e2e -- --ignored --exact references::scale::adding_photos --nocapture
+```
+
 ## Paired measurements
 
 The [test](../../../crates/fsync-e2e/tests/e2e/references/scale.rs) uses the

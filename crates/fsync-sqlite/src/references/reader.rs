@@ -159,7 +159,12 @@ impl Binding {
                     |r| r.get::<_, bool>(0),
                 )?
             {
-                self.apply_rows(lib, rows.map(Ok), true)?
+                let mode = if part.added_links {
+                    projection::Projection::AddLinks
+                } else {
+                    projection::Projection::Edit
+                };
+                self.apply_rows(lib, rows.map(Ok), mode)?
             } else {
                 self.project(lib, catalog.rows(self.policy).map(Ok))?
             }

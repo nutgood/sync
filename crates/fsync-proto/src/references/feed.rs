@@ -133,6 +133,9 @@ choice! {
         2 => Delta,
         /// The subscription is already at this cut and publication position.
         3 => Idle,
+        /// One complete, consecutive set of new links into existing collections.
+        /// Requires explicit negotiation on this request.
+        4 => AddedLinks,
     }
 }
 

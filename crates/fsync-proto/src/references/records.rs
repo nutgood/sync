@@ -7,12 +7,18 @@ record! {
     /// Opt into page-local references on follow and compact. An old request
     /// always gets a page containing only the original three frame types.
     FollowWithReferences {
-        /// Negotiated via shared_ref_pages in discovery.
+        /// VERSION for page references, or ADDITIONS on a negotiated follow.
         version: u16,
         /// The ordinary byte budget and last durably committed cursor.
         /// Supplying a continuation also acknowledges its previous page.
         request: Follow,
     }
+}
+
+impl FollowWithReferences {
+    /// Version for readers that also accept [FeedKind::AddedLinks] on follow.
+    /// The underlying feed and signed records keep their original version.
+    pub const ADDITIONS: u16 = 2;
 }
 
 record! {

@@ -2400,7 +2400,8 @@ from the draft calls. Omitting it retains ordinary private replication.
 A server advertises `limits.shared_refs = 1` for indexed relationships.
 `shared_ref_grants = 1` additionally allows read grants. `shared_ref_batch`
 is the maximum number of import rows, at most 32. `shared_ref_pages = 1`
-permits repeated records within a feed page. `shared_ref_query = 1` enables
+permits repeated records within a feed page. `shared_ref_additions = 2`
+also permits a single page of added links. `shared_ref_query = 1` enables
 comparisons. A missing option confers no support. Reject unsupported versions,
 unknown command tags and undeclared clear fields. Require a separate explicit
 owner decision before disclosing a graph or expanding a declaration.
@@ -2551,6 +2552,39 @@ the signed commitment and evidence for the projected records at that cut.
 An otherwise valid partial projection is provisional. Even complete
 coverage at one cut cannot prove that an isolated reader has the newest
 head.
+
+### Adding links to a complete view
+
+A reader with a complete view, a current cursor and both page options
+may send `FollowWithReferences` version 2 to `follow`. The nested
+`Follow.minimum` stays at 1. The server may then return an ordinary page
+or `AddedLinks` (kind 4). Never send kind 4 for a plain request, version 1
+or `compact`. If an older server rejects version 2 as an invalid request
+during a rollout, retry once at version 1 with the same cursor.
+
+An `AddedLinks` page starts at the reader's last complete cut. It has
+`part = 0`, `done = true` and `catch_up = false`. It covers 1 to 32 new
+links, one per object, in at most 65 successive journal events. The
+remaining events may only create private objects or record checkpoints.
+The server checks the entire interval and any intervening deliveries.
+Every link must match the filter and pass the usual access checks. The
+whole batch, including any new proofs, must fit one page. If any link is
+hidden, needs key material or fails these checks, use a snapshot. Never
+send a prefix as a finished batch.
+
+Verify each path as usual, including the complete signed object revision.
+Allow only new link IDs into existing collections. Require the same
+audience keys and unchanged revisions for objects already in the view.
+Reject direct grants, collection edits, caption edits and repeated objects.
+Paths arrive in object order. Order their approvals by the sequence in
+each signed statement. Starting with the previous policy head, require
+each approval to name the exact current head, then advance it with that
+statement's digest. Require the final head to equal the page's policy
+head. Apply these checks on local replay too. Commit all rows and the
+cursor together. The chain accounts for access changes. Only a fresh
+checkpoint with matching proofs can certify complete coverage.
+
+### Collection queries
 
 A query specifies a single cut, collection lifetime and declaration.
 A predicate compares one disclosed value for equality or an inclusive

@@ -111,6 +111,7 @@ impl Applied<'_> {
     /// Changes relative to the previous complete projection, in dependency
     /// order. Use only when the previous projection is intact. None means
     /// this page is incomplete or the consumer must replace the entire view.
+    /// An [Applied::added_links] page can introduce new objects and links.
     /// If an endpoint is preparing, also withhold its dependent joins.
     pub fn changed_rows(&self, policy: RefId) -> Option<impl Iterator<Item = Row<'_>> + Clone> {
         let catalog = self.catalog?;

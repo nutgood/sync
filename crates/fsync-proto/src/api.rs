@@ -499,6 +499,9 @@ pub struct Limits {
     /// Version of the optional page-local policy and certificate references.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_ref_pages: Option<u16>,
+    /// Optional follow wrapper version for a complete page of new links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_ref_additions: Option<u16>,
     /// Version of the optional, collection-scoped comparison endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_ref_query: Option<u16>,
