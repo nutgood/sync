@@ -3,7 +3,7 @@
 
 use std::{
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use fsync_chunk::{
@@ -15,7 +15,7 @@ use fsync_client::{
     ScannedSource, TransferWorkers,
 };
 use futures_util::stream::{self, LocalBoxStream, StreamExt, TryStreamExt};
-use tokio::{runtime::Handle, sync::Semaphore, task::spawn_blocking};
+use tokio::runtime::{Handle, Runtime};
 
 const MIN_PARALLEL: u64 = 4 << 20;
 
@@ -38,46 +38,48 @@ pub fn with_native_transfers(host: Host) -> Host {
     }
 }
 
-// Share one CPU budget across simultaneous reads, uploads and accounts.
-// A permit lives with the blocking task, even if the parent is cancelled.
+// All accounts share a pool. Only its blocking workers run, on demand.
+// Queued CPU work must not depend on the client polling a particular
+// result or even running its event loop.
+fn cpu_pool(threads: usize) -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(threads)
+        .thread_name("fsync-cpu")
+        .build()
+}
+
 fn offload<T: Send + 'static>(
     task: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> LocalFuture<'static, Option<T>> {
-    static CPU: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    static CPU: OnceLock<Option<Runtime>> = OnceLock::new();
     let pool = CPU.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        Arc::new(Semaphore::new(cpus.clamp(1, 12)))
+        cpu_pool(cpus.clamp(1, 12)).ok()
     });
-    offload_in(pool, task)
+    match pool {
+        Some(pool) => offload_in(pool, task),
+        None => Box::pin(async { None }), // Use the portable implementation.
+    }
 }
 
 fn offload_in<T: Send + 'static>(
-    pool: &Arc<Semaphore>,
+    pool: &Runtime,
     task: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> LocalFuture<'static, Option<T>> {
-    let start = move |permit: tokio::sync::OwnedSemaphorePermit| {
-        spawn_blocking(move || {
-            let _permit = permit;
-            task()
-        })
-    };
-    // Seals must start eagerly. Their results are awaited in file order.
-    if let Ok(permit) = pool.clone().try_acquire_owned() {
-        let job = start(permit);
-        Box::pin(async move { job.await.ok().flatten() })
-    } else {
-        // The caller may stop polling a buffered scan until a later job
-        // finishes. Let the runtime start work on every assigned permit,
-        // even if the caller is waiting for a different result. Dropping
-        // the result cancels the wait before it can retain more input.
-        let pool = pool.clone();
-        let mut waiting = tokio::task::JoinSet::new();
-        waiting.spawn(async move {
-            let permit = pool.acquire_owned().await.ok()?;
-            start(permit).await.ok().flatten()
-        });
-        Box::pin(async move { waiting.join_next().await?.ok().flatten() })
-    }
+    // Submit eagerly. A scan can be buffered while the writer waits for
+    // a later seal. Only the result future keeps queued input alive, so a
+    // cancellation releases it before the pool gets to this job.
+    let input = Arc::new(Mutex::new(Some(task)));
+    let queued = Arc::downgrade(&input);
+    let result = pool.spawn_blocking(move || {
+        let run = queued.upgrade()?.lock().ok()?.take()?;
+        run()
+    });
+    Box::pin(async move {
+        let value = result.await.ok().flatten();
+        drop(input);
+        value
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -248,39 +250,76 @@ mod tests {
     use fsync_chunk::{SpaceChunking, seal_data_chunk};
     use fsync_crypto::secret::DedupKey;
 
-    // A buffered scan can be polled once, then left alone while the writer
-    // needs a seal. Both operations share the same CPU budget.
-    #[tokio::test]
-    async fn a_buffered_result_cannot_block_the_next_job() {
-        let cpu = Arc::new(Semaphore::new(1));
-        let busy = cpu.clone().acquire_owned().await.unwrap();
-        let mut scan = offload_in(&cpu, || Some(1));
-        assert!(futures_util::poll!(&mut scan).is_pending());
-        tokio::task::yield_now().await;
-        let seal = offload_in(&cpu, || Some(2));
-        drop(busy);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), seal)
-            .await
-            .expect("the writer must make progress before it consumes the scan");
-        assert_eq!(result, Some(2));
-        assert_eq!(scan.await, Some(1));
+    // Occupy the only worker until the caller drops the sender. Wait
+    // for it to start so the next job really does have to queue.
+    fn saturated() -> (Runtime, std::sync::mpsc::Sender<()>) {
+        let pool = cpu_pool(1).unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (busy, release) = std::sync::mpsc::channel();
+        pool.spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = release.recv();
+        });
+        ready
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        (pool, busy)
     }
 
-    #[tokio::test]
-    async fn cancelling_a_queued_job_releases_its_input() {
-        let cpu = Arc::new(Semaphore::new(1));
-        let _busy = cpu.clone().acquire_owned().await.unwrap();
-        let (input, dropped) = tokio::sync::oneshot::channel();
-        let mut work = offload_in(&cpu, move || input.send(()).ok());
-        assert!(futures_util::poll!(&mut work).is_pending());
-        tokio::task::yield_now().await;
-        drop(work);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), dropped)
-                .await
-                .expect("cancellation must free the input while the pool is busy")
-                .is_err()
+    fn caller() -> Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    // The writer needs its seal before it asks for the next scan. The
+    // buffered scan can also belong to a different, now idle account.
+    #[test]
+    fn a_buffered_result_cannot_block_the_next_job() {
+        for same_runtime in [true, false] {
+            let (cpu, busy) = saturated();
+            let a = caller();
+            let b = caller();
+            let mut scan = {
+                let _caller = a.enter();
+                offload_in(&cpu, || Some(1))
+            };
+            a.block_on(async {
+                assert!(futures_util::poll!(&mut scan).is_pending());
+                tokio::task::yield_now().await;
+            });
+            let writer = if same_runtime { &a } else { &b };
+            writer.block_on(async {
+                let seal = offload_in(&cpu, || Some(2));
+                drop(busy);
+                let result = tokio::time::timeout(std::time::Duration::from_secs(3), seal)
+                    .await
+                    .expect("the writer must make progress before it consumes the scan");
+                assert_eq!(result, Some(2));
+            });
+            assert_eq!(a.block_on(scan), Some(1));
+        }
+    }
+
+    #[test]
+    fn cancelling_a_queued_job_releases_its_input() {
+        let (cpu, busy) = saturated();
+        let a = caller();
+        let (input, mut dropped) = tokio::sync::oneshot::channel();
+        a.block_on(async {
+            let mut work = offload_in(&cpu, move || input.send(()).ok());
+            assert!(futures_util::poll!(&mut work).is_pending());
+            tokio::task::yield_now().await;
+            drop(work);
+        });
+        // No more polls on A, and the worker still has no free slot.
+        assert_eq!(
+            dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
         );
+        drop(busy);
+        assert_eq!(caller().block_on(offload_in(&cpu, || Some(42))), Some(42));
     }
 
     struct ShortReads(Vec<u8>, usize);
