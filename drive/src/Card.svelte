@@ -3,16 +3,19 @@
   import type { Bridge } from "./bridge";
   import { date, readable } from "./common";
   import { itemKey, type View } from "./model";
-  import { ROOT, type Item } from "./types";
+  import { ROOT, type Confidentiality, type Item } from "./types";
   import Thumbnail from "./Thumbnail.svelte";
   import FileIcon from "./ui/FileIcon.svelte";
   import IconButton from "./ui/IconButton.svelte";
+  import Privacy from "./ui/Privacy.svelte";
 
-  let {bridge, file:f, files, grid, selected, toggle, open, menu, view}: {
+  let {bridge, file:f, files, grid, selected, toggle, open, menu, view, profile}: {
+    profile: Confidentiality | null | undefined;
     bridge: Bridge; file: Item; files: Item[]; grid: boolean; view: View | "search";
     selected: Set<string>; toggle: (f: Item, range: boolean, files: Item[]) => void;
     open: (f: Item) => void; menu: (e: MouseEvent, f: Item) => void;
   } = $props();
+  const privacyId = $props.id();
   const checked = $derived(selected.has(itemKey(f)));
   const folder = $derived(f.kind === "folder");
   const name = $derived(f.name || "Shared item");
@@ -31,7 +34,7 @@
 
 <div class={["entry", folder ? "folder" : "file", {checked}]}>
   <button type="button" class="entry-main" aria-label={(f.deleted ? "Details for " : "Open ") + name}
-    onclick={primary} oncontextmenu={context} title={f.name}>
+    aria-describedby={profile ? privacyId : undefined} onclick={primary} oncontextmenu={context} title={f.name}>
     {#if grid && !folder}<Thumbnail {bridge} item={f}/>{/if}
     <span class="entry-line">
       <FileIcon entry={f} size={grid && folder ? 38 : grid ? 26 : 30}/>
@@ -49,6 +52,7 @@
           {#if f.conflict}<History size={15} class="conflict" aria-label="Conflicting versions"/>{/if}
         </span>
         {#if grid && sub}<span class="entry-sub">{sub}</span>{/if}
+        {#if profile}<span id={privacyId}><Privacy {profile}/></span>{/if}
       </span>
     </span>
     {#if !grid}<span class="entry-date">{date(f.modified)}</span><span class="entry-size">{sub}</span>{/if}

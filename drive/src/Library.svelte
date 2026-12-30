@@ -1,13 +1,14 @@
 <script lang="ts">
   import type { Bridge } from "./bridge";
   import { ordered, type Order } from "./library";
-  import { itemKey, type View } from "./model";
-  import type { Item, Space, StagedFile } from "./types";
+  import { itemKey, target, type View } from "./model";
+  import type { Confidentiality, Item, Space, StagedFile } from "./types";
   import Button from "./ui/Button.svelte";
   import Card from "./Card.svelte";
   import PreparingFile from "./PreparingFile.svelte";
 
-  let {bridge, files, spaces, order, grid, view, selected, toggle, open, menu, adding, prepared}: {
+  let {bridge, files, spaces, profile, order, grid, view, selected, toggle, open, menu, adding, prepared}: {
+    profile: Confidentiality | null | undefined;
     adding?:StagedFile; prepared:number;
     bridge: Bridge; files: Item[]; spaces: Map<string, Space>; order: Order; grid: boolean; view: View | "search";
     selected: Set<string>; toggle: (f: Item, range: boolean, files: Item[]) => void;
@@ -47,7 +48,9 @@
             <PreparingFile file={adding} done={prepared} {grid}/>
           {/if}
           {#each items as file (itemKey(file))}
-            <Card {bridge} {file} files={all} {grid} {selected} {toggle} {open} {menu} {view}/>
+            {const storage = $derived(spaces.get(target(file).space)?.confidentiality)}
+            <Card {bridge} {file} files={all} {grid} {selected} {toggle} {open} {menu} {view}
+              profile={storage !== profile ? storage : undefined}/>
           {/each}
         </div>
       </section>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import Modal from "./ui/Modal.svelte";
   import FileIcon from "./ui/FileIcon.svelte";
+  import Privacy from "./ui/Privacy.svelte";
   import { date, readable, short } from "./common";
   import { target } from "./model";
   import type { Item, Space } from "./types";
@@ -22,6 +23,7 @@
       <dt>Modified</dt><dd>{date(file.modified, true)}</dd>
     {/if}
     <dt>Your access</dt><dd>{space?.role || "Unavailable"}</dd>
+    {#if space?.confidentiality}<dt>Storage</dt><dd><Privacy profile={space.confidentiality}/></dd>{/if}
     <dt>Space</dt><dd>{short(at.space)}</dd>
     <dt>Item ID</dt><dd>{short(at.node)}</dd>
     {#if file.version}<dt>Version</dt><dd>{short(file.version)}</dd>{/if}

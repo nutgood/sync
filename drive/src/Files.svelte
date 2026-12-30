@@ -1,6 +1,7 @@
 <script lang="ts">
   import { CircleAlert } from "@lucide/svelte";
   import { onMount, tick, untrack } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
   import { ambiguousTemplate, isCompound, supported } from "./office/formats";
   import { CircleCheck, CircleMinus, CircleX, HardDriveDownload } from "@lucide/svelte";
   import { Bot, NotebookPen, PanelsTopLeft, SquareTerminal } from "@lucide/svelte";
@@ -131,6 +132,14 @@
     ? spaces.get(drive.staging.adding.space)?.confidentiality==="e2ee"
     : privateTransfers);
   const view = $derived(searching ? "search" : top ? loc.view : "drive");
+  // Search and aggregate views can mix spaces with different storage policies.
+  const profile = $derived.by(() => {
+    if (viewer) return rootSpace?.confidentiality;
+    if (view === "drive") return drive.current?.confidentiality;
+    const homeProfile = rootSpace?.confidentiality;
+    return [...spaces.values()].every(s => s.confidentiality === homeProfile) ? homeProfile : undefined;
+  });
+  const compact = new MediaQuery("(max-width: 960px)"); // Matches the sidebar in drive.css.
   const adding = $derived.by(()=>{
     const file=drive.staging.adding;
     return file && view==="drive" && file.space===here.space && file.parent===here.node &&
@@ -475,7 +484,7 @@
   <LinkUnavailable problem={drive.linkError} retry={() => drive.sync()} busy={drive.checking} offline={drive.linkOffline}/>
 {:else}
   <div class={["app",{viewer,single}]}>
-    {#if !viewer}<Sidebar {drive} createSpace={()=>show({kind:"createSpace"})} unlock={()=>show({kind:"unlock"})} apps={() => show({kind:"apps"})} devices={() => show({kind:"devices"})} sync={() => show({kind:"sync"})} views={() => show({kind:"views"})}/>{/if}
+    {#if !viewer}<Sidebar {drive} profile={!compact.current || drive.drawer ? profile : undefined} createSpace={()=>show({kind:"createSpace"})} unlock={()=>show({kind:"unlock"})} apps={() => show({kind:"apps"})} devices={() => show({kind:"devices"})} sync={() => show({kind:"sync"})} views={() => show({kind:"views"})}/>{/if}
     <div class="workspace">
       <header class="topbar">
         {#if viewer}<Brand/>{:else}
@@ -491,7 +500,7 @@
         {:else if !single}
           <div class="search">
             <Search size={19}/>
-            <input type="search" bind:value={drive.query} bind:this={find} placeholder={viewer ? "Search this folder" : "Search files and folders"}
+            <input type="search" bind:value={drive.query} bind:this={find} placeholder={viewer ? "Search this folder" : compact.current ? "Search Drive" : "Search files and folders"}
               aria-label="Search files and folders" spellcheck="false" autocomplete="off"/>
             {#if drive.query}<IconButton label="Clear search" onclick={() => drive.query = ""}><X size={16}/></IconButton>{:else}<kbd>/</kbd>{/if}
           </div>
@@ -502,7 +511,9 @@
               <RefreshCw size={17}/>
             </IconButton>
           {:else}
-          {#if viewer}<Privacy profile={rootSpace?.confidentiality}/>{:else}
+          {#if viewer}
+            {#if !compact.current}<Privacy {profile}/>{/if}
+          {:else}
             <button aria-label="Sync details" aria-describedby="sync-status" title={statusMessage}
               class={["sync-state",{red:needsAttention(status),offline:status?.online===false}]}
               onclick={() => show({kind:"sync"})}>
@@ -559,6 +570,7 @@
           <div class="title-row">
             <div class="heading"><h1>{title}</h1>
               {#if viewer || (view === "drive" && drive.current?.role === "reader")}<span class="view-only">View only</span>{/if}
+              {#if compact.current}<Privacy {profile}/>{/if}
             </div>
             {#if canWrite}
               <div class="button-group">
@@ -670,7 +682,7 @@
           {:else if single && files[0]}
             <SharedFile {bridge} file={files[0]} {open}/>
           {:else if files.length || adding}
-            <Library {grid} {bridge} {view} {spaces} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}
+            <Library {grid} {bridge} {view} {spaces} {profile} order={sort} {files} {selected} {toggle} {open} menu={itemMenu}
               {adding} prepared={drive.progress.done}/>
           {:else if view!=="offline" || !drive.offline?.databases.length}
             <Empty {view} encrypted={rootSpace?.confidentiality==="e2ee"} first={top && view === "drive" && !viewer} canWrite={canWrite && !job} add={() => picker?.click()}

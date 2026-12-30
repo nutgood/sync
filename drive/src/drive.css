@@ -156,7 +156,10 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 .list .entry { border-bottom:1px solid #edf0f5 }
 .list .entry:hover { background:#f7f9fc }
 .list .entry.checked { background:var(--selected) }
-.list .entry-main { height:57px }
+.list .entry-main { min-height:57px }
+.entry-name .privacy { font-size:11px; line-height:1.3; white-space:normal }
+.grid .entry:has(.privacy) { align-items:flex-start }
+.grid .entry:has(.privacy) .entry-line { height:auto }
 .list .entry-date,.list .entry-size { font-size:13px }
 .list .select-item { top:calc(50% - 10px); left:19px }
 .list .entry:hover .entry-line > :first-child,.list .entry:focus-within .entry-line > :first-child,.list:has(.checked) .entry-line > :first-child { opacity:0 }
@@ -203,6 +206,7 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 .properties { display:grid; grid-template-columns:35% minmax(0,1fr); gap:12px; font-size:13px; margin:0 }
 .properties dt { color:var(--muted) }
 .properties dd { margin:0; overflow-wrap:anywhere }
+.properties .privacy { white-space:normal }
 .pair-values strong { overflow-wrap:anywhere }
 @media(min-width:1750px) {
   .library { --cols:repeat(auto-fill,minmax(265px,1fr)) }
@@ -217,8 +221,10 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 @media(max-width:960px) {
   .app { --gutter:27px; --bar:72px; grid-template-columns:minmax(0,1fr) }
   .mobile { display:inline-flex }
+  .title-row .heading { flex-wrap:wrap; row-gap:5px }
   .sidebar { position:fixed; inset:0 auto 0 0; z-index:26; width:min(295px,88vw); visibility:hidden; transform:translateX(-100%); padding-top:env(safe-area-inset-top) }
   .sidebar.drawer-open { visibility:visible; transform:none }
+  .drawer-open + .workspace .heading .privacy { visibility:hidden }
   .sidebar nav { margin-top:16px }
   .scrim { display:block }
   .topbar { gap:16px; padding-left:15px }
@@ -237,7 +243,7 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
   .search svg { width:16px }
   .top-right { gap:1px }
   .sync-state { padding:6px; font-size:0 }
-  .sync-state span,.user::before,.user svg,.viewer .topbar .privacy,.wide-only { display:none }
+  .sync-state span,.user::before,.user svg,.wide-only { display:none }
   .viewer .topbar .brand { font-size:18px }
   .viewer .brand img { width:27px; height:27px }
   .avatar { width:32px; height:32px; font-size:14px }
@@ -314,9 +320,6 @@ progress::-moz-progress-bar { background:var(--blue); border-radius:6px }
 .single .scroller { background:#f6f8fc }
 .single .heading { flex-wrap:wrap; gap:9px 14px }
 .single .heading h1 { overflow-wrap:anywhere }
-@media (min-width:376px) {
-  .single.viewer .topbar .privacy { display:inline-flex; font-size:12px; gap:6px }
-}
 @media (max-width:660px) {
   .single .title-row { align-items:flex-start; gap:10px }
   .single .heading { flex:1; min-width:0 }

@@ -5,11 +5,12 @@
   import { ListFilter } from "@lucide/svelte";
   import type { DriveState } from "./drive-state.svelte";
   import { titles } from "./model";
+  import type { Confidentiality } from "./types";
   import Brand from "./ui/Brand.svelte";
   import IconButton from "./ui/IconButton.svelte";
   import Privacy from "./ui/Privacy.svelte";
 
-  let {drive,devices,sync,views,apps,createSpace,unlock}: {drive:DriveState; createSpace:()=>void; unlock:()=>void; apps:()=>void; devices:()=>void; sync:()=>void; views:()=>void} = $props();
+  let {drive,profile,devices,sync,views,apps,createSpace,unlock}: {drive:DriveState; profile:Confidentiality | null | undefined; createSpace:()=>void; unlock:()=>void; apps:()=>void; devices:()=>void; sync:()=>void; views:()=>void} = $props();
   const selectedRoot = $derived(drive.loc.path[0]?.space);
   const activeRoot = $derived(!drive.library && drive.loc.view==="drive" && drive.roots.some(s=>s.id===selectedRoot));
   const links = [
@@ -94,7 +95,7 @@
         <span>Checking space…</span>
       {/if}
     </button>
-    <Privacy profile={drive.current?.confidentiality}/>
+    <Privacy {profile}/>
     {/if}
   </div>
 </aside>

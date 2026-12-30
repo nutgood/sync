@@ -700,3 +700,49 @@ test("an admin offers a mount and the owner shares it with current and future us
     rmSync(temp,{recursive:true,force:true});
   }
 });
+
+test("small screens identify the open space and label mixed search results individually", async ({page}) => {
+  const {drive, close} = await host();
+  try {
+    await readable(page, drive.origin);
+    await add(page, "Receipt.txt", "For the team");
+    await button(page, "Unlock encrypted spaces").click();
+    await finishSetup(page, true);
+    await create(page, "Private records", true);
+    await add(page, "Receipt.txt", "For me");
+    const privacy = page.locator(".privacy");
+    await page.setViewportSize({width:340, height:780});
+    await expect(privacy).toBeVisible();
+    await expect(privacy).toHaveText("End-to-end encrypted");
+    await button(page, "Open navigation").click();
+    await expect(page.locator(".sidebar .privacy")).toBeVisible();
+    await expect(page.locator(".heading .privacy")).toBeHidden();
+    await button(page, "My drive").click();
+    await expect(open(page, "Receipt.txt")).toBeVisible();
+    await expect(privacy).toBeVisible();
+    await expect(privacy).toHaveText("Server-readable");
+    const search = page.getByRole("searchbox");
+    await search.fill("Receipt");
+    await expect(open(page, "Receipt.txt")).toHaveCount(2);
+    await expect(page.locator(".heading .privacy")).toHaveCount(0);
+    for (const layout of ["Grid view", "List view"]) {
+      await button(page, layout).click();
+      for (const label of ["End-to-end encrypted", "Server-readable"]) {
+        const match = open(page,"Receipt.txt").filter({hasText:label});
+        await expect(match).toHaveAccessibleDescription(label);
+        await expect(match.locator(".privacy")).toBeVisible();
+        expect(await match.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      }
+      expect(await page.locator(".scroller").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    }
+    await open(page, "Receipt.txt").filter({hasText:"End-to-end encrypted"}).click({button:"right"});
+    await choose(page, "Details");
+    await expect(dialog(page).locator(".privacy")).toHaveText("End-to-end encrypted");
+    await button(page, "Close").click();
+    await search.clear();
+    await expect(privacy).toHaveText("Server-readable");
+    await page.setViewportSize({width:1200, height:780});
+    await expect(page.locator(".sidebar .privacy")).toBeVisible();
+    await expect(privacy).toHaveText("Server-readable");
+  } finally { await close(); }
+});

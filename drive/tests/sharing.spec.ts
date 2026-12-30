@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { inspectWorker, diagnose, expect, register, test, type Instance } from "./fixtures";
+import { readableHome, inspectWorker, diagnose, expect, register, test, type Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 import type { Browser, Page } from "@playwright/test";
 
@@ -32,6 +32,13 @@ test("view-only folder links isolate the share, update and stop after revocation
   view.context().on("request",req => seen.push(req.url().split("#")[0] + (req.postDataBuffer()?.toString("utf8") ?? "")));
   await view.goto(link);
   await expect(open(view,"lake.txt")).toBeVisible();
+  const viewport = view.viewportSize()!;
+  await view.setViewportSize({width:340,height:780});
+  await expect(view.locator(".privacy")).toBeVisible();
+  await expect(view.locator(".privacy")).toHaveText(readableHome ? "Server-readable" : "End-to-end encrypted");
+  await view.setViewportSize(viewport);
+  await expect(view.locator(".topbar .privacy")).toBeVisible();
+  await expect(view.locator(".privacy")).toHaveText(readableHome ? "Server-readable" : "End-to-end encrypted");
   expect(new URL(view.url()).hash).toBe("");
   await expect(view.getByText("private.txt")).toHaveCount(0);
   await expect(button(view,"Upload")).toHaveCount(0);
@@ -396,6 +403,8 @@ test("a photo link opens directly into a responsive reader and closes on revocat
     await expect(viewer.getByRole("searchbox")).toHaveCount(0);
     await screenshot(viewer,"shared-mobile");
     await viewer.setViewportSize({width:320,height:688});
+    await expect(viewer.locator(".heading .privacy")).toHaveText(readableHome ? "Server-readable" : "End-to-end encrypted");
+    await expect(viewer.locator(".heading .privacy")).toBeVisible();
     for (const css of [".scroller",".topbar"]) {
       expect(await viewer.locator(css).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     }
