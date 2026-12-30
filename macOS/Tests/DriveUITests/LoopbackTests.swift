@@ -144,10 +144,17 @@ extension DriveUITests {
             let cancel = Task { @MainActor [model] in await model.run("cancelTransfer") }
             let download = await model.run("download", ["node": large.id, "destination": cancelled.path])
             let acknowledgement = await cancel.value
-            XCTAssertNotNil(acknowledgement)
-            XCTAssertNil(download)
+            let accepted = try XCTUnwrap(acknowledgement?.cancellationRequested)
             XCTAssertNil(model.error)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+            if accepted {
+                XCTAssertNil(download)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: cancelled.path))
+            } else {
+                // This file is cached. A late cancel must leave the
+                // completed download intact, with its successful reply.
+                XCTAssertNotNil(download)
+                XCTAssertTrue(try Data(contentsOf: cancelled) == reference)
+            }
             let star = try XCTUnwrap(model.library.items.first { $0.name == "Field notes.md" })
             try await send("star", ["node": star.id, "on": true])
             try await waitFor("star") { model.library.byID[star.id]?.starred == true }

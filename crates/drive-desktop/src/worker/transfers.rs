@@ -7,10 +7,10 @@ use fsync_client_native::{FileMode, save_file};
 use std::cell::Cell;
 
 impl Worker {
-    pub(super) fn cancel_transfer(&self) {
-        if let Some(job) = &self.transfer {
-            job.transfer.cancel();
-        }
+    pub(super) fn cancel_transfer(&self) -> bool {
+        self.transfer
+            .as_ref()
+            .is_some_and(|job| job.transfer.cancel())
     }
 
     fn can_transfer(&self) -> Result<()> {

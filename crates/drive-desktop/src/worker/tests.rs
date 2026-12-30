@@ -414,6 +414,39 @@ fn commands_that_need_the_server_return_while_paused() {
     });
 }
 
+/// Unlike a download from a warm cache, a transfer waiting on the
+/// network cannot finish before the cancel command reaches the worker.
+#[test]
+fn cancelling_an_active_download_ends_the_request_without_a_file() {
+    run_local(async {
+        let (env, web, home) = environment(false).await;
+        put(&web, &home, "/download.bin", &noise(91, 3 << 20)).await;
+        let mut desk = Desk::online_only(env, &web).await;
+        let destination = desk.tmp.path().join("cancelled.bin");
+        let command = serde_json::from_value(json!({
+            "action": "download", "node": desk.id("download.bin").unwrap(),
+            "destination": destination
+        }))
+        .unwrap();
+        desk.worker.network.pause(true);
+        assert!(desk.worker.handle(900, command).await.unwrap().is_none());
+        desk.until("active transfer", |w| {
+            w.transfer
+                .as_ref()
+                .is_some_and(|t| t.transfer.progress().phase == fsync_client::TransferPhase::Active)
+        })
+        .await;
+
+        let cancel = json!({"action":"cancelTransfer"});
+        assert_eq!(desk.ok(cancel.clone()).await["cancellationRequested"], true);
+        assert_eq!(desk.reply(900).await.unwrap()["cancelled"], true);
+        assert!(!destination.exists());
+        assert_eq!(desk.ok(cancel).await["cancellationRequested"], false);
+        desk.worker.network.pause(false);
+        desk.worker.shut_down().await;
+    });
+}
+
 #[test]
 fn a_download_continues_after_a_pause() {
     run_local(async {

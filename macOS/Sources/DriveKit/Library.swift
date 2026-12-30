@@ -407,6 +407,7 @@ package struct Reply: Decodable {
     package let selection: LocationPreview?
     #endif
     package let cancelled: Bool?
+    package let cancellationRequested: Bool?
     package let versions: [Version]?
     package let items: [Trashed]?
     package let snapshot: String?

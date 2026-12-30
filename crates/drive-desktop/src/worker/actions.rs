@@ -559,7 +559,11 @@ impl Worker {
                 self.download(id, node, destination, version)?;
                 return Ok(None);
             }
-            CancelTransfer => self.cancel_transfer(),
+            CancelTransfer => {
+                return Ok(Some(
+                    json!({"cancellationRequested": self.cancel_transfer()}),
+                ));
+            }
             CancelUpload { intent } => {
                 self.cancel_upload(id, intent)?;
                 return Ok(None);
