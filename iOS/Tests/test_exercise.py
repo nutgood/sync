@@ -34,7 +34,15 @@ case "$2" in
             echo done > "$cache/progress"
         fi ;;
     terminate) ;;
-    io) exit 17 ;;
+    io)
+        if [ "$RESULT" = 'capture truncated' ]; then exit 0; fi
+        if [ "$RESULT" = 'capture unconfirmed' ]; then
+            echo simulated > "$6"
+            ln -s "$APP_DATA/missing/file" "$APP_DATA/Library/Caches/captured-unconfirmed"
+            echo done > "$APP_DATA/Library/Caches/progress"
+            exit 0
+        fi
+        exit 17 ;;
     *) exit 19 ;;
 esac
 """)
@@ -74,6 +82,13 @@ esac
         self.assertEqual(result.returncode, 17)
         self.assertIn("::error", result.stderr)
         self.assertIn("capture spaces", result.stderr)
+
+    def test_capture_steps_distinguish_missing_image_and_acknowledgement(self):
+        for name, stage in (("truncated", "check screenshot"), ("unconfirmed", "acknowledge screenshot")):
+            with self.subTest(name=name):
+                result = self.exercise("capture " + name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("iphone - " + stage + " " + name, result.stderr)
 
     def test_relaunch_does_not_report_an_error(self):
         result = self.exercise("restart")

@@ -62,12 +62,28 @@ def check(udid, report, inner, deadline):
         raise Retry(f"incomplete display report ({type(error).__name__})") from error
 
 
+def check_frame(shot, size):
+    # simctl can exit before a usable PNG reaches disk. Check both ends
+    # of the file, including frames cut short after a valid size header.
+    try:
+        with shot.open("rb") as stream:
+            header = stream.read(24)
+            if (len(header) != 24 or header[:16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+                    or tuple(sorted(struct.unpack(">II", header[16:]))) != size):
+                raise Retry("screenshot did not match the active display")
+            stream.seek(-12, os.SEEK_END)
+            if stream.read(12) != b"\0\0\0\0IEND\xae\x42\x60\x82":
+                raise Retry("screenshot did not match the PNG end marker")
+    except FileNotFoundError as error:
+        raise Retry("simctl produced no screenshot") from error
+
+
 def run(udid, inner, output):
     wait = output is None
     # Simulation.shot waits up to 90s, including Python startup and the
     # shell's acknowledgement. Both display checks and the PNG share 80s.
     deadline = time.monotonic() + (120 if wait else 80)
-    last = None
+    first = last = None
     with tempfile.TemporaryDirectory(dir=None if wait else output.parent) as directory:
         report = Path(directory) / "displays.json"
         shot = Path(directory) / "frame.png"
@@ -87,8 +103,13 @@ def run(udid, inner, output):
                 stage = "confirming display"
                 if check(udid, report, inner, deadline) != (display, size):
                     raise Retry("active display changed")
+                if not wait:
+                    stage = "checking screenshot"
+                    check_frame(shot, size)
             except Retry as error:
                 reason = f"{stage}: {error}"
+                if first is None:
+                    first = reason
                 if reason != last:
                     print(f"Duo {reason}", file=sys.stderr)
                 last = reason
@@ -97,15 +118,16 @@ def run(udid, inner, output):
             if wait:
                 print(f"Duo inner display {display} active at {size[0]} × {size[1]}")
             else:
-                with shot.open("rb") as stream:
-                    header = stream.read(24)
-                if (len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR"
-                        or tuple(sorted(struct.unpack(">II", header[16:]))) != size):
-                    sys.exit("The Duo screenshot did not match the active display")
                 shot.replace(output)
             return
+    # A final retry with little time left may report just a timeout.
+    detail = last if first == last else f"{first}, last attempt: {last}"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # Retry messages include only fixed stages, command names,
+        # error types and timings, never the report or the app data.
+        print(f"::error file=iOS/Scripts/duo.py,title=Duo Simulator::{detail}", file=sys.stderr)
     target = "inner" if inner else "active"
-    sys.exit(f"Timed out waiting for the Duo's {target} display ({last})")
+    sys.exit(f"Timed out waiting for the Duo's {target} display ({detail})")
 
 
 if __name__ == "__main__":

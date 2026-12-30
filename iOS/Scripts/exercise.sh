@@ -47,7 +47,9 @@ while (( SECONDS < end )); do
                 else
                     sim io screenshot --type=png "$image"
                 fi
+                step="check screenshot $name"
                 test -s "$image"
+                step="acknowledge screenshot $name"
                 touch "$cache/captured-$name"
                 elapsed=$((SECONDS - started))
                 # Keep the navigation budget independent of time spent in

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -27,8 +28,12 @@ def report(active):
     ]}})
 
 
+# The handshake reads the dimensions and checks the PNG end marker.
+END = b"\0\0\0\0IEND\xae\x42\x60\x82"
+
+
 def frame(display):
-    return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", *SIZES[display])
+    return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", *SIZES[display]) + END
 
 
 class Capture(unittest.TestCase):
@@ -40,6 +45,8 @@ class Capture(unittest.TestCase):
         self.panels = iter(())
         self.default = 1
         self.frames = []
+        self.overrides = iter(())
+        self.stderr = io.StringIO()
         self.image_override = None
         self.query_time = 1
         self.capture_time = 1
@@ -62,14 +69,16 @@ class Capture(unittest.TestCase):
             self.assertEqual(cmd[1:5], ["simctl", "io", "test", "screenshot"])
             delay = self.capture_time
             self.frames.append(int(cmd[5].split("=")[1]))
-            path.write_bytes(self.image_override or frame(self.frames[-1]))
+            data = next(self.overrides, self.image_override or frame(self.frames[-1]))
+            if data is not None:
+                path.write_bytes(data)
         self.advance(min(delay, timeout))
         if delay > timeout:
             raise subprocess.TimeoutExpired(cmd, timeout)
 
     def capture(self, inner=False):
         with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run", self.xcrun), \
-                contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stderr(self.stderr):
             clock.monotonic.side_effect = lambda: self.seconds
             clock.sleep.side_effect = self.advance
             duo.run("test", inner, self.image)
@@ -107,13 +116,33 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.frames, [3])
         self.assertEqual(self.image.read_bytes(), frame(3))
 
+    def test_missing_truncated_and_wrong_frames_retry_both_checks(self):
+        self.overrides = iter([None, frame(1)[:-1], frame(3)])
+        self.panels = iter([1, 1, 1, 1, 1, 1])
+        self.default = 3
+        self.capture()
+        self.assertEqual(self.frames, [1, 1, 1, 3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+        self.assertLess(self.seconds, 80)
+
+    def test_failure_annotation_has_the_stage_without_the_report(self):
+        self.default = '{"test":"::notice::fixture"}'
+        with patch.dict(os.environ, GITHUB_ACTIONS="true"), self.assertRaises(SystemExit):
+            self.capture()
+        self.assertIn("::error file=iOS/Scripts/duo.py", self.stderr.getvalue())
+        self.assertIn("::before capture: incomplete display report", self.stderr.getvalue())
+        self.assertNotIn("fixture", self.stderr.getvalue())
+        self.assertLessEqual(self.seconds, 80)
+
     def test_wrong_or_truncated_frame_is_rejected(self):
-        for image in (frame(3), frame(1)[:18]):
+        for image in (frame(3), frame(1)[:18], frame(1)[:-1]):
             with self.subTest(image=image):
+                self.seconds = 0
                 self.image_override = image
                 with self.assertRaisesRegex(SystemExit, "did not match"):
                     self.capture()
                 self.assertFalse(self.image.exists())
+                self.assertLessEqual(self.seconds, 80)
 
     def test_slow_confirmation_cannot_publish_or_extend_deadline(self):
         self.query_time, self.capture_time = 20, 50
