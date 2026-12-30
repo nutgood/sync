@@ -108,11 +108,12 @@ final class RefusalTests: XCTestCase {
         let worker = try Worker(executable: folder.appendingPathComponent("helper"), directory: folder)
         let refused = Counter()
         let keys = Counter()
+        let resolved = Counter()
         let host = FinderHost(worker, outcome: { result in
             switch result {
             case .serverUnavailable: refused.add()
             case .keyUnavailable: keys.add()
-            case .succeeded: break
+            case .resolved: resolved.add()
             }
         })
         let request = try JSONEncoder().encode(FinderQuery("anchor"))
@@ -129,13 +130,15 @@ final class RefusalTests: XCTestCase {
         }
         for (text, total) in [(#"{"anchor":"a"}"#, 0), (#"{"fault":"stale"}"#, 0), (#"{"fault":"encoding"}"#, 0),
                               (#"{"fault":"diskFull"}"#, 0), (#"{"fault":"account"}"#, 0), (#"{"fault":"key"}"#, 0),
-                              (#"{"fault":"unavailable"}"#, 1), (#"{"fault":"cancelled"}"#, 2)] {
+                              (#"{"fault":"missing"}"#, 0), (#"{"fault":"unavailable"}"#, 1),
+                              (#"{"fault":"cancelled"}"#, 2)] {
             try answer(text)
             let reply = await ask()
             XCTAssertEqual(refused.value, total, text)
             XCTAssertEqual(reply, text)
         }
         XCTAssertEqual(keys.value, 1)
+        XCTAssertEqual(resolved.value, 2, "Both success and a missing item end a retry")
         try Data().write(to: folder.appendingPathComponent("broken"))
         let failed = await ask()
         XCTAssertTrue(failed.contains("unavailable"))
