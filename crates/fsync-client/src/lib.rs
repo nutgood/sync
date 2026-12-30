@@ -187,7 +187,7 @@ pub struct InviteAdminView {
     pub email: String,
     /// Role.
     pub role: Role,
-    /// With history.
+    /// Share earlier versions available to the person granting access.
     pub with_history: bool,
     /// Whether the link carries a secret and only its creator can deliver it. Otherwise the
     /// server sends it, again with [`Space::resend_invite`].
@@ -394,7 +394,7 @@ pub struct ShareOptions {
     pub to_email: String,
     /// Role.
     pub role: Role,
-    /// With history.
+    /// Share earlier versions available to the person granting access.
     pub with_history: bool,
     /// Delivery.
     pub delivery: Delivery,

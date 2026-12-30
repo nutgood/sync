@@ -18,7 +18,7 @@ pub struct MachineGrant {
     pub role: Role,
     /// Unix time in milliseconds. Rounded down to whole seconds for the keyring.
     pub expires_at_ms: u64,
-    /// Include retained history, as with a direct person grant.
+    /// Include the retained history available to the person granting access.
     pub with_history: bool,
     /// Writers only. May this machine sign checkpoints?
     pub checkpointer: bool,
@@ -88,8 +88,8 @@ pub struct MachineMember {
     pub expires_at_ms: u64,
     /// Whether the role was inherited from a parent.
     pub inherited: bool,
-    /// Whether this direct grant includes retained versions from before it
-    /// began. For inherited access consult the parent grant (`None` here).
+    /// Whether this direct grant shares the history available to its grantor.
+    /// For inherited access consult the parent grant (`None` here).
     /// A service can still hold keys from an earlier grant.
     pub with_history: Option<bool>,
     /// Permission to sign checkpoints.

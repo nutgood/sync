@@ -96,7 +96,10 @@
   {#if long}
     {#if !promote}
       <label><input type="checkbox" bind:checked={history} disabled={busy}/>Include retained version history</label>
-      {#if drive && history}<p>This applies to new grants. Renewing access keeps each folder’s existing history limit.</p>{/if}
+      {#if history}
+        {#if drive}<p>This applies to new grants. Renewing access keeps each folder’s existing history limit.</p>
+        {:else}<p>You can only share earlier versions you can still open.</p>{/if}
+      {/if}
     {/if}
     <p class="lifetime"><Clock3 size={15}/>Access ends automatically. Copies already downloaded remain with the service.</p>
   {:else if !account}

@@ -156,7 +156,7 @@
     {#if invite.withHistory}<History size={19}/>{:else}<Clock3 size={19}/>{/if}
     <div>
       <strong><bdi>{invite.username}</bdi> · {invite.role === "reader" ? "Can view" : "Can edit"}</strong>
-      <p>{invite.withHistory ? "Includes retained version history" : "Current contents and future updates only"}</p>
+      <p>{invite.withHistory ? "Includes the history available to the person sharing" : "Current contents and future updates only"}</p>
     </div>
   </div>
 {/snippet}
@@ -240,7 +240,7 @@
         <div class="history-setting">
           <label><input type="checkbox" bind:checked={withHistory} aria-describedby="history-help" disabled={busy}/>Include version history</label>
           <p id="history-help">{withHistory
-            ? "Share earlier versions still available in this share."
+            ? "Share the earlier versions you can still open."
             : "Share the contents at approval and future updates. Existing links and access stay unchanged."}</p>
         </div>
         <Button type="submit" icon={UserRound} disabled={busy || !name.trim()}>Create invitation</Button>
