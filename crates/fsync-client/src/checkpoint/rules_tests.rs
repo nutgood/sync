@@ -454,3 +454,79 @@ fn a_document_stop_while_verifying_a_checkpoint_is_shown_and_retried() {
     assert!(phone.status().document_errors.is_empty());
     assert_eq!(cell.rec().tree_base.map(|b| b.seq), Some(cp.seq));
 }
+
+/// A build without the cost limit let one history grow past anything this one
+/// writes, and it is the base now. New edits end there, not the whole sync.
+#[test]
+fn a_history_over_the_cost_limit_takes_no_edits_and_blocks_nothing() {
+    for cold in [false, true] {
+        let (srv, _store, sync, space) = laptop();
+        let healthy = block_on(sync.create_space("healthy")).unwrap();
+        let doc = block_on(space.doc("/plan")).unwrap();
+        // A long history of very little text.
+        let retype: Vec<_> = (0..200)
+            .map(|i| Edit::Splice {
+                at: 0,
+                delete: usize::from(i > 0),
+                insert: "x".into(),
+            })
+            .collect();
+        block_on(doc.edit(&retype)).unwrap();
+        block_on(sync.flush()).unwrap();
+        block_on(space.checkpoint_now()).unwrap();
+        let phone = second_device(&srv, &sync, USER);
+        let there = block_on(phone.space_by_id(space.id())).unwrap();
+        type_text(&block_on(there.doc("/plan")).unwrap(), "late ");
+        block_on(there.mkdir("/after")).unwrap();
+        block_on(phone.flush()).unwrap();
+        let elsewhere = block_on(phone.space_by_id(healthy.id())).unwrap();
+        block_on(elsewhere.mkdir("/photos")).unwrap();
+        block_on(phone.flush()).unwrap();
+        if cold {
+            // Only the snapshot of the checkpoint is left.
+            let mut b = WriteBatch::default();
+            for (key, _) in
+                block_on(sync.inner.db.scan_prefix(table::DOCUMENT, &space.id().0)).unwrap()
+            {
+                b.delete(table::DOCUMENT, key);
+            }
+            block_on(sync.inner.db.commit(b)).unwrap();
+        }
+
+        let limit = fsync_document::test_max_cost(3_000);
+        let mut events = sync.events();
+        block_on(sync.flush()).unwrap();
+        assert!(
+            std::iter::from_fn(|| events.try_next())
+                .any(|e| matches!(e, crate::Event::FaultyOp { space: s, .. } if s == space.id()))
+        );
+        assert!(block_on(space.node("/after")).unwrap().is_some());
+        assert!(block_on(healthy.node("/photos")).unwrap().is_some());
+        assert!(sync.status().document_errors.is_empty());
+        // It can be read and copied, but not edited.
+        assert_eq!(text(&space, "/plan"), "x");
+        let edit = [Edit::Splice {
+            at: 0,
+            delete: 0,
+            insert: "y".into(),
+        }];
+        assert!(matches!(
+            block_on(doc.edit(&edit)),
+            Err(Error::InvalidArgument(_))
+        ));
+        // Sharing without history starts it over with the text it has.
+        crate::document::verification_tests::grant_without_history(&srv, &sync, &space);
+        block_on(sync.flush()).unwrap();
+        assert_eq!(text(&space, "/plan"), "x");
+        block_on(doc.edit(&edit)).unwrap();
+        block_on(sync.flush()).unwrap();
+        assert_eq!(text(&space, "/plan"), "yx");
+        let base = position(&space).1.unwrap();
+        srv.truncate(&space.id(), base + 1);
+        let fresh = second_device(&srv, &sync, USER);
+        let anew = block_on(fresh.space_by_id(space.id())).unwrap();
+        assert_eq!(position(&anew), position(&space));
+        assert_eq!(state_hash(&anew), state_hash(&space));
+        drop(limit);
+    }
+}

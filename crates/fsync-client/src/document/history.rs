@@ -153,7 +153,7 @@ fn replaced_key(space: SpaceId, node: NodeId, state: &[u8]) -> Vec<u8> {
 /// Whether `next` still has every change of the `old` replica, so that
 /// nothing is lost by replacing it.
 fn contains(next: &Replica, old: &snapshot::Stored) -> Result<bool, Error> {
-    let Some(prior) = super::verdict(Replica::restore(&old.snapshot, old.state.0))? else {
+    let Some(prior) = super::verdict(Replica::restore_accepted(&old.snapshot, old.state.0))? else {
         // These rules no longer open it. Keep the bytes.
         return Ok(false);
     };
@@ -262,7 +262,7 @@ pub(crate) async fn keep_replaced(
         if new.state == old.state {
             continue;
         }
-        let kept = match super::verdict(Replica::restore(&new.snapshot, new.state.0))? {
+        let kept = match super::verdict(Replica::restore_accepted(&new.snapshot, new.state.0))? {
             Some(replica) => contains(&replica, &old)?,
             None => false,
         };
@@ -547,5 +547,5 @@ pub(super) async fn archived_replica(inner: &Inner, image: &[u8]) -> Result<Repl
         .get_rec::<snapshot::Stored>(table::DOCUMENT_ARCHIVE, image)
         .await?
         .ok_or_else(corrupt)?;
-    super::verdict(Replica::restore(&prior.snapshot, prior.state.0))?.ok_or_else(corrupt)
+    super::verdict(Replica::restore_accepted(&prior.snapshot, prior.state.0))?.ok_or_else(corrupt)
 }

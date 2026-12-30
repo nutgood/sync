@@ -92,6 +92,8 @@ pub(crate) fn seal(cell: &SpaceCell, replica: &Replica) -> Result<Sealed, Error>
     })
 }
 
+type Restore = fn(&[u8], [u8; 32]) -> Result<Replica, fsync_document::Error>;
+
 /// None means that authenticated writer data failed to open or match the
 /// declared state. Missing epoch keys, transport and store faults are errors,
 /// never a reason for a peer to commit a different tree.
@@ -99,6 +101,15 @@ pub(super) async fn open(
     inner: &Inner,
     cell: &SpaceCell,
     input: &SnapshotInput,
+) -> Result<Option<Replica>, Error> {
+    open_with(inner, cell, input, Replica::restore).await
+}
+
+async fn open_with(
+    inner: &Inner,
+    cell: &SpaceCell,
+    input: &SnapshotInput,
+    restore: Restore,
 ) -> Result<Option<Replica>, Error> {
     let (Some(epoch), Some(wrap)) = (input.fk_epoch, input.fk.as_ref()) else {
         return Ok(None);
@@ -148,13 +159,15 @@ pub(super) async fn open(
     let Ok(bytes) = result else {
         return Ok(None);
     };
-    let replica = super::verdict(Replica::restore(&Zeroizing::new(bytes), input.state))?;
+    let replica = super::verdict(restore(&Zeroizing::new(bytes), input.state))?;
     if replica.is_some() && fetched {
         crate::objects::cache::put_optional(inner, &input.manifest_id, &object).await?;
     }
     Ok(replica)
 }
 
+/// The replica of a state in the verified tree. The tree already settled that
+/// this state is valid, possibly by the rules of an earlier build.
 pub(super) async fn verified(
     inner: &Inner,
     cell: &SpaceCell,
@@ -167,7 +180,7 @@ pub(super) async fn verified(
         .await?
         && saved.state.0 == doc.state
     {
-        let replica = super::verdict(Replica::restore(&saved.snapshot, doc.state))?
+        let replica = super::verdict(Replica::restore_accepted(&saved.snapshot, doc.state))?
             .ok_or_else(|| StoreError::Corrupt("invalid verified document".into()))?;
         return Ok((replica, false));
     }
@@ -184,9 +197,11 @@ pub(super) async fn verified(
         fk_epoch: snapshot.fk_epoch,
         fk: snapshot.fk.clone(),
     };
-    let replica = open(inner, cell, &input).await?.ok_or_else(|| {
-        Error::FaultyWriter("Document snapshot does not match the verified state.".into())
-    })?;
+    let replica = open_with(inner, cell, &input, Replica::restore_accepted)
+        .await?
+        .ok_or_else(|| {
+            Error::FaultyWriter("Document snapshot does not match the verified state.".into())
+        })?;
     Ok((replica, true))
 }
 

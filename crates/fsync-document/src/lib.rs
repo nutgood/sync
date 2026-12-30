@@ -374,7 +374,7 @@ fn failure(error: &LoroError, otherwise: Error) -> Error {
 fn memory_budget() -> usize {
     MEMORY_BUDGET
 }
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-hooks")))]
 fn max_cost() -> u64 {
     MAX_COST
 }
@@ -401,9 +401,21 @@ pub fn test_memory_budget(bytes: usize) -> impl Drop {
 fn memory_budget() -> usize {
     TEST_BUDGET.get()
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 fn max_cost() -> u64 {
     TEST_COST.get()
+}
+/// Limit the portable cost on this test thread until the guard is dropped.
+#[cfg(feature = "test-hooks")]
+#[must_use]
+pub fn test_max_cost(units: u64) -> impl Drop {
+    struct Restore(u64, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_COST.set(self.0);
+        }
+    }
+    Restore(TEST_COST.replace(units), std::marker::PhantomData)
 }
 
 fn fresh() -> Result<LoroDoc> {
@@ -663,6 +675,19 @@ impl Replica {
     /// Reconstruct from authenticated bytes in a fresh engine. The expected digest
     /// comes from the verified tree, never from the untrusted snapshot itself.
     pub fn restore(bytes: &[u8], expected: [u8; 32]) -> Result<Self> {
+        Self::restore_within(bytes, expected, max_stored_cost())
+    }
+
+    /// As [`Self::restore`], for a state that a verified tree already holds.
+    /// A build without the cost limit could accept a longer history than
+    /// `restore` does. Its content stays readable while this device has the
+    /// memory for it, and every further change is over the limit, so all
+    /// devices reach the same verdict on it. Never use this to judge input.
+    pub fn restore_accepted(bytes: &[u8], expected: [u8; 32]) -> Result<Self> {
+        Self::restore_within(bytes, expected, MEMORY_BUDGET as u64)
+    }
+
+    fn restore_within(bytes: &[u8], expected: [u8; 32], max_cost: u64) -> Result<Self> {
         isolated(|| {
             if bytes.len() > MAX_STORED {
                 return Err(Error::Limit);
@@ -688,7 +713,7 @@ impl Replica {
             }
             let updates = r.bytes().map_err(bad)?;
             r.finish().map_err(bad)?;
-            let cost = cost::measure(updates, max_stored_cost())?;
+            let cost = cost::measure(updates, max_cost)?;
             let d = load_history(updates)?;
             let vv = vector(&d);
             if !vv.keys().eq(owners.keys()) {

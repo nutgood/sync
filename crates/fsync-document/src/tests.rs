@@ -554,6 +554,23 @@ fn a_history_over_the_cost_of_a_change_still_opens_and_can_be_copied() {
         Replica::restore(&bytes, start.replica.state_hash()).err(),
         Some(Error::Limit)
     );
+    // An earlier build put this state into a tree. It can still be copied, and
+    // the verdict on a change does not depend on how the state was opened.
+    let accepted = Replica::restore_accepted(&bytes, start.replica.state_hash()).unwrap();
+    assert_eq!(accepted.content(), start.replica.content());
+    let small = Budget::cost(MAX_COST);
+    let change = start
+        .replica
+        .edit(A, Some(start.peer), None, &[insert(0, "B")])
+        .unwrap()
+        .unwrap();
+    drop(small);
+    let _smaller = Budget::cost(start.replica.cost / 2 - 1);
+    assert_eq!(accepted.apply(A, &change.update).err(), Some(Error::Limit));
+    assert_eq!(
+        Replica::restore_accepted(&bytes, [0; 32]).err(),
+        Some(Error::Invalid)
+    );
 }
 
 type Workload = (&'static str, fn(&LoroDoc, usize));
