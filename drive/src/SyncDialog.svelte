@@ -11,6 +11,7 @@
   import PendingExport from "./PendingExport.svelte";
   import { message } from "./bridge";
   import { writable } from "./model";
+  import { reloadAnyway } from "./release";
   import type { Checkpoint, Pending, Space, SyncStatus } from "./types";
   import type { SheetProps } from "./content";
 
@@ -187,7 +188,7 @@
     {/if}
     <div class="section-line"><h3>On this device</h3>
       {#if updates && $tabs === 1}
-        <Button icon={RotateCw} class="small" disabled={task.busy} onclick={() => location.reload()}>Reload Drive</Button>
+        <Button icon={RotateCw} class="small" disabled={task.busy} onclick={() => reloadAnyway(null)}>Reload Drive</Button>
       {:else if updates}
         <span>{$tabs} tabs open</span>
       {:else}
