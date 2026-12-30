@@ -626,11 +626,20 @@ fn a_refused_edit_does_not_guess_the_quota_for_later_files() {
 
 #[test]
 fn a_nearly_full_quota_skips_small_photos_but_allows_smaller_files_and_deletions() {
+    check_nearly_full_quota(100 << 10, 1);
+}
+
+#[test]
+fn a_nearly_full_quota_may_fit_the_raw_photo_but_not_its_container() {
+    check_nearly_full_quota(202 << 10, 2);
+}
+
+fn check_nearly_full_quota(room: u64, max_checks: u64) {
     run_local(async {
         let n = Native::start().await;
         n.write("gone", b"before");
         n.published().await;
-        n.quota(100 << 10).await;
+        n.quota(room).await;
         fs::remove_file(n.root.join("gone")).unwrap();
         let count = 1_000;
         for i in 0..count {
@@ -653,10 +662,23 @@ fn a_nearly_full_quota_skips_small_photos_but_allows_smaller_files_and_deletions
             let before = checks();
             let status = n.scan().await;
             assert_eq!(status.issue_count, count);
-            assert_eq!(checks() - before, 1);
+            let spent = checks() - before;
+            assert!(
+                (1..=max_checks).contains(&spent),
+                "{spent} quota checks on scan {scan}"
+            );
             assert_eq!(n.drive("/tiny").await.unwrap(), b"hello");
             assert_eq!(n.drive("/gone").await.is_some(), scan == 1);
         }
+
+        // The refusal lasts only for this scan. Leave just one waiting
+        // file and raise the quota without changing the file itself.
+        for i in 1..count {
+            fs::remove_file(n.root.join(format!("{i:04}.jpg"))).unwrap();
+        }
+        n.quota(1 << 20).await;
+        n.published().await;
+        assert_eq!(n.drive("/0000.jpg").await.unwrap().len(), 200 << 10);
     });
 }
 

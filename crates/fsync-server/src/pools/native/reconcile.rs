@@ -261,6 +261,8 @@ struct Pass<'a> {
     /// A refusal can rule out other new files in this scan. Edits may
     /// reuse chunks, so only the SDK can tell how much they need.
     room: Option<u64>,
+    /// Smallest new file refused after accounting for the stored bytes.
+    refused_from: Option<u64>,
     /// Another pass can make progress without any new outside change.
     recheck: bool,
 }
@@ -596,6 +598,7 @@ impl Pass<'_> {
     // thousands of photos waiting for the same space.
     fn too_large(&self, bytes: u64) -> bool {
         self.room.is_some_and(|room| room == 0 || bytes > room)
+            || self.refused_from.is_some_and(|limit| bytes >= limit)
     }
 
     async fn fits(&mut self, bytes: u64) -> Checked<bool> {
@@ -750,6 +753,15 @@ impl Pass<'_> {
             Err(e) => {
                 if e == Failure::Quota && self.room != Some(0) {
                     self.room = Some(self.lease.import_room().await?);
+                    let ext = &self.disk[path];
+                    // A new file can fit before padding and its manifest,
+                    // yet fail the actual charge. Don't read the next
+                    // thousand files of that size to find out again.
+                    // Only an individual new file can set this limit:
+                    // edits may reuse chunks and a group may fit in part.
+                    if !ext.folder && !self.previous.contains_key(path) && !self.view.taken(path) {
+                        self.refused_from = Some(ext.size);
+                    }
                 }
                 self.isolate(path, e).await
             }
@@ -1465,6 +1477,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
         unnamed: first.unnamed,
         blocked: first.problems.clone(),
         room: None,
+        refused_from: None,
         previous,
         view,
     };
@@ -1492,10 +1505,11 @@ pub(super) async fn publish(lease: &Lease) -> Checked<Scan> {
     let quiet = !pass.recheck
         && visible
         && last.unsettled.is_empty()
-        // A private marker can remain indefinitely when a file and a
-        // folder both need the same name. Retry when either side changes.
+        // A private marker must stay when a file would replace a folder
+        // containing a protected item or an unusable key. Either side
+        // changing (including a listing problem) wakes the scan.
         && (last.markers.is_empty() || (last.markers == first.markers
-            && last.markers.keys().all(|p| pass.blocked.collision(p))))
+            && last.markers.keys().all(|p| pass.blocked.collision(p) || last.problems.below(p))))
         && last.files == pass.disk
         && last.problems == first.problems;
     Ok(Scan {

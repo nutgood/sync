@@ -2199,6 +2199,39 @@ async fn bucket_type_replacements(
         .unwrap();
     device.flush().await;
     published(env, space).await;
+    // An unusable key below a marker also keeps the folder in place.
+    // Wait for the object listing to change before loading the tree again.
+    space.mkdir("/Blocked").await.unwrap();
+    device.flush().await;
+    published(env, space).await;
+    let bad = r"Blocked/bad\name";
+    volume.write(id, bad, Some(b"keep".to_vec())).await;
+    volume.write(id, "Blocked", Some(b"new".to_vec())).await;
+    for _ in 0..2 {
+        let scan = native_scan(env, space).await;
+        assert!(scan.issues.iter().any(|i| i.path == bad), "{scan:?}");
+    }
+    let after = rows();
+    native_scan(env, space).await;
+    assert_eq!(rows(), after, "unchanged unusable key");
+    assert!(volume.read_in(id, "directories", "Blocked").await.is_some());
+    assert_eq!(volume.read(id, bad).await.unwrap(), b"keep");
+    volume.write(id, bad, None).await;
+    native_scan(env, space).await;
+    published(env, space).await;
+    device.flush().await;
+    assert_eq!(read(space, "/Blocked").await.unwrap(), b"new");
+    space
+        .node("/Blocked")
+        .await
+        .unwrap()
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    device.flush().await;
+    published(env, space).await;
+
     let mut previous = "Report";
     volume
         .write(id, previous, Some(previous.as_bytes().to_vec()))

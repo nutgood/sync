@@ -244,10 +244,14 @@ complete listing, so fix these items before you review it.
 
 An outside change that doesn't fit in the owner's quota is listed the same
 way. Before reading a new file of 1 MiB or more, Sync compares its size with
-the space left after reservations. This first check assumes the whole file
-is new. For edits, Sync can reuse unchanged chunks even when there isn't
-room for a second copy. Before sending a large upload, Sync checks how many
-bytes are missing, including its manifest.
+the space left after reservations. Once it knows the remaining space, it
+checks smaller files too. A file also needs room for padding and a list of
+its chunks (the manifest). If a new file fails this check, Sync skips new
+files of that size or larger for the rest of the scan.
+
+Sync checks each edit separately. It can reuse unchanged chunks even when
+there isn't room for a second copy. Before sending a large upload, Sync
+checks how many bytes are missing, including its manifest.
 
 Both copies stay as they are after a refusal. Smaller files, deletions,
 renames and changes from Drive can still sync. Free up space or raise the
