@@ -19,6 +19,7 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
 
+pub const MAX_PATH_BYTES: usize = 3000;
 pub const PRIVATE: &str = ".drive-local";
 const REMOVED: &str = "Recovered";
 const FILE_FLAGS: OFlags = OFlags::RDONLY
@@ -119,7 +120,7 @@ pub fn usable(name: &str) -> bool {
             .any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
 }
 fn valid(path: &str) -> Result<()> {
-    if path.len() > 3000 || !path.split('/').all(usable) {
+    if path.len() > MAX_PATH_BYTES || !path.split('/').all(usable) {
         Err(message("This filename cannot be synced to Finder."))
     } else {
         Ok(())
@@ -639,7 +640,7 @@ impl Root {
                 scan.blocked.insert(rel);
                 continue;
             }
-            if !usable(&name) || rel.len() > 3000 {
+            if !usable(&name) || rel.len() > MAX_PATH_BYTES {
                 scan.blocked.insert(rel);
                 continue;
             }

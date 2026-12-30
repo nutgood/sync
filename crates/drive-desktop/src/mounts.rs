@@ -117,6 +117,10 @@ fn visible_roots<'a>(
 }
 
 impl Mounts {
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty() && self.branches.is_empty() && self.missing.is_empty()
+    }
+
     pub fn target(&self, home: &Space, id: NodeId, write: bool) -> Result<Target> {
         let Some(&(sid, root, node)) = self.routes.get(&id) else {
             return Ok(Target {

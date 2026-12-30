@@ -123,6 +123,18 @@ The regular tests exercise the extension through a restricted XPC connection and
 
 Interactive release checks still include real Keychain prompts, system browser redirects, Quick Look, Finder permissions and login items. The [Mac workflow](../.github/workflows/macos.yml) builds ad hoc artifacts and exercises the bundled helper without release credentials.
 
+### Measure Finder refresh time
+
+Run this from the repository root on a Mac or Linux machine. It creates a temporary account and two local SQLite catalogs. It never registers a Finder location.
+
+```sh
+cargo test --release --locked -p drive-desktop --lib benchmark_finder_refresh -- --ignored --nocapture
+```
+
+The test edits one file in libraries with 102, 1,020 and 10,200 entries. It reports the time in microseconds to update the catalog and read the changes. It alternates which catalog goes first and checks that both return the same file and folder versions. The timings exclude initial setup, the upload and the macOS notification delay.
+
+For a small group of file changes in one folder, Drive can reuse the rest of the catalog. It checks new names against siblings and updates the versions of all parent folders. Moving or deleting a file can require a full scan. So can a mounted space, a new checkpoint, a name collision, an unsupported item or a hidden name in the affected folder.
+
 ## Sign a Mac release
 
 For distribution outside the Mac App Store, install your team's [Developer ID Application certificate](https://developer.apple.com/help/account/certificates/create-developer-id-certificates/) and its private key. Set the ten-character team ID in the release shell.

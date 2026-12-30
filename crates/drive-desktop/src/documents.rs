@@ -73,7 +73,7 @@ pub fn project_mounts(items: &mut [Item]) {
             names.insert((item.parent, n))
         });
         item.path = disk::child(disk::parent(&item.path), &name);
-        item.available = item.version.is_some() && item.path.len() <= 3000;
+        item.available = item.version.is_some() && item.path.len() <= disk::MAX_PATH_BYTES;
     }
 }
 

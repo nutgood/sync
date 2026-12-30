@@ -2,7 +2,7 @@
 //! folder enumerators consume the same journal, with independent anchors.
 use super::*;
 use crate::disk::{fold, leaf, usable};
-use fsync_client::Directory;
+use fsync_client::{Directory, NodeKind};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,6 +17,7 @@ pub(super) struct Catalog {
     epoch: String,
     listing: Option<Directory>,
     mounts: crate::mounts::Mounts,
+    can_patch_files: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,14 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    fn finish(&mut self, digest: &mut blake3::Hasher) -> Result<blake3::Hash> {
+        self.metadata.clear();
+        serde_json::to_writer(&mut *digest, &*self)?;
+        let hash = digest.finalize();
+        self.metadata = hash.to_hex().to_string();
+        Ok(hash)
+    }
+
     pub fn root() -> Self {
         Self {
             id: ROOT,
@@ -113,17 +122,28 @@ impl Catalog {
             db,
             epoch,
             listing: None,
+            can_patch_files: false,
             mounts: Default::default(),
         })
     }
 
     pub async fn refresh(&mut self, sync: &Sync, space: &Space) -> Result<()> {
         cloud::require_ready(space)?;
-        if let Some(previous) = &self.listing
-            && previous.same_state(&space.directory().await?).await?
-            && self.mounts.current(sync, space).await?
-        {
-            return Ok(());
+        if let Some(previous) = &self.listing {
+            let current = space.directory().await?;
+            if previous.same_state(&current).await? {
+                if self.mounts.current(sync, space).await? {
+                    return Ok(());
+                }
+            } else if self.can_patch_files
+                && self.mounts.current(sync, space).await?
+                && let Some(patch) = self.file_patch(previous, &current).await?
+            {
+                cloud::require_ready(space)?;
+                Self::commit(self.db.transaction()?, patch, Vec::new())?;
+                self.listing = Some(current);
+                return Ok(());
+            }
         }
         let tree = cloud::Cloud::read(sync, space, &Default::default(), &BTreeMap::new()).await?;
         let mut items: Vec<_> = tree.items.into_values().collect();
@@ -137,6 +157,12 @@ impl Catalog {
         }
         let mut records = BTreeMap::new();
         let mut names = names(&items);
+        // Every child must have a catalog record in the home tree's
+        // node ID order. Expanded mounts use path order. A projected name
+        // elsewhere in the tree need not prevent updating this folder.
+        let can_patch_files = mounts.is_empty()
+            && names.len() == items.len()
+            && items.iter().all(|item| item.mount.is_none());
         let mut order: Vec<_> = items.iter().collect();
         order.sort_by_key(|i| i.path.matches('/').count());
         // Inherit a pinned directory's policy, including files added later.
@@ -168,21 +194,172 @@ impl Catalog {
         let mut children = BTreeMap::<NodeId, blake3::Hasher>::new();
         for item in order.into_iter().rev() {
             let mut digest = children.remove(&item.id).unwrap_or_default();
-            if let Some(record) = records.get_mut(&item.id) {
-                serde_json::to_writer(&mut digest, record)?;
-                record.metadata = digest.finalize().to_hex().to_string();
+            let hash = if let Some(record) = records.get_mut(&item.id) {
+                record.finish(&mut digest)?
             } else {
                 serde_json::to_writer(&mut digest, item)?;
-            }
+                digest.finalize()
+            };
             children
                 .entry(item.parent)
                 .or_default()
-                .update(digest.finalize().as_bytes());
+                .update(hash.as_bytes());
         }
         self.publish(records)?;
         self.listing = Some(tree.listing);
         self.mounts = mounts;
+        self.can_patch_files = can_patch_files;
         Ok(())
+    }
+
+    // A transfer usually changes ordinary files in one folder. Reuse all
+    // other records and rebuild the folder hashes up to the root. Changing
+    // the layout, deleting anything, or introducing a name collision goes
+    // through the full projection so Finder sees the same aliases and pins.
+    async fn file_patch(
+        &self,
+        previous: &Directory,
+        current: &Directory,
+    ) -> Result<Option<BTreeMap<NodeId, Record>>> {
+        let Some(ids) = current.changed_node_ids(previous, BATCH) else {
+            return Ok(None);
+        };
+        let mut patch = BTreeMap::new();
+        let mut additions = BTreeSet::new();
+        let mut folder = None;
+        let mut longest = 0;
+        for id in ids {
+            let Ok(node) = current.entry(id).await else {
+                return Ok(None);
+            };
+            let Some(parent) = node.parent else {
+                return Ok(None);
+            };
+            if node.kind != NodeKind::File
+                || node.deleted
+                || node.moved_out
+                || node.mount.is_some()
+                || node.version.is_none()
+                || !usable(&node.name)
+                || folder.is_some_and(|p| p != parent)
+            {
+                return Ok(None);
+            }
+            folder = Some(parent);
+            let old = self.entry(id)?;
+            let pinned = if let Some(old) = &old {
+                if old.folder
+                    || old.document
+                    || old.read_only
+                    || old.parent != parent
+                    || old.name != node.name
+                {
+                    return Ok(None);
+                }
+                old.pinned
+            } else {
+                if !matches!(previous.entry(id).await, Err(fsync_client::Error::NotFound))
+                    || !additions.insert(fold(&node.name))
+                {
+                    return Ok(None);
+                }
+                let Some(dir) = self.entry(parent)? else {
+                    return Ok(None);
+                };
+                if !dir.folder || dir.read_only {
+                    return Ok(None);
+                }
+                dir.pinned
+            };
+            longest = longest.max(node.name.len());
+            let mut record = Record {
+                id,
+                parent,
+                name: node.name,
+                folder: false,
+                size: node.size.unwrap_or(0),
+                modified: node.mtime_ms,
+                version: node.version,
+                pinned,
+                read_only: node.conflict,
+                share_root: false,
+                document: false,
+                metadata: String::new(),
+            };
+            record.finish(&mut blake3::Hasher::new())?;
+            if old.as_ref() != Some(&record) {
+                patch.insert(id, record);
+            }
+        }
+        if !patch.is_empty()
+            && let Some(parent) = folder
+            && !self.rehash_parents(&mut patch, parent, additions, longest)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(patch))
+    }
+
+    // Rebuild the same bottom-up hashes as the full walk. Only a new name
+    // requires a check at the root, which has no Finder metadata version.
+    fn rehash_parents(
+        &self,
+        patch: &mut BTreeMap<NodeId, Record>,
+        mut parent: NodeId,
+        mut additions: BTreeSet<String>,
+        mut longest: usize,
+    ) -> Result<bool> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT body FROM items WHERE parent=?")?;
+        while parent != ROOT || !additions.is_empty() {
+            let mut children = BTreeMap::new();
+            let mut rows = stmt.query([parent.as_bytes()])?;
+            while let Some(row) = rows.next()? {
+                let child: Record = serde_json::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+                // A read-only sibling can have an alias. A document
+                // might have to choose a different .txt name.
+                if !additions.is_empty()
+                    && (child.read_only || child.document || additions.contains(&fold(&child.name)))
+                {
+                    return Ok(false);
+                }
+                if parent != ROOT {
+                    let Ok(hash) = blake3::Hash::from_hex(&child.metadata) else {
+                        return Ok(false);
+                    };
+                    children.insert(child.id, hash);
+                }
+            }
+            if parent == ROOT {
+                break;
+            }
+            additions.clear();
+            for item in patch.values().filter(|item| item.parent == parent) {
+                children.insert(
+                    item.id,
+                    blake3::Hash::from_hex(&item.metadata).map_err(|_| Error::Changed)?,
+                );
+            }
+            let Some(mut dir) = self.entry(parent)? else {
+                return Ok(false);
+            };
+            if !dir.folder || patch.contains_key(&parent) {
+                return Ok(false);
+            }
+            longest += 1 + dir.name.len();
+            if longest > disk::MAX_PATH_BYTES {
+                return Ok(false);
+            }
+            let mut digest = blake3::Hasher::new();
+            for hash in children.values().rev() {
+                digest.update(hash.as_bytes());
+            }
+            dir.finish(&mut digest)?;
+            parent = dir.parent;
+            patch.insert(dir.id, dir);
+        }
+        Ok(true)
     }
 
     fn publish(&mut self, mut next: BTreeMap<NodeId, Record>) -> Result<()> {
@@ -203,6 +380,14 @@ impl Catalog {
                 }
             }
         }
+        Self::commit(tx, next, removed)
+    }
+
+    fn commit(
+        tx: rusqlite::Transaction<'_>,
+        next: BTreeMap<NodeId, Record>,
+        removed: Vec<(NodeId, NodeId)>,
+    ) -> Result<()> {
         if next.is_empty() && removed.is_empty() {
             return Ok(());
         }
@@ -506,6 +691,9 @@ impl Catalog {
         )
     }
 }
+
+#[cfg(test)]
+mod patch_tests;
 
 #[cfg(test)]
 mod tests {

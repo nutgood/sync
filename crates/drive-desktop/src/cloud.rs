@@ -190,7 +190,7 @@ impl Cloud {
                             l.id == row.id && l.binding.only.as_ref() == Some(&row.name)
                         }))
                     && names[&fold(&row.name)] == 1
-                    && path.len() <= 3000;
+                    && path.len() <= crate::disk::MAX_PATH_BYTES;
                 let available = safe
                     && (kind == "folder"
                         || kind == "file" && row.version.is_some()
