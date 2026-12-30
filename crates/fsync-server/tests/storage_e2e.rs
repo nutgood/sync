@@ -326,6 +326,12 @@ async fn compact_cluster_charges_success_rejection_and_replay_once_each() {
     limits.per_account_burst = 4;
     let left = H::start_with(options.clone()).await;
     let right = H::start_with(options).await;
+    // Starting the listener returns before PostgreSQL admission checks out
+    // a connection to verify the primary. Both replicas must have served a
+    // request before we measure the commit path. Discovery uses no account.
+    for api in [&left, &right] {
+        api.get("/.well-known/fsync.json").await.ok();
+    }
     let (m, mid) = su::chunk(1, 127);
     let v = version_op(
         1,
@@ -348,8 +354,7 @@ async fn compact_cluster_charges_success_rejection_and_replay_once_each() {
     left.scbor(&s, &path, invalid)
         .await
         .expect(400, "invalid_request");
-    // No maintenance or competing requests in this fixture. With
-    // PostgreSQL the shared request debit joins the write transaction.
+    // The shared request debit must join the PostgreSQL write transaction.
     let counts = |h: &H| {
         let db = h.srv.server().state().meta.postgres()?;
         let activity = db.activity();
