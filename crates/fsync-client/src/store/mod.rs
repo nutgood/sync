@@ -1307,18 +1307,16 @@ impl Db {
         id: &[u8; 32],
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        match self.store.blob_put(k, id, bytes).await {
-            // Pins make room themselves, outside the lock they hold here.
-            Err(StoreError::QuotaExceeded)
-                if matches!(k, BlobKind::Pending | BlobKind::Page)
-                    && let Some(inner) = self.reclaimable()
-                    && Box::pin(crate::objects::cache::reclaim(&inner, bytes.len() as u64))
-                        .await =>
-            {
-                self.store.blob_put(k, id, bytes).await
-            }
-            result => result,
+        let result = self.store.blob_put(k, id, bytes).await;
+        // Pins make room themselves, outside the lock they hold here.
+        if let Err(StoreError::QuotaExceeded) = result
+            && matches!(k, BlobKind::Pending | BlobKind::Page)
+            && let Some(inner) = self.reclaimable()
+            && Box::pin(crate::objects::cache::reclaim(&inner, bytes.len() as u64)).await
+        {
+            return self.store.blob_put(k, id, bytes).await;
         }
+        result
     }
 
     pub(crate) async fn commit_blobs(
