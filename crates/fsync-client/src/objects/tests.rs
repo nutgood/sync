@@ -1393,6 +1393,70 @@ fn quota_blocks_then_retries() {
     assert_eq!(block_on(n.read_all()).unwrap().len(), 300_000);
 }
 
+/// C-10.2 step 2: a `PUT` that never reaches the server leaves its reservation open. The
+/// retries use that one instead of holding more bytes each time.
+#[test]
+fn interrupted_uploads_resume_their_reservation() {
+    for expired in [false, true] {
+        let (srv, a, s) = setup("cut@example.org");
+        let n = put(&s, "/cut.bin", data(7, 300_000));
+        let cuts = std::rc::Rc::new(std::cell::Cell::new(5));
+        let upload = |req: &crate::host::HttpRequest| req.url.contains("/chunks?reservation=");
+        let left = cuts.clone();
+        srv.set_intercept(move |req| {
+            (upload(req) && left.get() > 0)
+                .then(|| crate::testing::flows::problem_resp(crate::ProtoErrorCode::Internal))
+        });
+        let (left, state) = (cuts.clone(), srv.clone());
+        srv.set_break_after(move |req| {
+            let cut = upload(req) && left.get() > 0;
+            if cut {
+                left.set(left.get() - 1);
+                if expired && left.get() == 0 {
+                    state.state.borrow_mut().reservations.clear();
+                }
+            }
+            cut
+        });
+        let start = srv.state.borrow().log.len();
+        block_on(a.flush()).unwrap();
+        assert_eq!(cuts.get(), 0);
+        assert!(block_on(s.pending()).unwrap().is_empty());
+        assert_eq!(block_on(n.read_all()).unwrap().len(), 300_000);
+        let state = srv.state.borrow();
+        let made = state.log[start..]
+            .iter()
+            .filter(|(_, path)| path.ends_with("/reservations"))
+            .count();
+        assert_eq!(made, 1 + usize::from(expired));
+        assert!(state.reservations.is_empty());
+    }
+}
+
+/// C-17.4 `rate_limited`: a full reservation cap delays a write instead of blocking it.
+#[test]
+fn a_full_reservation_cap_delays_the_write() {
+    let (srv, a, s) = setup("cap@example.org");
+    let n = put(&s, "/later.bin", data(7, 300_000));
+    let full = std::rc::Rc::new(std::cell::Cell::new(3));
+    let left = full.clone();
+    srv.set_intercept(move |req| {
+        (req.url.ends_with("/reservations") && left.get() > 0).then(|| {
+            left.set(left.get() - 1);
+            let code = crate::ProtoErrorCode::RateLimited;
+            let mut reply = crate::testing::flows::problem_resp(code);
+            reply.headers.push(("retry-after".into(), "60".into()));
+            reply
+        })
+    });
+    let start = a.inner.now_ms();
+    block_on(a.flush()).unwrap();
+    assert_eq!(full.get(), 0);
+    assert!(a.inner.now_ms() - start >= 180_000);
+    assert!(block_on(s.pending()).unwrap().is_empty());
+    assert_eq!(block_on(n.read_all()).unwrap().len(), 300_000);
+}
+
 /// C-3.1 / C-16.4: `flush()` ends once every queue is empty or stopped at a blocked
 /// intent, even with intents queued behind the blocked one (it used to spin until "did
 /// not converge"); they commit once the block is lifted.

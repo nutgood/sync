@@ -30,6 +30,9 @@ use crate::store::{ReadTx, StoreError, WriteTx, run_read, run_write};
 pub const MAX_RESERVATION: u64 = 1 << 30;
 /// Reservation lifetime: 24 hours (spec 11.2 step 2).
 pub const RESERVATION_TTL_MS: Ms = DAY;
+/// Retry delay of a writer whose outstanding reservations fill the cap. Room returns when
+/// an upload finishes or an abandoned reservation expires, so there is no exact time.
+pub const RESERVATION_RETRY_SECS: u64 = 60;
 /// Over-quota allowance per space per UTC day (spec 11.4).
 pub const OVERQUOTA_DAILY_BYTES: u64 = 1_048_576;
 /// Ops at or above this canonical size are never accepted over quota (spec 11.4).
@@ -120,15 +123,15 @@ pub fn reserve_tx(
     {
         return Err(quota_exceeded("the writer limit is exhausted"));
     }
-    // 4. Outstanding reservations ≤ min(1 GiB, remaining limit) (spec 11.2 step 3).
-    let cap = match limit {
-        Some(l) => MAX_RESERVATION.min(l.saturating_sub(w_used)),
-        None => MAX_RESERVATION,
-    };
-    if w_reserved.saturating_add(bytes) > cap {
-        return Err(ApiError::invalid(
+    // 4. Outstanding reservations ≤ 1 GiB (spec 11.2 step 3). Step 3 enforced a lower
+    // remaining limit. The request itself fits, so this passes without any change by the
+    // client: interrupted uploads hold their bytes until they expire.
+    if w_reserved.saturating_add(bytes) > MAX_RESERVATION {
+        return Err(ApiError::with_detail(
+            ErrorCode::RateLimited,
             "outstanding reservations of this writer in this space would exceed 1 GiB",
-        ));
+        )
+        .retry_after(RESERVATION_RETRY_SECS));
     }
     // 5. Record.
     tx.prepare_writes(

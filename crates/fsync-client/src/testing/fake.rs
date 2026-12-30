@@ -166,7 +166,7 @@ pub(crate) struct State {
     /// Registered edge lists (`POST .../manifests/{id}/edges`).
     pub(crate) manifests: HashMap<ManifestId, FakeManifest>,
     /// Reservations: id -> bytes.
-    reservations: HashMap<String, u64>,
+    pub(crate) reservations: HashMap<String, u64>,
     /// Bytes stored by chunk uploads, and the optional quota.
     pub(crate) used_bytes: u64,
     pub(crate) quota: Option<u64>,

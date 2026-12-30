@@ -17,6 +17,7 @@ use crate::config::{HAVE_SLICE_MAX, UPLOAD_REQUEST_MAX};
 use crate::error::Error;
 use crate::host::{BlobKind, BlobWrite, WriteBatch};
 use crate::inner::{Inner, SpaceCell};
+use crate::objects::reservations::Open;
 use crate::store::{
     Intent, IntentState, JobChunk, UploadJob, outbox_key, pending_obj_key, put_rec, table,
 };
@@ -74,7 +75,8 @@ pub(crate) async fn have(
 }
 
 /// Step 2 for one group: one reservation of exactly `Σ len(ciphertext)` (C-22 SI-19) used for
-/// exactly one `PUT` (SI-20). Chunks not staged (`failed`) are retried in a new group;
+/// one answered `PUT` (SI-20). After a request without an answer, the retry first tries the
+/// reservation it left open. Chunks not staged (`failed`) are retried in a new group;
 /// `reservation_exceeded` re-reserves the unstaged rest (C-17.4); a `bad_chunk_id` whose local
 /// blob hashes right is retried, one that hashes wrong is a corrupt store (`Protocol`).
 ///
@@ -86,41 +88,42 @@ pub(crate) async fn put_group(
 ) -> Result<(), Error> {
     let mut rest: Vec<&(ChunkId, [u8; 32], &[u8])> = items.iter().collect();
     let mut attempts = 0;
-    while !rest.is_empty() {
+    let mut resume = true;
+    while let Some(first) = rest.first().map(|x| x.0) {
         let bytes: u64 = rest.iter().map(|x| x.2.len() as u64).sum();
-        let idem = crate::retry::idempotency_key()?;
-        let res = match inner
-            .api
-            .reserve(&t.space, bytes, idem, t.base.clone())
-            .await
-        {
-            Ok(r) => r,
-            Err(Error::Server {
-                code: ErrorCode::QuotaExceeded,
-                problem,
-            }) => {
-                return Err(Error::Server {
-                    code: ErrorCode::QuotaExceeded,
-                    problem,
-                });
+        let open = std::mem::take(&mut resume)
+            .then(|| Open::resume(inner, t.space, first, bytes))
+            .flatten();
+        let resumed = open.is_some();
+        let lease = match open {
+            Some(lease) => lease,
+            None => {
+                let idem = crate::retry::idempotency_key()?;
+                let r = inner
+                    .api
+                    .reserve(&t.space, bytes, idem, t.base.clone())
+                    .await?;
+                Open::lease(inner, t.space, first, bytes, r.reservation_id)
             }
-            Err(e) => return Err(e),
         };
         let mut body = Encoder::with_capacity(bytes as usize + rest.len() * 80);
         for (id, loc, ct) in &rest {
             ChunkUpload::encode_borrowed(&mut body, *id, Hash32(*loc), ct);
         }
-        let resp = match inner
+        let result = inner
             .api
-            .chunks_put(
-                &t.space,
-                &res.reservation_id,
-                body.into_vec(),
-                t.base.clone(),
-            )
-            .await
-        {
+            .chunks_put(&t.space, lease.id(), body.into_vec(), t.base.clone())
+            .await;
+        if !matches!(result, Err(Error::Offline)) {
+            lease.close();
+        }
+        let resp = match result {
             Ok(r) => r,
+            // Used up by the earlier request after all, or gone.
+            Err(Error::Server {
+                code: ErrorCode::ReservationExceeded | ErrorCode::InvalidRequest,
+                ..
+            }) if resumed => continue,
             Err(Error::Server {
                 code: ErrorCode::ReservationExceeded,
                 ..

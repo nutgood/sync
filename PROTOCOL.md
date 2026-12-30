@@ -2218,7 +2218,9 @@ interface Reservation { reservation_id: string; bytes: Bytes; expires_at: Time }
 { "reservation_id": "r_20d4", "bytes": 52428800, "expires_at": "2026-12-17T20:30:00Z" }
 ```
 
-**Errors:** `not_writer`, `quota_exceeded`, `invalid_request` (over the 1 GiB cap on a writer’s outstanding reservations).
+Requests can fail with `not_writer`, `quota_exceeded`, `invalid_request` (`bytes` is 0 or over 1 GiB) or `rate_limited` (the writer’s outstanding reservations would exceed 1 GiB).
+
+An upload that is cut off before the server has read all of it keeps its reservation. Repeat the request with the same reservation instead of reserving again, so that interrupted uploads do not add up to the cap. If the server answers `invalid_request` or `reservation_exceeded`, reserve again. After `rate_limited`, wait for `Retry-After` and retry. Space returns when an upload completes or an old reservation expires. Older servers answer `invalid_request` at the cap.
 
 ## `POST /v1/spaces/{space_id}/chunks/have`
 

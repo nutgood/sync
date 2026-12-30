@@ -406,6 +406,8 @@ pub(crate) struct Inner {
     pub transfers: crate::transfer::Transfers,
     /// In-flight durable containers from large local writes.
     pub streaming: crate::objects::streaming::Queue,
+    /// Reservations of interrupted uploads, for their retries.
+    pub reservations: crate::objects::reservations::Open,
     /// A short-lived, in-memory bandwidth hint for consecutive reads.
     pub recent_read: crate::objects::read::RecentRead,
     /// Short, bounded groups of concurrent whole-container reads.
@@ -468,6 +470,7 @@ impl Inner {
                 staging: Default::default(),
                 transfers: Default::default(),
                 streaming: crate::objects::streaming::Queue::default(),
+                reservations: Default::default(),
                 recent_read: Default::default(),
                 small_reads: Default::default(),
                 live: crate::live::State::default(),

@@ -10,6 +10,7 @@
 pub(crate) mod cache;
 pub(crate) mod read;
 pub(crate) mod read_batch;
+pub(crate) mod reservations;
 mod staging;
 pub(crate) mod streaming;
 pub(crate) mod upload;

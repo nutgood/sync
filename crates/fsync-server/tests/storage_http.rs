@@ -46,16 +46,24 @@ async fn reservation_basics_spec_11_2() {
 }
 
 /// spec 11.2 step 3: a writer's outstanding reservations in a space MUST NOT exceed 1 GiB
-/// (or the remaining writer limit when lower).
+/// (or the remaining writer limit when lower). A request that would fit an empty cap is
+/// refused with a retryable code, and succeeds once abandoned reservations expired.
 #[tokio::test]
 async fn reservation_writer_cap_spec_11_2_step_3() {
     let h = H::start().await;
-    let (_, s, space) = owner_setup(&h).await;
+    let (owner, s, space) = owner_setup(&h).await;
     reserve(&h, &s, &space, 700 << 20).await;
-    reserve_raw(&h, &s, &space, 400 << 20)
+    let full = reserve_raw(&h, &s, &space, 400 << 20).await;
+    full.expect(429, "rate_limited");
+    assert_eq!(full.header("retry-after").as_deref(), Some("60"));
+    reserve(&h, &s, &space, 324 << 20).await;
+    reserve_raw(&h, &s, &space, 1)
+        .await
+        .expect(429, "rate_limited");
+    // Never possible, so waiting does not help.
+    reserve_raw(&h, &s, &space, (1 << 30) + 1)
         .await
         .expect(400, "invalid_request");
-    reserve(&h, &s, &space, 324 << 20).await;
     // A writer with a 10 MiB limit: the remaining limit caps reservations.
     let wr = h.create_person("writer@example.com").await;
     let ws = h.session(&wr).await;
@@ -65,6 +73,10 @@ async fn reservation_writer_cap_spec_11_2_step_3() {
     reserve_raw(&h, &ws, &space, 5 << 20)
         .await
         .expect(403, "quota_exceeded");
+    h.advance_secs(86_400);
+    h.srv.run_maintenance_once().await;
+    let s = h.session(&owner).await;
+    reserve(&h, &s, &space, 1 << 30).await;
 }
 
 /// spec 11.2 step 2 / S-9.5.2 step 1: `used + reserved + N <= quota` of the owner.

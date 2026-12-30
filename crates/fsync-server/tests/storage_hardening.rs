@@ -134,6 +134,31 @@ async fn failed_staging_leaves_no_orphan_blob() {
     assert_eq!(ns_used(&h, &a.id, NS).await, 1_000);
 }
 
+/// Interrupted bodies keep their reservations, which must not block the writer for good.
+/// The reservation still accepts the same upload again. Clients rely on this.
+#[tokio::test]
+async fn interrupted_uploads_leave_a_usable_reservation() {
+    let h = H::start().await;
+    let (_, s, space) = owner_setup(&h).await;
+    let (c, id) = chunk(1, 1_000);
+    let mut held = Vec::new();
+    for bytes in [1_000, (1 << 30) - 1_000] {
+        let rid = reserve(&h, &s, &space, bytes).await;
+        let target = format!("/v1/spaces/{}/chunks?reservation={rid}", sp(&space));
+        drop(SlowPut::start(&h, &s, &target, upload_body(&[&c]), 500).await);
+        held.push(rid);
+    }
+    reserve_raw(&h, &s, &space, 1_000)
+        .await
+        .expect(429, "rate_limited");
+    let v = put_raw(&h, &s, &space, &held[0], upload_body(&[&c]))
+        .await
+        .ok();
+    assert_eq!(v["staged"], json!([hex::encode(id)]));
+    // The finished upload made room again.
+    reserve(&h, &s, &space, 1_000).await;
+}
+
 /// Review finding 5 (API Storage "Bytes not used are released when the upload completes
 /// or the reservation expires"; spec 11.2 step 3): a completed upload frees the rest of
 /// its reservation at once; a resend on it is `reservation_exceeded` (client.md C-17.4
