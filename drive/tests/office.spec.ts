@@ -960,19 +960,30 @@ test("retry after a failed Office download opens the edited file without losing 
   test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
   const host=new Instance([],{DRIVE_OFFICE:mirror});
   const hold=gate();
+  const interrupt=gate();
+  const requests:string[]=[];
   let tries=0;
   await host.start();
   try {
+    page.on("request",r=>{
+      if(r.url().startsWith(host.origin+"/office/v1/assets/")) requests.push(new URL(r.url()).pathname);
+    });
     await context.route("**/office/v1/assets/soffice.wasm",async route=>{
-      if(++tries===1) return route.abort();
+      if(++tries===1){await interrupt.promise;return route.abort();}
       await hold.promise;
       await route.continue();
     });
     await register(page,host.setup);
     await create(page,"Document","Roadmap");
+    const kept=manifest.filter(v=>v.name!=="soffice.wasm").reduce((n,v)=>n+v.size,0);
+    const progress=page.getByRole("progressbar",{name:"Office download"});
+    await expect(progress).toHaveJSProperty("value",kept,{timeout:30_000});
     await field(page,"Paragraph 1").fill("First draft");
+    interrupt.resolve();
     await button(page,"Retry Office").click();
     await expect.poll(()=>tries).toBe(2);
+    await expect(progress).toHaveJSProperty("value",kept);
+    expect(requests.filter(path=>!path.endsWith("/soffice.wasm"))).toHaveLength(3);
     await field(page,"Paragraph 2").fill("Typed during retry");
     hold.resolve();
     await expect(page.getByText("Writer",{exact:true})).toBeVisible({timeout:60_000});
@@ -982,7 +993,8 @@ test("retry after a failed Office download opens the edited file without losing 
     const body=parts["content.xml"].replace(/<[^>]*>/g,"");
     expect(body).toContain("Final First draft");
     expect(body).toContain("Typed during retry");
-  } finally {hold.resolve();await host.cleanup();}
+    expect(requests).toHaveLength(5);
+  } finally {interrupt.resolve();hold.resolve();await host.cleanup();}
 });
 
 test("a collaborative document started before installation opens as an independent file in Writer",async({page,browserName})=>{
@@ -1168,5 +1180,57 @@ test("Office progress keeps completed files when a network change restarts one d
     await button(page,"Cancel Office download").click();
     await expect(progress).toHaveCount(0);
     await expect(field(page,"Paragraph 1")).toHaveValue("Keep this text");
+    expect(await page.evaluate(async()=>(await (await caches.open("drive-office-v1")).keys()).length)).toBe(0);
   } finally {hold.resolve();await host.cleanup();}
+});
+
+test("removing a partial Office download keeps the draft and stops automatic downloads in other tabs",async({page,context,browserName})=>{
+  const mirror=process.env.DRIVE_TEST_OFFICE_DIR;
+  test.skip(!mirror || browserName!=="chromium","Requires a verified local Office mirror and WebGL in a worker");
+  const host=new Instance([],{DRIVE_OFFICE:mirror});
+  const interrupt=gate();
+  const pending=gate();
+  const complete=manifest.find(part=>part.name==="soffice.js")!;
+  const stored=()=>page.evaluate(async()=>(await (await caches.open("drive-office-v1")).keys()).length);
+  await host.start();
+  try {
+    await context.route("**/office/v1/assets/*",async route=>{
+      if(route.request().frame().page()===page){
+        if(route.request().url().endsWith("/"+complete.name)) return route.continue();
+        await interrupt.promise;
+      } else await pending.promise;
+      await route.abort().catch(()=>{});
+    });
+    await register(page,host.setup);
+    await upload(page,"odt");
+    await sync(page);
+    await create(page,"Document","Weather");
+    await expect(page.getByRole("progressbar",{name:"Office download"})).toHaveJSProperty("value",complete.size);
+    await field(page,"Paragraph 1").fill("Wind from the west");
+    interrupt.resolve();
+    await expect(button(page,"Retry Office")).toBeVisible();
+    expect(await stored()).toBe(1);
+    await button(page,"File options").click();
+    await button(page,"Office settings").click();
+    await expect(page.getByText("This browser has 1 of 4 Office files")).toBeVisible();
+    const next=await context.newPage();
+    await next.goto(host.origin);
+    await open(next,"Fieldwork.odt").click();
+    await expect(next.getByRole("progressbar",{name:"Office download"})).toHaveJSProperty("value",complete.size);
+    await page.bringToFront();
+    await button(page,"Remove partial download").click();
+    await expect(button(page,"Get Office")).toBeVisible();
+    await expect(button(next,"Get Office")).toBeVisible();
+    await button(next,"Get Office").click();
+    await expect(button(next,"Install Office")).toBeEnabled();
+    await expect(button(next,"Remove partial download")).toHaveCount(0);
+    await next.close();
+    expect(await stored()).toBe(0);
+    await expect(field(page,"Paragraph 1")).toHaveValue("Wind from the west");
+    await button(page,"Get Office").click();
+    const automatic=page.getByRole("checkbox",{name:/Download automatically/});
+    await expect(automatic).toBeVisible();
+    await expect(automatic).not.toBeChecked();
+    await expect(button(page,"Remove partial download")).toHaveCount(0);
+  } finally {interrupt.resolve();pending.resolve();await host.cleanup();}
 });

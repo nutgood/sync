@@ -9,7 +9,7 @@
   import Modal from "../ui/Modal.svelte";
   import Progress from "./Progress.svelte";
   import { readDraft } from "./recovery";
-  import { uninstall } from "./assets";
+  import { packageParts } from "./assets";
   import type { Runtime } from "./runtime.svelte";
   import zetajs from "../../node_modules/zetajs/LICENSE?raw";
   import pdfjs from "pdfjs-dist/LICENSE?raw";
@@ -38,8 +38,7 @@
     if(runtime.cached) installed();
   });
   const remove=()=>run(async()=>{
-    await uninstall();
-    runtime.setManual(true);
+    await runtime.removeDownload();
     reset();
     close();
   });
@@ -82,6 +81,13 @@
         {:else}
           <Button class="primary" icon={ArrowDownToLine} disabled={busy} onclick={install}>Install Office</Button>
         {/if}
+      {/if}
+      {#if !runtime.phase && !runtime.cached && runtime.stored>0}
+        <div class="partial">
+          <p>This browser has {runtime.stored} of {packageParts} Office files. Drive checks them before downloading what’s missing.</p>
+          <p>Removing these files also turns off automatic downloads.</p>
+          <Button disabled={busy} onclick={remove}>Remove partial download</Button>
+        </div>
       {/if}
       {#if busy && runtime.available===undefined}<Progress {runtime}/>{/if}
       {#if runtime.available && (runtime.mode==="auto" || runtime.mode==="local")}
@@ -135,6 +141,7 @@
   .auto{margin:14px 0 0;line-height:1.4;cursor:pointer}
   .auto input{flex:none;width:16px;height:16px;accent-color:var(--blue)}
   .ready{color:var(--green);font-weight:600}
+  .partial{margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
   .row{padding:9px 0;border-bottom:1px solid var(--line)}
   .name{min-width:0;flex:1;font-weight:570;color:var(--ink)}
   .name bdi{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}

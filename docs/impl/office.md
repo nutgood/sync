@@ -87,6 +87,15 @@ the beginning, so the progress bar may move back. It keeps the other
 downloads. If the second attempt fails, you can keep working in Quick edit
 and choose **Retry Office** when the connection returns.
 
+When a download fails, Drive can keep complete, verified files in the
+browser cache. This works with the vendor and a local mirror. Drive checks
+the saved files again before it asks for the missing ones. It never saves
+an unfinished file. In **Office settings**, choose **Remove partial download**
+to clear the saved files and turn off automatic downloads on this browser.
+This stops automatic downloads in other tabs too. If you chose **Install
+Office** in a different tab, finish or cancel it there first. Drive keeps
+a completed installation until you choose **Remove download**.
+
 Sign-in, folder browsing, uploaded-file indexing, PDFs and opening public links never start an automatic download of the suite. Browsers reporting Data Saver wait for an explicit installation. **Cancel** stops a download and disables automatic downloads for this browser. You can change that preference in **Office settings**. Concurrent tabs share the download through a browser lock. If a component is missing, only missing or invalid components are fetched again.
 
 Allow about 251 MiB of browser cache for the optional engine and additional memory while it runs. The cache contains only public engine files. Every load verifies exact lengths and SHA-256 digests against the [release manifest](../../drive/src/office/engine.json). Installation can serve just the current tab if persistent caching fails. **Remove download** in Office settings removes cached components for this Drive origin across accounts. After an upgrade changes the engine, the first start removes the files of the earlier one. Already running tabs can continue using their in-memory copy.

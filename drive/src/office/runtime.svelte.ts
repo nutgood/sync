@@ -1,4 +1,4 @@
-import { collect, frame, installed, PackageMismatch, source, type Source } from "./assets";
+import { cachedParts, collect, frame, PackageMismatch, packageParts, source, uninstall, type Source } from "./assets";
 import type { Extension } from "./formats";
 import { message } from "../bridge";
 import { assetError, load } from "../release";
@@ -35,7 +35,8 @@ interface Reply {
 // hidden iframe would discard its heap and recompile the engine.
 export class Runtime {
   mode=$state<Source>();
-  cached=$state(false);
+  stored=$state(0);
+  cached=$derived(this.stored===packageParts);
   available=$state<boolean>();
   requirement=$state("");
   phase=$state("");
@@ -63,16 +64,32 @@ export class Runtime {
   private pending?:{id:number;done:(reply:Reply)=>void;fail:(e:Error)=>void};
   onNotice?:(type:Notice)=>void;
   constructor(private box:HTMLElement){
+    const preferenceChanged=(stop=false)=>{
+      this.manual=stop || manual();
+      if(this.manual && this.background) this.transfer?.abort();
+    };
+    window.addEventListener("storage",e=>{
+      if(e.key===preference || e.key===null) preferenceChanged();
+    },{signal:this.life.signal});
     try {
       this.updates=new BroadcastChannel("drive-office-cache-v1");
-      this.updates.onmessage=()=>{
-        this.manual=manual();
-        if(this.manual && this.background) this.transfer?.abort();
-        // Another tab finished installing or removed the package. Check
-        // storage ourselves and verify the actual bytes before any use.
-        void installed().then(cached=>{if(!this.phase) this.cached=cached;});
+      this.updates.onmessage=async({data})=>{
+        // A stop message can reach a tab before its copy of localStorage
+        // changes. Honor it immediately. Always check storage to opt in.
+        if(data?.manual===true || manual()) preferenceChanged(true);
+        // A change in another tab can arrive while we're still handling
+        // a failed install. Recount after this attempt settles.
+        await this.boot?.catch(()=>{});
+        if(!this.disposed) this.stored=await cachedParts();
       };
     } catch { /* Storage may be partitioned or unavailable. */ }
+  }
+
+  private recordStorage(count:number){
+    if(!this.disposed && count!==this.stored){
+      this.stored=count;
+      this.updates?.postMessage(null);
+    }
   }
 
   setManual(value:boolean){
@@ -81,12 +98,24 @@ export class Runtime {
       if(value) localStorage.setItem(preference,"1");
       else localStorage.removeItem(preference);
     } catch { /* Retain the preference in the current tab. */ }
-    this.updates?.postMessage(null);
+    this.updates?.postMessage({manual:value});
   }
 
   cancel(){
     this.setManual(true);
     this.transfer?.abort();
+  }
+
+  async removeDownload(){
+    const partial=!this.cached;
+    // Stop automatic downloads before waiting for the installation lock.
+    // The second notification tells other tabs to check what remains.
+    this.setManual(true);
+    try {await uninstall(partial);}
+    finally {
+      this.stored=await cachedParts();
+      this.updates?.postMessage(null);
+    }
   }
 
   // Called only for a signed-in user's open or create gesture. Background
@@ -142,10 +171,10 @@ export class Runtime {
   }
 
   private async connect(){
-    const [mode,cached]=await Promise.all([source(),installed()]);
+    const [mode,stored]=await Promise.all([source(),cachedParts()]);
     this.life.signal.throwIfAborted();
     this.mode=mode;
-    this.cached=cached;
+    this.stored=stored;
     if(mode==="off"){this.available=false;return;}
     if(!globalThis.isSecureContext || !globalThis.crossOriginIsolated || typeof SharedArrayBuffer!=="function"){
       this.requirement="Full Office needs an isolated browser tab. Open Drive over HTTPS and check the host’s isolation headers.";
@@ -199,9 +228,8 @@ export class Runtime {
       });
       transfer.signal.throwIfAborted();
       this.transfer=undefined;
-      const announce=cached && !this.cached;
-      this.cached=cached;
-      if(announce) this.updates?.postMessage(null);
+      this.recordStorage(cached?packageParts:await cachedParts());
+      this.life.signal.throwIfAborted();
       this.phase="Starting Office…";
       const {scripts}=await load(()=>import("./scripts"));
       this.life.signal.throwIfAborted();
@@ -209,7 +237,7 @@ export class Runtime {
       if(state.type!=="ready") throw Error(failed);
       this.ready=true;
     } catch(err){
-      if(!this.disposed) this.cached=await installed();
+      if(!this.disposed) this.recordStorage(await cachedParts());
       if(this.disposed || err instanceof DOMException && err.name==="AbortError") throw err;
       // A different package can mean this tab still has an old manifest.
       // For a vendor outage, keep the download error and the retry action.
