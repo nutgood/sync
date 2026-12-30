@@ -29,7 +29,7 @@ export function library(names:string[]){
   const check=(old:{node:number;revision:number}|undefined,parent:number,name:string)=>{
     if(old && files.get(old.node)?.entry.revision!==old.revision)throw refuse("head_conflict");
     for(const {entry} of files.values())
-      if(entry.parent===parent && entry.name===name && entry.node!==old?.node)throw refuse("head_conflict");
+      if(entry.parent===parent && entry.name.toLowerCase()===name.toLowerCase() && entry.node!==old?.node)throw refuse("head_conflict");
   };
   function act(action:Action):Response{
     switch(action.op){

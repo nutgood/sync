@@ -57,10 +57,13 @@ export function copyName(name:string,others:NativeEntry[]) {
   const dot=name.lastIndexOf(".");
   const ext=dot>0?name.slice(dot):"";
   const stem=dot>0?name.slice(0,dot):name;
-  const used=new Set(others.map(e=>e.name));
+  // The volume may ignore case or return decomposed Unicode names.
+  // Skipping a number is safe even when it can store both spellings.
+  const key=(value:string)=>value.normalize("NFC").toLowerCase();
+  const used=new Set(others.map(e=>key(e.name)));
   for (let i=1;;i++){
     const candidate=stem+" (copy"+(i>1?" "+i:"")+")"+ext;
-    if(!used.has(candidate))return candidate;
+    if(!used.has(key(candidate)))return candidate;
   }
 }
 

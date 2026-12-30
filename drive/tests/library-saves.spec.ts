@@ -58,6 +58,16 @@ test("a new Office file renamed after a lost reply is kept once",async({sources:
   expect(result).toEqual({first:"Couldn’t confirm the save. Check your connection and save again.",contents:{"Log.odt":"b"}});
 });
 
+test("Save a copy skips a name used with a different spelling",async({sources:page})=>{
+  const lib=await start(page,"report.odt","Report (copy).ODT");
+  const result=await lib.evaluate(async lib=>{
+    const server=lib.documents(),file=server.item(lib.entry("report.odt"));
+    await server.copy(file,new Blob(["My edits"]));
+    return lib.contents();
+  });
+  expect(result).toEqual({"report.odt":"original","Report (copy).ODT":"original","report (copy 2).odt":"My edits"});
+});
+
 test("saving a copy again after a lost reply doesn’t make another copy",async({sources:page})=>{
   const lib=await start(page,"Log.odt");
   const result=await lib.evaluate(async lib=>{
