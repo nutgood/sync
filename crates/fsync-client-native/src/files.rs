@@ -18,7 +18,10 @@ use tokio::{
 use fsync_client::Error;
 
 fn io_error(error: io::Error) -> HostError {
-    HostError::Other(error.to_string())
+    match error.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => HostError::StorageFull,
+        _ => HostError::Other(error.to_string()),
+    }
 }
 
 struct FileSource {
@@ -201,6 +204,34 @@ pub async fn save_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_capacity_errors_are_preserved_for_file_transfers() {
+        for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+            assert_eq!(io_error(kind.into()), HostError::StorageFull);
+        }
+        assert!(matches!(
+            io_error(io::ErrorKind::NotFound.into()),
+            HostError::Other(_)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_output_reports_storage_full_instead_of_a_network_error() {
+        let file = tokio::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .unwrap();
+        let mut sink = Writer(file);
+        // Tokio may defer the write error until a later write or flush.
+        let result = match sink.write(b"data").await {
+            Ok(()) => sink.0.flush().await.map_err(io_error),
+            Err(e) => Err(e),
+        };
+        assert_eq!(result, Err(HostError::StorageFull));
+    }
 
     #[tokio::test]
     async fn source_observes_size_and_rejects_change_before_eof() {

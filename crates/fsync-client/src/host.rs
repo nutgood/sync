@@ -351,6 +351,10 @@ pub enum HostError {
     /// The person cancelled an interactive step (e.g. sign-in).
     #[error("cancelled")]
     Cancelled,
+    /// The host ran out of local disk space or reached a filesystem quota.
+    /// This is independent of the account's quota on the server.
+    #[error("local storage is full")]
+    StorageFull,
     /// Any other failure.
     #[error("{0}")]
     Other(String),
