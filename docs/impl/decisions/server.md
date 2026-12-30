@@ -1534,20 +1534,22 @@ makes the check O(depth) for clients that know the path; both MUST be supported.
 - `ns_cap(O, ns)`: manifest `quota` (parsed, S-9.12.2) if the manifest is verified, else
   None; a plan MAY override (`plans[..].namespace_quota[ns]`).
 - `account_used(O) = Σ ns_used[O, ns]` over namespaces with `metered(ns)`.
+- `account_reserved(O) = Σ ns_reserved[O, ns]` over the same metered namespaces.
 - `writer_limit(S, W)`: `member[S, W].writer_limit`.
 
 #### S-9.5.2 Reservation (one transaction, spec 11.2 steps 1-3)
 
 `bytes` in 1..=1,073,741,824 else `invalid_request`. With `O` = owner, `ns` = namespace of S:
-1. If `metered(ns)` and `account_used(O) + acct_reserved[O] + N > quota(O)` →
+1. If `metered(ns)` and `account_used(O) + account_reserved(O) + N > quota(O)` →
    `quota_exceeded`.
 2. If `ns_cap` set and `ns_used[O, ns] + ns_reserved[O, ns] + N > cap` → `quota_exceeded`.
 3. If `writer_limit` set and `writer_used[S, W] + writer_reserved[S, W] + N > limit` →
    `quota_exceeded`.
 4. `writer_reserved[S, W] + N > 1 GiB` → `rate_limited` with `retry_after = 60` (spec 11.2
    step 3). The previous check enforces a lower remaining limit. The bytes of
-   interrupted uploads stay reserved until they expire, so the request can succeed later
-   and must not look like a permanent error. The same applies to `POST .../commit`.
+   interrupted uploads stay reserved until the writer completes the upload or the
+   reservation expires. The request can succeed later. The same cap applies to
+   `POST .../commit`.
 5. Insert `reservation{.., expires_ms: now + DAY}`, `reservation_expiry`, add N to
    `acct_reserved[O]`, `ns_reserved[O, ns]`, `writer_reserved[S, W]`.
 
@@ -2114,7 +2116,7 @@ S-9.13. Response 202. Errors: `not_admin`, `not_member`, `not_found`.
 
 **S-10.6.1 `POST /v1/spaces/{space_id}/reservations`** — Auth: Session, writer. Body
 `{bytes}`. txn: S-9.5.2. Response 200 `{reservation_id, bytes, expires_at}`. Errors:
-`not_writer`, `quota_exceeded`, `invalid_request`. Enforces: 11.2 steps 1-3, 14.5
+`not_writer`, `quota_exceeded`, `invalid_request`, `rate_limited`. Enforces: 11.2 steps 1-3, 14.5
 namespace cap.
 
 **S-10.6.2 `POST /v1/spaces/{space_id}/chunks/have`** — Auth: Session, writer. Body
@@ -3234,7 +3236,8 @@ S-9.4.6 (`snapshot` refs); 8 → S-16; 10 → S-9.4.3 (sum of ciphertext lengths
   `device_seq` sequence per (device, space) starting at 1.
 - **CL-5** Sends `id_token` on `POST /v1/sessions` at least every 30 days; handles
   `signin_required`.
-- **CL-6** Uploads with one reservation per `PUT`; a failed `PUT` stages a prefix.
+- **CL-6** One reservation covers one completed upload. The client can retry an
+  interrupted `PUT` with the same reservation. A failed upload can stage a prefix.
 - **CL-7** Creates [machine accounts](../machines.md) through the owner’s
   session with `POST /v1/accounts {kind: "machine", entry}` after appending
   the registration to the owner's chain (SI-9). The service proves its
@@ -3572,7 +3575,11 @@ Supersedes the parts of server-storage-1 it contradicts.
   `ns_reserved`, `writer_reserved`, and the reservation shrinks to `bytes = consumed`.
   The row stays until expiry so that a resend of the same request (client.md C-17.1)
   gets `reservation_exceeded` (re-reserve, C-17.4) rather than `invalid_request`.
-  Reservations are thus single-use (client.md SI-20 already uses each for one `PUT`).
+  A request that stops before the server verifies the body can leave the reservation
+  open. After an interruption or temporary error the client can retry with the
+  same reservation. If it has expired or the server has already released it,
+  the client reserves again on `reservation_exceeded` or `invalid_request`
+  (client.md C-10.2, SI-20).
 - **Metered reservations (S-9.5.2 check 1; spec 14.5).** The account-quota check and
   `GET /v1/me/usage` `account.reserved` use `Σ ns_reserved[O, ns]` over metered
   namespaces (computed per namespace like `account_used`), not `acct_reserved`, so
