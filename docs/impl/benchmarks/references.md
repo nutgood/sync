@@ -15,37 +15,41 @@ The [large index](reference-index.csv) is a separate storage experiment.
 
 ## Add photos to an album that a reader already has
 
-This case reverses the first experiment. One album contains many photos.
-Two readers have the same access and the same starting view. The first
-uses version 1 of the page format. The second asks for
-[version 2](../../../PROTOCOL.md#adding-links-to-a-complete-view). We add
-one photo and let both readers catch up. Then we add 32 more together.
-The publisher delivers the keys before each poll. The measurements use
-`c6f48760`. Current readers also support version 3, which uses the same
-pages for these completed deliveries.
+We started with one album that three readers had already opened. The
+owner added one photo, let all three readers catch up, then added 32
+more. With 10,000 photos in the album, the first addition took **102
+requests with version 1 and two with either version 2 or version 3**.
 
-| Photos before | Added | Requests, v1 | Requests, v2 | Response bytes, v1 | Response bytes, v2 |
+| Photos before | Added | Requests, v1 | Requests, v2 or v3 | Response bytes, v1 | Response bytes, v2 or v3 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 100 | 1 | 4 | 2 | 1,063,152 | 22,845 |
-| 101 | 32 | 4 | 2 | 1,392,150 | 341,560 |
-| 1,000 | 1 | 12 | 2 | 10,385,665 | 22,855 |
-| 1,001 | 32 | 13 | 2 | 10,723,468 | 341,658 |
-| 10,000 | 1 | 102 | 2 | 103,708,063 | 22,855 |
-| 10,001 | 32 | 102 | 2 | 104,037,186 | 341,694 |
+| 100 | 1 | 4 | 2 | 1,063,142 | 22,846 |
+| 101 | 32 | 4 | 2 | 1,392,138 | 341,559 |
+| 1,000 | 1 | 12 | 2 | 10,385,654 | 22,855 |
+| 1,001 | 32 | 13 | 2 | 10,723,460 | 341,661 |
+| 10,000 | 1 | 102 | 2 | 103,708,256 | 22,855 |
+| 10,001 | 32 | 102 | 2 | 104,037,370 | 341,685 |
 
-With version 1 the reader had to hide its copy between pages, then
-verify every photo again. With version 2 the reader verified the new
-links in one page and kept the previous view available until commit.
-The test checks the final row count and the checkpoint in both cases.
-A removal, a mixed edit or a batch too large for one page can still
-require a new snapshot.
+Version 1 hid the old view between pages and verified every photo again.
+[Versions 2 and 3](../../../PROTOCOL.md#adding-links-to-a-complete-view)
+verified only the new links in a single page. Readers could keep using
+the previous view until the new one was ready. The owner had already
+sent the keys, so the two versions returned the same number of bytes.
+Version 3 can also keep a valid view available while new photos await
+their keys. A removal, a mixed edit or a batch too large for one page
+can still require a fresh snapshot.
 
-These are single runs with an encrypted space, SQLite and a 1 MiB page
-budget. The test counts the reader's HTTP calls and response bodies
-after the owner publishes each change. It excludes photo contents,
-headers, TLS, live notifications and the initial import. The test adds
-50 ms per round trip during catch-up. It runs the client and server on
-one machine. Byte counts can vary slightly across runs.
+All three readers used the SDK at `396529d6`. For the first two readers
+the test limited the versions advertised by the server. It checked the
+version each reader sent in its first request, the final row count and
+the checkpoint. Each case ran once with end-to-end encryption, SQLite
+and a 1 MiB page budget, on one machine. The test added 50 ms per round
+trip during catch-up. It counted the reader's calls and response bodies,
+including metadata and proofs. It excluded photo contents, headers,
+TLS, live notifications and the initial import. Byte counts can vary
+slightly across runs.
+
+To repeat all six changes, run this command with `FSYNC_REF_PHOTOS` set
+to 100, 1000 and 10000 in turn.
 
 ```sh
 FSYNC_TEST_PROFILE=e2ee FSYNC_REF_PHOTOS=1000 FSYNC_REF_RTT_MS=50 \
