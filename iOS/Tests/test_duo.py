@@ -79,12 +79,12 @@ class Capture(unittest.TestCase):
         if delay > timeout:
             raise subprocess.TimeoutExpired(cmd, timeout)
 
-    def capture(self, inner=False):
+    def capture(self, inner=False, *, wait=False):
         with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run", self.xcrun), \
                 contextlib.redirect_stderr(self.stderr):
             clock.monotonic.side_effect = lambda: self.seconds
             clock.sleep.side_effect = self.advance
-            duo.run("test", inner, self.image)
+            duo.run("test", inner, None if wait else self.image)
 
     def test_slow_queries_and_screenshot_share_one_deadline(self):
         self.query_time, self.capture_time = 14, 40
@@ -169,6 +169,40 @@ class Capture(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "confirming display"):
             self.capture()
         self.assertFalse(self.image.exists())
+
+    def test_frame_validation_must_finish_within_the_budget(self):
+        verify = duo.check_frame
+
+        def slow_read(*args):
+            verify(*args)
+            self.advance(0.2)
+
+        # Both display queries and the capture finish in 79.9 seconds.
+        self.query_time, self.capture_time = 35, 9.9
+        with patch.object(duo, "check_frame", slow_read), self.assertRaisesRegex(
+                SystemExit, "checking screenshot: validation finished after the deadline"):
+            self.capture()
+        self.assertFalse(self.image.exists())
+
+    def test_wait_for_inner_display_has_its_own_validation_deadline(self):
+        read = duo.panel
+        self.default = 3
+        self.query_time = 49.7
+
+        def slow_report(*args):
+            self.advance(delay)
+            return read(*args)
+
+        # Two queries, two reads and the half-second wait take 119.9 or 120.1s.
+        with patch.object(duo, "panel", slow_report), contextlib.redirect_stdout(io.StringIO()) as out:
+            delay = 10
+            self.capture(inner=True, wait=True)
+            self.assertIn("inner display 3 active", out.getvalue())
+            delay = 10.1
+            self.seconds = 0
+            with self.assertRaisesRegex(SystemExit, "confirming display: validation finished after the deadline"):
+                self.capture(inner=True, wait=True)
+        self.assertEqual(self.frames, [])
 
     def test_slow_confirmation_cannot_publish_or_extend_deadline(self):
         self.query_time, self.capture_time = 20, 50

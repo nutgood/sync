@@ -112,6 +112,9 @@ def run(udid, inner, output):
                 if not wait:
                     stage = "checking screenshot"
                     check_frame(shot, size)
+                # Reading the report and PNG can outlast the final xcrun.
+                if time.monotonic() > deadline:
+                    raise Retry("validation finished after the deadline")
             except Retry as error:
                 reason = f"{stage}: {error}"
                 if first is None:
