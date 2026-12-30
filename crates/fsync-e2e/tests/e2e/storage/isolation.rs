@@ -974,16 +974,8 @@ async fn moved_while_stopped(parent: bool) {
         n.published().await;
         let file = put(&n.space, &path, b"intermediate").await;
         n.device.flush().await;
-        let (landed, lose_reply) = n.env.server.pause_native_write(n.space.id().0);
-        let stop = async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), landed)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(n.external(&name).unwrap(), b"intermediate");
-            drop(lose_reply);
-        };
-        tokio::join!(native_scan(&n.env, &n.space), stop);
+        interrupt_export(&n.env, &n.space).await;
+        assert_eq!(n.external(&name).unwrap(), b"intermediate");
         let dest = if parent {
             fs::rename(n.root.join(dir), n.root.join(format!("moved-{dir}"))).unwrap();
             format!("moved-{dir}/note")
@@ -996,6 +988,7 @@ async fn moved_while_stopped(parent: bool) {
         n.write(&other, b"intermediate");
         put(&n.space, &path, b"latest").await;
         n.published().await;
+        check_native_rows(&n.env, n.space.id(), 0).await;
         let moved = n.space.node(&format!("/{dest}")).await.unwrap().unwrap();
         assert_eq!(moved.id(), file.id(), "{dest} retains its history");
         assert_eq!(moved.conflicts().await.unwrap().len(), 1);

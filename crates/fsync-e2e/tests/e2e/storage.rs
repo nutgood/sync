@@ -2483,6 +2483,23 @@ async fn check_native_rows(env: &TestEnv, id: SpaceId, writing: usize) {
     .unwrap();
 }
 
+/// Lose the next response after the bytes reach the volume. The worker
+/// signals that point before it checks the response channel. Let the scan
+/// finish, then verify both the signal and the unfinished journal entry.
+#[cfg(target_os = "linux")]
+async fn interrupt_export(env: &TestEnv, space: &fsync_client::Space) {
+    let id = space.id();
+    let (mut landed, lose_reply) = env.server.pause_native_write(id.0);
+    drop(lose_reply);
+    let status = native_scan(env, space).await;
+    assert_eq!(
+        landed.try_recv(),
+        Ok(()),
+        "expected a file write: {status:?}"
+    );
+    check_native_rows(env, id, 1).await;
+}
+
 /// A storage service can lose the response after accepting our write.
 /// A later edit, rename or deletion must not resurrect the old path or
 /// introduce an extra head. Actual changes on the mount still import.
@@ -2505,17 +2522,8 @@ async fn interrupted_exports(
         }
         let file = put(space, &path, b"intermediate").await;
         device.flush().await;
-        let (landed, lose_reply) = env.server.pause_native_write(id.0);
-        let interrupt = async {
-            tokio::time::timeout(std::time::Duration::from_secs(15), landed)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(volume.read(id, &name).await.unwrap(), b"intermediate");
-            drop(lose_reply);
-        };
-        tokio::join!(native_scan(env, space), interrupt);
-        check_native_rows(env, id, 1).await;
+        interrupt_export(env, space).await;
+        assert_eq!(volume.read(id, &name).await.unwrap(), b"intermediate");
         if change == "edit" {
             // Simulate a crash under the first journal format.
             use fsync_server::{
