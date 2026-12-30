@@ -131,9 +131,22 @@ test("an edit over the size limit can be undone without blocking the document",a
   await saved(page);
   const large="x".repeat(600_000), alert=dialog(page).getByRole("alert");
   await button(page,"Fields and list").click();
-  await field(page,"Field name").fill("Notes");
+  const name=field(page,"Field name");
+  await name.fill("k".repeat(256));
+  await expect(name).toHaveValue("k".repeat(256));
+  await expect(button(page,"Add field")).toBeDisabled();
+  await name.fill("Notes");
   await field(page,"Field value").fill(large);
   await expect(button(page,"Add field")).toBeDisabled();
+  expect((await field(page,"Field value").inputValue()).length).toBe(large.length);
+  const item=field(page,"List item");
+  await item.fill(large);
+  await expect(button(page,"Add item")).toBeDisabled();
+  expect((await item.inputValue()).length).toBe(large.length);
+  await item.fill("Tide table");
+  await item.press("Enter");
+  await expect(item).toHaveValue("");
+  await expect(dialog(page).getByText("Tide table",{exact:true})).toBeVisible();
   // Each value fits, but both don't.
   await field(page,"Field value").fill(large.slice(0,400_000));
   await button(page,"Add field").click();

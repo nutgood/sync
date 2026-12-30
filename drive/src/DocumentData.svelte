@@ -17,6 +17,15 @@
   const large = $derived(textBytes(field) > maxText);
   const largeItem = $derived(textBytes(item) > maxText);
 
+  // WebKit truncates single-line inputs at 524,288 characters before
+  // validation. Keep the whole paste, including the part over our limit.
+  function submitOnEnter(event: KeyboardEvent & { currentTarget: HTMLTextAreaElement }) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      event.currentTarget.form?.requestSubmit();
+    }
+  }
+
   async function save() {
     if (!edit || busy || !key.trim() || long || large) return;
     const name = key, content = field;
@@ -46,8 +55,9 @@
     {/each}
     {#if edit}
       <form onsubmit={e => { e.preventDefault(); void save(); }}>
-        <input aria-label="Field name" placeholder="Field name" autocomplete="off" required maxlength="255" bind:value={key}/>
-        <input aria-label="Field value" placeholder="Value" autocomplete="off" bind:value={field}/>
+        <input aria-label="Field name" placeholder="Field name" autocomplete="off" required bind:value={key}/>
+        <textarea aria-label="Field value" placeholder="Value" rows="1" autocomplete="off"
+          onkeydown={submitOnEnter} bind:value={field}></textarea>
         {#if long}<p>Field names can be up to 255 bytes.</p>{/if}
         {#if large}<p>A document can hold up to 512 KB. Shorten this value.</p>{/if}
         <Button type="submit" class="small" disabled={busy || !key.trim() || long || large}>{chosen ? "Update field" : "Add field"}</Button>
@@ -70,7 +80,8 @@
     {/each}
     {#if edit}
       <form class="row" onsubmit={e => {e.preventDefault(); void add();}}>
-        <input aria-label="List item" placeholder="New list item" autocomplete="off" required bind:value={item}/>
+        <textarea aria-label="List item" placeholder="New list item" rows="1" autocomplete="off" required
+          onkeydown={submitOnEnter} bind:value={item}></textarea>
         <IconButton label="Add item" type="submit" disabled={busy || !item.trim() || largeItem}><Plus size={18}/></IconButton>
       </form>
       {#if largeItem}<p>A document can hold up to 512 KB. Shorten this item.</p>{/if}
@@ -84,7 +95,7 @@
   .row { display:flex; align-items:center; gap:6px; min-width:0 }
   form { display:grid; gap:8px }
   form.row { flex-direction:row }
-  .data input { padding:9px 10px; font-size:13px }
+  .data input,.data textarea { padding:9px 10px; font-size:13px }
   .value,.num { color:var(--muted) }
   .num { align-self:flex-start }
   h3:not(:first-child) { border-top:1px solid var(--line); padding-top:15px; margin-top:8px }
