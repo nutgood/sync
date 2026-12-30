@@ -56,6 +56,12 @@ package final class FinderDomain {
         guard let self, self.availability?.reachable != false else { return }
         self.resolve([.serverUnreachable])
     }
+    private lazy var heldForKey = FinderRelease(pause: system.pause) { [weak self] in
+        // Unlocking explicitly already releases these. A key can also arrive
+        // through sync without the app ever entering its locked state.
+        guard let self, self.availability?.unlocked != false else { return }
+        self.resolve([.notAuthenticated])
+    }
     private var recheck = false
     private var downloads = FinderDownloads()
     private var checking: Task<Void, Never>?
@@ -139,10 +145,16 @@ package final class FinderDomain {
                         guard let self, self.requestID == request else { return }
                         self.refreshDownloads()
                     }
-                }, refused: { [weak self] in
+                }, outcome: { [weak self] result in
                     Task { @MainActor in
                         guard let self, self.requestID == request else { return }
-                        self.held.refused()
+                        switch result {
+                        case .serverUnavailable: self.held.refused()
+                        case .keyUnavailable: self.heldForKey.refused()
+                        case .succeeded:
+                            self.held.succeeded()
+                            self.heldForKey.succeeded()
+                        }
                     }
                 }) { ticket, bytes, total in
                     relay.report(ticket, bytes, total)
@@ -201,6 +213,7 @@ package final class FinderDomain {
         if next.needsEnumeration(since: availability) { notify([Item.root]) }
         availability = next
         if codes.contains(.serverUnreachable) { held.reset() }
+        if codes.contains(.notAuthenticated) { heldForKey.reset() }
         resolve(codes)
     }
 
@@ -256,6 +269,7 @@ package final class FinderDomain {
 
     private func closeChannel() {
         held.reset()
+        heldForKey.reset()
         host?.invalidate()
         host = nil
         connection?.invalidate()

@@ -1,3 +1,4 @@
+import Darwin
 import FileProvider
 import Foundation
 
@@ -17,8 +18,26 @@ package protocol DriveFinderHandshake {
 }
 
 package enum FinderWire {
+    // Foundation file operations can wrap a POSIX storage failure. Check a
+    // bounded chain, including errors that come from the extension itself.
+    package static func diskFull(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let cause = current else { break }
+            if cause.domain == NSCocoaErrorDomain && cause.code == CocoaError.Code.fileWriteOutOfSpace.rawValue {
+                return true
+            }
+            if cause.domain == NSPOSIXErrorDomain && (cause.code == Int(ENOSPC) || cause.code == Int(EDQUOT)) {
+                return true
+            }
+            current = cause.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
     package static func failure(_ error: Error) -> Error {
         if error is CancellationError { return CocoaError(.userCancelled) }
+        if diskFull(error) { return CocoaError(.fileWriteOutOfSpace) }
         let code = (error as NSError).domain
         if code == NSCocoaErrorDomain || code == NSFileProviderErrorDomain { return error }
         return NSFileProviderError(.serverUnreachable)
@@ -99,7 +118,8 @@ package struct FinderReply: Codable, Sendable {
         case "page": throw NSFileProviderError(.pageExpired)
         case "anchor": throw NSFileProviderError(.syncAnchorExpired)
         case "stale": throw NSFileProviderError(.versionNoLongerAvailable)
-        case "account": throw NSFileProviderError(.notAuthenticated)
+        case "account", "key": throw NSFileProviderError(.notAuthenticated)
+        case "diskFull": throw CocoaError(.fileWriteOutOfSpace)
         case "collision": throw NSFileProviderError(.filenameCollision)
         case "quota": throw NSFileProviderError(.insufficientQuota)
         case "cancelled": throw CocoaError(.userCancelled)

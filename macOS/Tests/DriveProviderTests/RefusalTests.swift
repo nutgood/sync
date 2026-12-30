@@ -1,3 +1,4 @@
+import Darwin
 import DriveKit
 @testable import DriveProvider
 import FileProvider
@@ -106,7 +107,14 @@ final class RefusalTests: XCTestCase {
     func testOnlyRequestsHeldBackByTheSystemAreReported() async throws {
         let worker = try Worker(executable: folder.appendingPathComponent("helper"), directory: folder)
         let refused = Counter()
-        let host = FinderHost(worker, refused: { refused.add() })
+        let keys = Counter()
+        let host = FinderHost(worker, outcome: { result in
+            switch result {
+            case .serverUnavailable: refused.add()
+            case .keyUnavailable: keys.add()
+            case .succeeded: break
+            }
+        })
         let request = try JSONEncoder().encode(FinderQuery("anchor"))
         func ask(_ ticket: String = UUID().uuidString) async -> String {
             let reply: Data = await withCheckedContinuation { c in
@@ -120,12 +128,14 @@ final class RefusalTests: XCTestCase {
             try Data(text.utf8).write(to: folder.appendingPathComponent("answer"), options: .atomic)
         }
         for (text, total) in [(#"{"anchor":"a"}"#, 0), (#"{"fault":"stale"}"#, 0), (#"{"fault":"encoding"}"#, 0),
+                              (#"{"fault":"diskFull"}"#, 0), (#"{"fault":"account"}"#, 0), (#"{"fault":"key"}"#, 0),
                               (#"{"fault":"unavailable"}"#, 1), (#"{"fault":"cancelled"}"#, 2)] {
             try answer(text)
             let reply = await ask()
             XCTAssertEqual(refused.value, total, text)
             XCTAssertEqual(reply, text)
         }
+        XCTAssertEqual(keys.value, 1)
         try Data().write(to: folder.appendingPathComponent("broken"))
         let failed = await ask()
         XCTAssertTrue(failed.contains("unavailable"))
@@ -135,6 +145,27 @@ final class RefusalTests: XCTestCase {
         XCTAssertEqual(refused.value, 4)
         host.invalidate()
         await worker.waitForExit()
+    }
+
+    func testCapacityAndKeyErrorsKeepTheirMeaning() throws {
+        for code in [ENOSPC, EDQUOT] {
+            let posix = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            let wrapped = NSError(domain: NSCocoaErrorDomain, code: CocoaError.Code.fileWriteUnknown.rawValue,
+                                  userInfo: [NSUnderlyingErrorKey: posix])
+            XCTAssertTrue(FinderWire.diskFull(posix))
+            XCTAssertTrue(FinderWire.diskFull(wrapped))
+            XCTAssertEqual((FinderWire.failure(wrapped) as? CocoaError)?.code, .fileWriteOutOfSpace)
+        }
+        XCTAssertTrue(FinderWire.diskFull(CocoaError(.fileWriteOutOfSpace)))
+        XCTAssertFalse(FinderWire.diskFull(CocoaError(.fileWriteNoPermission)))
+        let disk = try JSONDecoder().decode(FinderReply.self, from: Data(#"{"fault":"diskFull"}"#.utf8))
+        XCTAssertThrowsError(try disk.validate()) {
+            XCTAssertEqual(($0 as? CocoaError)?.code, .fileWriteOutOfSpace)
+        }
+        let key = try JSONDecoder().decode(FinderReply.self, from: Data(#"{"fault":"key"}"#.utf8))
+        XCTAssertThrowsError(try key.validate()) {
+            XCTAssertEqual(($0 as? NSFileProviderError)?.code, .notAuthenticated)
+        }
     }
 
     /// The helper has the whole file by then, Finder doesn't.

@@ -197,15 +197,22 @@ pub(crate) fn failure(e: &Error) -> Value {
     use fsync_client::Error as E;
     fault(match e {
         Error::Changed | Error::Sync(E::VersionGone) => "stale",
-        Error::Sync(E::InvalidArgument(s)) if s.contains("changed") => "stale",
-        Error::Sync(E::InvalidArgument(_)) => "collision",
+        _ if e.disk_full() => "diskFull",
+        Error::Sync(err) if err.is_name_collision() => "collision",
+        Error::Sync(E::InvalidArgument(s))
+            if s.contains("changed") || s.ends_with("not a live folder") =>
+        {
+            "stale"
+        }
+        Error::Sync(E::InvalidArgument(_)) => "invalid",
         Error::Sync(E::NotFound) => "missing",
         Error::Sync(E::Host(fsync_client::HostError::Cancelled)) => "cancelled",
         Error::Sync(E::QuotaExceeded) => "quota",
         Error::Sync(e) if e.code() == Some(&ProtoErrorCode::QuotaExceeded) => "quota",
         Error::Text(TextFault::Encoding) => "encoding",
         Error::Text(TextFault::Size) => "size",
-        Error::Sync(E::NoAccount | E::KeyUnavailable) => "account",
+        Error::Sync(E::NoAccount) => "account",
+        Error::Sync(E::KeyUnavailable) => "key",
         _ => "unavailable",
     })
 }

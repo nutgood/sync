@@ -109,6 +109,13 @@ impl From<CryptoError> for Error {
 }
 
 impl Error {
+    pub(crate) const NAME_COLLISION: &str = "an item with that name already exists";
+
+    /// The requested name is in use by another item in the destination.
+    pub fn is_name_collision(&self) -> bool {
+        matches!(self, Self::InvalidArgument(reason) if reason == Self::NAME_COLLISION)
+    }
+
     pub(crate) fn is_document_stop(&self) -> bool {
         matches!(self, Self::DocumentMemory | Self::DocumentEngine)
     }

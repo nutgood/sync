@@ -183,15 +183,20 @@ final class FinderRecoveryTests: XCTestCase {
         held.refused()
         try await wait("second release") { releases == 2 }
         XCTAssertEqual(delays.last, .seconds(4))
-        // Much later, an unrelated failure starts over.
-        held.refused(at: ContinuousClock.now + .seconds(700))
+        // No timeout resets the delay in the middle of a long transfer.
+        held.refused()
+        held.succeeded()
         try await wait("third release") { releases == 3 }
+        XCTAssertEqual(delays.last, .seconds(8))
+        // Success restarts the delay without losing a pending release.
+        held.refused()
+        try await wait("fourth release") { releases == 4 }
         XCTAssertEqual(delays.last, .seconds(2))
         // Coming back online releases everything, so nothing is left to do.
-        held.refused(at: ContinuousClock.now + .seconds(700))
+        held.refused()
         held.reset()
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertEqual(releases, 3)
+        XCTAssertEqual(releases, 4)
     }
 
     func testUnsentChangesAreAssumedUnlessTheSystemAnswers() async throws {

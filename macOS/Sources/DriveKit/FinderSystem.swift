@@ -91,7 +91,6 @@ package final class FinderRelease {
     private let release: @MainActor () -> Void
     private var retry = FinderRetry()
     private var waiting: Task<Void, Never>?
-    private var last: ContinuousClock.Instant?
 
     package init(pause: @escaping @MainActor (Duration) async throws -> Void,
                  release: @escaping @MainActor () -> Void) {
@@ -100,10 +99,8 @@ package final class FinderRelease {
     }
 
     /// Requests refused before the next release share it.
-    package func refused(at now: ContinuousClock.Instant = .now) {
+    package func refused() {
         guard waiting == nil else { return }
-        if let last, last.duration(to: now) > .seconds(600) { retry = FinderRetry() }
-        last = now
         let delay = retry.next()
         let pause = self.pause
         waiting = Task { [weak self] in
@@ -114,11 +111,14 @@ package final class FinderRelease {
         }
     }
 
+    /// A long transfer might fail twice many minutes apart. Only a
+    /// successful transfer resets the delay. Preserve any pending release.
+    package func succeeded() { retry = FinderRetry() }
+
     package func reset() {
         waiting?.cancel()
         waiting = nil
         retry = FinderRetry()
-        last = nil
     }
 }
 
@@ -128,7 +128,7 @@ package struct FinderAvailability: Equatable {
     package static let held: [NSFileProviderError.Code] = [.serverUnreachable, .notAuthenticated, .insufficientQuota]
     package let reachable: Bool
     private let revision: UInt64?
-    private let unlocked: Bool
+    package let unlocked: Bool
     private let free: UInt64?
 
     package init(_ status: Status) {

@@ -25,6 +25,8 @@ Use **Settings** to change the selection, start Drive at login, review offline f
 
 If the location is missing, install Drive in Applications and open **Set up Finder** in the sidebar or **Settings → Finder Locations**. Choose **Open Login Items & Extensions** and enable Drive under **File Providers**. Drive checks again when the setting changes and when you return to the app. If a connection error persists, choose **Try connecting again**. The app browser and offline folder work independently. Removing the location in Settings leaves the offline folder and synced locations alone.
 
+If Finder reports that the Mac is out of space, free local space before trying again. A download needs room for both a temporary copy and the file Finder will keep. If Drive reports that the account is full, free space on the server or ask the administrator to raise your quota.
+
 ### Sync a file or folder where it already lives
 
 ![Synced locations including a paused external disk](../docs/impl/drive/mac-locations.png)

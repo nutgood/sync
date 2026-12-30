@@ -202,3 +202,39 @@ fn unusable_document_text_names_its_cause_and_changes_nothing() {
         assert_eq!(saved["refetch"], false);
     });
 }
+
+#[test]
+fn finder_distinguishes_local_capacity_account_keys_and_name_conflicts() {
+    use fsync_client::{Error as E, StoreError};
+    for kind in [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::QuotaExceeded,
+    ] {
+        let local = Error::Io(kind.into());
+        assert_eq!(failure(&local), fault("diskFull"));
+        assert!(local.public().contains("on this device"));
+    }
+    let full = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+    assert_eq!(
+        failure(&Error::Index(rusqlite::Error::SqliteFailure(full, None))),
+        fault("diskFull")
+    );
+    for (error, expected) in [
+        (E::Host(fsync_client::HostError::StorageFull), "diskFull"),
+        (E::Store(StoreError::QuotaExceeded), "diskFull"),
+        (E::QuotaExceeded, "quota"),
+        (E::KeyUnavailable, "key"),
+        (E::NoAccount, "account"),
+        (E::Offline, "unavailable"),
+        (
+            E::InvalidArgument("an item with that name already exists".into()),
+            "collision",
+        ),
+        (
+            E::InvalidArgument("destination is not a live folder".into()),
+            "stale",
+        ),
+    ] {
+        assert_eq!(failure(&Error::Sync(error)), fault(expected));
+    }
+}

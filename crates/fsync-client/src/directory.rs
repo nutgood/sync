@@ -296,9 +296,7 @@ pub(crate) async fn check_target(
     if let Some(id) = st.state.lookup(parent, name).await.map_err(terr)?
         && Some(id) != except
     {
-        return Err(Error::InvalidArgument(
-            "an item with that name already exists".into(),
-        ));
+        return Err(Error::InvalidArgument(Error::NAME_COLLISION.into()));
     }
     Ok(())
 }
@@ -456,9 +454,7 @@ impl Node {
                         .map_err(terr)?
                         .is_some()
                 {
-                    return Err(Error::InvalidArgument(
-                        "an item with that name already exists".into(),
-                    ));
+                    return Err(Error::InvalidArgument(Error::NAME_COLLISION.into()));
                 }
             }
         }

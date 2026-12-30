@@ -16,16 +16,20 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
     private let progress: @Sendable (String, Int64, Int64) -> Void
 
     private let changed: @Sendable () -> Void
-    private let refused: @Sendable () -> Void
-    /// `refused` runs after a reply that makes the system hold a request back
-    /// although nobody cancelled it.
+    package enum Outcome: Sendable {
+        case serverUnavailable, keyUnavailable, succeeded
+    }
+
+    private let outcome: @Sendable (Outcome) -> Void
+    /// Report transient refusals that can stall the system and successes
+    /// that allow a new failure to start with a short delay.
     package init(_ worker: Worker, changed: @escaping @Sendable () -> Void = {},
-                 refused: @escaping @Sendable () -> Void = {},
+                 outcome: @escaping @Sendable (Outcome) -> Void = { _ in },
                  progress: @escaping @Sendable (String, Int64, Int64) -> Void = { _, _, _ in }) {
         self.worker = worker
         self.progress = progress
         self.changed = changed
-        self.refused = refused
+        self.outcome = outcome
     }
 
     package func materializedItemsChanged() {
@@ -78,12 +82,20 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
                     }
                     reply(try JSONEncoder().encode(answer))
                     // Pausing Drive cancels requests the system still wants.
-                    if answer.fault == "unavailable" || (answer.fault == "cancelled" && !Task.isCancelled) { refused() }
+                    switch answer.fault {
+                    case "unavailable": outcome(.serverUnavailable)
+                    case "cancelled" where !Task.isCancelled: outcome(.serverUnavailable)
+                    case "key": outcome(.keyUnavailable)
+                    case nil where query.downloads || query.changesTree: outcome(.succeeded)
+                    default: break
+                    }
                 } catch is CancellationError {
                     reply(Data(#"{"fault":"cancelled"}"#.utf8))
+                } catch where FinderWire.diskFull(error) {
+                    reply(Data(#"{"fault":"diskFull"}"#.utf8))
                 } catch {
                     reply(failed)
-                    refused()
+                    outcome(.serverUnavailable)
                 }
             }
             jobs[ticket] = Job(task: task, saves: query.changesTree)
@@ -91,7 +103,7 @@ package final class FinderHost: NSObject, DriveFinderHost, @unchecked Sendable {
         }
         if !accepted {
             reply(failed)
-            refused()
+            outcome(.serverUnavailable)
         }
     }
 

@@ -56,10 +56,31 @@ enum Error {
 const FULL: &str = "Your Drive is full. Free up space or cancel the blocked upload.";
 
 impl Error {
+    fn disk_full(&self) -> bool {
+        use fsync_client::{Error as E, HostError, StoreError};
+        use fsync_client_native::NativeError;
+        match self {
+            Self::Io(e) => matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            ),
+            Self::Index(e) => e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            Self::Native(NativeError::Store(StoreError::QuotaExceeded)) => true,
+            Self::Sync(e) | Self::Native(NativeError::Client(e)) => matches!(
+                e,
+                E::Host(HostError::StorageFull) | E::Store(StoreError::QuotaExceeded)
+            ),
+            _ => false,
+        }
+    }
+
     // SDK errors can include a URL, a server response or a local path. Only
     // send the UI text intended for the person operating this computer.
     fn public(&self) -> String {
         use fsync_client::Error as E;
+        if self.disk_full() {
+            return "Free up space on this device and try again.".into();
+        }
         match self {
             Self::Sync(E::Offline) | Self::Network => "Drive is offline. Changes are kept on this device.".into(),
             Self::Sync(E::InvalidArgument(reason)) => reason.clone(),
