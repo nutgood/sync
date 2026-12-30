@@ -29,6 +29,12 @@ struct Published {
     digest: Digest,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct Pending {
+    version: VersionId,
+    digest: Digest,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Item {
     tag: NodeTag,
@@ -36,6 +42,26 @@ struct Item {
     version: VersionId,
     manifest: ManifestId,
     issued: Option<Published>,
+    /// An interrupted conditional write leaves either issued or pending
+    /// on disk. An inventory only changes the desired version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
+}
+
+impl Item {
+    fn recognized(&self, digest: &Digest) -> Checked<VersionId> {
+        self.issued
+            .as_ref()
+            .filter(|p| &p.digest == digest)
+            .map(|p| p.version)
+            .or_else(|| {
+                self.pending
+                    .as_ref()
+                    .filter(|p| &p.digest == digest)
+                    .map(|p| p.version)
+            })
+            .ok_or(Failure::Protection)
+    }
 }
 
 pub(crate) fn requested(
@@ -139,7 +165,9 @@ pub(crate) async fn accept(
                 .and_then(|v| v.manifest_id)
                 .ok_or_else(|| ApiError::invalid("inventory version is not a current file"))?;
             let id = key(&space, &file.tag);
-            let issued = get::<Item>(tx, ITEM, &id)?.and_then(|item| item.issued);
+            let (issued, pending) = get::<Item>(tx, ITEM, &id)?
+                .map(|item| (item.issued, item.pending))
+                .unwrap_or_default();
             put(
                 tx,
                 ITEM,
@@ -150,6 +178,7 @@ pub(crate) async fn accept(
                     version: file.version,
                     manifest: ManifestId(manifest),
                     issued,
+                    pending,
                 },
             )?;
         }
@@ -199,7 +228,7 @@ pub(super) fn issued(
         .issued
         .filter(|p| p.version == item.version && !p.external.folder)
         .ok_or_else(|| invalid("missing protected file receipt"))?;
-    if item.seq != seq || row != [ITEM, &key(space, &item.tag)].concat() {
+    if item.pending.is_some() || item.seq != seq || row != [ITEM, &key(space, &item.tag)].concat() {
         return Err(invalid("stale protected file receipt"));
     }
     Ok((format!("{}.fsync", item.tag), issued.digest))
@@ -280,23 +309,49 @@ async fn package(lease: &Lease, item: &Item, scratch: &std::path::Path) -> Check
     Ok(stage)
 }
 
+async fn prepare(
+    lease: &Lease,
+    seq: u64,
+    item: &Item,
+    prior: Option<Published>,
+    digest: Digest,
+) -> Checked<()> {
+    let space = lease.space;
+    let id = key(&space, &item.tag);
+    let version = item.version;
+    lease
+        .prepare(move |tx| {
+            if head(tx, &space)? != Some(seq) {
+                return Err(Failure::Changed);
+            }
+            let mut current = get::<Item>(tx, ITEM, &id)?.ok_or(Failure::Changed)?;
+            if current.seq != seq || current.version != version {
+                return Err(Failure::Changed);
+            }
+            // Promote a recovered write before starting the next one. A second
+            // interruption must not erase the receipt for what is on disk.
+            current.issued = prior.clone();
+            current.pending = Some(Pending { version, digest });
+            put(tx, ITEM, &id, &current)?;
+            Ok(())
+        })
+        .await
+}
+
 async fn ack(lease: &Lease, seq: u64, tag: NodeTag, next: Option<Published>) -> Checked<()> {
     let space = lease.space;
     lease
         .commit(move |tx| {
-            if head(tx, &space)? != Some(seq) {
-                return Err(Failure::Changed);
-            }
             let id = key(&space, &tag);
             let mut item = get::<Item>(tx, ITEM, &id)?.ok_or(Failure::Changed)?;
             if let Some(v) = &next {
-                if item.seq != seq || item.version != v.version {
-                    return Err(Failure::Changed);
-                }
+                // The lease still identifies the writer. Record what landed
+                // without changing the version requested by a newer inventory.
                 item.issued = Some(v.clone());
+                item.pending = None;
                 put(tx, ITEM, &id, &item)?;
             } else {
-                if item.seq == seq {
+                if item.seq >= seq || head(tx, &space)? != Some(seq) {
                     return Err(Failure::Changed);
                 }
                 tx.delete(Table::Host, &[ITEM, &id].concat())?;
@@ -316,20 +371,28 @@ async fn reconcile(
     let path = format!("{}.fsync", item.tag);
     let existing = paths.get(&path);
     if item.seq != seq {
-        if let (Some(current), Some(issued)) = (existing, item.issued.as_ref()) {
-            if *current != issued.external
-                && tree.read(&path, current).await?.digest != issued.digest
-            {
+        if let Some(current) = existing
+            && (item.issued.is_some() || item.pending.is_some())
+        {
+            if current.folder {
                 return Err(Failure::Protection);
             }
+            let digest =
+                if let Some(issued) = item.issued.as_ref().filter(|p| *current == p.external) {
+                    issued.digest
+                } else {
+                    let actual = tree.read(&path, current).await?.digest;
+                    item.recognized(&actual)?;
+                    actual
+                };
             lease.fence().await?;
-            tree.change(&path, Some((current, issued.digest)), None)
-                .await?;
+            tree.change(&path, Some((current, digest)), None).await?;
             paths.remove(&path);
         }
         return ack(lease, seq, item.tag, None).await;
     }
     if let (Some(ext), Some(prior)) = (existing, item.issued.as_ref())
+        && item.pending.is_none()
         && item.version == prior.version
         && *ext == prior.external
     {
@@ -355,18 +418,22 @@ async fn reconcile(
             )
             .await;
         }
-        if !item.issued.as_ref().is_some_and(|p| p.digest == actual) {
-            return Err(Failure::Protection);
-        }
-        Some((ext, actual))
+        Some(Published {
+            version: item.recognized(&actual)?,
+            external: ext.clone(),
+            digest: actual,
+        })
     } else {
         None
     };
-    lease.fence().await?;
+    prepare(lease, seq, &item, expected.clone(), data.digest).await?;
+    let base = expected.as_ref().map(|p| (&p.external, p.digest));
     let revision = tree
-        .change(&path, expected, Some(&data))
+        .change(&path, base, Some(&data))
         .await?
         .ok_or(Failure::Changed)?;
+    #[cfg(feature = "testing")]
+    lease.after_write().await?;
     paths.insert(path, revision.clone());
     ack(
         lease,
@@ -416,7 +483,7 @@ pub(super) async fn publish(lease: &Lease) -> Checked<reconcile::Scan> {
             let path = format!("{}.fsync", item.tag);
             let result = if problems.covers(&path) {
                 Err(Failure::Protection)
-            } else if item.issued.is_some()
+            } else if (item.issued.is_some() || item.pending.is_some())
                 && !files.contains_key(&path)
                 && first.unsettled.contains("")
             {

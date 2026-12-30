@@ -2643,6 +2643,116 @@ async fn native_vault(mut opts: TestOptions, mount: Option<Mounted>) {
 }
 
 #[cfg(target_os = "linux")]
+/// A newer inventory must not turn a successful conditional write into
+/// an outside modification. A lost write reply has the same disk state.
+#[test]
+fn native_sealed_save_overlaps_another_change() {
+    use fsync_client::Publication;
+    run_local(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = TestOptions::default();
+        let disk = native_peer::Volume::for_options(&opts, disk_root(&dir, None));
+        pool_config(&mut opts, &dir, "native", None);
+        let env = TestEnv::start(opts).await;
+        let owner = env
+            .account(
+                &env.person("save@example.org"),
+                "Desktop",
+                DeviceOpts::http_only(),
+            )
+            .await;
+        let space = owner
+            .sync
+            .home("Vault", Confidentiality::E2ee)
+            .await
+            .unwrap();
+        let id = space.id();
+        for (index, (remove, lost)) in [(false, false), (true, false), (false, true), (true, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("/Item {index}.txt");
+            let file = put(&space, &path, b"base").await;
+            owner.flush().await;
+            published(&env, &space).await;
+            let name = file.protected_filename().unwrap();
+            let old = disk.read(id, &name).await.unwrap();
+
+            let file = put(&space, &path, b"intermediate").await;
+            owner.flush().await;
+            let (landed, release) = env.server.pause_native_write(id.0);
+            let change = async {
+                tokio::time::timeout(std::time::Duration::from_secs(15), landed)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(disk.read(id, &name).await.unwrap(), old);
+                if remove {
+                    file.delete().await.unwrap();
+                } else {
+                    put(&space, &path, b"latest").await;
+                }
+                owner.flush().await;
+                space.storage_status().await.unwrap();
+                if lost {
+                    drop(release);
+                } else {
+                    release.send(()).unwrap();
+                }
+            };
+            tokio::join!(native_scan(&env, &space), change);
+            let status = published(&env, &space).await;
+            assert_eq!(status.issue_count, 0);
+            let current = disk.read(id, &name).await;
+            if remove {
+                assert!(current.is_none());
+            } else {
+                let mut contents = Vec::new();
+                file.read_protected_to(&current.unwrap(), &mut contents)
+                    .await
+                    .unwrap();
+                assert_eq!(contents, b"latest");
+            }
+        }
+
+        // An interrupted first publication has no earlier receipt. Only
+        // the staged bytes should be recognized, even after a new edit.
+        let path = "/New.txt";
+        let file = put(&space, path, b"initial").await;
+        owner.flush().await;
+        let name = file.protected_filename().unwrap();
+        let (landed, release) = env.server.pause_native_write(id.0);
+        let change = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), landed)
+                .await
+                .unwrap()
+                .unwrap();
+            let original = disk.read(id, &name).await.unwrap();
+            put(&space, path, b"new").await;
+            owner.flush().await;
+            space.storage_status().await.unwrap();
+            drop(release);
+            original
+        };
+        let (_, original) = tokio::join!(native_scan(&env, &space), change);
+        let foreign = b"changed outside Sync".to_vec();
+        disk.write(id, &name, Some(foreign.clone())).await;
+        let damaged = native_scan(&env, &space).await;
+        assert_eq!(damaged.state, Publication::Failed);
+        assert_eq!(damaged.issues[0].path, name);
+        assert_eq!(disk.read(id, &name).await, Some(foreign));
+
+        disk.write(id, &name, Some(original)).await;
+        assert_eq!(published(&env, &space).await.issue_count, 0);
+        let mut contents = Vec::new();
+        file.read_protected_to(&disk.read(id, &name).await.unwrap(), &mut contents)
+            .await
+            .unwrap();
+        assert_eq!(contents, b"new");
+    });
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn native_e2ee_disk() {
     run_local(native_vault(TestOptions::default(), None));

@@ -35,6 +35,8 @@ pub(in crate::pools) struct Passes {
     active: watch::Sender<BTreeMap<Space, Volume>>,
     /// The longest pause between checks of a small unchanged tree.
     idle_ms: Ms,
+    #[cfg(feature = "testing")]
+    after_write: std::sync::Mutex<BTreeMap<Space, AfterWrite>>,
     /// Lets a test stop the blocking thread of a space like a hung mount.
     #[cfg(test)]
     hung: (
@@ -48,9 +50,66 @@ impl Passes {
         Self {
             active: watch::Sender::default(),
             idle_ms,
+            #[cfg(feature = "testing")]
+            after_write: Default::default(),
             #[cfg(test)]
             hung: Default::default(),
         }
+    }
+}
+
+#[cfg(feature = "testing")]
+struct AfterWrite {
+    landed: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "testing")]
+impl crate::testing::TestServer {
+    /// Pause the next external file write after its bytes land but before
+    /// its receipt. Drop the second sender to simulate losing the reply.
+    pub fn pause_native_write(
+        &self,
+        space: [u8; 16],
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (landed, ready) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let prior = self
+            .server()
+            .state()
+            .pools
+            .passes
+            .after_write
+            .lock()
+            .unwrap()
+            .insert(space, AfterWrite { landed, resume });
+        assert!(prior.is_none());
+        (ready, release)
+    }
+}
+
+#[cfg(feature = "testing")]
+impl Lease {
+    pub(super) async fn after_write(&self) -> Checked<()> {
+        let pause = self
+            .st
+            .pools
+            .passes
+            .after_write
+            .lock()
+            .unwrap()
+            .remove(&self.space);
+        if let Some(pause) = pause {
+            let _ = pause.landed.send(());
+            tokio::time::timeout(Duration::from_secs(20), pause.resume)
+                .await
+                .map_err(|_| Failure::Stopped)?
+                .map_err(|_| Failure::Changed)?;
+        }
+        Ok(())
     }
 }
 
@@ -465,13 +524,24 @@ impl Lease {
     /// Checked before each external or signed change. Shutdown ends a pass
     /// here, between a completed change and the next one.
     pub async fn fence(&self) -> Checked<()> {
+        self.prepare(|_| Ok(())).await
+    }
+
+    /// Record the intended external write in the existing lease check.
+    pub(super) async fn prepare(
+        &self,
+        f: impl FnMut(&mut dyn WriteTx) -> Checked<()> + Send + 'static,
+    ) -> Checked<()> {
         if self.stopping() {
             return Err(Failure::Lease);
         }
-        self.renew().await
+        self.renew(f).await
     }
 
-    async fn renew(&self) -> Checked<()> {
+    async fn renew(
+        &self,
+        mut f: impl FnMut(&mut dyn WriteTx) -> Checked<()> + Send + 'static,
+    ) -> Checked<()> {
         let lease = self.clone();
         let now = lease.st.now_ms();
         run_write(self.st.meta.clone(), move |tx| {
@@ -481,7 +551,7 @@ impl Lease {
             if state.due.is_some_and(|time| time <= now + LEASE_MS / 2) {
                 state.schedule(tx, &lease.space, Some(now + LEASE_MS))?;
             }
-            Ok(())
+            f(tx)
         })
         .await
     }
@@ -638,7 +708,7 @@ async fn process(lease: Lease, slot: Arc<Slot>) -> ApiResult<()> {
         tokio::select! {
             finished = &mut work => break finished.unwrap_or(Err(Failure::Unavailable)),
             _ = tokio::time::sleep(Duration::from_millis(interval)) => {
-                interval = match lease.renew().await {
+                interval = match lease.renew(|_| Ok(())).await {
                     Ok(()) => LEASE_MS as u64 / 3,
                     Err(e @ Failure::Lease) => {
                         // The blocking code checks the same token before each

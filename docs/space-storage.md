@@ -540,9 +540,12 @@ A retry after a lost receipt can carry the same request. The server
 keeps asking for the list until it has every page for the current head.
 Each regular file is represented by one `<tag>.fsync` object, without its
 name or parent path. Copying or backing up those objects is supported.
-Edit through an authorized client. Unknown modifications to an existing
-protected object stop its replacement. Other files continue. Keep the damaged copy and restore the
-correct object. Retain the original Sync metadata and account keys for
+Edit through an authorized client. Before it writes a file, Sync records
+which bytes it expects to find after the write. If the server stops or
+loses the reply, it can recognize either the previous copy or the new
+one and finish the update. If it finds other contents, it leaves that
+file alone and continues with the rest. Keep the damaged copy and restore
+the correct object. Retain the original Sync metadata and account keys for
 recovery.
 
 Both native layouts leave collaborative records, application streams and
