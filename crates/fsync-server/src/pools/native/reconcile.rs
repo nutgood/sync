@@ -1040,6 +1040,17 @@ impl Pass<'_> {
                 continue;
             }
             let external = match self.disk.get(path) {
+                // A refusal or crash before the atomic switch. If the
+                // intended digest was already there, the version or node
+                // alone may have changed and still needs a receipt.
+                Some(ext)
+                    if self
+                        .previous
+                        .get(path)
+                        .is_some_and(|r| &r.external == ext && r.digest != intent.digest) =>
+                {
+                    Ok(None)
+                }
                 Some(ext) if !ext.folder => self
                     .tree
                     .read(path, ext)
@@ -1096,11 +1107,19 @@ impl Pass<'_> {
                 digest: bytes.digest,
             })
             .await?;
-        let external = self
-            .tree
-            .change(path, expected, Some(&bytes))
-            .await?
-            .ok_or(Failure::Changed)?;
+        let external = match self.tree.change(path, expected, Some(&bytes)).await {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return Err(Failure::Changed),
+            // These refusals occur while preparing the private stage,
+            // before changing the visible path. Other errors may have
+            // lost a reply and must retain the intent.
+            #[cfg(target_os = "linux")]
+            Err(why @ (Failure::Ownership | Failure::Permissions)) => {
+                self.lease.abandon_export(path).await?;
+                return Err(why);
+            }
+            Err(why) => return Err(why),
+        };
         #[cfg(feature = "testing")]
         self.lease.after_write().await?;
         Ok(Receipt {

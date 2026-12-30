@@ -2220,6 +2220,38 @@ async fn empty_bucket_folder(
 /// A later edit, rename or deletion must not resurrect the old path or
 /// introduce an extra head. Actual changes on the mount still import.
 #[cfg(target_os = "linux")]
+async fn check_native_rows(env: &TestEnv, id: SpaceId, writing: usize) {
+    use fsync_server::store::{Dir, KeyRange, Table};
+    run_read(env.server.server().state().meta.clone(), move |tx| {
+        // Servers released before the export journal decode every
+        // native/path row as a receipt, including during a rolling update.
+        let prefix = [b"native/path/1/".as_slice(), &id.0].concat();
+        for (key, _) in tx.scan(
+            Table::Host,
+            KeyRange::prefix(&prefix, &mut Vec::new()),
+            256,
+            Dir::Asc,
+        )? {
+            assert_eq!(
+                key.len(),
+                prefix.len() + 32,
+                "unexpected row beside a receipt"
+            );
+        }
+        let prefix = [b"native/writing/1/".as_slice(), &id.0].concat();
+        let rows = tx.scan(
+            Table::Host,
+            KeyRange::prefix(&prefix, &mut Vec::new()),
+            256,
+            Dir::Asc,
+        )?;
+        assert_eq!(rows.len(), writing);
+        Ok::<_, StoreError>(())
+    })
+    .await
+    .unwrap();
+}
+
 async fn interrupted_exports(
     env: &TestEnv,
     space: &fsync_client::Space,
@@ -2248,6 +2280,36 @@ async fn interrupted_exports(
             drop(lose_reply);
         };
         tokio::join!(native_scan(env, space), interrupt);
+        check_native_rows(env, id, 1).await;
+        if change == "edit" {
+            // Simulate a crash under the first journal format.
+            use fsync_server::{
+                run_write,
+                store::{Dir, KeyRange, Table},
+            };
+            run_write(env.server.server().state().meta.clone(), move |tx| {
+                let prefix = [b"native/writing/1/".as_slice(), &id.0].concat();
+                let mut rows = tx.scan(
+                    Table::Host,
+                    KeyRange::prefix(&prefix, &mut Vec::new()),
+                    2,
+                    Dir::Asc,
+                )?;
+                let (key, value) = rows.pop().unwrap();
+                let old = [
+                    b"native/path/1/".as_slice(),
+                    &id.0,
+                    &key[prefix.len()..],
+                    b"/writing",
+                ]
+                .concat();
+                tx.put(Table::Host, &old, &value)?;
+                tx.delete(Table::Host, &key)?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        }
         assert!(restored_tree(env, id, None).await.is_err());
         match change {
             "delete" => file.delete().await.unwrap(),
@@ -2260,6 +2322,7 @@ async fn interrupted_exports(
         device.flush().await;
         published(env, space).await;
         device.flush().await;
+        check_native_rows(env, id, 0).await;
         if matches!(change, "delete" | "rename") {
             assert!(volume.read(id, &name).await.is_none(), "{change}");
             assert!(space.node(&path).await.unwrap().is_none(), "{change}");

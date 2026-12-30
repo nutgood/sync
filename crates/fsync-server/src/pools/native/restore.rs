@@ -58,6 +58,18 @@ fn baseline(
     {
         return Err(invalid("incomplete publication inventory"));
     }
+    let prefix = [receipts::WRITING, space].concat();
+    if !tx
+        .scan(
+            Table::Host,
+            KeyRange::prefix(&prefix, &mut Vec::new()),
+            1,
+            Dir::Asc,
+        )?
+        .is_empty()
+    {
+        return Err(invalid("unfinished native write"));
+    }
     match (source, adoption::binding(tx, space)?) {
         (None, None) => {}
         (Some(root), Some(bound))
@@ -197,7 +209,7 @@ async fn review(
                 let (path, digest) = protected::issued(&space, base.revision, &k, &value)?;
                 (path, false, digest)
             } else {
-                if receipts::is_writing(&k) {
+                if receipts::old_intent(&k) {
                     return Err(invalid("unfinished native write"));
                 }
                 let r: receipts::Receipt = decode_row(Table::Host, &value)?;

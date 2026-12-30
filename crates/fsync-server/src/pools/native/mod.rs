@@ -507,7 +507,7 @@ pub(crate) fn deleted(tx: &mut (impl WriteTx + ?Sized), space: &Space) -> Result
 fn clear_index(tx: &mut dyn WriteTx, space: &Space) -> Result<(), StoreError> {
     tx.delete(Table::Host, &[protected::INDEX, space].concat())?;
     tx.delete(Table::Host, &[ISSUES, space].concat())?;
-    for kind in [protected::ITEM, receipts::RECEIPT] {
+    for kind in [protected::ITEM, receipts::RECEIPT, receipts::WRITING] {
         let prefix = [kind, space].concat();
         tx.delete_range(Table::Host, KeyRange::prefix(&prefix, &mut Vec::new()))?;
     }

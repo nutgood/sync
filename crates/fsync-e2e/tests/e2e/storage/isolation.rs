@@ -508,6 +508,7 @@ async fn irreplaceable(n: Native) {
             assert!(issue.reason.contains(want), "{issue:?}");
         }
         assert_eq!(status.published, before.published, "still the last one");
+        check_native_rows(&n.env, n.space.id(), 0).await;
         assert_eq!(n.external("z.txt").unwrap(), b"from Drive");
         assert_eq!(n.external("new.txt").unwrap(), b"old.txt");
         assert!(n.external("old.txt").is_none() && n.external("gone.txt").is_none());
