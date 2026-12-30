@@ -773,6 +773,21 @@ async fn flush_all_settled(inner: &Inner, retries: &mut FlushRetries) -> Result<
 /// `Sync::flush` (C-3.1): drives catch-up and the outbox until every followed space is
 /// caught up with the position read at call time and the outbox is empty or blocked.
 pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
+    let result = flush_inner(inner).await;
+    // HTTP can fail before the live socket notices a disconnect. This
+    // includes the first space listing, before we even reach the outbox.
+    if matches!(result, Err(Error::Offline)) && inner.status.borrow().online {
+        inner.set_online(false);
+        // Ask a live session to check once on the transition. If it also
+        // fails, the loop's normal reconnect backoff takes over.
+        if inner.status.borrow().realtime {
+            inner.wake(Wake::Refresh);
+        }
+    }
+    result
+}
+
+async fn flush_inner(inner: &Inner) -> Result<(), Error> {
     crate::objects::reap(inner).await?;
     if inner.ready_identity().is_err() {
         return Ok(());
@@ -787,7 +802,10 @@ pub(crate) async fn flush(inner: &Inner) -> Result<(), Error> {
     // backoff. Do this only on the transition, never on every manual flush.
     if !inner.status.borrow().online {
         inner.set_online(true);
-        if inner.config.policy.use_realtime && inner.wake_rx.borrow().is_none() {
+        if inner.config.policy.use_realtime
+            && !inner.status.borrow().realtime
+            && inner.wake_rx.borrow().is_none()
+        {
             inner.wake(Wake::Refresh);
         }
     }
@@ -1134,7 +1152,6 @@ async fn session(
     let Some(Connected { rt, mut expires_ms }) = channel else {
         return Ok(true);
     };
-    inner.set_online(true);
     inner.update_status(|s| s.realtime = true);
     let r = realtime_body(inner, &rt, wake_rx, backoff, &mut expires_ms).await;
     inner.live.disconnect(inner);
@@ -1667,7 +1684,6 @@ async fn poll_session(
     retry_live: bool,
     pulls: resume::Pulls<'_>,
 ) -> Result<Option<Connected>, Error> {
-    inner.set_online(true);
     backoff.reset();
     // One slot is enough. A request during a flush asks for one more pass.
     let (flush, requests) = futures::channel::mpsc::channel(0);
@@ -2140,6 +2156,33 @@ mod flush_tests {
             );
         }
         assert_eq!(srv.clock.now.get(), before + 2_000);
+    }
+
+    #[test]
+    fn a_failed_foreground_sync_corrects_a_stale_live_status_and_wakes_once() {
+        let (srv, sync, _space) = setup("outage@example.org");
+        let mut rx = sync.inner.wake_rx.borrow_mut().take().unwrap();
+        while rx.try_recv().is_ok() {}
+        let sync = &sync;
+        block_on(resume::run(&sync.inner, |mut pulls| async move {
+            // Lose HTTP before the socket reports the disconnect. A second
+            // manual check must not queue another automatic attempt.
+            sync.inner.update_status(|s| s.realtime = true);
+            assert!(sync.status().online);
+            srv.set_break_after(|r| r.url.contains("/v1/spaces?"));
+            for _ in 0..2 {
+                assert!(matches!(sync.flush().await, Err(Error::Offline)));
+                assert!(!sync.status().online);
+            }
+            srv.set_break_after(|_| false);
+            let wake = rx.try_recv().unwrap();
+            assert_eq!(wake, Wake::Refresh);
+            pulls.on_wake(wake).await?;
+            assert!(sync.status().online);
+            assert!(rx.try_recv().is_err());
+            Ok(())
+        }))
+        .unwrap();
     }
 
     #[test]

@@ -530,3 +530,45 @@ test("a stalled disk save leaves other tabs downloading, and closing the save di
   await page.evaluate(()=>window.dispatchEvent(new Event("resumeOutput")));
   await expect(page.getByRole("alert")).toContainText("The disk was removed.");
 });
+
+test("a failed check after returning to Drive updates the badge even with a live socket",async({page,drive})=>{
+  await inspectWorker(page);
+  await register(page,drive.setup,"cliff");
+  await sync(page);
+  await expect(page.locator(".storage")).not.toContainText("Checking space");
+  const status=page.locator("#sync-status");
+  const check=button(page,"Sync now");
+  await expect(status).toHaveText("Synced");
+  await button(page,"Sync details").click();
+  await expect(dialog(page).getByText("Connected",{exact:true})).toBeVisible();
+  await button(page,"Close").click();
+  // Only HTTP has failed. The browser hasn't noticed a network change
+  // and the worker has not seen the live socket close.
+  const outage=await page.workers()[0].evaluateHandle(()=>{
+    const fetch=globalThis.fetch;
+    const probe={failed:0,restore:()=>{globalThis.fetch=fetch;}};
+    globalThis.fetch=async(input)=>{
+      const url=new URL(input instanceof Request?input.url:input);
+      if (url.pathname.endsWith("/spaces")) probe.failed++;
+      throw new TypeError("Network unavailable");
+    };
+    return probe;
+  });
+  try {
+    await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+    await expect.poll(()=>outage.evaluate(s=>s.failed)).toBeGreaterThan(0);
+    await expect(check).toBeEnabled();
+    await expect(status).toHaveText("Offline");
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await check.click();
+    const alert=page.getByRole("alert");
+    await expect(alert).toContainText("Could not reach the drive");
+    const checks=await outage.evaluate(s=>s.failed);
+    await expect.poll(()=>outage.evaluate(s=>s.failed),{timeout:10_000}).toBeGreaterThan(checks);
+    await expect(status).toHaveText("Offline");
+    await expect(alert).toContainText("Could not reach the drive");
+  } finally {await outage.evaluate(s=>s.restore());}
+  await page.evaluate(()=>document.dispatchEvent(new Event("visibilitychange")));
+  await expect(status).toHaveText("Synced");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});

@@ -830,6 +830,48 @@ async fn drive(worker: &mut (impl Future + Unpin), stop: impl Fn() -> bool) {
 }
 
 #[test]
+fn a_live_handshake_does_not_hide_a_failed_http_check() {
+    let srv = server();
+    srv.enable_realtime();
+    let host = crate::Host::new(srv.clone(), CountingStore::default(), srv.clock.clone())
+        .with_id_tokens(TestIdTokens::new("reconnect@example.org"));
+    let mut cfg = config("laptop");
+    cfg.policy.use_realtime = true;
+    let sync = block_on(crate::Sync::open(cfg, host)).unwrap();
+    signed_up(&sync);
+    block_on(sync.create_space("files")).unwrap();
+    block_on(async {
+        let mut worker = sync.run();
+        drive(&mut worker, || !srv.state.borrow().subscriptions.is_empty()).await;
+        assert!(sync.status().online && sync.status().realtime);
+        srv.set_break_after(|r| r.url.contains("/v1/spaces?"));
+        match select(Box::pin(sync.flush()), &mut worker).await {
+            Either::Left((Err(Error::Offline), _)) => {}
+            _ => panic!("expected the foreground check to go offline"),
+        }
+        let mut events = sync.events();
+        let start = srv.rt_connects();
+        for attempt in 0..3 {
+            let before = srv.clock.now.get();
+            drive(&mut worker, || srv.rt_connects() > start + attempt).await;
+            assert!(srv.clock.now.get() - before >= crate::retry::delay(attempt, 0));
+            while let Some(event) = events.try_next() {
+                if let Event::StatusChanged(status) = event {
+                    assert!(!status.online, "HTTP is still unavailable");
+                }
+            }
+        }
+        srv.set_break_after(|_| false);
+        drive(&mut worker, || {
+            sync.status().online && sync.status().realtime
+        })
+        .await;
+        sync.shutdown();
+        worker.await.unwrap();
+    });
+}
+
+#[test]
 fn a_full_disk_pauses_the_loop_and_keeps_queued_edits() {
     full_disk(false);
 }

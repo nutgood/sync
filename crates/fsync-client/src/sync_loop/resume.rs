@@ -71,7 +71,11 @@ pub(super) struct Pulls<'a> {
 
 pub(super) async fn list(inner: &Inner) -> Result<Vec<SpaceSummary>, Error> {
     crate::resume_creates(inner, None).await?;
-    list_for_sync(inner, true).await
+    // Even a fresh socket can open while HTTP is down. Both transports
+    // must reach the space list before declaring the client online.
+    let spaces = list_for_sync(inner, true).await?;
+    inner.set_online(true);
+    Ok(spaces)
 }
 
 fn retry_space(e: &Error) -> bool {
