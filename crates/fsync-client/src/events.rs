@@ -14,6 +14,9 @@ use crate::error::TamperReport;
 /// Overall status (C-3.9).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// When a pending account reset takes effect, in Unix milliseconds. An
+    /// enrolled device can still sync and cancel the reset before this time.
+    pub reset_at_ms: Option<u64>,
     /// The server answered the last request.
     pub online: bool,
     /// The realtime channel is connected.

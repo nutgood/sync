@@ -650,20 +650,28 @@ fn cancelled_reset_keeps_other_devices() {
             let s = write_hello(&a, "notes", b"kept").await;
             let ready = a.sync.account_status();
             let account = a.account().0;
-            b.sync.recovery().start_reset().await.expect("start");
+            let reset = b.sync.recovery().start_reset().await.expect("start");
             a.wait_event(|e| matches!(e, Event::ResetStarted { .. }))
                 .await;
             assert!(matches!(
                 a.sync.account_status(),
                 AccountStatus::Reset { .. }
             ));
+            let at = Some(reset.effective_at.0 * 1000);
+            assert_eq!(b.sync.status().reset_at_ms, at);
+            assert_eq!(a.sync.device_status(), ready);
+            assert_eq!(a.sync.status().reset_at_ms, at);
+            assert!(!a.sync.devices().removed().await.unwrap());
+            a.sync.flush().await.unwrap();
             if !heard {
                 a.net.set_offline(true);
             }
             b.sync.recovery().cancel_reset().await.expect("cancel");
+            assert_eq!(b.sync.status().reset_at_ms, None);
             if heard {
                 eventually(&[], "A hears of the cancellation", || async {
-                    (a.sync.account_status() == ready).then_some(())
+                    (a.sync.account_status() == ready && a.sync.status().reset_at_ms.is_none())
+                        .then_some(())
                 })
                 .await;
             }

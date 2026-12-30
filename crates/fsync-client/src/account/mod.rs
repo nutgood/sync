@@ -454,7 +454,7 @@ pub(crate) async fn wipe_identity(inner: &Inner) -> Result<(), Error> {
     *inner.identity_rec.borrow_mut() = None;
     *inner.enrollment.borrow_mut() = None;
     *inner.master_pending.borrow_mut() = None;
-    *inner.reset_at_ms.borrow_mut() = None;
+    inner.status.borrow_mut().reset_at_ms = None;
     inner.api.sessions.set_creds(None);
     inner.emit(crate::Event::DeviceRemoved);
     Ok(())
@@ -583,13 +583,8 @@ pub(crate) fn put_device(b: &mut WriteBatch, d: &DeviceKeys) {
     put_secret(b, secret_key::DEVICE, "device", seeds_of(d).to_cbor());
 }
 
-/// The account status derived from the in-memory identity (C-3.1).
-pub(crate) fn status(inner: &Inner) -> AccountStatus {
-    if let Some(at) = *inner.reset_at_ms.borrow() {
-        return AccountStatus::Reset {
-            effective_at_ms: at,
-        };
-    }
+/// Enrollment is independent of the cancellable account reset notice.
+pub(crate) fn device_status(inner: &Inner) -> AccountStatus {
     let rec = inner.identity_rec.borrow();
     let Some(rec) = rec.as_ref() else {
         return AccountStatus::NoAccount;

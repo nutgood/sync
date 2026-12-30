@@ -523,9 +523,21 @@ impl Sync {
         sync_loop::flush(&self.inner).await
     }
 
-    /// The account status (C-3.1).
+    /// The account status (C-3.1). A pending reset takes precedence over
+    /// enrollment here. For sign-in decisions, see [`Sync::device_status`].
     pub fn account_status(&self) -> AccountStatus {
-        account::status(&self.inner)
+        if let Some(effective_at_ms) = self.inner.status.borrow().reset_at_ms {
+            AccountStatus::Reset { effective_at_ms }
+        } else {
+            self.device_status()
+        }
+    }
+
+    /// This device's enrollment state, including during a pending reset.
+    /// Show [`Status::reset_at_ms`] separately so an enrolled user can act
+    /// on the notice. A confirmed removal still yields [`AccountStatus::NoAccount`].
+    pub fn device_status(&self) -> AccountStatus {
+        account::device_status(&self.inner)
     }
 
     // ---------------------------------------------------------------- onboarding (C-3.2)

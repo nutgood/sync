@@ -255,11 +255,11 @@ pub(crate) async fn me(inner: &Inner) -> Result<Me, Error> {
         .identity()
         .is_ok_and(|id| id.account_id() == me.account_id)
     {
-        let at = me.reset.as_ref().map(|r| r.effective_at.0 * 1000);
-        if inner.reset_at_ms.replace(at) != at {
-            let status = inner.status.borrow().clone();
-            inner.emit(crate::Event::StatusChanged(status));
-        }
+        let at = me
+            .reset
+            .as_ref()
+            .map(|r| r.effective_at.0.saturating_mul(1000));
+        inner.update_status(|s| s.reset_at_ms = at);
     }
     Ok(me)
 }
@@ -1435,7 +1435,7 @@ pub(crate) async fn start_reset(inner: &Inner) -> Result<ResetInfo, Error> {
         requested_at: r.requested_at,
         effective_at: r.effective_at,
     };
-    *inner.reset_at_ms.borrow_mut() = Some(info.effective_at.0 * 1000);
+    inner.update_status(|s| s.reset_at_ms = Some(info.effective_at.0.saturating_mul(1000)));
     Ok(info)
 }
 
@@ -1443,7 +1443,7 @@ pub(crate) async fn start_reset(inner: &Inner) -> Result<ResetInfo, Error> {
 pub(crate) async fn cancel_reset(inner: &Inner) -> Result<(), Error> {
     inner.ready_identity()?;
     inner.api.reset_cancel().await?;
-    *inner.reset_at_ms.borrow_mut() = None;
+    inner.update_status(|s| s.reset_at_ms = None);
     Ok(())
 }
 

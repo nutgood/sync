@@ -119,7 +119,7 @@ impl<'a> Pulls<'a> {
         let inner = self.inner;
         // C-18.11: long polling gets no notifications, and one sent while disconnected is
         // lost. Ask only while a reset is remembered. A failure leaves it for the next time.
-        if inner.reset_at_ms.borrow().is_some() {
+        if inner.status.borrow().reset_at_ms.is_some() {
             let _ = crate::account::onboard::me(inner).await;
         }
         let listed = list(inner)

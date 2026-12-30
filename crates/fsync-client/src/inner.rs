@@ -356,7 +356,6 @@ pub(crate) struct Inner {
     /// The two groups the pending ceremony asks for (C-6.8), drawn once per ceremony and
     /// redrawn after a failed confirmation.
     pub ceremony_groups: core::cell::Cell<Option<[u8; 2]>>,
-    pub reset_at_ms: RefCell<Option<u64>>,
     pub account_lock: Mutex<()>,
     /// Last account chain length hint and time of the check. Avoid a
     /// separate account request for every unchanged space listing.
@@ -442,7 +441,6 @@ impl Inner {
                 enrollment: RefCell::new(None),
                 master_pending: RefCell::new(None),
                 ceremony_groups: core::cell::Cell::new(None),
-                reset_at_ms: RefCell::new(None),
                 account_lock: Mutex::new(()),
                 account_hint: Cell::new(None),
                 create_lock: Mutex::new(()),

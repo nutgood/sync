@@ -72,7 +72,7 @@ fn revoked_member_can_export_and_discard_staged_chunks() {
         crate::invites::tests::join(&server, &owner, &space, "writer@example.org");
     let bytes = data(5, 500_000);
     put(&shared, "/draft", &bytes);
-    let crate::account::AccountStatus::Ready { account_id, .. } = member.account_status() else {
+    let crate::account::AccountStatus::Ready { account_id, .. } = member.device_status() else {
         panic!()
     };
     block_on(space.remove_member(account_id)).unwrap();
@@ -117,7 +117,7 @@ fn revoked_folder_creation_stops_at_refused_pull() {
     let (member, shared) =
         crate::invites::tests::join(&server, &owner, &space, "writer2@example.org");
     block_on(shared.mkdir("/draft")).unwrap();
-    let crate::account::AccountStatus::Ready { account_id, .. } = member.account_status() else {
+    let crate::account::AccountStatus::Ready { account_id, .. } = member.device_status() else {
         panic!()
     };
     block_on(space.remove_member(account_id)).unwrap();
