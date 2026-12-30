@@ -863,6 +863,85 @@ fn grant_expiry_bounds_writes_even_before_owner_housekeeping() {
 }
 
 #[test]
+fn a_late_album_label_restores_unchanged_links_in_a_custom_projection() {
+    use crate::sharing::{opts, wait_read};
+    use fsync_client::Delivery;
+    run_local(async {
+        let env = TestEnv::start(options()).await;
+        let owner = device(&env, "creator").await;
+        let guest = device(&env, "guest").await;
+        env.advance(Duration::from_secs(31 * 86_400));
+        let s = owner.sync.space("Family").await.unwrap();
+        put(&s, "/probe", b"ok").await;
+        owner.flush().await;
+        let mut lib = create(&owner).await;
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let album = lib.collection(s.id(), b"Family").await.unwrap();
+
+        // The reader gets the new key, but the album label was written
+        // before they joined. A later link already uses the new key.
+        let inv = s
+            .share(
+                "/",
+                opts(
+                    &guest.person.email,
+                    Role::Reader,
+                    false,
+                    Delivery::SelfDelivered,
+                ),
+            )
+            .await
+            .unwrap();
+        guest.sync.accept_invite(&inv.link, None).await.unwrap();
+        assert_eq!(wait_read(&guest, s.id(), "/probe").await, b"ok");
+        lib.refresh().await.unwrap();
+        let photo = lib.create(b"First").await.unwrap();
+        let link = lib
+            .link(policy, &album, &photo, b"Caption", vec![])
+            .await
+            .unwrap();
+        let reader = guest.sync.reference_library(lib.scope()).unwrap();
+        let mut view = Subscription::new(reader.scope(), None, [s.id()]);
+        let big = 1_048_576;
+        view.poll_with(&reader, big, |_| Ok::<_, fsync_client::Error>(()))
+            .await
+            .unwrap();
+        let before = view.catalog().unwrap();
+        assert_eq!(
+            before.collections[&album.id].metadata.is_none(),
+            encrypted(&lib)
+        );
+        assert!(before.objects[&photo.id].content.is_some());
+        let revision = before.links[&link.id].revision;
+
+        let label = lib
+            .prepare_collection_label(&album, b"Family album")
+            .unwrap();
+        lib.submit(label).await.unwrap();
+        let page = view
+            .poll_with(&reader, big, |part| {
+                assert!(!part.replace && !part.added_links);
+                assert_eq!(part.changed_rows(policy).is_none(), encrypted(&lib));
+                let after = part.catalog.unwrap();
+                assert!(after.rows(policy).all(|row| row.available()));
+                assert_eq!(after.links[&link.id].revision, revision);
+                assert_eq!(
+                    after.collections[&album.id].metadata.as_deref(),
+                    Some(&b"Family album"[..])
+                );
+                Ok::<_, fsync_client::Error>(())
+            })
+            .await
+            .unwrap();
+        assert!(page.complete && !page.idle);
+        assert_eq!(page.paths, 0);
+    });
+}
+
+#[test]
 fn rejected_offline_caption_and_no_history_rejoin() {
     use crate::sharing::{opts, wait_read};
     use fsync_client::Delivery;
@@ -2832,6 +2911,15 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         let budget = 1_048_576;
         follow(&reader, &mut sub, budget).await;
         assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+        // A link to this audience fits in one page despite the private
+        // albums. This poll happens before renewal is due.
+        let early = lib.create(b"Early").await.unwrap();
+        let pages = sub.stored_pages();
+        lib.link(policy, &album, &early, b"Early", vec![])
+            .await
+            .unwrap();
+        assert_eq!(follow(&reader, &mut sub, budget).await, (1, 1, 1));
+        assert_eq!(sub.stored_pages(), pages + 1);
         // The new link fits, but renewing all audiences takes two scans.
         // A single addition page cannot replace the missing access checks.
         env.advance(Duration::from_secs(12 * 3600));
@@ -2843,7 +2931,7 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         assert!(!first.complete && sub.retained().is_none());
         assert_eq!(sub.stored_pages(), 1);
         follow(&reader, &mut sub, budget).await;
-        assert_eq!(sub.catalog().unwrap().objects.len(), 2);
+        assert_eq!(sub.catalog().unwrap().objects.len(), 3);
         // Use the replacement as hour zero. The grant has 48 hours left.
         env.advance(Duration::from_secs(12 * 3600));
         let first = reader.follow(&mut sub, budget).await.unwrap();
@@ -2865,7 +2953,7 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         follow(&reader, &mut sub, budget).await;
         env.advance(Duration::from_secs(11 * 3600));
         assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
-        assert_eq!(sub.catalog().unwrap().objects.len(), 2);
+        assert_eq!(sub.catalog().unwrap().objects.len(), 3);
         // Start another pass at hour 38, then let the grant expire at
         // hour 48 while a continuation page is still due.
         env.advance(Duration::from_secs(3600));
