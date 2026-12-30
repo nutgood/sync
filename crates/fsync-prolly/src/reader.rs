@@ -349,8 +349,8 @@ impl<S: PageStore> Reader<S> {
     /// [`get`](Self::get) for many keys: their values in the order of `keys`, which may
     /// be unsorted and repeat. Reads each page on their paths once, level by level, with
     /// one `get_pages` call for up to 32 children of a parent and a few calls at a time.
-    /// Like repeated `get`s, a failure reports the first unreadable page in key order and
-    /// keeps the verified pages before it in the cache for a retry.
+    /// Within each level, a failure reports the first unreadable page in key order.
+    /// Earlier verified pages stay in the cache for a retry.
     pub async fn get_many<K: AsRef<[u8]>>(
         &self,
         keys: &[K],

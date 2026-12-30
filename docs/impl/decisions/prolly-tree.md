@@ -354,8 +354,9 @@ page read, so incremental updates (PT-3.11) never build on a non-canonical page.
 - `get_many(keys)` returns a value or `None` for each key in caller order.
   Keys can repeat. The reader sorts their positions, walks the tree one level
   at a time and groups up to 32 children of one parent per read. Up to four
-  reads can run at once. A failed read reports the first error in key
-  order. Earlier verified pages stay in the cache for a retry.
+  reads can run at once. Within each level, the reader reports the first
+  error in key order. A branch error can therefore precede a leaf error for
+  an earlier key. Verified pages stay in the cache for a retry.
 - `range(lo, hi)` cursor: descend to `lo`, then walk leaves left to right; when it needs the
   next child pages of a branch page it fetches them in one `get_pages` call (siblings share a
   parent, so one `chunks/read` request, PT-4.3), up to 32 at a time.
@@ -877,8 +878,10 @@ timestamps are stored.
 
 A metadata operation that names `fsync.trash.discarded` must come from
 the owner, target a non-root node and use a batch whose tree minimum is at
-least 2. The client checks these conditions before reduction, even if the
-value is `null`. A violation makes the entire operation `Malformed`, including
+least 2. This minimum applies to the signed policy for the batch. A version 1
+metadata payload can also carry a receipt once the policy minimum reaches 2.
+The client checks these conditions before reduction, even if the value is
+`null`. A violation makes the entire operation `Malformed`, including
 changes to other fields. A restore is a separate tree operation (PT-7.4).
 
 Setting a non-null `fsync.trash.discarded` receipt on a deleted node also
