@@ -2414,8 +2414,14 @@ Each worker checks current state during a transaction before applying a due item
 Skip unreadable records for this pass and report them. Retain the records for repair.
 
 Time-ordered hints use `due[queue, at, row]`. Backfill existing expiry records in
-pages of 512. A stale hint cannot expire a renewed session or lease. Recurring
-retention and truncation work has at most one current slot per space and queue
+pages of 512. Housekeeping checks the backfill cursor and first hint for sessions,
+pending sessions, enrollments and leases in one read transaction. It skips a
+queue only after backfill is complete and no hint is due. If that read fails,
+it checks each queue separately. Consuming a pending session removes its
+expiry hint in the same transaction. A stale hint cannot expire a renewed
+session or lease.
+
+Recurring retention and truncation work has at most one current slot per space and queue
 at `due[0, queue, row]`. The scheduling transaction also updates the matching
 hint. `due[0, queue]` holds resumable discovery progress. Initial discovery and
 weekly audits use pages of up to 2,048 rows or 16 MiB (allow one oversized

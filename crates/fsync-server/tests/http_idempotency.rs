@@ -199,6 +199,17 @@ async fn expiry_and_housekeeping() {
         async move {
             run_read(meta, |tx| {
                 let all = fsync_server::KeyRange::all;
+                // A completed sign-in must leave no expiry work behind.
+                let mut end = Vec::new();
+                let hints = tx.scan(
+                    fsync_server::Table::Due,
+                    fsync_server::KeyRange::prefix(
+                        &[tables::pending_session::TABLE.id()],
+                        &mut end,
+                    ),
+                    100,
+                    fsync_server::Dir::Asc,
+                )?;
                 Ok::<_, ApiError>((
                     tables::session::T
                         .scan_keys(tx, all(), 100, fsync_server::Dir::Asc)?
@@ -209,19 +220,20 @@ async fn expiry_and_housekeeping() {
                     tables::pending_session::T
                         .scan_keys(tx, all(), 100, fsync_server::Dir::Asc)?
                         .len(),
+                    hints.len(),
                 ))
             })
             .await
             .unwrap()
         }
     };
-    assert_eq!(counts(&h).await, (1, 1, 1));
+    assert_eq!(counts(&h).await, (1, 1, 1, 1));
     h.advance_secs(61);
     h.srv.run_maintenance_once().await;
-    assert_eq!(counts(&h).await, (1, 1, 0));
+    assert_eq!(counts(&h).await, (1, 1, 0, 0));
     h.advance_secs(3600);
     h.srv.run_maintenance_once().await;
-    assert_eq!(counts(&h).await, (0, 0, 0));
+    assert_eq!(counts(&h).await, (0, 0, 0, 0));
 }
 
 /// server.md S-7.2 / S-7.10: the middleware applies the route's own body limit (1 MiB for

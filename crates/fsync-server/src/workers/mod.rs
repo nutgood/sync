@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use crate::clock::Ms;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::{deadlines::expire, tables};
+use crate::store::{Table, deadlines::ExpiryQueues, tables};
 
 /// The workers of S-12.1, in `run_all_once` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -250,6 +250,17 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
     let mut total = 0u64;
     let now = state.now_ms();
     let db = &state.meta;
+    let queues = ExpiryQueues::prepare(
+        db,
+        now,
+        &[
+            Table::Session,
+            Table::PendingSession,
+            Table::Enrollment,
+            Table::Lease,
+        ],
+    )
+    .await;
     // One damaged queue must not prevent other deadlines from firing.
     let mut failure = None;
     let mut record = |result: Result<u64, ApiError>| match result {
@@ -259,32 +270,36 @@ pub async fn housekeeping(state: &AppState) -> Result<u64, ApiError> {
         }
     };
     record(
-        expire(db, tables::session::T, now, |tx, k, s| {
-            let th = tables::session::decode_key(k)?.token_hash;
-            tables::session_by_device::T.delete(
-                tx,
-                &tables::session_by_device::key(&s.account_id, &s.device_id, &th),
-            )
-        })
-        .await
-        .map_err(ApiError::from),
-    );
-    record(
-        expire(db, tables::pending_session::T, now, |_, _, _| Ok(()))
+        queues
+            .expire(tables::session::T, |tx, k, s| {
+                let th = tables::session::decode_key(k)?.token_hash;
+                tables::session_by_device::T.delete(
+                    tx,
+                    &tables::session_by_device::key(&s.account_id, &s.device_id, &th),
+                )
+            })
             .await
             .map_err(ApiError::from),
     );
     record(
-        expire(db, tables::enrollment::T, now, |tx, k, e| {
-            let id = tables::enrollment::decode_key(k)?.enrollment_id;
-            tables::enrollment_by_account::T
-                .delete(tx, &tables::enrollment_by_account::key(&e.account_id, &id))
-        })
-        .await
-        .map_err(ApiError::from),
+        queues
+            .expire(tables::pending_session::T, |_, _, _| Ok(()))
+            .await
+            .map_err(ApiError::from),
     );
     record(
-        expire(db, tables::lease::T, now, |_, _, _| Ok(()))
+        queues
+            .expire(tables::enrollment::T, |tx, k, e| {
+                let id = tables::enrollment::decode_key(k)?.enrollment_id;
+                tables::enrollment_by_account::T
+                    .delete(tx, &tables::enrollment_by_account::key(&e.account_id, &id))
+            })
+            .await
+            .map_err(ApiError::from),
+    );
+    record(
+        queues
+            .expire(tables::lease::T, |_, _, _| Ok(()))
             .await
             .map_err(ApiError::from),
     );

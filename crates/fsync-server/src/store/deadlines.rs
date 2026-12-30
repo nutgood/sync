@@ -7,6 +7,7 @@ use super::{
 };
 use crate::Ms;
 use serde::{Serialize, de::DeserializeOwned};
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -20,6 +21,10 @@ fn key(table: Table, row: &[u8], at: Ms) -> Vec<u8> {
     K::new().id(&[table.id()]).ms(at).id(row).into_vec()
 }
 
+fn marker(table: Table) -> [u8; 2] {
+    [0, table.id()]
+}
+
 pub fn schedule(
     tx: &mut (impl WriteTx + ?Sized),
     table: Table,
@@ -27,6 +32,21 @@ pub fn schedule(
     at: Ms,
 ) -> Result<(), StoreError> {
     tx.put(Table::Due, &key(table, row, at), &[])
+}
+
+/// Remove a row and its current hint when the caller already holds the
+/// row in this write transaction. Older hints are still safe to sweep.
+pub(crate) fn delete_indexed<V: Serialize + DeserializeOwned>(
+    tx: &mut dyn WriteTx,
+    table: MapTable<V>,
+    row: &[u8],
+    value: &V,
+) -> Result<(), StoreError> {
+    table.delete(tx, row)?;
+    if let Some(at) = table.due(value) {
+        tx.delete(Table::Due, &key(table.table, row, at))?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -245,7 +265,7 @@ pub async fn backfill<V>(db: &Arc<dyn MetaStore>, t: MapTable<V>) -> Result<(), 
 where
     V: Serialize + DeserializeOwned + 'static,
 {
-    let marker = [0, t.table.id()];
+    let marker = marker(t.table);
     loop {
         let Some((entries, next)) = run_read(db.clone(), move |tx| {
             let start = tx.get(Table::Due, &marker)?;
@@ -308,21 +328,55 @@ async fn page(db: &Arc<dyn MetaStore>, table: Table, now: Ms) -> Result<Vec<Due>
         .collect()
 }
 
-/// Reclaim expiring records. Selecting candidates is read-only. Each write
-/// group covers only the indexed entries, the rows and optional reverse keys.
-pub async fn expire<V, F>(
-    db: &Arc<dyn MetaStore>,
-    t: MapTable<V>,
+/// Read the upgrade cursors and the front of each queue in one snapshot.
+/// A missing table needs its own backfill check. A covered table with no
+/// key (or a future first key) needs no further work this pass.
+pub(crate) struct ExpiryQueues<'a> {
+    db: &'a Arc<dyn MetaStore>,
     now: Ms,
-    remove: F,
-) -> Result<u64, StoreError>
-where
-    V: Serialize + DeserializeOwned + 'static,
-    F: Fn(&mut dyn WriteTx, &[u8], &V) -> Result<(), StoreError> + Send + Copy + 'static,
-{
-    backfill(db, t).await?;
-    Pass::due(t.table, now)
-        .batches(db, WRITE, move |tx, keys| {
+    first: HashMap<Table, Option<Vec<u8>>>,
+}
+
+impl<'a> ExpiryQueues<'a> {
+    pub(crate) async fn prepare(
+        db: &'a Arc<dyn MetaStore>,
+        now: Ms,
+        tables: &'static [Table],
+    ) -> Self {
+        let first = run_read(db.clone(), move |tx| {
+            tx.prefetch(&mut tables.iter().map(|&t| (Table::Due, marker(t).to_vec())))?;
+            let prefixes: Vec<_> = tables.iter().map(|t| vec![t.id()]).collect();
+            let pages = tx.prefix_keys(Table::Due, &prefixes, 1)?;
+            let mut first = HashMap::new();
+            for (&t, page) in tables.iter().zip(pages) {
+                if tx.get(Table::Due, &marker(t))?.as_deref() == Some(&[]) {
+                    first.insert(t, page.into_iter().next());
+                }
+            }
+            Ok::<_, StoreError>(first)
+        })
+        .await
+        // If the shared read fails, try each queue independently. A bad
+        // queue must still report its error without starving the others.
+        .unwrap_or_default();
+        Self { db, now, first }
+    }
+
+    /// Scan and lock only the due entries. Renewals between the snapshot
+    /// and this pass are checked against the current primary row.
+    pub(crate) async fn expire<V, F>(&self, t: MapTable<V>, remove: F) -> Result<u64, StoreError>
+    where
+        V: Serialize + DeserializeOwned + 'static,
+        F: Fn(&mut dyn WriteTx, &[u8], &V) -> Result<(), StoreError> + Send + Copy + 'static,
+    {
+        let db = self.db;
+        let pass = Pass::due(t.table, self.now);
+        match self.first.get(&t.table) {
+            Some(Some(key)) if key < &pass.end => {}
+            Some(_) => return Ok(0),
+            None => backfill(db, t).await?,
+        }
+        pass.batches(db, WRITE, move |tx, keys| {
             let entries = keys
                 .iter()
                 .cloned()
@@ -345,6 +399,7 @@ where
             Ok(count)
         })
         .await
+    }
 }
 
 type IndexRows<K, const N: usize> = fn(&K) -> [(Table, Vec<u8>); N];
@@ -398,6 +453,13 @@ mod tests {
         tables::{self, LeaseRow},
     };
 
+    async fn expire_leases(db: &Arc<dyn MetaStore>, now: Ms) -> Result<u64, StoreError> {
+        ExpiryQueues::prepare(db, now, &[Table::Session, Table::Lease])
+            .await
+            .expire(tables::lease::T, |_, _, _| Ok(()))
+            .await
+    }
+
     async fn exercise(db: Arc<dyn MetaStore>) {
         let table = tables::lease::T;
         let lease = LeaseRow {
@@ -430,14 +492,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(expire(&db, table, 999, |_, _, _| Ok(())).await.unwrap(), 1);
-        assert_eq!(
-            expire(&db, table, 1000, |_, _, _| Ok(())).await.unwrap(),
-            647
-        );
+        assert_eq!(expire_leases(&db, 999).await.unwrap(), 1);
+        assert_eq!(expire_leases(&db, 1000).await.unwrap(), 647);
         assert!(page(&db, Table::Lease, 1000).await.unwrap().is_empty());
-        assert_eq!(expire(&db, table, 1999, |_, _, _| Ok(())).await.unwrap(), 0);
-        assert_eq!(expire(&db, table, 2000, |_, _, _| Ok(())).await.unwrap(), 1);
+        assert_eq!(expire_leases(&db, 1999).await.unwrap(), 0);
+        assert_eq!(expire_leases(&db, 2000).await.unwrap(), 1);
         assert!(page(&db, Table::Lease, 2000).await.unwrap().is_empty());
 
         // Exercise paging on an existing secondary index. One key was
@@ -502,7 +561,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(
-            expire(&db, table, 30, |_, _, _| Ok(())).await,
+            expire_leases(&db, 30).await,
             Err(StoreError::Corrupt { .. })
         ));
         assert!(matches!(
@@ -538,11 +597,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(expire(&db, table, 79, |_, _, _| Ok(())).await.unwrap(), 0);
+        assert_eq!(expire_leases(&db, 79).await.unwrap(), 0);
         let due = page(&db, Table::Lease, 80).await.unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].deadline, 80);
-        assert_eq!(expire(&db, table, 80, |_, _, _| Ok(())).await.unwrap(), 1);
+        assert_eq!(expire_leases(&db, 80).await.unwrap(), 1);
     }
 
     #[tokio::test]

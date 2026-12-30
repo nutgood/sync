@@ -808,13 +808,14 @@ impl ReadTx for PgTx<'_> {
         prefixes: &[Vec<u8>],
         per_prefix: usize,
     ) -> Result<super::KeyPages> {
-        // A point lock covers the complete predicate exactly when the
-        // requested prefix contains the full lock key. Use the ordinary
-        // range path for shorter prefixes and unbounded upper endpoints.
+        // A writer can use point locks only when each prefix contains
+        // the full lock key. Read-only snapshots need no predicate locks
+        // and can batch short prefixes such as the expiry queue IDs.
         if prefixes.len() < 2
-            || prefixes
-                .iter()
-                .any(|p| p.len() < locks::prefix_len(t) || p.iter().all(|&b| b == 0xff))
+            || prefixes.iter().any(|p| {
+                (self.locks.is_some() && p.len() < locks::prefix_len(t))
+                    || p.iter().all(|&b| b == 0xff)
+            })
         {
             return super::prefix_pages_slow(self, t, prefixes, per_prefix);
         }

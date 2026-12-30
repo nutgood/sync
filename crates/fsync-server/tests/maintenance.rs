@@ -1,11 +1,11 @@
-//! Scheduling of retention and truncation: which spaces a run visits, what
+//! Scheduling of housekeeping, retention and truncation: which spaces a run visits, what
 //! it costs, and that nothing due is missed across failures, restarts,
 //! concurrent commits and policy changes. The rules themselves are tested in
 //! storage_workers.rs. Every test also runs against PostgreSQL when asked,
 //! see docs/postgresql.md. Each needs an empty disposable database.
 
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,6 +34,7 @@ type Hook = Box<dyn FnMut(&dyn MetaStore) -> Result<(), StoreError> + Send>;
 struct Probe {
     inner: Arc<dyn MetaStore>,
     reads: AtomicU64,
+    fail_next_read: AtomicBool,
     writes: AtomicU64,
     hook: Mutex<Option<Hook>>,
 }
@@ -44,6 +45,9 @@ impl MetaStore for Probe {
     }
     fn read(&self, f: &mut ReadFn<'_>) -> Result<(), StoreError> {
         self.reads.fetch_add(1, Relaxed);
+        if self.fail_next_read.swap(false, Relaxed) {
+            return Err(StoreError::Aborted);
+        }
         self.inner.read(f)
     }
     fn write(&self, f: &mut WriteFn<'_>) -> Result<(), StoreError> {
@@ -94,6 +98,7 @@ impl Fixture {
         let db = Arc::new(Probe {
             inner,
             reads: Default::default(),
+            fail_next_read: Default::default(),
             writes: Default::default(),
             hook: Mutex::default(),
         });
@@ -406,6 +411,7 @@ macro_rules! backends {
 }
 
 backends! {
+    idle_expiry_queues_share_a_read, postgres_idle_expiry_queues_share_a_read;
     /// An upgraded store is searched once. Idle spaces never cause a write.
     idle_spaces_cost_nothing, postgres_idle_spaces_cost_nothing;
     versions_expire_on_time_without_commits, postgres_versions_expire_on_time_without_commits;
@@ -419,6 +425,39 @@ backends! {
 
 mod cases {
     use super::*;
+
+    pub async fn idle_expiry_queues_share_a_read(f: Fixture) {
+        // Finish any upgrade work, then add leases behind the cursor.
+        f.run(Worker::Housekeeping).await.unwrap();
+        f.write(|tx| {
+            for i in 1..=2 {
+                tables::lease::T.put(
+                    tx,
+                    &tables::lease::key(&id(i)),
+                    &tables::LeaseRow {
+                        lease_id: i.to_string(),
+                        account_id: OWNER,
+                        device_id: [1; 16],
+                        expires_ms: T0 + Ms::from(i) * 100,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await;
+        // One read for the four expiry queues and one for idempotency.
+        f.advance(99);
+        assert_eq!(f.cost(Worker::Housekeeping).await, (0, 2, 0));
+        f.advance(1);
+        assert_eq!(f.cost(Worker::Housekeeping).await, (1, 3, 1));
+        assert_eq!(f.cost(Worker::Housekeeping).await, (0, 2, 0));
+
+        // A failed shared probe falls back to independent queue reads.
+        f.advance(100);
+        f.db.fail_next_read.store(true, Relaxed);
+        assert_eq!(f.run(Worker::Housekeeping).await.unwrap(), 1);
+        assert_eq!(f.cost(Worker::Housekeeping).await, (0, 2, 0));
+    }
 
     pub async fn idle_spaces_cost_nothing(f: Fixture) {
         f.write(|tx| {

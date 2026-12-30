@@ -587,6 +587,11 @@ async fn prefix_pages(db: Arc<dyn MetaStore>) -> Result<(), StoreError> {
     run_read::<_, StoreError, _>(db, move |tx| {
         let grouped = tx.prefix_keys(table, &prefixes, 4)?;
         assert_eq!(grouped[2], [row(&start, 2), row(&start, 3), row(&start, 4)]);
+        // Short and overlapping prefixes use one read-only index query.
+        let short = tx.prefix_keys(table, &[vec![0x25], vec![0x35], start.clone()], 2)?;
+        assert_eq!(short[0], grouped[2][..2]);
+        assert!(short[1].is_empty());
+        assert_eq!(short[2], short[0]);
         let edges = tx.prefix_keys(table, &[start.clone(), trailing.clone()], 3)?;
         assert_eq!(edges[0], grouped[2]);
         assert_eq!(edges[1], [row(&trailing, 1)]);

@@ -462,7 +462,9 @@ pub async fn prove(
         let Some(p) = tables::pending_session::T.get(tx, &pk)? else {
             return Ok(ProveOutcome::Fail);
         };
-        tables::pending_session::T.delete(tx, &pk)?;
+        // The challenge is single use. Leave expiry work only for clients
+        // that never returned to finish signing in.
+        crate::store::deadlines::delete_indexed(tx, tables::pending_session::T, &pk, &p)?;
         if now - p.created_ms > PENDING_TTL_MS || now < p.created_ms - PENDING_TTL_MS {
             return Ok(ProveOutcome::Fail);
         }
