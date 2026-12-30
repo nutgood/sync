@@ -29,6 +29,101 @@ fn account_of(s: &Sync) -> crate::AccountId {
     }
 }
 
+fn limited_admin(
+    server: &crate::testing::fake::FakeServer,
+    owner: &Sync,
+    space: &crate::Space,
+) -> Sync {
+    let admin = invitee(server, "admin@example.org", false);
+    let mut options = opts("admin@example.org", false, Delivery::SelfDelivered);
+    options.role = Role::Admin;
+    let invite = block_on(space.share("/", options)).unwrap();
+    block_on(admin.accept_invite(&invite.link, None)).unwrap();
+    block_on(crate::invites::complete_pending(&owner.inner)).unwrap();
+    block_on(owner.flush()).unwrap();
+    block_on(admin.flush()).unwrap();
+    admin
+}
+
+// Keep the suffix after the last read but retire the reader's pinned base.
+fn retire_base(
+    server: &crate::testing::fake::FakeServer,
+    id: crate::SpaceId,
+    pinned: &crate::store::SpaceRecord,
+    omit_log_once: bool,
+) {
+    let base = pinned.tree_base.unwrap();
+    assert!(base.seq < pinned.seq);
+    server.truncate(&id, pinned.seq + 1);
+    let omit_log_once = std::cell::Cell::new(omit_log_once);
+    server.set_tamper(move |req, resp| {
+        if req.url.contains("/log?after=") && omit_log_once.replace(false) {
+            resp.body.clear();
+        }
+        if req.url.ends_with("/checkpoints") {
+            let mut list: fsync_proto::api::Checkpoints =
+                serde_json::from_slice(&resp.body).unwrap();
+            list.checkpoints.retain(|c| c.manifest_id != base.cp_id);
+            resp.body = serde_json::to_vec(&list).unwrap();
+        }
+    });
+}
+
+/// A link created by an admin who joined without history starts at the
+/// history break, but its reader has no account to check for a new grant.
+#[test]
+fn a_link_viewer_replaces_a_released_base_without_an_account() {
+    let (server, owner, space) = setup("owner@example.org");
+    let write = |path: &str| {
+        block_on(space.put(
+            path,
+            PutSource::Bytes(path.as_bytes().to_vec()),
+            PutOptions::default(),
+        ))
+        .unwrap();
+        block_on(owner.flush()).unwrap();
+    };
+    write("/first");
+    let admin = limited_admin(&server, &owner, &space);
+    let shared = block_on(admin.space_by_id(space.id())).unwrap();
+    let root = block_on(shared.node("/")).unwrap().unwrap();
+    let link = block_on(root.share_link(LinkRights::Read)).unwrap();
+    let store = MemoryStore::new();
+    let open = || {
+        let host = Host::new(server.clone(), store.clone(), server.clock.clone());
+        block_on(Sync::open_link(
+            crate::testing::config("viewer"),
+            host,
+            &link.url,
+        ))
+        .unwrap()
+    };
+    let viewer = open();
+    let cell = viewer.space.cell().unwrap();
+    let base = cell.rec().tree_base.unwrap();
+    assert!(base.epoch > 0);
+    assert!(cell.view().unwrap().state.is_history_break(base.epoch));
+    write("/next");
+    block_on(viewer.sync()).unwrap();
+    let pinned = cell.rec();
+    write("/in-checkpoint");
+    let replacement = block_on(space.checkpoint_now()).unwrap();
+    assert!(pinned.seq < replacement.seq);
+    write("/tail");
+    retire_base(&server, space.id(), &pinned, false);
+    block_on(viewer.sync()).unwrap();
+    assert_eq!(cell.rec().tree_base.unwrap().seq, replacement.seq);
+    assert_eq!(block_on(viewer.read_all("/tail")).unwrap(), b"/tail");
+    drop(cell);
+    drop(viewer);
+    let reopened = open();
+    assert_eq!(block_on(reopened.read_all("/next")).unwrap(), b"/next");
+    assert_eq!(
+        block_on(reopened.read_all("/in-checkpoint")).unwrap(),
+        b"/in-checkpoint"
+    );
+}
+
 /// An admin who joined without history can pass on the history they have.
 /// A returning writer must still cross the gap between their two grants.
 #[test]
@@ -70,13 +165,7 @@ fn rejoin_through_limited_admin(release_base: bool) {
     let file = write("/report", b"private draft");
     let version = block_on(file.versions()).unwrap()[0].id;
 
-    let admin = invitee(&server, "admin@example.org", false);
-    let mut options = opts("admin@example.org", false, Delivery::SelfDelivered);
-    options.role = Role::Admin;
-    let invite = block_on(space.share("/", options)).unwrap();
-    block_on(admin.accept_invite(&invite.link, None)).unwrap();
-    block_on(crate::invites::complete_pending(&owner.inner)).unwrap();
-    block_on(owner.flush()).unwrap();
+    let admin = limited_admin(&server, &owner, &space);
     block_on(file.write(PutSource::Bytes(b"published".to_vec()), Default::default())).unwrap();
     block_on(owner.flush()).unwrap();
     block_on(admin.flush()).unwrap();
@@ -90,23 +179,9 @@ fn rejoin_through_limited_admin(release_base: bool) {
     .unwrap();
     block_on(admin.flush()).unwrap();
     if release_base {
-        // The server kept the log after this device's last read, but no
-        // longer serves the checkpoint on which the device built its tree.
         let pinned = cell.rec();
         let base = pinned.tree_base.unwrap();
-        server.truncate(&space.id(), pinned.seq + 1);
-        let omit_log_once = std::cell::Cell::new(true);
-        server.set_tamper(move |req, resp| {
-            if req.url.contains("/log?after=") && omit_log_once.replace(false) {
-                resp.body.clear();
-            }
-            if req.url.ends_with("/checkpoints") {
-                let mut list: fsync_proto::api::Checkpoints =
-                    serde_json::from_slice(&resp.body).unwrap();
-                list.checkpoints.retain(|c| c.manifest_id != base.cp_id);
-                resp.body = serde_json::to_vec(&list).unwrap();
-            }
-        });
+        retire_base(&server, space.id(), &pinned, true);
         // The post-break checkpoint cannot stand in for the missing log.
         let pull = || block_on(crate::sync_loop::catch_up_covered(&writer.inner, &cell));
         assert!(matches!(pull(), Err(Error::Protocol(message))

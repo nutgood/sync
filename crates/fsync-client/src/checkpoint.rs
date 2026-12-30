@@ -680,7 +680,9 @@ pub(crate) fn can_rejoin(inner: &Inner, cell: &SpaceCell, f: u32) -> Result<bool
     let Some(view) = cell.view() else {
         return Ok(false);
     };
-    if f == 0 || !view.state.is_history_break(f) {
+    // A shared link can start after a history break too. Its viewer has
+    // no account grant to renew and must follow ordinary replacement.
+    if f == 0 || inner.link.borrow().is_some() || !view.state.is_history_break(f) {
         return Ok(false);
     }
     let me = MemberId::from(inner.ready_identity()?.account_id());
