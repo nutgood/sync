@@ -6,6 +6,11 @@ import { join } from "node:path";
 import { createServer, type ViteDevServer } from "vite";
 import { test as base, expect, type Page } from "@playwright/test";
 
+const isolation={
+  "Cross-Origin-Opener-Policy":"same-origin",
+  "Cross-Origin-Embedder-Policy":"require-corp",
+};
+
 export { expect };
 export const test=base.extend<{sources:Page},{vite:string}>({
   vite:[async({},use)=>{
@@ -16,9 +21,15 @@ export const test=base.extend<{sources:Page},{vite:string}>({
         cacheDir,logLevel:"error",
         // A late dependency discovery would reload the page mid-test.
         optimizeDeps:{noDiscovery:true,include:[]},
-        server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false,watch:null,headers:{
-          "Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp",
-        }},
+        server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false,watch:null,headers:isolation},
+        // WebKit applies the isolation headers needed by Office only when
+        // the document comes from the server, not from route.fulfill().
+        plugins:[{name:"test-sources",configureServer({middlewares}){
+          middlewares.use("/blank",(_,res)=>{
+            res.writeHead(200,{...isolation,"Content-Type":"text/html"});
+            res.end("<!doctype html><title>Sources</title><body>");
+          });
+        }}],
       });
       await server.listen();
       await use(server.resolvedUrls!.local[0]);
@@ -27,13 +38,12 @@ export const test=base.extend<{sources:Page},{vite:string}>({
       await rm(cacheDir,{recursive:true,force:true});
     }
   },{scope:"worker"}],
-  sources:async({page,vite},use)=>{
+  sources:async({page,vite,browserName},use)=>{
     // Chromium drops requests when any network interface on the machine
     // changes, such as for a container. Node carries the modules instead.
     // A long compilation can outlast an idle connection, so allow a retry.
-    await page.route(vite+"**",async route=>route.fulfill({response:await route.fetch({maxRetries:3})}));
-    await page.route(vite+"blank",route=>route.fulfill({contentType:"text/html",body:"<!doctype html><title>Sources</title><body>",
-      headers:{"Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp"}}));
+    if(browserName==="chromium")
+      await page.route(vite+"**",async route=>route.fulfill({response:await route.fetch({maxRetries:3})}));
     await page.goto(vite+"blank");
     await use(page);
   },
