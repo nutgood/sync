@@ -11,9 +11,10 @@ import { forwardUpgrade, loopbackPort } from "./ports";
 
 async function disconnectForUpload(page: Page, drive: Instance) {
   const context = page.context();
-  // WebKit's offline emulation makes even a local Blob.arrayBuffer() throw
-  // NotReadableError. Stop the test API so local file reads still work.
-  if (context.browser()?.browserType().name() === "webkit") {
+  // WebKit's offline emulation blocks local Blob reads. Firefox can
+  // still send a write from the worker, leaving confirmation pending.
+  // Stop the API in both so this exercises an unsent local change.
+  if (context.browser()?.browserType().name() !== "chromium") {
     await drive.stop();
     return () => drive.start(false);
   }

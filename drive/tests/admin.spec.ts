@@ -197,9 +197,11 @@ test("progress updates of a running move do not keep an unattended console signe
     let requests=0;
     // Keep the operation in progress for as long as the console watches it.
     await page.route(url=>url.pathname===path || url.pathname===path+"/progress",async route=>{
-      if (route.request().url().includes("/progress")) polls++; else requests++;
+      const label=route.request().url().includes("/progress") ? "poll-"+(++polls) : "refresh-"+(++requests);
       const response=await route.fetch();
       const json=await response.json();
+      // The timer for the next poll starts after this response is shown.
+      json.spaces[0].namespace=label;
       json.spaces[0].operation={revision:"a",stage:"copying",source:null,destination:null,reviewed_bytes:1,reviewed_objects:1,
         inherited_bytes:0,planned_bytes:1,copied_objects:0,copied_bytes:0,updated_ms:Date.now(),problem:null};
       await route.fulfill({response,json});
@@ -212,12 +214,13 @@ test("progress updates of a running move do not keep an unattended console signe
     const advance=async(minutes:number)=>{
       const before=polls;
       await page.clock.fastForward(minutes*60_000);
-      await expect.poll(()=>polls).toBeGreaterThan(before);
+      await expect(section).toContainText("poll-"+(before+1));
     };
     await advance(20);
     // Actual use starts another 30 minutes.
     await button(page,"Refresh data").click();
     await expect(button(page,"Refresh data")).toBeEnabled();
+    await expect(section).toContainText("refresh-2");
     await advance(20);
     await expect(section).toContainText("Moving");
     expect(requests).toBeLessThan(3);
