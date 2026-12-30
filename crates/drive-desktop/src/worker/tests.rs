@@ -216,6 +216,15 @@ impl Desk {
         self.ok(json!({"action":"pause","on":on})).await;
     }
 
+    // Account traffic includes unrelated requests. Pause after the first
+    // content response, before read-ahead can fetch the rest of the file.
+    async fn pause_during_download(&mut self, gate: Rc<client::ChunkGate>) {
+        self.until("first download response", |_| gate.received.get())
+            .await;
+        self.pause(true).await;
+        gate.release.notify_one();
+    }
+
     fn id(&self, path: &str) -> Option<NodeId> {
         self.worker
             .items
@@ -493,12 +502,9 @@ fn a_download_continues_after_a_pause() {
         let command = json!({"action":"download","node":desk.id("video.bin").unwrap(),
             "destination":destination,"version":null});
         let command = serde_json::from_value(command).unwrap();
-        let start = desk.worker.network.totals().1;
+        let gate = desk.worker.network.hold_next_download();
         assert!(desk.worker.handle(900, command).await.unwrap().is_none());
-        while desk.worker.network.totals().1 < start + (1 << 20) {
-            tokio::task::yield_now().await;
-        }
-        desk.pause(true).await;
+        desk.pause_during_download(gate).await;
         desk.run_for(Duration::from_secs(1)).await;
         assert!(desk.worker.transfer.is_some(), "still downloading");
         assert!(!destination.exists());
@@ -1219,31 +1225,18 @@ fn content_kept_only_for_recovery_can_be_taken_out() {
     });
 }
 
-/// Pause while the mirror is in the middle of a large download.
-async fn parked(desk: &mut Desk) {
-    let start = desk.worker.network.totals().1;
-    desk.ok(json!({"action":"select","selection":{"all":true,"exceptions":[]}}))
-        .await;
-    let end = Instant::now() + DEADLINE;
-    while desk.worker.network.totals().1 < start + (1 << 20) {
-        assert!(Instant::now() < end, "the download never started");
-        if !desk.worker.scanning {
-            desk.step().await;
-        }
-        tokio::task::yield_now().await;
-    }
-    desk.pause(true).await;
-    desk.run_for(Duration::from_millis(500)).await;
-    assert!(desk.worker.scanning, "the download still waits");
-}
-
 #[test]
 fn a_paused_download_does_not_prevent_disconnecting() {
     run_local(async {
         let (env, web, home) = environment(false).await;
         put(&web, &home, "/video.bin", &noise(10, 32 << 20)).await;
         let mut desk = Desk::online_only(env, &web).await;
-        parked(&mut desk).await;
+        let gate = desk.worker.network.hold_next_download();
+        desk.ok(json!({"action":"select","selection":{"all":true,"exceptions":[]}}))
+            .await;
+        desk.pause_during_download(gate).await;
+        desk.run_for(Duration::from_millis(500)).await;
+        assert!(desk.worker.scanning, "the download still waits");
         // These need the finished download, and say how to get there.
         let locate = json!({"action":"locate","path":desk.folder()});
         let error = desk.call(locate).await.unwrap_err();
@@ -1273,17 +1266,9 @@ fn an_upload_can_be_cancelled_while_a_download_is_paused() {
         let mut profile = desk.worker.profile().unwrap();
         profile.selection.include(desk.id("video.bin").unwrap());
         desk.worker.db.configure(&profile).unwrap();
-        let start = desk.worker.network.totals().1;
+        let gate = desk.worker.network.hold_next_download();
         desk.worker.schedule(Duration::ZERO);
-        let end = Instant::now() + DEADLINE;
-        while desk.worker.network.totals().1 < start + (2 << 20) {
-            assert!(Instant::now() < end, "the download never started");
-            if !desk.worker.scanning {
-                desk.step().await;
-            }
-            tokio::task::yield_now().await;
-        }
-        desk.pause(true).await;
+        desk.pause_during_download(gate).await;
         desk.run_for(Duration::from_millis(500)).await;
         assert!(desk.worker.scanning, "the download still waits");
         let error = desk.call(json!({"action":"disconnect"})).await.unwrap_err();

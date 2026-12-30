@@ -214,6 +214,16 @@ struct Stats {
     paused: Cell<bool>,
     pauses: Cell<u64>,
     wake: tokio::sync::Notify,
+    #[cfg(test)]
+    download: Cell<Option<Rc<ChunkGate>>>,
+}
+
+/// Hold one real response until the test sends a pause command.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ChunkGate {
+    pub received: Cell<bool>,
+    pub release: tokio::sync::Notify,
 }
 
 thread_local! {
@@ -238,6 +248,13 @@ pub async fn patient<T>(work: impl Future<Output = T>) -> T {
 }
 
 impl Network {
+    #[cfg(test)]
+    pub(crate) fn hold_next_download(&self) -> Rc<ChunkGate> {
+        let gate = Rc::new(ChunkGate::default());
+        self.0.download.set(Some(gate.clone()));
+        gate
+    }
+
     pub fn totals(&self) -> (u64, u64) {
         (self.0.sent.get(), self.0.received.get())
     }
@@ -307,6 +324,14 @@ impl Transport for Metered {
         n.sent.set(n.sent.get().saturating_add(size));
         n.received
             .set(n.received.get().saturating_add(resp.body.len() as u64));
+        #[cfg(test)]
+        if content
+            && PATIENT.get()
+            && let Some(gate) = n.download.take()
+        {
+            gate.received.set(true);
+            gate.release.notified().await;
+        }
         Ok(resp)
     }
     async fn connect_realtime(
