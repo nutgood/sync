@@ -98,6 +98,21 @@ use crate::clock::ManualClock;
 use fsync_proto::filesystem::Reply;
 use std::sync::Arc;
 
+#[test]
+fn a_library_lock_follows_its_owner_even_with_an_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.lock");
+    let owner = paths::lock(&path).unwrap();
+    let inherited = owner.inherited_descriptor();
+    assert!(paths::lock(&path).is_err());
+    drop(owner);
+    let next = paths::lock(&path).unwrap();
+    drop(inherited);
+    assert!(paths::lock(&path).is_err());
+    drop(next);
+    assert!(paths::lock(&path).is_ok());
+}
+
 fn open(d: &std::path::Path, cfg: &str, clock: Arc<ManualClock>) -> Result<Catalog, Fault> {
     fs::write(d.join("spaces.toml"), cfg)?;
     let mut settings = Settings::load(&d.join("spaces.toml"), &d.join("data")).unwrap();

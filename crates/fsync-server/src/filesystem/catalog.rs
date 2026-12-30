@@ -29,7 +29,7 @@ pub(super) struct Catalog {
     pub ticket: std::cell::Cell<Option<super::receipts::Ticket>>,
     link_uid: std::cell::OnceCell<Option<u32>>,
     pub(super) upload_rate: super::uploads::WriteRate,
-    _index_lock: File,
+    _index_lock: paths::FileLock,
 }
 
 #[derive(Debug, Clone)]

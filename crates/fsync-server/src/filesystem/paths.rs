@@ -1,7 +1,7 @@
 //! FD-relative filesystem operations. Absolute paths are used only for the
 //! operator's configured directories. Never follow an entry in the library
 //! out of that tree or across a nested mount, including during a rescan.
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -111,7 +111,29 @@ pub(super) fn root(path: &Path) -> Result<File> {
     .into())
 }
 
-pub(super) fn lock(path: &Path) -> Result<File> {
+pub(super) struct FileLock(File);
+
+impl FileLock {
+    pub(super) fn acquire(file: File) -> std::result::Result<Self, TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    #[cfg(test)]
+    pub(super) fn inherited_descriptor(&self) -> File {
+        self.0.try_clone().unwrap()
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A child spawned on another thread can hold a duplicate until exec.
+        // Release the lock now. If this fails, the last close still releases it.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(path: &Path) -> Result<FileLock> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -123,9 +145,8 @@ pub(super) fn lock(path: &Path) -> Result<File> {
     if !file.metadata()?.is_file() || file.metadata()?.nlink() != 1 {
         return Err(Fault::Bad("invalid lock file"));
     }
-    file.try_lock()
-        .map_err(|_| Fault::Bad("filesystem space is already locked or locking is unavailable"))?;
-    Ok(file)
+    FileLock::acquire(file)
+        .map_err(|_| Fault::Bad("filesystem space is already locked or locking is unavailable"))
 }
 
 pub(super) fn name(value: &str) -> Result<()> {
@@ -256,7 +277,7 @@ pub(super) struct Dirs {
     pub objects: File,
     pub work: File,
     pub trash: File,
-    _lock: File,
+    _lock: FileLock,
 }
 
 impl Dirs {

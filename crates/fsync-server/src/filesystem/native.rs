@@ -202,7 +202,7 @@ pub(crate) struct Files {
     /// The first listing of a new tree also tries its permissions.
     untried: AtomicBool,
     attached: bool,
-    _guard: File,
+    _guard: paths::FileLock,
     pub identity: String,
 }
 
@@ -270,7 +270,7 @@ impl Files {
         )
         .map_err(|_| Failure::Unavailable)?
         .into();
-        guard.try_lock().map_err(|_| Failure::Lease)?;
+        let guard = paths::FileLock::acquire(guard).map_err(|_| Failure::Lease)?;
         let medium = source.and_then(|(_, m)| m);
         let source = source.map(|(path, _)| PathBuf::from(path));
         let root = public_root(&dir, source.as_deref(), medium, initialize)?;
@@ -1053,15 +1053,8 @@ mod tests {
     pub(super) fn reopen(disk: Disk, files: Files) -> Files {
         let known = files.identity.clone();
         drop(files);
-        loop {
-            let scratch = tempfile::tempdir().unwrap();
-            match Files::open(disk.clone(), [9; 16], Known::Root(&known), None, scratch) {
-                // A process started by another test can hold a copy of the
-                // released lock until it executes its program.
-                Err(Failure::Lease) => std::thread::yield_now(),
-                files => return files.unwrap(),
-            }
-        }
+        let scratch = tempfile::tempdir().unwrap();
+        Files::open(disk, [9; 16], Known::Root(&known), None, scratch).unwrap()
     }
 
     fn public(temp: &tempfile::TempDir) -> PathBuf {
@@ -1261,16 +1254,11 @@ mod tests {
                     .write_all(b"external")
                     .unwrap();
             }
-            let known = f.identity.clone();
-            drop(f);
-            let f = Files::open(
-                disk,
-                [9; 16],
-                Known::Root(&known),
-                None,
-                tempfile::tempdir().unwrap(),
-            )
-            .unwrap();
+            // A child started by another thread can retain a copy between
+            // fork and exec. Recovery must not depend on when it runs.
+            let inherited = f._guard.inherited_descriptor();
+            let f = reopen(disk, f);
+            drop(inherited);
             let scan = f.scan().unwrap();
             let path = if concurrent {
                 assert_eq!(scan.len(), 2);
