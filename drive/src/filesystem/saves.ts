@@ -6,14 +6,29 @@ type Options={
   progress?:(done:number,total:number)=>void;resolve?:(name:string)=>Promise<string|undefined>;
 };
 
+// Editors can hand us a fresh Blob for the exact same draft. Compare
+// only on recovery, with bounded memory even for a large Office file.
+async function sameDraft(a:Blob,b:Blob,signal:AbortSignal){
+  if(a===b)return true;
+  if(a.size!==b.size)return false;
+  const step=1024*1024;
+  for(let offset=0;offset<a.size;offset+=step){
+    signal.throwIfAborted();
+    const read=async(blob:Blob)=>new Uint8Array(await blob.slice(offset,offset+step).arrayBuffer());
+    const [left,right]=await Promise.all([read(a),read(b)]);
+    for(let i=0;i<left.length;i++)if(left[i]!==right[i])return false;
+  }
+  return true;
+}
+
 // Saves one document again after a reply was lost. What this editor last
 // published and an upload the server hasn't settled are separate: when that
 // upload turns out to be unpublished, the next save still replaces the
 // published file instead of conflicting with this editor's own change.
 export class Saves {
   private name="";
-  private published?:NativeEntry;
-  private upload?:string;
+  private published?:{file:NativeEntry;draft:Blob};
+  private upload?:{id:string;draft:Blob};
   constructor(private api:LibraryClient){}
 
   // The name chosen for a save that is still being settled.
@@ -21,14 +36,29 @@ export class Saves {
 
   async write(name:string,data:Blob,{parent,old,signal,progress=()=>{},resolve,copyOf}:Options){
     const attempt=async()=>{
-      const base=await this.settle(name,signal)??old;
+      const saved=await this.settle(name,signal);
+      if(saved && await sameDraft(saved.draft,data,signal)){
+        // A receipt records the original save. Check its revision is
+        // still current before acknowledging it to the editor.
+        signal.throwIfAborted();
+        try{
+          await this.api.request({op:"versions",target:target(saved.file)},"versions");
+          signal.throwIfAborted();
+          progress(data.size,data.size);
+          return saved.file;
+        }catch(e){
+          // Use the normal conflict handling, including Save a copy.
+          if(!conflict(e))throw e;
+        }
+      }
+      const base=saved?.file??old;
       return this.api.write(base?.parent??parent,base?.name??name,data,base,signal,progress,"edit",resolve);
     };
     try{
       const file=await attempt().catch(async e=>{
         // Only a new document or copy can start afresh. A replacement
         // must still warn that someone changed the original.
-        const saved=this.published;
+        const saved=this.published?.file;
         if(old || !saved || !conflict(e))throw e;
         const {entries}=await this.api.list(saved.parent,false,signal);
         // If only the destination is occupied, keep our original receipt
@@ -41,8 +71,8 @@ export class Saves {
       this.published=undefined;
       return file;
     }catch(e){
-      if(e instanceof Unconfirmed && e.upload!==this.upload){
-        this.upload=e.upload;
+      if(e instanceof Unconfirmed && e.upload!==this.upload?.id){
+        this.upload={id:e.upload,draft:data};
         this.name=name;
       }
       throw e;
@@ -51,13 +81,15 @@ export class Saves {
 
   private async settle(name:string,signal:AbortSignal){
     if(this.upload){
-      this.published=await this.api.confirm(this.upload,signal)??this.published;
+      const {id,draft}=this.upload;
+      const file=await this.api.confirm(id,signal);
+      if(file)this.published={file,draft};
       this.upload=undefined;
     }
     if(this.published && this.name!==name){
       // A new file was given another name before it was saved again.
-      const {parent}=this.published;
-      this.published=await this.api.once({op:"move",target:target(this.published),parent,name});
+      const {file}=this.published;
+      this.published.file=await this.api.once({op:"move",target:target(file),parent:file.parent,name});
       this.name=name;
     }
     return this.published;
@@ -67,9 +99,10 @@ export class Saves {
   // server ignores this for one that was. Returns whether it had to ask.
   async forget(){
     const {api,upload}=this;
-    this.upload=this.published=undefined;
+    this.upload=undefined;
+    this.published=undefined;
     if(!upload)return false;
-    await retry(()=>api.request({op:"cancel",upload},"done")).catch(()=>{});
+    await retry(()=>api.request({op:"cancel",upload:upload.id},"done")).catch(()=>{});
     return true;
   }
 }

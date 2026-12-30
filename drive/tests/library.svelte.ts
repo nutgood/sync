@@ -34,6 +34,11 @@ export function library(names:string[]){
   function act(action:Action):Response{
     switch(action.op){
       case "list":return {kind:"page",revision:clock,entries:[...files.values()].map(f=>f.entry),next:null,skipped:0};
+      case "versions":{
+        const entry=files.get(action.target.node)?.entry;
+        if(entry?.revision!==action.target.revision)throw refuse("head_conflict");
+        return {kind:"versions",versions:[]};
+      }
       case "changes":return {kind:"changes",reset:false,revision:clock,more:false,changes:[]};
       case "begin":{
         if(access==="reader")throw refuse("not_writer");

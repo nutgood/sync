@@ -230,3 +230,38 @@ test("temporary server refusals are explained",async({sources:page})=>{
     "This library is read-only for your account.",
   ]);
 });
+
+for(const kind of ["Office","text"] as const) test("retrying the same "+kind+" draft after a lost reply keeps one version",async({sources:page})=>{
+  const name=kind==="Office"?"Log.odt":"Log.txt";
+  const lib=await start(page,name);
+  const result=await lib.evaluate(async(lib,{kind,name})=>{
+    const server=lib.documents(),file=lib.entry(name),item=server.item(file);
+    const save=()=>{
+      const bytes=new Blob([new Uint8Array(1024*1024),"end"]);
+      return kind==="Office"?server.save(item,bytes):lib.browser.write(name,bytes,file);
+    };
+    lib.lose.reply.add("finish");
+    const first=await save().then(()=>"saved",()=> "lost");
+    const receipt=lib.entry(name);
+    lib.lose.reply.clear();
+    await save();
+    return {first,unchanged:lib.entry(name).revision===receipt.revision,
+      writes:lib.calls.filter(c=>c==="part").length,unfinished:lib.unfinished()};
+  },{kind,name});
+  expect(result).toEqual({first:"lost",unchanged:true,writes:1,unfinished:0});
+});
+
+test("confirming the same Office draft still checks for a newer version",async({sources:page})=>{
+  const lib=await start(page,"Log.odt");
+  const result=await lib.evaluate(async lib=>{
+    const server=lib.documents(),item=server.item(lib.entry("Log.odt"));
+    const save=()=>server.save(item,new Blob(["Mine"]));
+    lib.lose.reply.add("finish");
+    await save().catch(()=>{});
+    lib.lose.reply.clear();
+    lib.change("Log.odt","Theirs");
+    const outcome=await save().then(()=>"saved",e=>e instanceof lib.DocumentConflict?"conflict":"other");
+    return {outcome,contents:await lib.contents()};
+  });
+  expect(result).toEqual({outcome:"conflict",contents:{"Log.odt":"Theirs"}});
+});
