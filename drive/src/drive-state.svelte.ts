@@ -222,7 +222,7 @@ export class DriveState {
             refreshUsage();
             this.paused = false;
             this.error = "";
-            void this.sync();
+            void this.sync("background");
             break;
           case "status":
             // A policy update can pause a space without changing the file log.
@@ -262,7 +262,7 @@ export class DriveState {
         // Stop polling after a denial. A retry must be deliberate.
         if (!this.linkError && document.visibilityState === "visible") {
           refreshUsage();
-          void this.sync();
+          void this.sync("background");
         }
       };
       // A browser may report no Internet while a local Sync server is
@@ -274,7 +274,7 @@ export class DriveState {
         clearTimeout(networkCheck);
         if (!viewer) networkCheck = setTimeout(() => {
           if (!disposed && this.disconnectedAt !== undefined && document.visibilityState === "visible")
-            void this.sync();
+            void this.sync("background");
         }, 2500);
       };
       const reconnect = () => {
@@ -329,7 +329,7 @@ export class DriveState {
   }
   changed() { this.tick++; }
 
-  async sync() {
+  async sync(trigger: "manual" | "background" = "manual") {
     if (this.checking || this.paused) return;
     this.checking = true;
     try {
@@ -346,8 +346,10 @@ export class DriveState {
         this.linkOffline = false;
         this.linkError = message(err);
       } else if (!this.paused) {
-        if (err instanceof OfflineError) this.syncWarning = err.message;
-        else this.error = message(err);
+        if (err instanceof OfflineError) {
+          // Background checks already update the connection indicator.
+          if (trigger === "manual") this.syncWarning = err.message;
+        } else this.error = message(err);
       }
     } finally {
       // Retry local reads even if the network is down. A link that could not

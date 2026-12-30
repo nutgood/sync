@@ -392,6 +392,39 @@ test("a failed ZIP member leaves no partial archive and the next download succee
   } finally { await peer.close(); }
 });
 
+test("a failed background network check stays quiet until the user asks to sync",async({page,drive})=>{
+  await register(page,drive.setup,"harbor");
+  await sync(page);
+  const status=page.locator("#sync-status");
+  const check=button(page,"Sync now");
+  await expect(status).toHaveText("Synced");
+  await drive.stop();
+  try {
+    // Wait for the scheduled check to finish, even if it fails too quickly
+    // for Playwright to see the button disabled.
+    const probe=await check.evaluateHandle(button=>{
+      const state={started:false};
+      const observer=new MutationObserver(()=>{
+        if (button.hasAttribute("disabled")) {
+          state.started=true;
+          observer.disconnect();
+        }
+      });
+      observer.observe(button,{attributes:true,attributeFilter:["disabled"]});
+      window.dispatchEvent(new Event("offline"));
+      return state;
+    });
+    await expect.poll(()=>probe.evaluate(s=>s.started),{timeout:10_000}).toBe(true);
+    await expect(check).toBeEnabled();
+    await expect(status).toHaveText("Offline");
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await check.click();
+    await expect(page.getByRole("alert")).toContainText("Could not reach the drive");
+  } finally { await drive.start(false); }
+  await sync(page);
+  await expect(status).toHaveText("Synced");
+});
+
 test("a reachable local server recovers without a browser online event",async({page,drive})=>{
   await inspectWorker(page);
   await register(page,drive.setup,"lake");
