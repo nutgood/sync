@@ -254,6 +254,9 @@ test("offline SQLite survives cache eviction, reviews the schema and exports wit
   await expect(heading(page,"My drive")).toBeVisible();
   const chunks:string[]=[];
   context.on("request",r=>{if (new URL(r.url()).pathname.endsWith("/chunks/read")) chunks.push(r.method());});
+  // WebKit can already report no Internet on a local network. Offline
+  // emulation alone can leave the worker's live connection open.
+  await drive.stop();
   await context.setOffline(true);
   try {
     await button(page,"Offline files").click();
@@ -294,9 +297,13 @@ test("offline SQLite survives cache eviction, reviews the schema and exports wit
     await expect(heading(page,"No offline files yet")).toBeVisible();
     await expect(usage).toHaveAttribute("value","0");
     expect(chunks).toHaveLength(0);
+    await expect(page.getByRole("alert")).toHaveCount(0);
     await button(page,"Sync now").click();
     await expect(page.getByRole("alert")).toContainText("Could not reach the drive");
-  } finally { await context.setOffline(false); }
+  } finally {
+    await drive.start(false);
+    await context.setOffline(false);
+  }
   await expect(button(page,"Sync details")).toHaveText("Synced");
   await expect(page.getByRole("alert")).toHaveCount(0);
 });
