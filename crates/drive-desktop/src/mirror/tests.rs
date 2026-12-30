@@ -770,6 +770,7 @@ fn finder_enumeration_hydration_and_mutations_are_bound_to_the_observed_version(
             parent: ROOT,
             name: "Cancelled.txt".into(),
             folder: false,
+            source: None,
         };
         assert!(finder.run(request, Some(new), cancelled).await.is_err());
         assert!(

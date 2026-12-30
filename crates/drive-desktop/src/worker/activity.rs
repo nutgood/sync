@@ -49,6 +49,7 @@ impl FinderJob {
                 parent,
                 name,
                 folder,
+                ..
             } => {
                 job.kind = if *folder { "created" } else { "upload" };
                 job.path = child(&path(*parent), name);

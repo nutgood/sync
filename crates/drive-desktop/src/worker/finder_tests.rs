@@ -193,6 +193,43 @@ fn a_lost_finder_reply_does_not_duplicate_activity() {
     });
 }
 
+#[test]
+fn a_confirmed_create_is_never_replaced_by_the_next_one() {
+    fsync_e2e::run_local(async {
+        let s = Setup::new().await;
+        let (mut worker, mut rx, output) = ready(&s);
+        let file = s.data().parent().unwrap().join("incoming");
+        let create = json!({"op":"create","parent":ROOT,"name":"Report.pdf","folder":false,
+            "source":"local"});
+        let reply = |id| output.reply(id).unwrap()["result"]["finder"].clone();
+        fs::write(&file, "first").unwrap();
+        worker
+            .handle(1, finder("1", create.clone(), Some(file.clone())))
+            .await
+            .unwrap();
+        until(&mut worker, &mut rx, |_| output.reply(1).is_some()).await;
+        let first = reply(1);
+        let received = json!({"op":"received","node":first["item"]["id"],
+            "receipt":first["receipt"]});
+        worker.handle(2, finder("2", received, None)).await.unwrap();
+        until(&mut worker, &mut rx, |_| output.reply(2).is_some()).await;
+        assert_eq!(reply(2), json!({}));
+        let entries = worker.db.activity().unwrap().len();
+        fs::write(&file, "another").unwrap();
+        worker
+            .handle(3, finder("3", create, Some(file)))
+            .await
+            .unwrap();
+        until(&mut worker, &mut rx, |_| output.reply(3).is_some()).await;
+        assert_eq!(reply(3), json!({"fault":"collision"}));
+        assert_eq!(worker.db.activity().unwrap().len(), entries);
+        s.mac.flush().await;
+        s.web.flush().await;
+        let node = s.other.node("/Report.pdf").await.unwrap().unwrap();
+        assert_eq!(node.read_all().await.unwrap(), b"first");
+    });
+}
+
 /// Fill the account from this Mac until a new file cannot be sent.
 async fn full(s: &Setup, worker: &mut Worker, rx: &mut Notices) -> (u64, u64) {
     s.put("/old.bin", &noise(1, 400_000)).await;

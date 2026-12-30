@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 final class ProviderItem: NSObject, NSFileProviderItem {
     let record: FinderRecord
     var refetch = false
+    /// Set if Drive has to know that the system received this reply.
+    var receipt: String?
     init(_ record: FinderRecord) { self.record = record }
 
     var itemIdentifier: NSFileProviderItemIdentifier { FinderWire.identifier(record.id) }

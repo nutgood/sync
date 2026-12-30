@@ -137,6 +137,15 @@ fn write(item: &Value) -> Value {
     json!({"op":"write","node":item["id"],"version":item["version"],"metadata":item["metadata"]})
 }
 
+/// `source` stands for the identifier macOS gives a new local file.
+fn create(name: &str, source: &str) -> Value {
+    json!({"op":"create","parent":ROOT,"name":name,"folder":false,"source":source})
+}
+
+fn received(reply: &Value) -> Value {
+    json!({"op":"received","node":reply["item"]["id"],"receipt":reply["receipt"]})
+}
+
 fn insert(text: &str) -> [Edit; 1] {
     [Edit::Splice {
         at: 0,
@@ -511,7 +520,7 @@ fn a_file_save_continues_only_this_macs_own_last_save() {
 fn a_create_continues_only_this_macs_own_file() {
     run_local(async {
         let mut s = Setup::new().await;
-        let create = json!({"op":"create","parent":ROOT,"name":"New.md","folder":false});
+        let create = create("New.md", "local 1");
         let first = s.call(create.clone(), Some(s.file("new", "draft"))).await;
         s.restart();
         let newer = s.file("newer", "draft and more");
@@ -594,6 +603,128 @@ fn describing_a_newer_version_requires_a_download() {
         s.remote("/Plans.md", "later").await;
         let plain = json!({"op":"item","node":old["id"]});
         assert_eq!(s.call(plain, None).await["refetch"], false);
+    })
+}
+
+#[test]
+fn another_file_with_a_used_name_never_replaces_the_first() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        for (n, how) in [
+            "received", "stopped", "invalid", "readonly", "item", "fetch",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("Report {n}.pdf");
+            let path = format!("/{name}");
+            let first = s
+                .call(create(&name, "local 1"), Some(s.file("new", "first")))
+                .await;
+            assert!(first["receipt"].is_string(), "{first}");
+            let id = &first["item"]["id"];
+            let mut source = "local 2";
+            // Drive refuses the first two moves, so the name stays in use.
+            let rename = |name: &str| {
+                json!({"op":"move","node":id,"parent":ROOT,"name":name,
+                "metadata":first["item"]["metadata"],"version":first["item"]["version"]})
+            };
+            match how {
+                "received" => {
+                    assert_eq!(s.call(received(&first), None).await, json!({}));
+                }
+                // The reply arrived, but nothing after it. Only the file's
+                // identity can tell.
+                "stopped" => {}
+                "invalid" => {
+                    let moved = s.call(rename("a\\b.pdf"), None).await;
+                    assert_eq!(moved["fault"], "invalid");
+                    source = "local 1";
+                }
+                "readonly" => {
+                    let mut query = rename(&name);
+                    query["parent"] = id.clone();
+                    assert_eq!(s.call(query, None).await["fault"], "readonly");
+                    source = "local 1";
+                }
+                "item" => {
+                    s.call(json!({"op":"item","node":id}), None).await;
+                    source = "local 1";
+                }
+                _ => {
+                    s.fetch(&first["item"], &format!("got {n}")).await;
+                    source = "local 1";
+                }
+            }
+            s.restart();
+            let new = Some(s.file("newer", "second, unrelated"));
+            let refused = s.call(create(&name, source), new.clone()).await;
+            assert_eq!(refused, fault("collision"), "{how}");
+            assert_eq!(s.stored(&path).await, "first", "{how}");
+            // Both exist once the pending rename of the first one arrives.
+            let item = s.item(&name).await;
+            let old = format!("Report old {n}.pdf");
+            let mut rename = rename(&old);
+            rename["metadata"] = item["metadata"].clone();
+            assert_eq!(s.call(rename, None).await["item"]["id"], *id);
+            let second = s.call(create(&name, source), new).await;
+            assert_ne!(second["item"]["id"], *id, "{second}");
+            assert_eq!(s.stored(&path).await, "second, unrelated");
+            assert_eq!(s.stored(&format!("/{old}")).await, "first");
+            assert_eq!(s.count().await, 2 * (n + 1));
+        }
+    })
+}
+
+#[test]
+fn an_equal_file_or_folder_is_new_once_finder_has_the_first() {
+    run_local(async {
+        let mut s = Setup::new().await;
+        for folder in [false, true] {
+            let create = |source: &str| json!({"op":"create","parent":ROOT,"name":"Same","folder":folder,"source":source});
+            let file = || (!folder).then(|| s.file("same", "equal"));
+            let first = s.call(create("local 1"), file()).await;
+            let id = first["item"]["id"].clone();
+            // Without a receipt this may be the first request again.
+            let again = s.call(create("local 2"), file()).await;
+            assert_eq!(again, first);
+            s.call(received(&first), None).await;
+            // macOS can still repeat it, for example after a crash.
+            let again = s.call(create("local 1"), file()).await;
+            assert_eq!(again["item"]["id"], id, "{again}");
+            assert!(again["receipt"].is_null());
+            // Finder replaced the item and sent the new one first. Answering
+            // with the old ID would move the new one to the trash.
+            let refused = s.call(create("local 2"), file()).await;
+            assert_eq!(refused, fault("collision"));
+            let item = s.item("Same").await;
+            let delete = json!({"op":"delete","node":id,"metadata":item["metadata"]});
+            assert_eq!(s.call(delete, None).await, json!({}));
+            let second = s.call(create("local 2"), file()).await;
+            assert_ne!(second["item"]["id"], id);
+            assert_eq!(s.count().await, 1);
+            let item = s.item("Same").await;
+            let delete = json!({"op":"delete","node":item["id"],"metadata":item["metadata"]});
+            s.call(delete, None).await;
+            s.restart();
+        }
+    })
+}
+
+/// An extension from before the update sends no source.
+#[test]
+fn a_create_without_a_source_never_replaces_contents() {
+    run_local(async {
+        let s = Setup::new().await;
+        let create = json!({"op":"create","parent":ROOT,"name":"New.md","folder":false});
+        let first = s.call(create.clone(), Some(s.file("new", "draft"))).await;
+        assert!(first["receipt"].is_null(), "{first}");
+        let again = s.call(create.clone(), Some(s.file("new", "draft"))).await;
+        assert_eq!(again, first);
+        let other = s.file("other", "something else");
+        let refused = s.call(create, Some(other)).await;
+        assert_eq!(refused, fault("collision"));
+        assert_eq!(s.stored("/New.md").await, "draft");
     })
 }
 

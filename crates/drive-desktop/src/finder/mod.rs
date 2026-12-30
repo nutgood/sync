@@ -54,6 +54,15 @@ pub(crate) enum Query {
         parent: NodeId,
         name: String,
         folder: bool,
+        /// Finder's own name for the new item before it has a Drive ID.
+        #[serde(default)]
+        source: Option<String>,
+    },
+    /// Finder has the reply that carried this receipt.
+    Received {
+        node: NodeId,
+        #[serde(rename = "receipt")]
+        _receipt: String,
     },
     Write {
         node: NodeId,
@@ -94,6 +103,19 @@ impl Query {
                 Some(Target::Item(*node))
             }
             _ => None,
+        }
+    }
+    /// Items that Finder must already know in order to ask this.
+    fn names(&self) -> &[NodeId] {
+        match self {
+            Self::Item { node, .. }
+            | Self::Fetch { node, .. }
+            | Self::Received { node, .. }
+            | Self::Write { node, .. }
+            | Self::Move { node, .. }
+            | Self::Delete { node, .. } => std::slice::from_ref(node),
+            Self::Pin { nodes, .. } => nodes,
+            _ => &[],
         }
     }
 }
@@ -339,6 +361,7 @@ impl Finder {
                 content,
                 saved: Saved::Started,
                 from,
+                ..
             }) => {
                 // Drive stopped during that save. Continue only from its text
                 // or if nothing was added since, or it could appear twice.
@@ -420,6 +443,7 @@ impl Finder {
         item: Record,
         expected: VersionId,
         request: Request<'_>,
+        source: Option<[u8; 32]>,
         path: &Path,
         transfer: &Transfer,
     ) -> Result<Reply> {
@@ -428,7 +452,7 @@ impl Finder {
             .lock()
             .await
             .target(&self.space, item.id, true)?;
-        let (stamp, source, digest) = disk::import_hashed(path, &self.data)?;
+        let (stamp, body, digest) = disk::import_hashed(path, &self.data)?;
         let target = cloud::node(&location.space, location.node).await?;
         let opts = mirror::options(
             &item.name,
@@ -443,7 +467,7 @@ impl Finder {
         );
         let modified = opts.mtime_ms.and_then(|ms| ms.try_into().ok());
         let version = transfer
-            .run(target.write_if_current(expected, source, opts))
+            .run(target.write_if_current(expected, body, opts))
             .await?;
         if let Ok(hash) = digest.value() {
             let saved = match request {
@@ -451,7 +475,11 @@ impl Finder {
                 Request::Create(..) => Saved::Created(item.id, Some(version)),
             };
             // Losing this record only affects a repeated request.
-            let _ = self.saves.record(request, &Entry::new(hash, saved));
+            let entry = Entry {
+                source,
+                ..Entry::new(hash, saved)
+            };
+            let _ = self.saves.record(request, &entry);
         }
         let known = Record {
             size: stamp.len,
@@ -504,10 +532,14 @@ impl Finder {
         Ok(self.identical(item, stamp.len, &hash).await)
     }
 
-    /// Look for an earlier request that created the item in this place.
+    /// Look for an earlier request that created the item in this place. Newer
+    /// contents replace those of the first request only if it is certain to be
+    /// the same file, sent again because its reply was lost. Otherwise macOS
+    /// gives the new file another name.
     async fn earlier_create(
         &self,
         request: Request<'_>,
+        source: Option<[u8; 32]>,
         current: &Record,
         path: Option<&Path>,
     ) -> Result<Earlier> {
@@ -516,17 +548,23 @@ impl Finder {
             None => None,
         };
         let hash = file.map_or([0; 32], |f| f.1);
-        if let Some(Entry {
-            content,
-            saved: Saved::Created(id, version),
-            ..
-        }) = self.saves.find(request, &hash)?
+        if let Some(entry) = self.saves.find(request, &hash)?
+            && let Saved::Created(id, version) = entry.saved
             && id == current.id
         {
-            if content == hash {
+            let same = source.is_some() && source == entry.source;
+            let open = self.saves.open_create(id)?;
+            // Finder already has that item, so this is a different file even
+            // if its contents are equal.
+            if !open && !same && source.is_some() && entry.source.is_some() {
+                return Ok(Earlier::Unrelated);
+            }
+            if entry.content == hash {
                 return Ok(Earlier::Saved(version));
             }
-            if let Some(version) = version
+            if open
+                && same
+                && let Some(version) = version
                 && current.version == Some(version)
                 && !current.document
                 && !current.read_only
@@ -538,6 +576,17 @@ impl Finder {
             Some((stamp, hash)) => self.identical(current, stamp.len, &hash).await,
             None => Earlier::Unrelated,
         })
+    }
+
+    /// Ask Finder to confirm a create that can still be repeated.
+    fn receipted(&self, mut reply: Reply) -> Reply {
+        let id = serde_json::from_value(reply.data["item"]["id"].clone());
+        if let Ok(id) = id
+            && self.saves.open_create(id).unwrap_or(false)
+        {
+            reply.data["receipt"] = "created".into();
+        }
+        reply
     }
 
     /// Without a record, the same bytes still need no second save. They may
@@ -579,12 +628,19 @@ impl Finder {
         if query.transfers_bytes() != path.is_some() {
             return Ok(Reply::fault("invalid"));
         }
+        // Even a request that is refused below shows that Finder knows them.
+        for id in query.names() {
+            self.saves.close_create(*id)?;
+        }
         // Wait before looking anything up. An identical request that is still
         // running would otherwise look like a conflict with this one.
         let _turn = match query.target() {
             Some(target) => Some(self.turns.take(target).await),
             None => None,
         };
+        if let Received { .. } = query {
+            return Ok(Reply::new(json!({})));
+        }
         let mut catalog = self.catalog.lock().await;
         catalog.refresh(&self.sync, &self.space).await?;
         let space = &self.space;
@@ -614,10 +670,12 @@ impl Finder {
                 catalog.refresh(&self.sync, space).await?;
                 catalog.current().map(Reply::new)
             }
+            Received { .. } => Ok(Reply::fault("invalid")),
             Create {
                 parent,
                 name,
                 folder,
+                source,
             } => {
                 if !disk::usable(&name) {
                     return Ok(Reply::fault("invalid"));
@@ -629,20 +687,23 @@ impl Finder {
                     return Ok(Reply::fault("readonly"));
                 }
                 let request = Request::Create(parent, &name, folder);
+                let origin = source.map(|s| blake3::hash(s.as_bytes()).into());
                 if let Some(current) = catalog.named(parent, &name)? {
                     drop(catalog);
                     let path = path.as_deref();
-                    return match self.earlier_create(request, &current, path).await? {
-                        Earlier::Saved(version) => Ok(Reply::replay(
-                            self.committed(current.id, version, current).await,
-                        )),
+                    let earlier = self.earlier_create(request, origin, &current, path);
+                    let reply = match earlier.await? {
+                        Earlier::Saved(version) => {
+                            Reply::replay(self.committed(current.id, version, current).await)
+                        }
                         Earlier::Continued(version) => {
                             let path = path.ok_or(Error::Changed)?;
-                            self.replace(current, version, request, path, &transfer)
-                                .await
+                            self.replace(current, version, request, origin, path, &transfer)
+                                .await?
                         }
-                        Earlier::Unrelated => Ok(Reply::fault("collision")),
+                        Earlier::Unrelated => return Ok(Reply::fault("collision")),
                     };
+                    return Ok(self.receipted(reply));
                 }
                 let location = catalog.target(space, parent, true)?;
                 drop(catalog);
@@ -674,10 +735,13 @@ impl Finder {
                 }
                 // Losing this record only affects a repeated request.
                 let saved = Saved::Created(known.id, known.version);
-                let _ = self.saves.record(request, &Entry::new(hash, saved));
-                return Ok(Reply::new(
-                    self.committed(known.id, known.version, known).await,
-                ));
+                let entry = Entry {
+                    source: origin,
+                    ..Entry::new(hash, saved)
+                };
+                let _ = self.saves.record(request, &entry);
+                let data = self.committed(known.id, known.version, known).await;
+                Ok(self.receipted(Reply::new(data)))
             }
             Fetch { node, version } => {
                 let Some(item) = catalog.entry(node)? else {
@@ -764,7 +828,7 @@ impl Finder {
                     }
                 };
                 let request = Request::Write(node, version);
-                self.replace(item, expected, request, &path, &transfer)
+                self.replace(item, expected, request, None, &path, &transfer)
                     .await
             }
             Move {

@@ -193,15 +193,19 @@ private final class ScriptedSession: ProviderSession {
     }
 }
 
-/// Answers every request alike and keeps what was asked.
+/// Answers in order, repeats the last answer and keeps what was asked.
 private final class ScriptedHost: NSObject, DriveFinderHost, @unchecked Sendable {
     private let lock = NSLock()
     private var asked: [FinderQuery] = []
-    private let answer: Data
+    private var answers: [Data]
     var queries: [FinderQuery] { lock.withLock { asked } }
-    init(_ answer: String) { self.answer = Data(answer.utf8) }
+    init(_ answers: [String]) { self.answers = answers.map { Data($0.utf8) } }
+    convenience init(_ answer: String) { self.init([answer]) }
     func perform(_ ticket: String, request: Data, file: FileHandle?, reply: @escaping (Data) -> Void) {
-        if let query = try? JSONDecoder().decode(FinderQuery.self, from: request) { lock.withLock { asked.append(query) } }
+        let answer = lock.withLock {
+            if let query = try? JSONDecoder().decode(FinderQuery.self, from: request) { asked.append(query) }
+            return answers.count > 1 ? answers.removeFirst() : answers[0]
+        }
         reply(answer)
     }
     func cancel(_ ticket: String) {}
@@ -231,6 +235,68 @@ extension ProviderTests {
         XCTAssertEqual(try ProviderFiles.creation(of: NewItem("a.txt", .plainText, size: 0), hasContents: false).folder, false)
         for item in [NewItem("a.txt", .plainText), NewItem("a.txt", .plainText, size: 12), NewItem("Link", .symbolicLink, size: 0)] {
             XCTAssertThrowsError(try ProviderFiles.creation(of: item, hasContents: false))
+        }
+    }
+
+    func testANewItemNamesItsSourceUnlessItIsImportedAgain() throws {
+        let item = NewItem("a.txt", .plainText)
+        let query = try ProviderFiles.creation(of: item, hasContents: true)
+        XCTAssertEqual(query.source, "new")
+        let again = try ProviderFiles.creation(of: item, hasContents: true, options: .mayAlreadyExist)
+        XCTAssertNil(again.source)
+        // An app from before the update ignores the field.
+        let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(again)) as? [String: Any]
+        XCTAssertNil(sent?["source"])
+        XCTAssertNil(sent?["receipt"])
+    }
+
+    /// Drive may only take a repeated create for the same file until the
+    /// system has its reply.
+    func testACreateIsConfirmedOnceTheSystemHasIt() async throws {
+        let record = String(decoding: try JSONEncoder().encode(sampleRecord()), as: UTF8.self)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Draft".utf8).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let created = "{\"item\":\(record),\"receipt\":\"created\"}"
+        let cases: [(replies: [String], expected: [String])] = [
+            ([created, "{}"], ["create", "received"]),
+            ([created, #"{"fault":"unavailable"}"#], ["create", "received"]),
+            (["{\"item\":\(record)}"], ["create"]),
+        ]
+        for (replies, expected) in cases {
+            let link = ProviderLink("scripted")
+            let host = ScriptedHost(replies)
+            let connection = NSXPCConnection(listenerEndpoint: try link.makeListenerEndpoint())
+            defer { connection.invalidate(); link.invalidate() }
+            connection.exportedInterface = NSXPCInterface(with: DriveFinderHost.self)
+            connection.remoteObjectInterface = NSXPCInterface(with: DriveFinderHandshake.self)
+            connection.exportedObject = host
+            connection.resume()
+            let handshake = try XCTUnwrap(connection.remoteObjectProxy as? DriveFinderHandshake)
+            let ready: Bool = await withCheckedContinuation { c in handshake.attach("scripted") { c.resume(returning: $0) } }
+            XCTAssertTrue(ready)
+            let provider = DriveFileProvider(link: link)
+            var progress: Progress?
+            // What Drive was asked by the time the system got its answer.
+            let before: [String] = await withCheckedContinuation { c in
+                progress = provider.createItem(basedOn: NewItem("Plan.md", .plainText), fields: .contents, contents: url,
+                                               options: [], request: NSFileProviderRequest()) { item, _, _, error in
+                    XCTAssertNotNil(item)
+                    XCTAssertNil(error)
+                    c.resume(returning: host.queries.map(\.op))
+                }
+            }
+            XCTAssertEqual(before, ["create"])
+            let deadline = ContinuousClock.now + .seconds(5)
+            while progress?.isFinished != true, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(host.queries.map(\.op), expected)
+            XCTAssertEqual(host.queries.first?.source, "new")
+            if expected.count > 1 {
+                XCTAssertEqual(host.queries.last?.node, id)
+                XCTAssertEqual(host.queries.last?.receipt, "created")
+            }
         }
     }
 

@@ -64,6 +64,9 @@ package struct FinderRecord: Codable, Equatable, Sendable {
 package struct FinderQuery: Codable, Sendable {
     package let op: String
     package var node, parent, cursor, anchor, name, version, metadata: String?
+    /// The system's identifier for a new item that has no Drive ID yet.
+    package var source: String?
+    package var receipt: String?
     package var folder, on: Bool?
     package var nodes: [String]?
     package init(_ op: String, node: String? = nil) {
@@ -83,6 +86,8 @@ package struct FinderReply: Codable, Sendable {
     package let anchor, cursor: String?
     package let more: Bool?
     package let refetch: Bool?
+    /// Drive wants to know that this reply arrived. See `ProviderFiles.received`.
+    package let receipt: String?
     package let bytes: UInt64?
 
     package func validate() throws {

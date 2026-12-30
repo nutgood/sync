@@ -74,9 +74,10 @@ public final class DriveFileProvider: NSObject, NSFileProviderReplicatedExtensio
                            completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         perform { [link] progress in
             do {
-                let query = try ProviderFiles.creation(of: template, hasContents: url != nil)
+                let query = try ProviderFiles.creation(of: template, hasContents: url != nil, options: options)
                 let item = try await ProviderFiles.save(query, from: url, link: link, progress: progress)
                 completionHandler(item, [], item.refetch, nil)
+                await ProviderFiles.received(item, link: link)
             } catch { completionHandler(nil, fields, false, FinderWire.failure(error)) }
         }
     }
@@ -227,14 +228,26 @@ enum ProviderFiles {
         let value = try await link.send(query, file: handle, progress: progress)
         let item = ProviderItem(try value.requireItem())
         item.refetch = value.refetch == true
+        item.receipt = value.receipt
         return item
+    }
+
+    /// Call this once the system has the reply. The system reports nothing
+    /// back, so this is the last step Drive can observe. Without the message,
+    /// Drive assumes that the reply was lost and never risks another version.
+    static func received(_ item: ProviderItem, link: ProviderSession) async {
+        guard let receipt = item.receipt else { return }
+        var query = FinderQuery("received", node: item.record.id)
+        query.receipt = receipt
+        _ = try? await link.request(query)
     }
 }
 
 extension ProviderFiles {
     /// Decide what to create before anything reaches the account. An item of
     /// unknown size without contents must never become an empty file.
-    static func creation(of template: NSFileProviderItem, hasContents: Bool) throws -> FinderQuery {
+    static func creation(of template: NSFileProviderItem, hasContents: Bool,
+                         options: NSFileProviderCreateItemOptions = []) throws -> FinderQuery {
         guard !FinderWire.excluded(template.filename) else { throw NSFileProviderError(.excludedFromSync) }
         var query = FinderQuery("create")
         query.parent = try FinderWire.node(template.parentItemIdentifier)
@@ -247,6 +260,11 @@ extension ProviderFiles {
         guard template.contentType != .symbolicLink, directory ? !hasContents : hasContents || empty else {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
+        // Tells a repeated request from another file with the same name. If a
+        // retry had a new identifier, newer contents would become a second
+        // file, never replace the first. An item the system imports again can
+        // match an existing one, whatever its identifier is.
+        if !options.contains(.mayAlreadyExist) { query.source = template.itemIdentifier.rawValue }
         return query
     }
 
