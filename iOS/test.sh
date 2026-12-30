@@ -24,6 +24,9 @@ done
     fi
     DRIVE_IOS_TEST=1 ./iOS/build.sh simulator
 )
+# macOS ships Bash 3.2. Its errexit can ignore a failed subshell.
+status=$?
+if (( status != 0 )); then exit "$status"; fi
 export DRIVE_IOS_APP="$PWD/iOS/build/Build/Products/Debug-iphonesimulator/Drive.app"
 # Compile the server and test with the same dependency features. Run the
 # resulting test binary directly so Cargo doesn't scan the workspace again
@@ -40,7 +43,7 @@ mkdir -p "$DRIVE_IOS_SCREENSHOTS"
 runtimes=$(xcrun simctl list runtimes --json)
 run_model() (
     set -e
-    local phone=$1 runtime
+    local phone=$1 runtime status
     runtime=$(./iOS/Scripts/models.sh - "$phone" <<< "$runtimes")
     echo "Testing $phone with $runtime"
     (
@@ -77,6 +80,8 @@ run_model() (
         fi
         "$fixture" --ignored --exact "$test_name" --nocapture
     )
+    status=$?
+    if (( status != 0 )); then exit "$status"; fi
     if [[ $phone == tablet ]]; then
         xcrun --sdk macosx swift iOS/Tests/headers.swift "$DRIVE_IOS_SCREENSHOTS"
     fi
@@ -91,7 +96,8 @@ for phone in "${phones[@]}"; do
     run_model "$phone"
     status=$?
     set -e
-    if (( status >= 128 )); then exit "$status"; fi
+    # simctl can also return high status codes for a single device.
+    case "$status" in 129|130|143) exit "$status" ;; esac
     if (( status != 0 )); then
         printf 'Failed %s (exit %s)\n' "$phone" "$status" >>"${GITHUB_STEP_SUMMARY:-/dev/null}"
         if (( result == 0 )); then result=$status; fi

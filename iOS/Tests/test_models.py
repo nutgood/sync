@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
+BASH = "/bin/bash" if Path("/bin/bash").is_file() else "bash"
 SCRIPT = Path(__file__).resolve().parents[1] / "Scripts" / "models.sh"
 PHONE = "iOS-27-2"
 DUO = "iOS-27-2-iPhone19-4"
@@ -17,7 +18,7 @@ def select(text, *model):
     with tempfile.TemporaryDirectory() as folder:
         runtimes = Path(folder) / "runtimes.json"
         runtimes.write_text(text)
-        return subprocess.run(["bash", SCRIPT, runtimes, *model], capture_output=True, text=True,
+        return subprocess.run([BASH, SCRIPT, runtimes, *model], capture_output=True, text=True,
                               env={"PATH": os.environ["PATH"]})
 
 
@@ -85,7 +86,10 @@ class Devices(unittest.TestCase):
                 tool.chmod(0o700)
 
             stub("iOS/Scripts/models.sh", SCRIPT.read_text())
-            stub("iOS/build.sh", "echo build >> events")
+            stub("iOS/build.sh", """
+echo build >> events
+if [[ "$PROBLEM" == build ]]; then exit 23; fi
+""")
             stub("uuidgen", "echo test")
             stub("cargo", """echo '{"target":{"name":"drive_desktop"},"profile":{"test":true},"executable":"./fixture"}'""")
             stub("fixture", """
@@ -93,7 +97,13 @@ if [[ "$4" == --list ]]; then
     echo "$3: test"
 else
     echo "test $DRIVE_PHONE" >> events
-    if [[ "$PROBLEM" == "$DRIVE_PHONE" ]]; then exit 17; fi
+    if [[ "$DRIVE_PHONE" == duo ]]; then
+        case "$PROBLEM" in
+            duo) exit 17 ;;
+            crash) exit 134 ;;
+            stopped) exit 130 ;;
+        esac
+    fi
 fi
 """)
             stub("xcrun", """
@@ -101,14 +111,14 @@ case "$2 $3" in
     'list runtimes') echo "$RUNTIMES" ;;
     'list devicetypes') echo 'iPad mini (A17 Pro) (com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro)' ;;
     'create '*) echo 57A23DDE-B1AA-4F3F-BC96-427D36622A34 ;;
-    'boot '*) if [[ "$PROBLEM" == boot && "$DRIVE_PHONE" == duo ]]; then exit 18; fi ;;
+    'boot '*) if [[ "$PROBLEM" == boot && "$DRIVE_PHONE" == duo ]]; then exit 149; fi ;;
     'shutdown '*|'delete '*) echo "$2 $DRIVE_PHONE" >> events ;;
     'bootstatus '*|'install '*|'macosx swift') ;;
     *) exit 19 ;;
 esac
 """)
             result = subprocess.run(
-                ["bash", ios / "test.sh", "all"], capture_output=True, text=True, timeout=20,
+                [BASH, ios / "test.sh", "all"], capture_output=True, text=True, timeout=20,
                 env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
                      "RUNTIMES": installed(phone=True, duo=True), "PROBLEM": problem,
                      "GITHUB_STEP_SUMMARY": str(root / "summary")},
@@ -117,8 +127,19 @@ esac
             summary = root / "summary"
             return result, (root / "events").read_text().splitlines(), summary.read_text() if summary.exists() else ""
 
+    def test_build_failure_and_interrupt_stop_the_run(self):
+        for problem, status in [("build", 23), ("stopped", 130)]:
+            with self.subTest(problem=problem):
+                result, events, summary = self.run_all(problem)
+                self.assertEqual(result.returncode, status, result.stderr)
+                expected = ["build"]
+                if problem == "stopped":
+                    expected.extend(["test duo", "shutdown duo", "delete duo"])
+                self.assertEqual(events, expected)
+                self.assertNotIn("Passed", summary)
+
     def test_later_devices_run_after_a_failure_without_hiding_it(self):
-        for problem, status in [("duo", 17), ("boot", 18), ("none", 0)]:
+        for problem, status in [("duo", 17), ("boot", 149), ("crash", 134), ("none", 0)]:
             with self.subTest(problem=problem):
                 result, events, summary = self.run_all(problem)
                 self.assertEqual(result.returncode, status, result.stderr)
