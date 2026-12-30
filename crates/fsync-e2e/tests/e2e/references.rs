@@ -2683,8 +2683,7 @@ fn a_filtered_subscription_is_not_limited_by_another_albums_expiry() {
         let owner = device(&env, "owner").await;
         let (machine, account) = crate::machines::service(&env, &owner).await;
         let mut lib = create(&owner).await;
-        let mut selected = None;
-        for (name, hours) in [("Selected", 48), ("Unrelated", 14)] {
+        let mut album_for = async |name: &str, hours: u64| {
             let s = owner.sync.space(name).await.unwrap();
             put(&s, "/probe", b"ok").await;
             owner.flush().await;
@@ -2698,19 +2697,47 @@ fn a_filtered_subscription_is_not_limited_by_another_albums_expiry() {
             .await
             .unwrap();
             let album = lib.collection(s.id(), name.as_bytes()).await.unwrap();
-            selected.get_or_insert((s.id(), album.id));
-        }
+            (s.id(), album)
+        };
+        let (space, album) = album_for("Selected", 48).await;
+        let (other, _) = album_for("Unrelated", 14).await;
         machine.flush().await.unwrap();
-        let (space, album) = selected.unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
+        let first = lib.create(b"First").await.unwrap();
+        lib.link(policy, &album, &first, b"First", vec![])
+            .await
+            .unwrap();
         let m = machine.reference_library(lib.scope()).unwrap();
-        let mut sub = m.subscribe(Some(album), [space]).await.unwrap();
-        follow(&m, &mut sub, 65536).await;
+        let mut sub = m.subscribe(Some(album.id), [space]).await.unwrap();
+        let mut all = m.subscribe(None, [space, other]).await.unwrap();
+        let budget = 1_048_576;
+        for view in [&mut sub, &mut all] {
+            assert_eq!(follow(&m, view, budget).await, (1, 1, 1));
+        }
         assert_eq!(sub.catalog().unwrap().collections.len(), 1);
+        assert_eq!(all.catalog().unwrap().collections.len(), 2);
+        // Both cursors need renewal. Only the full view includes the
+        // group whose membership ends an hour after this addition.
         env.advance(Duration::from_secs(13 * 3600));
-        follow(&m, &mut sub, 65536).await;
+        let next = lib.create(b"Next").await.unwrap();
+        lib.link(policy, &album, &next, b"Next", vec![])
+            .await
+            .unwrap();
+        for view in [&mut sub, &mut all] {
+            assert_eq!(follow(&m, view, budget).await, (1, 1, 1));
+            assert_eq!(view.stored_pages(), 2);
+            assert_eq!(view.catalog().unwrap().links.len(), 2);
+        }
         env.advance(Duration::from_secs(2 * 3600));
-        assert!(m.follow(&mut sub, 65536).await.unwrap().idle);
+        assert!(m.follow(&mut sub, budget).await.unwrap().idle);
         assert_eq!(sub.catalog().unwrap().collections.len(), 1);
+        assert_eq!(follow(&m, &mut all, budget).await, (2, 2, 1));
+        let catalog = all.catalog().unwrap();
+        assert_eq!(catalog.collections.len(), 1);
+        assert!(catalog.collections.contains_key(&album.id));
     });
 }
 
@@ -2775,7 +2802,7 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
             fsync_client::machine::MachineGrant {
                 with_history: true,
                 ..fsync_client::machine::MachineGrant::reader(
-                    env.clock(0).now_ms() + 48 * 3_600_000,
+                    env.clock(0).now_ms() + (12 + 48) * 3_600_000,
                 )
             },
         )
@@ -2784,7 +2811,11 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         guest.flush().await.unwrap();
         let visible = s.id();
         let mut lib = create(&owner).await;
-        lib.collection(visible, b"Shared").await.unwrap();
+        let album = lib.collection(visible, b"Shared").await.unwrap();
+        let policy = lib
+            .declare(Sharing::CurrentAndFutureMembers, vec![])
+            .await
+            .unwrap();
         let photo = lib.create(b"Photo").await.unwrap();
         lib.grant(&photo, visible).await.unwrap();
         // The source also counts as an audience. Go one beyond a full page.
@@ -2798,9 +2829,22 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         }
         let reader = guest.reference_library(lib.scope()).unwrap();
         let mut sub = reader.subscribe(None, [visible]).await.unwrap();
-        let budget = 65536;
+        let budget = 1_048_576;
         follow(&reader, &mut sub, budget).await;
         assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+        // The new link fits, but renewing all audiences takes two scans.
+        // A single addition page cannot replace the missing access checks.
+        env.advance(Duration::from_secs(12 * 3600));
+        let next = lib.create(b"Next").await.unwrap();
+        lib.link(policy, &album, &next, b"Next", vec![])
+            .await
+            .unwrap();
+        let first = reader.follow(&mut sub, budget).await.unwrap();
+        assert!(!first.complete && sub.retained().is_none());
+        assert_eq!(sub.stored_pages(), 1);
+        follow(&reader, &mut sub, budget).await;
+        assert_eq!(sub.catalog().unwrap().objects.len(), 2);
+        // Use the replacement as hour zero. The grant has 48 hours left.
         env.advance(Duration::from_secs(12 * 3600));
         let first = reader.follow(&mut sub, budget).await.unwrap();
         assert!(
@@ -2821,7 +2865,7 @@ fn a_large_library_finishes_renewal_before_reporting_idle() {
         follow(&reader, &mut sub, budget).await;
         env.advance(Duration::from_secs(11 * 3600));
         assert!(reader.follow(&mut sub, budget).await.unwrap().idle);
-        assert_eq!(sub.catalog().unwrap().objects.len(), 1);
+        assert_eq!(sub.catalog().unwrap().objects.len(), 2);
         // Start another pass at hour 38, then let the grant expire at
         // hour 48 while a continuation page is still due.
         env.advance(Duration::from_secs(3600));
