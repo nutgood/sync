@@ -846,6 +846,147 @@ fn removed_device_goes_to_no_account() {
     assert_eq!(b.account_status(), AccountStatus::NoAccount);
 }
 
+fn refused(status: u16, code: fsync_proto::ErrorCode, kind: &str) -> crate::host::HttpResponse {
+    let mut p = fsync_proto::Problem::new(code, "refused");
+    p.r#type.push_str(kind);
+    crate::host::HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: serde_json::to_vec(&p).unwrap(),
+    }
+}
+
+/// `GET /v1/me` reports a reset that takes effect at `ms`, or none.
+fn report_reset(srv: &FakeServer, ms: Option<u64>) {
+    srv.set_tamper(move |req, resp| {
+        if req.url.ends_with("/v1/me") && resp.status == 200 {
+            let mut me: fsync_proto::api::Me = serde_json::from_slice(&resp.body).unwrap();
+            me.reset = ms.map(|ms| fsync_proto::api::ResetInfo {
+                requested_at: fsync_proto::json::Time(0),
+                effective_at: fsync_proto::json::Time(ms / 1000),
+            });
+            resp.body = serde_json::to_vec(&me).unwrap();
+        }
+    });
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+/// C-18.11: a remembered reset time and a refusal do not prove that the reset took effect.
+/// Suspending the account, ending its sessions or an outage look the same.
+#[test]
+fn refusal_after_a_remembered_reset_keeps_the_device() {
+    use fsync_proto::ErrorCode;
+    let srv = server();
+    let store = MemoryStore::new();
+    let a = open(&srv, &store, "rae@example.org", "laptop");
+    signed_up(&a);
+    let ready = a.account_status();
+    // Whole seconds, as on the wire.
+    let at = (srv.clock.now.get() / 1000) * 1000 + 7 * DAY_MS;
+    report_reset(&srv, Some(at));
+    block_on(crate::sync_loop::handle_notify(
+        &a.inner,
+        "reset_started",
+        "",
+    ))
+    .unwrap();
+    assert_eq!(
+        a.account_status(),
+        AccountStatus::Reset {
+            effective_at_ms: at
+        }
+    );
+    // Another device cancels it and this one never hears of that.
+    srv.clock.now.set(at + DAY_MS);
+    srv.drop_sessions();
+    for (status, code) in [
+        (401, ErrorCode::Unauthorized),
+        // Accounts are never deleted, so this is another instance or a proxy.
+        (404, ErrorCode::NotFound),
+    ] {
+        srv.set_intercept(move |req| {
+            Some(if req.url.contains("/chain") {
+                refused(status, code.clone(), "")
+            } else {
+                refused(401, ErrorCode::Unauthorized, "")
+            })
+        });
+        let mut events = a.events();
+        assert!(block_on(a.devices().removed()).is_err());
+        assert_eq!(events.try_next(), Some(Event::DeviceVerificationRequired));
+        assert!(a.inner.identity().is_ok());
+    }
+    // Access is restored: the same device continues and forgets the cancelled reset.
+    srv.set_intercept(|_| None);
+    report_reset(&srv, None);
+    assert!(!block_on(a.devices().removed()).unwrap());
+    assert_eq!(a.account_status(), ready);
+    block_on(a.create_space("after")).unwrap();
+    block_on(a.flush()).unwrap();
+    drop(a);
+    let a = open(&srv, &store, "rae@example.org", "laptop");
+    assert_eq!(a.account_status(), ready);
+}
+
+/// C-18.11: the server names a reset that took effect. The device then clears its identity,
+/// also when it restarted or was offline and never learned the date.
+#[test]
+fn confirmed_reset_clears_the_device() {
+    for known in [true, false] {
+        let srv = server();
+        let store = MemoryStore::new();
+        let a = open(&srv, &store, "rob@example.org", "laptop");
+        signed_up(&a);
+        if known {
+            report_reset(&srv, Some(srv.clock.now.get() + 7 * DAY_MS));
+            block_on(a.me()).unwrap();
+            assert!(matches!(a.account_status(), AccountStatus::Reset { .. }));
+        }
+        srv.drop_sessions();
+        srv.set_intercept(|req| {
+            let kind = if req.url.contains("/chain") {
+                ":account_reset"
+            } else {
+                ""
+            };
+            Some(refused(401, fsync_proto::ErrorCode::Unauthorized, kind))
+        });
+        assert!(block_on(a.devices().removed()).unwrap());
+        assert_eq!(a.account_status(), AccountStatus::NoAccount);
+    }
+}
+
+/// C-18.11: every `GET /v1/me` replaces the remembered reset, and hosts learn of a
+/// cancellation as a status change.
+#[test]
+fn cancelled_reset_is_forgotten() {
+    let srv = server();
+    let a = open(&srv, &MemoryStore::new(), "ria@example.org", "laptop");
+    signed_up(&a);
+    let ready = a.account_status();
+    for by_notification in [true, false] {
+        report_reset(&srv, Some(srv.clock.now.get() + 7 * DAY_MS));
+        block_on(a.me()).unwrap();
+        assert!(matches!(a.account_status(), AccountStatus::Reset { .. }));
+        report_reset(&srv, None);
+        let mut events = a.events();
+        if by_notification {
+            block_on(crate::sync_loop::handle_notify(
+                &a.inner,
+                "reset_started",
+                "",
+            ))
+            .unwrap();
+        } else {
+            block_on(a.me()).unwrap();
+        }
+        assert_eq!(a.account_status(), ready);
+        assert!(matches!(events.try_next(), Some(Event::StatusChanged(_))));
+        assert_eq!(events.try_next(), None);
+    }
+}
+
 /// C-17.4 `stale_keyring` on a log append: fetch the keyring, re-sign, resend.
 #[test]
 fn stale_keyring_resigns() {

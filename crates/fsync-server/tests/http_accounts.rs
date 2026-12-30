@@ -706,9 +706,28 @@ async fn reset_lifecycle() {
     h.post_json("/v1/me/reset", &tok())
         .await
         .expect(404, "not_found");
+    // The chain names the reset, but only to the identity that owned the account.
+    let kind = |email: &str| {
+        let url = h.url(&format!("/v1/accounts/{}/chain", a.hex()));
+        let r = h
+            .http
+            .get(url)
+            .header("fsync-id-token", h.srv.issue_id_token(email));
+        let h = &h;
+        async move {
+            let r = h.send(r).await;
+            r.expect(401, "unauthorized");
+            r.problem_type()
+        }
+    };
+    const RESET: &str = "urn:fsync:error:unauthorized:account_reset";
+    assert_eq!(kind("a@x.org").await, RESET);
+    h.create_person("b@x.org").await;
+    assert_eq!(kind("b@x.org").await, "urn:fsync:error:unauthorized");
     // Fresh account for the same identity; it records the reset time.
     let b = h.create_person("a@x.org").await;
     assert_ne!(b.id, a.id);
+    assert_eq!(kind("a@x.org").await, RESET);
     let bid = b.id;
     let row = run_read(h.srv.server().state().meta.clone(), move |tx| {
         Ok::<_, fsync_server::ApiError>(tables::account::T.get(tx, &tables::account::key(&bid))?)
@@ -852,9 +871,23 @@ async fn account_notifications_and_kills() {
         (n.kind.as_str(), n.r#ref.as_str()),
         ("reset_started", a.hex().as_str())
     );
+    // Cancelling sends it again, so that every device reads `/v1/me`. A cancellation that
+    // changes nothing is silent: the next notification is the new request's.
+    let sa = h.session(&a).await;
+    for _ in 0..2 {
+        assert_eq!(h.sdelete(&sa, "/v1/me/reset").await.status, 204);
+    }
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), bus.recv())
+        .await
+        .expect("notified of the cancellation")
+        .unwrap();
+    assert_eq!(
+        (n.kind.as_str(), n.r#ref.as_str()),
+        ("reset_started", a.hex().as_str())
+    );
+    assert!(bus.try_recv().is_err());
 
     // Connection kill on device removal.
-    let sa = h.session(&a).await;
     let e = a.entry(
         enroll_body(&d2),
         Signer::Device(DeviceId(a.dev.id)),

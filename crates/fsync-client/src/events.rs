@@ -183,7 +183,8 @@ pub enum Event {
     },
     /// The master blob was fetched (someone started a recovery).
     MasterBlobFetched,
-    /// Status changed.
+    /// Status changed. The account status may have changed as well, for example when a
+    /// reset was cancelled. Read `Sync::account_status`.
     StatusChanged(Status),
 }
 

@@ -117,6 +117,11 @@ async fn retry(
 impl<'a> Pulls<'a> {
     pub(super) async fn refresh(&mut self) -> Result<(), Error> {
         let inner = self.inner;
+        // C-18.11: long polling gets no notifications, and one sent while disconnected is
+        // lost. Ask only while a reset is remembered. A failure leaves it for the next time.
+        if inner.reset_at_ms.borrow().is_some() {
+            let _ = crate::account::onboard::me(inner).await;
+        }
         let listed = list(inner)
             .await?
             .into_iter()

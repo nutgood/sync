@@ -633,6 +633,96 @@ fn reset_cancel_and_effect() {
     });
 }
 
+/// Regression for E-07 (C-18.11): after another device cancelled a reset, losing access past
+/// the old date locks this device without deleting its keys. It works again once access is
+/// restored, whether or not the cancellation reached it.
+#[test]
+fn cancelled_reset_keeps_other_devices() {
+    use fsync_server::store::tables::{self, AccountStatus as Row};
+    run_local(async {
+        for heard in [true, false] {
+            let env = TestEnv::default_env().await;
+            let alice = env.person("alice@example.org");
+            let b = env.account(&alice, "B", DeviceOpts::default()).await;
+            let mut a = env
+                .second_device(&b, "A", DeviceOpts::default(), KeyChoice::Primary)
+                .await;
+            let s = write_hello(&a, "notes", b"kept").await;
+            let ready = a.sync.account_status();
+            let account = a.account().0;
+            b.sync.recovery().start_reset().await.expect("start");
+            a.wait_event(|e| matches!(e, Event::ResetStarted { .. }))
+                .await;
+            assert!(matches!(
+                a.sync.account_status(),
+                AccountStatus::Reset { .. }
+            ));
+            if !heard {
+                a.net.set_offline(true);
+            }
+            b.sync.recovery().cancel_reset().await.expect("cancel");
+            if heard {
+                eventually(&[], "A hears of the cancellation", || async {
+                    (a.sync.account_status() == ready).then_some(())
+                })
+                .await;
+            }
+
+            // Its session runs out while it is away, so it needs a new one afterwards.
+            a.net.set_offline(true);
+            // Past the old date an administrator suspends the account. Drive refuses its
+            // sign-in grants as well, which the dev issuer does not.
+            env.advance(std::time::Duration::from_secs(8 * 86_400));
+            env.server.run_maintenance_once().await;
+            let set = |status: Row| {
+                let meta = env.server.server().state().meta.clone();
+                async move {
+                    fsync_server::run_write(meta, move |tx| {
+                        let k = tables::account::key(&account);
+                        let mut row = tables::account::T.get(tx, &k)?.expect("account");
+                        assert_eq!(row.reset_effective_ms, None);
+                        row.status = status.clone();
+                        tables::account::T.put(tx, &k, &row)?;
+                        Ok::<_, fsync_server::StoreError>(())
+                    })
+                    .await
+                    .expect("set status")
+                }
+            };
+            set(Row::Suspended).await;
+            let refusal = a.net.on_http(Matcher::call(calls::CHAIN_GET), |_, resp| {
+                let p = fsync_proto::Problem::new(fsync_proto::ErrorCode::Unauthorized, "no");
+                resp.status = 401;
+                resp.body = serde_json::to_vec(&p).expect("problem");
+                fsync_e2e::Action::Keep
+            });
+            a.net.set_offline(false);
+            a.wait_event(|e| match e {
+                Event::DeviceRemoved => panic!("the device was wiped"),
+                e => matches!(e, Event::DeviceVerificationRequired),
+            })
+            .await;
+            assert_ne!(a.sync.account_status(), AccountStatus::NoAccount);
+
+            a.net.remove(refusal);
+            set(Row::Active).await;
+            assert!(a.sync.me().await.expect("restored").reset.is_none());
+            assert_eq!(a.sync.account_status(), ready);
+            crate::util::put(&s, "/more.txt", b"more").await;
+            a.flush().await;
+            // Nothing was lost on disk either.
+            drop(s);
+            let a = a.restart(&env).await;
+            assert_eq!(a.sync.account_status(), ready);
+            let s = a.sync.space("notes").await.expect("space");
+            assert_eq!(
+                crate::util::read(&s, "/hello.txt").await.as_deref(),
+                Some(&b"kept"[..])
+            );
+        }
+    });
+}
+
 /// Regression: a self-enrollment cut before its `add-key` continues with the same device
 /// after a restart. Another entry has followed by then, so the server no longer accepts
 /// the ID token for it.

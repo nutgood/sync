@@ -878,18 +878,17 @@ pub(crate) async fn handle_notify(inner: &Inner, kind: &str, r: &str) -> Result<
                 let _ = catch_up(inner, &c).await;
             }
         }
+        // Sent when a reset starts and when it is cancelled.
         "reset_started" => {
-            let me = inner.api.me().await?;
+            let me = crate::account::onboard::me(inner).await?;
             if let Some(reset) = me.reset {
-                let at = reset.effective_at.0 * 1000;
-                *inner.reset_at_ms.borrow_mut() = Some(at);
                 inner.emit(Event::ResetStarted {
-                    effective_at_ms: at,
+                    effective_at_ms: reset.effective_at.0 * 1000,
                 });
             }
         }
         "master_blob_fetched" => {
-            let _ = inner.api.me().await?;
+            let _ = crate::account::onboard::me(inner).await?;
             inner.emit(Event::MasterBlobFetched);
         }
         "checkpoint_objection" => {

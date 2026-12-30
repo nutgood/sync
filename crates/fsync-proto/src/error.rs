@@ -242,6 +242,10 @@ impl Problem {
         self
     }
 
+    /// The kind of an `unauthorized` answer to the identity whose account was reset. Only
+    /// this proves that a reset took effect. Any other refusal can be temporary.
+    pub const ACCOUNT_RESET: &'static str = "account_reset";
+
     /// The specific problem below `code`, taken from the end of `type`.
     pub fn kind(&self) -> Option<&str> {
         self.r#type

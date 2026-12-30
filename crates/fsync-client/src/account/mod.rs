@@ -454,6 +454,7 @@ pub(crate) async fn wipe_identity(inner: &Inner) -> Result<(), Error> {
     *inner.identity_rec.borrow_mut() = None;
     *inner.enrollment.borrow_mut() = None;
     *inner.master_pending.borrow_mut() = None;
+    *inner.reset_at_ms.borrow_mut() = None;
     inner.api.sessions.set_creds(None);
     inner.emit(crate::Event::DeviceRemoved);
     Ok(())

@@ -4,7 +4,6 @@
 
 use fsync_crypto::kem::KemPublicKey;
 use fsync_crypto::sig::SigPublicKey;
-use fsync_proto::ErrorCode;
 use fsync_proto::api::{
     AccountCreateResponse, AccountKind as ApiAccountKind, ChainAppendResponse, Enrollment,
     EnrollmentCreateRequest, EnrollmentCreateResponse, EnrollmentStatus, KeyChoice, MasterBlob, Me,
@@ -14,6 +13,7 @@ use fsync_proto::chain::state::{AccountState, ChainError};
 use fsync_proto::chain::{ChainBody, ChainEntry, ChainKind, Signer};
 use fsync_proto::ids::{self, AccountId, DeviceId, EntryHash};
 use fsync_proto::json::B64;
+use fsync_proto::{ErrorCode, Problem};
 
 use crate::auth::session::delete_sessions_of;
 use crate::auth::{Principal, SessionCtx, VerifiedIdentity};
@@ -365,7 +365,21 @@ pub async fn chain_get(
             Principal::Session { .. } | Principal::Link { .. } => {}
             Principal::IdToken { identity, .. } => {
                 if bound_account(tx, identity)? != Some(account) {
-                    return Err(ApiError::unauthorized());
+                    let refused = ApiError::unauthorized();
+                    // S-9.10.2: a device deletes its keys on this answer. `Reset` is final,
+                    // unlike a pending reset, a suspension or a failed sign-in.
+                    let reset = tables::account::T
+                        .get(tx, &tables::account::key(&account))?
+                        .is_some_and(|row| {
+                            row.status == AccountStatus::Reset
+                                && row.issuer == identity.issuer
+                                && row.subject == identity.subject
+                        });
+                    return Err(if reset {
+                        refused.kind(Problem::ACCOUNT_RESET)
+                    } else {
+                        refused
+                    });
                 }
             }
             Principal::Public { .. } => return Err(ApiError::unauthorized()),
@@ -976,7 +990,8 @@ pub async fn reset_start(state: &AppState, id: &VerifiedIdentity) -> ApiResult<R
         .await
 }
 
-/// `DELETE /v1/me/reset` (primary-key holder): 204 also when none is pending.
+/// `DELETE /v1/me/reset` (primary-key holder): 204 also when none is pending. Every device
+/// is told to read `/v1/me` again, with the notification that installed clients know.
 pub async fn reset_cancel(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
     let st = state.clone();
     let ctx = ctx.clone();
@@ -995,8 +1010,15 @@ pub async fn reset_cancel(state: &AppState, ctx: &SessionCtx) -> ApiResult<()> {
             row.reset_requested_ms = None;
             row.reset_effective_ms = None;
             tables::account::T.put(tx, &k, &row)?;
-            let mail = verified_email(&row).map(|to| Effect::Mail(messages::reset_cancelled(&to)));
-            Ok(((), mail.into_iter().collect()))
+            let mut effects = vec![Effect::notify(
+                ctx.account_id,
+                NotifyKind::ResetStarted,
+                hex::encode(ctx.account_id),
+            )];
+            if let Some(to) = verified_email(&row) {
+                effects.push(Effect::Mail(messages::reset_cancelled(&to)));
+            }
+            Ok(((), effects))
         })
         .await
 }

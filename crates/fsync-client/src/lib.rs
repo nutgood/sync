@@ -1037,7 +1037,7 @@ impl Sync {
     /// `GET /v1/me`.
     pub async fn me(&self) -> Result<Me, Error> {
         self.inner.identity()?;
-        self.inner.api.me().await
+        account::onboard::me(&self.inner).await
     }
 
     /// `DELETE /v1/sessions/current`.
@@ -1361,7 +1361,7 @@ impl Devices {
         let inner = &self.inner;
         // A device whose enrollment did not finish was never added, not removed.
         if inner.identity().is_ok() && !account::onboard::unfinished(inner) {
-            match inner.api.me().await {
+            match account::onboard::me(inner).await {
                 Ok(_) => return Ok(false),
                 Err(e) if e.code() == Some(&ProtoErrorCode::Unauthorized) => {
                     account::onboard::check_removed(inner).await?;

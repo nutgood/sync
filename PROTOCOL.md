@@ -1597,6 +1597,8 @@ interface MasterBlobPut { blob: B64 }
 
 Starts an account reset, for a person with no device and no master key. It takes effect 7 days later and notifies every device and the account’s email address. After that the identity is unbound, `POST /v1/accounts` creates a fresh account, and the old account’s spaces are deleted 30 days later.
 
+From then on `GET /v1/accounts/{account_id}/chain` with an ID token of that identity fails with `unauthorized` and the `type` `urn:fsync:error:unauthorized:account_reset`. Only this answer proves that the reset took effect. A device MUST NOT delete its keys because the time of a reset has passed or because another call was refused: the reset may have been cancelled, or access may be suspended.
+
 **Who may call:** ID token.
 
 **Request:** `IdTokenRequest`.
@@ -1609,7 +1611,7 @@ interface ResetResponse { requested_at: Time; effective_at: Time }
 
 ## `DELETE /v1/me/reset`
 
-Cancels a pending reset.
+Cancels a pending reset and notifies every device with `reset_started`. A device reads `GET /v1/me` on that notification, and `reset` is then `null`.
 
 **Who may call:** Session, primary-key holder.
 
@@ -2662,11 +2664,11 @@ A notification is a hint to fetch over HTTP, never a source of truth.
 
 # Errors
 
-Every failed call returns an RFC 9457 problem document as `application/problem+json`. Clients act on `code`, never on `title` or `detail`.
+Every failed call returns an RFC 9457 problem document as `application/problem+json`. Clients act on `code`, never on `title` or `detail`. A client that does not know the kind in `type` handles the error by its `code`.
 
 ```ts
 interface Problem {
-  type: string               // urn:fsync:error:<code>
+  type: string               // urn:fsync:error:<code>, or urn:fsync:error:<code>:<kind> for a more specific reason
   title: string
   status: number
   code: string

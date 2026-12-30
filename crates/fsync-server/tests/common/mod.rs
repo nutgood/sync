@@ -220,6 +220,12 @@ impl R {
         self.headers.get(h).map(|v| v.to_str().unwrap().to_string())
     }
 
+    /// The `type` of a problem document.
+    pub fn problem_type(&self) -> String {
+        let v: Value = serde_json::from_slice(&self.body).unwrap();
+        v["type"].as_str().unwrap().to_string()
+    }
+
     #[track_caller]
     pub fn expect(&self, status: u16, code: &str) {
         assert_eq!(

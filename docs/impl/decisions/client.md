@@ -1270,8 +1270,10 @@ client reaches the same decision (spec 6.8 determinism).
 6. Store `{token, key, expires_ms}` in secret `"session"`.
 
 `signin_required` at step 2 → `id_token(true)` and retry once. `unauthorized` at step 2
-→ the device is not current: re-read own chain; if this device was removed, wipe secrets
-and go to `NoAccount`; else surface the error.
+→ the device may not be current: re-read own chain with the ID token. If the signed chain
+shows that this device was removed, or the answer has kind `account_reset` (C-18.11), wipe
+secrets and go to `NoAccount`. Any other answer, `not_found` included, proves neither: emit
+`DeviceVerificationRequired` and keep all secrets.
 
 ### C-7.2 Authenticated requests
 
@@ -2647,7 +2649,7 @@ enrollments and invitations are polled on the space-list refresh.
 | `invite_received` | `GET /v1/me/invites` → `InviteReceived` |
 | `invite_accepted` | `GET /v1/spaces/{space}/invites` for admin spaces → C-13.4 |
 | `space_added` | refresh followed spaces; catch up the new one |
-| `reset_started` | `GET /v1/me` → `ResetStarted`; `AccountStatus::Reset` |
+| `reset_started` | `GET /v1/me` → `ResetStarted`, `AccountStatus::Reset`; after a cancellation `StatusChanged` and the previous status (C-18.11) |
 | `master_blob_fetched` | `GET /v1/me` → `MasterBlobFetched` (the host should alert the person) |
 | `checkpoint_objection` | `GET /v1/spaces/{ref}/checkpoints` → `CheckpointObjection` |
 
@@ -2965,6 +2967,25 @@ primary-key holder: `cancel_reset()` → `DELETE /v1/me/reset`. After `effective
 account's sessions fail (`unauthorized` → C-7.1 handling → `NoAccount`); `sign_up` creates
 the new account.
 
+**Evidence.** Wiping cannot be undone, so the device needs the server's explicit answer:
+its own chain is `unauthorized` with kind `account_reset`. The known date and the local
+clock are never evidence. Another device may have cancelled the reset, and a suspended
+account, ended sessions or an outage give the same plain `unauthorized`. The kind also
+clears a device that restarted or was offline and never learned the date.
+
+**The remembered date** is only what `AccountStatus::Reset` reports. It is in memory. Every
+`GET /v1/me` sets or clears it, and a change emits `StatusChanged`. While one is remembered,
+the client asks again on each connect and space-list refresh, since a notification can be
+lost and long polling has none.
+
+**Mixed versions.**
+
+- An older server never sends the kind. After a real reset the device then locks with
+  `DeviceVerificationRequired` and keeps its keys. It goes to `NoAccount` once the server is
+  updated.
+- An older client ignores the kind and the notification of a cancellation. It still
+  wipes after the remembered date, as before. Only updating or restarting it helps.
+
 ---
 
 ## C-19 `fsync-client-native`
@@ -3139,7 +3160,7 @@ matrix is C-20.5).
 | E-04 | `second_device_own_and_decline` | N2 approved Own → `add-key`; `spaces()` on N2 excludes primary spaces; N2's own space works; N3 declined → `Declined` | `DELETE /v1/enrollments/{id}` |
 | E-05 | `self_enroll_own_key` | AccountExists → `self_enroll`; chain shows enroll + add-key signed by N; N writes in its own space | chain with ID token |
 | E-06 | `recovery_with_master_key` | D1 writes; D2 `recover(master)`; old device gets `NOTIFY master_blob_fetched`; `complete([D1])`; D1 → `NoAccount`; D2 reads old file and writes; new master works on D3, old master rejected | `POST /v1/recovery/master-blob`, `PUT /v1/me/master-blob` |
-| E-07 | `reset_cancel_and_effect` | `start_reset` → `ResetStarted` on D1; `cancel_reset`; reset again; advance 7 days; `sign_up` creates a new account; old device `NoAccount` | `POST`/`DELETE /v1/me/reset` |
+| E-07 | `reset_cancel_and_effect`, `cancelled_reset_keeps_other_devices` | `start_reset` → `ResetStarted` on D1; `cancel_reset`; reset again; advance 7 days; `sign_up` creates a new account; old device `NoAccount` | `POST`/`DELETE /v1/me/reset` |
 | E-08 | `namespaces_and_usage_dedup` | unknown namespace → defaults; configured one → effective values; put the same 3 MiB twice → second `PUT chunks` uploads only the manifest; `usage().account.used` = Σ unique chunk bytes | `GET /v1/namespaces/{ns}`, `GET /v1/me/usage`, `POST .../chunks/have` |
 | E-09 | `create_and_find_space` | `create_space("music")`; computed `space_id` equals response; 2 keyring entries verified; D2 `space("music")` returns the same space | `POST /v1/spaces`, `GET /v1/spaces`, `GET /v1/spaces/{id}`, `GET .../keyring` |
 | E-10 | `put_read_roundtrip` | 1 KiB (inline), 3 MiB, 64 MiB with meta; D2 reads all; range read of 100 B at 1 MiB fetches segments only; metadata visible | reservations, `PUT chunks`, edges, `POST`/`GET .../log`, `chunks/read` |
@@ -4694,7 +4715,7 @@ refused before the removal began leaves no replacement.
 - If the reply to `approve` is lost and the chain cannot be read, the approver
   gets an error. Another attempt says that the device is already enrolled or that
   the request changed. The device list shows the actual result.
-- If the account was reset, its chain is `unauthorized` for the identity.
+- If the account was reset, its chain is `unauthorized` (kind `account_reset`) for the identity.
   `await_enrollment` returns that error until `cancel_enrollment` is called.
 
 ## Implementation note client-27 (overlapping grants and early service renewal, C-14.1, C-14.3, C-14.5)

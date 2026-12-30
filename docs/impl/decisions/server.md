@@ -1720,12 +1720,20 @@ every account key it held" (SI-28).
 - Start: `reset_requested_ms = now`, `reset_effective_ms = now + 7*DAY` (idempotent while
   pending: return the existing pair). Effects: `NOTIFY reset_started` to the account's
   connections, mail to the account email.
-- Cancel: primary-key holder; clears both fields; mail "reset cancelled".
+- Cancel: primary-key holder; clears both fields; mail "reset cancelled". When a reset was
+  pending, `NOTIFY reset_started` again in the same transaction. The kind is reused because
+  devices only read `/v1/me` on it, and a new one could not be decoded by a replica that
+  still runs an older version.
 - Worker at `reset_effective_ms <= now`: delete `identity[issuer, subject]`; write
   `identity_reset[issuer, subject] = {effective_ms}`; `status = reset`; delete all the
   account's sessions and pending enrollments; close connections. Then, when
   `now >= reset_effective_ms + 30*DAY`, mark every space with `owner = account` deleted
   (S-10.5.10 semantics; purged 30 days after that).
+- `status = reset` is final. `GET /v1/accounts/{id}/chain` with an ID token of the identity
+  that owned the account answers `unauthorized` with kind `account_reset`, also after that
+  identity created a new account. A device deletes its keys on this answer (client.md
+  C-18.11). Never add the kind to a refusal that can be undone (suspension, ended sessions,
+  blocked device, failed ID token), and give any other identity the plain `unauthorized`.
 - A reset account cannot open sessions (`unauthorized`) and its ID token identity is
   free for `POST /v1/accounts`, whose new row gets `prior_reset_ms` from
   `identity_reset`.
@@ -1943,7 +1951,8 @@ Response 204.
 **S-10.3.3 `GET /v1/accounts/{account_id}/chain`** — Auth: Session (any account may read
 any chain); or ID token in `FSync-Id-Token` for the identity's own account (recovery and
 self-enrollment need the chain before a session, SI-47); or Link (any chain: links verify
-batch signers, client.md C-23.5 item 9). Query `after` (u32; entries with `n > after`; absent → from 0). Response
+batch signers, client.md C-23.5 item 9). An ID token of another identity →
+`unauthorized`; of a reset account's former identity → kind `account_reset` (S-9.10.2). Query `after` (u32; entries with `n > after`; absent → from 0). Response
 `application/cbor-seq` of raw `chain` rows, at most 10,000 per response. Errors:
 `not_found`.
 
@@ -2315,7 +2324,7 @@ Processed strictly sequentially per connection, in arrival order (replies in ord
 | invite_received | accounts whose `email_index` matches the invite email (on invite creation and on send) |
 | invite_accepted | admin/owner accounts of the space |
 | space_added | accounts newly added as person/machine members (incl. genesis) |
-| reset_started | the account |
+| reset_started | the account (reset started or cancelled) |
 | master_blob_fetched | the account |
 | checkpoint_objection | member accounts of the space |
 

@@ -9,15 +9,15 @@ use fsync_crypto::device::DeviceKeys;
 use fsync_crypto::kem::{KemKeyPair, KemPublicKey};
 use fsync_crypto::master::{MasterBlobHeader, open_blob, seal_blob};
 use fsync_crypto::secret::{KeySeed, MasterKey};
-use fsync_proto::ErrorCode;
 use fsync_proto::api::{
-    AccountCreateRequest, EnrollmentCreateRequest, EnrollmentStatus, InstanceDocument,
+    AccountCreateRequest, EnrollmentCreateRequest, EnrollmentStatus, InstanceDocument, Me,
     NamespaceInfo, ResetInfo,
 };
 use fsync_proto::chain::state::AccountState;
 use fsync_proto::codec::{Bytes, Encode, from_slice};
 use fsync_proto::ids::{self, AccountId, DeviceId};
 use fsync_proto::json::B64;
+use fsync_proto::{ErrorCode, Problem};
 use zeroize::Zeroizing;
 
 use super::build::{
@@ -247,9 +247,26 @@ pub(crate) async fn sign_up(inner: &Inner) -> Result<SignUpOutcome, Error> {
     Ok(SignUpOutcome::Created { account_id })
 }
 
+/// `GET /v1/me`. Every answer replaces the remembered reset (C-18.11), because the
+/// notification of its start or cancellation may have been missed.
+pub(crate) async fn me(inner: &Inner) -> Result<Me, Error> {
+    let me = inner.api.me().await?;
+    if inner
+        .identity()
+        .is_ok_and(|id| id.account_id() == me.account_id)
+    {
+        let at = me.reset.as_ref().map(|r| r.effective_at.0 * 1000);
+        if inner.reset_at_ms.replace(at) != at {
+            let status = inner.status.borrow().clone();
+            inner.emit(crate::Event::StatusChanged(status));
+        }
+    }
+    Ok(me)
+}
+
 /// Opens a session and stores the verified email (`GET /v1/me`, C-18.1 step 9).
 async fn finish_session(inner: &Inner) -> Result<(), Error> {
-    let me = inner.api.me().await?;
+    let me = me(inner).await?;
     let mut rec = inner
         .identity_rec
         .borrow()
@@ -262,7 +279,6 @@ async fn finish_session(inner: &Inner) -> Result<(), Error> {
             "GET /v1/me returned another account",
         )));
     }
-    *inner.reset_at_ms.borrow_mut() = me.reset.map(|r| r.effective_at.0 * 1000);
     rec.email = Some(me.email);
     let mut b = WriteBatch::default();
     put_identity(&mut b, &rec);
@@ -1432,7 +1448,9 @@ pub(crate) async fn cancel_reset(inner: &Inner) -> Result<(), Error> {
 }
 
 /// C-7.1: `unauthorized` when opening a session → re-read the own chain; if this device
-/// was removed, wipe secrets and go to `NoAccount`.
+/// was removed, wipe secrets and go to `NoAccount`. Only the signed chain or the server's
+/// statement that the account was reset prove that. Everything else locks the device and
+/// keeps its keys: a suspension, an ended session or an outage can be undone.
 pub(crate) async fn check_removed(inner: &Inner) -> Result<(), Error> {
     let Ok(id) = inner.identity() else {
         return Ok(());
@@ -1452,25 +1470,13 @@ pub(crate) async fn check_removed(inner: &Inner) -> Result<(), Error> {
     };
     let chain = match fetch_chain(inner, &account, Auth::IdTokenHeader(tok)).await {
         Ok(c) => c,
-        Err(Error::Server {
-            code: ErrorCode::NotFound,
-            ..
-        }) => {
-            wipe_identity(inner).await?;
-            return Ok(());
-        }
-        // C-18.11: after a reset took effect the identity is no longer bound to this
-        // account, so even its own chain is `unauthorized` with a valid ID token.
+        // C-18.11: never infer this from the date of a known reset. It may have been
+        // cancelled without this device hearing of it.
         Err(Error::Server {
             code: ErrorCode::Unauthorized,
-            ..
-        }) if inner
-            .reset_at_ms
-            .borrow()
-            .is_some_and(|at| inner.host.now_ms() >= at) =>
-        {
+            problem,
+        }) if problem.kind() == Some(Problem::ACCOUNT_RESET) => {
             wipe_identity(inner).await?;
-            *inner.reset_at_ms.borrow_mut() = None;
             return Ok(());
         }
         Err(Error::Tamper(_)) | Err(Error::Offline) | Err(Error::Server { .. }) => {
