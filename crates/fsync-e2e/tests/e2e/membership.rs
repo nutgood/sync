@@ -356,55 +356,60 @@ fn device_revoke_rotation() {
 fn wrong_region_redirect() {
     run_local(async {
         let env = TestEnv::default_env().await;
+        // A compact local write needs no log read. Let a second device move
+        // the head and keep background polls from racing the foreground pull.
+        let manual = DeviceOpts {
+            run: false,
+            ..DeviceOpts::http_only()
+        };
         let d = env
-            .account(
-                &env.person("alice@example.org"),
-                "D1",
-                DeviceOpts::http_only(),
-            )
+            .account(&env.person("alice@example.org"), "D1", manual.clone())
             .await;
         let s = d.sync.space("region").await.unwrap();
         d.flush().await;
-        let port = env.server.url.rsplit(':').next().unwrap().to_string();
+        let d2 = env
+            .second_device(&d, "D2", manual, KeyChoice::Primary)
+            .await;
+        d2.flush().await;
+        let s2 = d2.sync.space_by_id(s.id()).await.unwrap();
+        put(&s2, "/remote.txt", b"from D2").await;
+        d2.flush().await;
+
+        let port = env.server.url.rsplit(':').next().unwrap();
         let alias = format!("http://localhost:{port}");
-        let sid = s.id();
-        let alias2 = alias.clone();
-        let mut first = true;
+        let api = alias.clone();
+        let pulls = capture(&d.net, Matcher::call(calls::LOG_GET));
         d.net
-            .on_http(Matcher::call(calls::LOG_GET), move |req, resp| {
-                if first && !req.url.starts_with(&alias2) {
-                    first = false;
-                    let p = fsync_proto::Problem::new(ErrorCode::WrongRegion, "wrong region");
-                    let mut v = serde_json::to_value(&p).unwrap();
-                    v["api"] = serde_json::json!(alias2.clone());
-                    resp.status = 421;
-                    resp.headers = vec![("content-type".into(), "application/problem+json".into())];
-                    resp.body = serde_json::to_vec(&v).unwrap();
-                    return Action::Keep;
-                }
-                Action::Keep
+            .on_http(Matcher::call(calls::LOG_GET), move |_, resp| {
+                (resp.status, resp.body) = problem_body(
+                    ErrorCode::WrongRegion,
+                    421,
+                    serde_json::json!({ "api": api }),
+                );
+                resp.headers = vec![("content-type".into(), "application/problem+json".into())];
+                Action::Done
             });
-        let urls: Rc<RefCell<Vec<String>>> = Default::default();
-        let u2 = urls.clone();
-        d.net
-            .on_request(Matcher::any("/v1/spaces/{space_id}/log"), move |req| {
-                u2.borrow_mut().push(req.url.clone());
-                None
-            });
+        d.flush().await;
+        {
+            let pulls = pulls.borrow();
+            assert_eq!(pulls.len(), 2, "retry the redirected log read once");
+            let path = pulls[0].url.strip_prefix(&env.server.url).unwrap();
+            assert_eq!(pulls[1].url, format!("{alias}{path}"));
+        }
+        assert_eq!(
+            read(&s, "/remote.txt").await.as_deref(),
+            Some(&b"from D2"[..])
+        );
+
+        let writes = capture(&d.net, Matcher::append());
         put(&s, "/r.txt", b"after redirect").await;
         d.flush().await;
-        let st = d.sync.debug_state(sid).await.unwrap();
-        assert!(st.seq >= 2);
+        assert_eq!(writes.borrow().len(), 1);
+        assert!(writes.borrow()[0].url.starts_with(&format!("{alias}/")));
         assert!(s.pending().await.unwrap().is_empty());
-        let urls = urls.borrow().clone();
-        assert!(
-            urls.iter().any(|u| u.starts_with(&alias)),
-            "the space's requests use the override: {urls:?}"
-        );
-        let last = urls.last().unwrap();
-        assert!(last.starts_with(&alias), "override kept: {last}");
+        d2.flush().await;
         assert_eq!(
-            read(&s, "/r.txt").await.as_deref(),
+            read(&s2, "/r.txt").await.as_deref(),
             Some(&b"after redirect"[..])
         );
     });
