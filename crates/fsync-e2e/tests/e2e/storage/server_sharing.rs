@@ -307,6 +307,9 @@ async fn scenario(mut opts: TestOptions, mount: Option<Mounted>, named: bool) {
     assert!(archive.set_server_access(Reader).await.is_err());
     let storage = published(&env, &archive).await;
     assert!(storage.imported);
+    // The worker publishes on a separate device. Wait for the owner's
+    // replica to consume that commit before checking its node handles.
+    owner.flush().await;
     let private = storage.server_sharing.unwrap();
     if let Some(raw) = raw {
         let empty = archive.node("/Empty").await.unwrap().unwrap();
