@@ -13,6 +13,10 @@ import uuid
 
 CAPTURE_SECONDS = 80
 TOOL_SECONDS = 50
+HOST_TOOL_SECONDS = TOOL_SECONDS + 5
+# Two consecutive tool timeouts can precede the first valid display
+# report. Budget for both and one complete capture, once per image.
+STALLED_CAPTURE_SECONDS = 2 * HOST_TOOL_SECONDS + CAPTURE_SECONDS
 
 
 class Retry(Exception):
@@ -53,7 +57,7 @@ def xcrun(deadline, *args, read_path=False):
         raise Retry(f"no time left for {args[0]}")
     # On hosted Macs even a display query can take over 30s. Charge
     # each command to the deadline for the whole operation.
-    limit = min(TOOL_SECONDS + 5, remaining)
+    limit = min(HOST_TOOL_SECONDS, remaining)
 
     def failure(reason, *, timed_out=False):
         # The tool's own timeout may fire before the host's. A short call
@@ -131,7 +135,7 @@ def check_frame(shot, size):
 
 def run(udid, inner, output):
     wait = output is None
-    # Simulation.shot allows 210s on Duo, including startup and acknowledgement.
+    # Simulation.shot allows 240s on Duo, including startup and acknowledgement.
     start = time.monotonic()
     deadline = start + (120 if wait else CAPTURE_SECONDS)
     attempts = 0
@@ -166,7 +170,7 @@ def run(udid, inner, output):
                 if isinstance(error, ToolStall) and stage in ("before capture", "taking screenshot"):
                     # Either tool can stall before we have a frame. Share one
                     # reserve across attempts. Never extend a confirmation.
-                    deadline = start + 2 * CAPTURE_SECONDS
+                    deadline = start + STALLED_CAPTURE_SECONDS
                 reason = f"{stage}: {error}"
                 if first is None:
                     first = reason

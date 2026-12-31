@@ -81,11 +81,12 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(850))
         try record("capture " + name)
         let saved = cache.appendingPathComponent("captured-" + name)
-        // Duo can spend two 80s windows on a stalled display query or capture.
+        // Duo allows 190s for capture after a tool stalls, plus 50s to
+        // start the script and acknowledge the result.
         // On a busy host, starting a process can itself take over 35 seconds.
         let model = ProcessInfo.processInfo.environment["DRIVE_PHONE"]
         let isDuo = model == "duo" || model == "duo-inner"
-        try await wait("host capture of \(name)", timeout: .seconds(isDuo ? 210 : 90)) {
+        try await wait("host capture of \(name)", timeout: .seconds(isDuo ? 240 : 90)) {
             fm.fileExists(atPath: saved.path)
         }
         stage = name

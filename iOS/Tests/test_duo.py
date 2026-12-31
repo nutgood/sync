@@ -182,6 +182,20 @@ class Capture(unittest.TestCase):
         self.assertGreater(self.seconds, 93)
         self.assertLess(self.seconds, 160)
 
+    def test_two_stalls_still_leave_time_to_capture_and_confirm_the_current_display(self):
+        # Two stalled lookups on the hosted Mac left just 0.8 s for
+        # simctl after a valid third lookup. Discard both stale reports.
+        self.start_times = iter([5, 5])
+        self.query_times = iter([100, 100, 48.5, 5])
+        self.capture_time = 4
+        self.panels = iter([1, 1, 3, 3])
+        self.capture()
+        self.assertEqual(self.frames, [3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+        self.assertEqual(len(set(self.report_paths)), 3)
+        self.assertGreater(self.seconds, 160)
+        self.assertLess(self.seconds, 190)
+
     def test_display_tool_can_time_out_before_the_host_or_return_too_late(self):
         for first, delay in [(None, 93), (1, 83)]:
             with self.subTest(first=first):
@@ -205,8 +219,8 @@ class Capture(unittest.TestCase):
         self.capture_time = 100
         with self.assertRaisesRegex(SystemExit, "before capture: devicectl timed out"):
             self.capture()
-        self.assertGreater(self.seconds, 155)
-        self.assertLessEqual(self.seconds, 160)
+        self.assertGreater(self.seconds, 185)
+        self.assertLessEqual(self.seconds, 190)
         self.assertFalse(self.image.exists())
 
     def test_wait_for_display_gets_no_capture_reserve(self):
@@ -246,12 +260,11 @@ class Capture(unittest.TestCase):
         self.assertLess(self.seconds, 93)
 
     def test_repeated_screenshot_timeouts_cannot_extend_the_second_deadline(self):
-        self.capture_times = iter([100, 100])
-        self.capture_time = 50
+        self.capture_time = 100
         with self.assertRaisesRegex(SystemExit, "taking screenshot: simctl timed out"):
             self.capture()
-        self.assertGreater(self.seconds, 110)
-        self.assertLessEqual(self.seconds, 160)
+        self.assertGreater(self.seconds, 185)
+        self.assertLessEqual(self.seconds, 190)
         self.assertFalse(self.image.exists())
 
     def test_retry_still_rejects_a_fold_and_a_truncated_frame(self):

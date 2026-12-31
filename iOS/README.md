@@ -161,10 +161,11 @@ normally has 80 seconds for both display checks, capture and validation.
 If the screenshot command times out, the runner starts again with a
 fresh display check. It also retries if that command or a display query
 before capture takes at least 50 seconds and fails or finishes too late.
-In these cases, all attempts share a deadline of 160 seconds from the
-original start. The check after capture cannot extend that deadline.
-The test app waits up to 210 seconds for the runner, including the
-time it takes the host to start the script.
+In these cases, all attempts share one deadline of 190 seconds from
+the original start. This allows for two 55-second tool timeouts and
+one full capture. The check after capture cannot extend the deadline.
+The test app waits up to 240 seconds, including time for the host to
+start the script and acknowledge the picture.
 If the active panel changes during capture, the runner discards that
 frame and tries again. Run `python3 -B iOS/Tests/test_duo.py` to check these
 rules and the time limits without a simulator.
