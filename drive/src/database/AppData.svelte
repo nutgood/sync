@@ -20,9 +20,18 @@
   const api = untrack(() => new Client(bridge,space.id));
   const reader = $derived(space.role==="reader");
   let list = $state.raw<Descriptor[]>([]);
+  const planner = $derived(list.find(d=>isTrip(d.schema)));
   let busy = $state(false);
-  let loaded = $state(false);
-  let catalogueRead: Promise<void> = Promise.resolve();
+  let loading = $state(true);
+  let catalogueRead = $state.raw<Promise<Descriptor[]>>();
+  let reloadCatalogue = false;
+  let catalogueError = $state("");
+  const matches = $derived.by(()=>{
+    if (!selection) return [];
+    const {name,version}=selection;
+    return list.filter(d=>d.name===name && d.schema.version===version);
+  });
+  let showSelectionNotice = $state(false);
   let error = $state("");
   let setup = $state.raw<{descriptor:Descriptor; file?:File; review?:boolean}>();
   let active = $state.raw<{descriptor:Descriptor; db:Opened}>();
@@ -31,36 +40,75 @@
   let discard = $state<"leave"|"close">();
   let creating = $state(false);
 
+  // Keep a pressed button attached to the same database across reordering.
+  // The short fingerprint shown in the list is only a display hint.
+  function identity({name,schema}:Descriptor) {
+    return JSON.stringify([name,schema]);
+  }
+  function leaveCatalogue() {
+    catalogueRead=undefined;
+    catalogueError="";
+    showSelectionNotice=false;
+  }
   async function run(f:()=>Promise<void>) {
     if (busy) return;
+    const refresh=!!catalogueRead;
+    leaveCatalogue();
     busy=true;
     error="";
-    try { await f(); } catch (e) { error=message(e); } finally { busy=false; }
+    try { await f(); } catch (e) { error=message(e); } finally {
+      busy=false;
+      // A failed import or open can leave us on the old list.
+      if (!active && !setup && (refresh || reloadCatalogue)) void load();
+    }
   }
-  function load() {
-    catalogueRead=run(async()=>{list=await api.send("catalogue",{}); loaded=true;});
-    return catalogueRead;
+  async function load(catchUp=false) {
+    // A sync event can arrive between pointer down and pointer up. Keep
+    // the displayed list usable. A foreground action supersedes this read.
+    if (busy || catalogueRead) { reloadCatalogue=true; return; }
+    reloadCatalogue=false;
+    const read=api.send("catalogue",{});
+    catalogueRead=read;
+    try {
+      const entries=await read;
+      if (catalogueRead!==read) return;
+      list=entries;
+      catalogueError="";
+    } catch (e) {
+      if (catalogueRead===read) catalogueError=message(e);
+    } finally {
+      if (catalogueRead===read) {
+        catalogueRead=undefined;
+        // Resolve a saved stream once, allowing one catch-up read. After
+        // showing the controls, never replace a file picker with a spinner
+        // or open a database automatically, even if the first read failed.
+        if (loading && (!selection || !reloadCatalogue || catchUp)) {
+          loading=false;
+          if (selection && !catalogueError) {
+            // A local selection names a stream. It never approves a peer's schema.
+            if (matches.length===1) open(matches[0]);
+            else showSelectionNotice=true;
+          }
+        }
+        if (reloadCatalogue && !active && !setup && !busy) void load(true);
+      }
+    }
   }
-  async function initialLoad() {
-    await load();
-    if (!selection || !loaded) return;
-    const {name,version}=selection;
-    const matches=list.filter(d=>d.name===name && d.schema.version===version);
-    // A local selection names a stream. It never approves a peer's schema.
-    if (matches.length===1) open(matches[0]);
-    else error=matches.length
-      ? "Several schemas have this name and version. Check the fingerprint before opening one."
-      : "This database isn’t listed in this space. Reconnect and refresh the list.";
+  function refresh() {
+    error="";
+    showSelectionNotice=false;
+    void load();
   }
   onMount(()=>{
-    void initialLoad();
+    void load();
     const off=bridge.on(e=>{
-      if(e.type==="changed" && !active && !setup && !busy) void load();
+      if(e.type==="changed" && !active && !setup) void load();
     });
-    return ()=>{off(); if(active) void api.send("close",{handle:active.db.handle}).catch(()=>{});};
+    return ()=>{off(); leaveCatalogue(); if(active) void api.send("close",{handle:active.db.handle}).catch(()=>{});};
   });
 
   function create() {
+    leaveCatalogue();
     setup={descriptor:{name:"",schema:{ddl:blank,version:1,rules:[]}}};
     creating=true;
     error="";
@@ -70,10 +118,6 @@
     const file=upload?.files?.[0];
     if (!file || !upload) return;
     upload.value="";
-    // A sync notification can refresh the catalogue while the native picker
-    // is open. Wait until that read releases busy before starting inspection.
-    await catalogueRead;
-    if (!upload) return;
     await run(async()=>{
       const {schema}=await api.send("inspect",{},file);
       setup={descriptor:{name:file.name.replace(/\.(sqlite3?|db)$/i,""),schema},file};
@@ -93,14 +137,14 @@
   function open(d:Descriptor) {
     if (isTrip(d.schema)) void start(d);
     else {
+      leaveCatalogue();
       setup={descriptor:d,review:true};
       creating=false;
       error="";
     }
   }
   function sample() {
-    const d=list.find(d=>isTrip(d.schema));
-    if(d) return open(d);
+    if(planner) return open(planner);
     let name="Trip planner", n=1;
     while(list.some(d=>d.name===name)) name="Trip planner "+ ++n;
     void start({name,schema:travel},true,undefined,seed);
@@ -119,7 +163,7 @@
   }
 </script>
 
-<Modal title="App data" class={active?"studio open-studio":"studio"} {busy} onClose={()=>navigate("close")}>
+<Modal title="App data" class={active?"studio open-studio":"studio"} busy={busy || loading} onClose={()=>navigate("close")}>
   {#if discard}
     <div class="notice warning" role="alert">
       <p>Leave without saving this edit?</p>
@@ -130,6 +174,12 @@
     </div>
   {/if}
   {#if error}<div class="notice error" role="alert">{error}</div>{/if}
+  {#if catalogueError}<div class="notice error" role="alert">{catalogueError}</div>{/if}
+  {#if showSelectionNotice && matches.length!==1}
+    <div class="notice error" role="alert">{matches.length
+      ? "Several schemas have this name and version. Check the fingerprint before opening one."
+      : "This database isn’t listed in this space. Reconnect and refresh the list."}</div>
+  {/if}
   {#if active}
     {#key active.db.handle}
       <Workspace {api} descriptor={active.descriptor} opened={active.db} {status} {changed} {reader}
@@ -145,24 +195,26 @@
       submit={(d,file)=>start(d,creating,file)}/>
   {:else}
     <div class="scope inline"><LockKeyhole size={15}/><span>{space.confidentiality==="plaintext"?"Server-readable":"End-to-end encrypted"} in <bdi>{space.root?.name ?? "this space"}</bdi></span>{#if reader}<b>View only</b>{/if}</div>
-    {#if !loaded && busy}<Spinner/>
+    {#if loading}<Spinner/>
     {:else}
-      {#if !reader || list.some(d=>isTrip(d.schema))}
+      {#if !reader || planner}
         <div class="feature">
           <img src={boat} alt=""/>
           <div>
             <span class="eyebrow inline"><Route size={15}/>SQLite example</span>
             <h3>Plan a trip together</h3>
             <p>Vote on stops, edit shared notes and see how two offline changes merge into one itinerary.</p>
-            <Button class="primary" disabled={busy} onclick={sample}>
-              {list.some(d=>isTrip(d.schema))?"Open trip planner":"Try trip planner"} <ArrowRight size={16}/>
-            </Button>
+            {#key planner && identity(planner)}
+              <Button class="primary" disabled={busy} onclick={sample}>
+                {planner?"Open trip planner":"Try trip planner"} <ArrowRight size={16}/>
+              </Button>
+            {/key}
           </div>
         </div>
       {/if}
       <div class="list-title inline">
         <h3>Databases</h3>
-        <IconButton label="Refresh databases" onclick={load} disabled={busy}><RefreshCw size={15}/></IconButton>
+        <IconButton label="Refresh databases" onclick={refresh} disabled={busy || !!catalogueRead}><RefreshCw size={15}/></IconButton>
         {#if !reader}
           <div class="inline">
             <input hidden type="file" bind:this={upload} onchange={selectFile} accept=".sqlite,.db,.sqlite3,application/vnd.sqlite3" aria-label="SQLite file"/>
@@ -173,7 +225,7 @@
       </div>
       {#if list.length}
         <div class="db-list">
-          {#each list as d}
+          {#each list as d (identity(d))}
             <button class="inline db-row" onclick={()=>open(d)} disabled={busy}>
               <span class="db-icon"><Database size={18}/></span>
               <span><bdi>{d.name}</bdi><small>Schema v{d.schema.version} · {isTrip(d.schema)?"Trip planner":"Custom SQLite"}{#if list.some(other=>other!==d && other.name===d.name && other.schema.version===d.schema.version)} · {d.fingerprint}{/if}</small></span>
