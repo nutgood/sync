@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, createLink, field, heading, open, reloadDocument, screenshot, signOut, sync } from "./actions";
 import { driveWeb } from "./drive-web";
-import { credentials, expect, finishSetup, openLink, register, test } from "./fixtures";
+import { credentials, expect, finishSetup, openLink, openSetup, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { split } from "./split";
 
@@ -42,7 +42,7 @@ for (const mode of ["reload","close","sign out","cancel","expire"]) {
     const name="Tide chart.txt";
     await add(page,name,"High tide at noon");
     await sync(page);
-    await other.goto(drive.origin);
+    await openSetup(other,drive.origin);
     await expect(open(other,name)).toBeVisible();
     await reloadDocument(page);
     await expect(waiting(page)).toBeVisible();
@@ -78,7 +78,7 @@ for (const mode of ["reload","close","sign out","cancel","expire"]) {
       await expect(waiting(page)).toBeVisible();
       expect(await leftAt(page)).toBe(first);
       const fresh=await context.newPage();
-      await fresh.goto(drive.origin);
+      await openSetup(fresh,drive.origin);
       await expect(fresh.getByText(/Reload the other tab/)).toBeVisible();
       await reloadDocument(other);
       await expect(open(other,name)).toBeVisible();
@@ -132,13 +132,13 @@ test("three OIDC tabs recover offline files through a Drive update and Sync rest
   try {
     await host.stop();
     await older.start();
-    await page.goto(host.server.setup);
+    await openSetup(page,host.server.setup);
     await button(page,"Continue with Northwind").click();
     await finishSetup(page);
     const other=await context.newPage();
     const last=await context.newPage();
     for (const tab of [other,last]) {
-      await tab.goto(host.app);
+      await openSetup(tab,host.app);
       await expect(heading(tab,"My drive")).toBeVisible();
     }
     await sync(page);

@@ -7,7 +7,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, truncate
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Page } from "@playwright/test";
-import { diagnose, expect, inspectWorker, Instance, readableHome, register, test } from "./fixtures";
+import { diagnose, expect, inspectWorker, Instance, readableHome, openAdmin, openSetup, register, test } from "./fixtures";
 import { action, button, bytes, choose, dialog, dropItems, field, heading, newFolder, open, screenshot } from "./actions";
 import { relay } from "./benchmark/link";
 import { receive } from "./benchmark/download";
@@ -316,7 +316,7 @@ test("a slow disk save in one tab does not hold up short downloads in another",a
     await truncate(join(root,name),72*1024*1024);
     await button(page,"Refresh library").click();
     const second=await context.newPage();
-    await second.goto(drive.origin);
+    await openSetup(second,drive.origin);
     await button(second,"Field archive").click();
     await expect(open(second,"Sailing notes.md")).toBeVisible();
     await page.evaluate(()=>{
@@ -358,7 +358,7 @@ test("a slow native upload leaves other edits responsive and active and queued t
         Reflect.apply(send,this,[value,...args]);
       };
     });
-    await second.goto(link.origin);
+    await openSetup(second,link.origin);
     await expect(heading(second,"My drive")).toBeVisible();
     const name="Large survey.bin";
     const file=join(base,name);
@@ -1158,7 +1158,7 @@ test("admin shows configured library access without disclosing mounted paths or 
     await writeFile(path,key+"\n",{mode:0o600});
     drive.environment.FSYNC_ADMIN_TOKEN_FILE=path;
     const root=await configure(page,drive,base,"managed");
-    await page.goto(drive.origin+"/admin/");
+    await openAdmin(page,drive.origin);
     await field(page,"Administrator key").fill(key);
     await button(page,"Sign in to admin").click();
     await expect(heading(page,"Overview")).toBeVisible();

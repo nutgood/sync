@@ -2,7 +2,7 @@ import { cpSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "@playwright/test";
 import { add, button, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, signOut, sync } from "./actions";
-import { credentials, expect, finishSetup, Instance, register, test } from "./fixtures";
+import { credentials, expect, finishSetup, Instance, openSetup, register, test } from "./fixtures";
 import { proxied } from "./proxy";
 
 test.beforeEach(async({page})=>{
@@ -44,7 +44,7 @@ test("sign-in, new tabs, reloads and rejoining survive a lost worker connection"
   await add(page,"Notes.txt","Leave at dawn");
   await sync(page);
   const other=await context.newPage();
-  await other.goto(drive.origin);
+  await openSetup(other,drive.origin);
   await expect(open(other,"Notes.txt")).toBeVisible();
 
   // The only tab of a session gets back in with its one-use pass.
@@ -54,7 +54,7 @@ test("sign-in, new tabs, reloads and rejoining survive a lost worker connection"
   expect((await log(page)).resumes).toBe(1);
 
   const next=await context.newPage();
-  await next.goto(drive.origin);
+  await openSetup(next,drive.origin);
   await expect(open(next,"Notes.txt")).toBeVisible();
   await signOut(page);
   await expect(button(next,"Sign in")).toBeVisible();
@@ -72,7 +72,7 @@ test("the account chooser survives lost worker connections",async({drive,page,co
   await register(other,drive.invite(),"willow");
   await newFolder(other,"Willow files");
   const choice=await context.newPage();
-  await choice.goto(drive.origin);
+  await openSetup(choice,drive.origin);
   await expect(heading(choice,"Choose a drive")).toBeVisible();
   await choice.getByRole("button",{name:/willow/}).click();
   await expect(open(choice,"Willow files")).toBeVisible();
@@ -102,7 +102,7 @@ for (const name of ["instantiateStreaming","instantiate"]) {
   const server=new Instance();
   try {
     await server.start(true,web);
-    await page.goto(server.setup);
+    await openSetup(page,server.setup);
     await credentials(page,"robin",true,"Home");
     const count=()=>page.evaluate(()=>(window as Window & {count?:object}).count);
     await expect.poll(async()=>(await count() as {workers:number}).workers).toBe(1);
@@ -128,7 +128,7 @@ for (const path of ["/v1/identity/config","/v1/me"]) {
       await add(page,"Notes.txt","Leave at dawn");
       await sync(page);
       const other=await context.newPage();
-      await other.goto(site.origin);
+      await openSetup(other,site.origin);
       await expect(open(other,"Notes.txt")).toBeVisible();
       const logins=()=>site.seen.filter(p=>p==="/v1/identity/login").length;
       expect(logins()).toBe(1);

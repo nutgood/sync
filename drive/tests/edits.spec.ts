@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { inspectWorker, expect, register, test } from "./fixtures";
+import { inspectWorker, expect, openLink, openSetup, register, test } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, createLink, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 
@@ -175,7 +175,7 @@ test("a worker failure lets a viewer retry without putting the shared link back 
   await add(page,"shared.txt","Trip plans");
   const viewer=await context.newPage();
   await allowWorkerCrash(viewer);
-  await viewer.goto(await createLink(page,"shared.txt"));
+  await openLink(viewer,await createLink(page,"shared.txt"));
   const preview=viewer.getByRole("region",{name:"File preview"});
   await expect(preview).toContainText("Trip plans");
   await viewer.evaluate(()=>window.dispatchEvent(new Event("fail-drive-worker")));
@@ -215,7 +215,7 @@ test("a text preview follows another tab until editing starts",async ({drive,pag
   await add(page,"Log.txt","First draft");
   await sync(page);
   const other=await context.newPage();
-  await other.goto(drive.origin);
+  await openSetup(other,drive.origin);
   await expect(open(other,"Log.txt")).toBeVisible();
   await open(page,"Log.txt").click();
   await expect(dialog(page).locator("pre")).toHaveText("First draft");

@@ -1,4 +1,4 @@
-import { readableHome, inspectWorker, credentials, diagnose, expect, finishSetup, register, test } from "./fixtures";
+import { readableHome, inspectWorker, credentials, diagnose, expect, finishSetup, openSetup, register, test } from "./fixtures";
 import { button, heading, screenshot } from "./actions";
 
 test("setup, encrypted local replica, shared ownership and reload", async ({ drive, page, context }) => {
@@ -6,7 +6,7 @@ test("setup, encrypted local replica, shared ownership and reload", async ({ dri
   await register(page, drive.setup);
   expect(new URL(page.url()).hash.length).toBe(0);
   const other = await context.newPage();
-  await other.goto(drive.origin);
+  await openSetup(other, drive.origin);
   await expect(heading(other,"My drive")).toBeVisible();
   expect(await other.evaluate(()=>[localStorage.length,sessionStorage.length])).toEqual([0,0]);
   await other.close();
@@ -20,7 +20,7 @@ test("setup, encrypted local replica, shared ownership and reload", async ({ dri
 test("pairing can switch directly to recovery without another sign-in",async ({drive,page,browser}) => {
   const key = await register(page,drive.setup);
   const other = await browser.newPage({viewport:{width:1440,height:920}});
-  await other.goto(drive.origin);
+  await openSetup(other, drive.origin);
   await credentials(other,"robin",false,"Travel laptop");
   await expect(other.getByRole("heading",{name:"Unlock this browser"})).toBeVisible();
   if (process.env.DRIVE_SCREENSHOTS) {
@@ -90,7 +90,7 @@ test("interrupted signup resumes in the same browser after another login", async
       !!requestKey && req.headers()["idempotency-key"] !== requestKey;
     await route.continue();
   });
-  await page.goto(drive.setup);
+  await openSetup(page, drive.setup);
   await credentials(page,"cam",true);
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(heading(page,"Sign in to Drive")).toBeVisible();
@@ -113,7 +113,7 @@ for (const problem of ["connection loss", "proxy timeout", "request never sent"]
       if (problem === "proxy timeout") return route.fulfill({status:504});
       await route.abort("failed");
     });
-    await page.goto(drive.setup);
+    await openSetup(page, drive.setup);
     await credentials(page,"sam",true);
     await expect(page.getByRole("alert")).toContainText("Setup was interrupted");
     await expect(heading(page,"Sign in to Drive")).toBeVisible();
@@ -152,7 +152,7 @@ test("losing the first session reply resumes recovery key setup without another 
     expect((await route.fetch()).ok()).toBe(true);
     await route.abort("failed");
   });
-  await page.goto(drive.setup);
+  await openSetup(page, drive.setup);
   await credentials(page,"casey",true);
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(heading(page,"Sign in to Drive")).toBeVisible();

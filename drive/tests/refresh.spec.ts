@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, open, reloadDocument, signOut, sync } from "./actions";
-import { readableHome, inspectWorker, expect, Instance, password, openLink, register, test } from "./fixtures";
+import { readableHome, inspectWorker, expect, Instance, openAdmin, openSetup, password, openLink, register, test } from "./fixtures";
 
 const fallback=process.env.DRIVE_TEST_ROLLBACK_WEB;
 const legacy=process.env.DRIVE_TEST_PREVIOUS_WEB;
@@ -87,7 +87,7 @@ test("a shared worker can reopen a file staged while the server was stopped",asy
   }
   await register(page,previous ? drive.invite() : drive.setup,"sierra");
   const second = await context.newPage();
-  await second.goto(drive.origin);
+  await openSetup(second, drive.origin);
   await expect(heading(second,"My drive")).toBeVisible();
 
   // Stop the actual server. Browser offline emulation may leave a
@@ -143,7 +143,7 @@ test("an admin refresh rechecks server-side revocation before showing account da
   host.environment.FSYNC_ADMIN_TOKEN_FILE=path;
   try {
     await host.start();
-    await page.goto(host.origin+"/admin/#users");
+    await openAdmin(page, host.origin, "users");
     await field(page,"Administrator key").fill(key);
     const response=page.waitForResponse(host.origin+"/admin/api/login");
     await button(page,"Sign in to admin").click();

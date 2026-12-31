@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { credentials, expect, Instance, register, test } from "./fixtures";
+import { credentials, expect, Instance, openSetup, register, test } from "./fixtures";
 import { add, button, dialog, field, open, signOut, sync } from "./actions";
 
 test("offline migration, recovery, writes and restart on PostgreSQL", async ({ page, browser }) => {
@@ -25,7 +25,7 @@ test("offline migration, recovery, writes and restart on PostgreSQL", async ({ p
     // Another browser has no cached keys or files. It needs all the original
     // server-side state, the recovery key and the unchanged local issuer.
     const fresh = await browser.newPage();
-    await fresh.goto(drive.origin);
+    await openSetup(fresh, drive.origin);
     await credentials(fresh, "robin", false, "After migration");
     await button(fresh, "Pair with another device").click();
     await button(fresh, "Use recovery key instead").click();
@@ -46,7 +46,7 @@ test("offline migration, recovery, writes and restart on PostgreSQL", async ({ p
     await expect(drive.start(false)).rejects.toThrow(/uses PostgreSQL/);
     drive.environment = { FSYNC_DATABASE_URL_FILE: file };
     await drive.start(false);
-    await page.goto(drive.origin);
+    await openSetup(page, drive.origin);
     await credentials(page, "robin", false);
     await open(page, "second.txt").click();
     await expect(dialog(page).locator("pre")).toHaveText("Written on Postgres");

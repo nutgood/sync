@@ -162,9 +162,10 @@ export function openLink(page: Page, url: string) {
   return openInitialPage(page, url, local ? "share link" : undefined);
 }
 
-export function openAdminUsers(page: Page, origin: string) {
+export function openAdmin(page: Page, origin: string, section?: "users") {
   const local = /^http:\/\/127\.0\.0\.1:\d+$/.test(origin);
-  return openInitialPage(page, origin + "/admin/#users", local ? "admin" : undefined);
+  const url = origin + (section === "users" ? "/admin/#users" : "/admin/");
+  return openInitialPage(page, url, local ? "admin" : undefined);
 }
 
 // With Cross-Origin-Opener-Policy: same-origin, Playwright WebKit on

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
 import { loopbackPorts } from "./ports";
-import { credentials, diagnose, expect, inspectWorker, Instance, register, test } from "./fixtures";
+import { credentials, diagnose, expect, inspectWorker, Instance, openAdmin, openSetup, register, test } from "./fixtures";
 import { action, add, button, bytes, field, heading, newFolder, reloadDocument, screenshot, sync } from "./actions";
 import type { Detail, StorageSample, Summary, UserPage } from "../src/admin/api";
 
@@ -19,7 +19,7 @@ function instance() {
 }
 
 async function admin(page:Page,drive:Instance,key:string) {
-  await page.goto(drive.origin+"/admin/");
+  await openAdmin(page,drive.origin);
   await field(page,"Administrator key").fill(key);
   await button(page,"Sign in to admin").click();
   await expect(heading(page,"Overview")).toBeVisible();
@@ -293,7 +293,7 @@ test("admin manages per-user namespaces, quotas, invitations, services and devic
     await button(owner,"Grant access").click();
     await button(owner,"Done").click();
     await sync(owner);
-    await page.goto(drive.origin+"/admin/");
+    await openAdmin(page,drive.origin);
     await expect(heading(page,"Administrator sign-in")).toBeVisible();
     await screenshot(page,"admin-login");
     await field(page,"Administrator key").fill(key);
@@ -386,7 +386,7 @@ test("admin manages per-user namespaces, quotas, invitations, services and devic
     await button(page,"Confirm suspension").click();
     await expect(button(page,"Restore access")).toBeVisible();
     const disabled=await browser.newPage();
-    await disabled.goto(drive.origin);
+    await openSetup(disabled,drive.origin);
     await credentials(disabled,"robin",false);
     await expect(disabled.getByRole("alert")).toContainText(/suspended/i);
     await disabled.close();

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { nativeApp } from "./native-app";
 import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
 import { action, add, button, bytes, createLink, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
-import { acknowledgeStorage, inspectWorker, diagnose, expect, finishSetup, Instance, openLink, register, test } from "./fixtures";
+import { acknowledgeStorage, inspectWorker, diagnose, expect, finishSetup, Instance, openAdmin, openLink, openSetup, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
 const phrase=randomUUID();
@@ -44,7 +44,7 @@ async function choosePassword(page:Page) {
 }
 
 async function enroll(page:Page,url:string) {
-  await page.goto(url);
+  await openSetup(page,url);
   await authButton(page).click();
   return finishSetup(page);
 }
@@ -117,7 +117,7 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
   let leaked=false;
   context.on("request",r=>{ if([r.postData()??"",r.url()].some(t=>t.includes(phrase)||t.includes(provider.secret))) leaked=true; });
   try{
-    await page.goto(drive.origin);
+    await openSetup(page,drive.origin);
     await expect(authButton(page)).toBeVisible();
     await screenshot(page,"oidc-login");
     await authButton(page).click();
@@ -158,7 +158,7 @@ test("OIDC enrollment, browser unlock, email change and new-device recovery surv
     await sync(page);
 
     const second=await browser.newPage();
-    await second.goto(drive.origin);
+    await openSetup(second,drive.origin);
     await authButton(second).click();
     await acknowledgeStorage(second);
     await button(second,"Use recovery key").click();
@@ -253,7 +253,7 @@ test("an older password-protected OIDC replica upgrades in place with unsent fil
   try {
     await drive.stop();
     await drive.start(false,process.env.DRIVE_TEST_LEGACY_WEB);
-    await page.goto(drive.origin);
+    await openSetup(page,drive.origin);
     await authButton(page).click();
     await choosePassword(page);
     await finishSetup(page);
@@ -295,7 +295,7 @@ test("two tabs share one OIDC grant, with no provider visit on attach or refresh
   try {
     await enroll(page,drive.origin);
     const other=await context.newPage();
-    await other.goto(drive.origin);
+    await openSetup(other,drive.origin);
     const menu=other.getByRole("button",{name:"Account menu for "+provider.email});
     await menu.click();
     await expect(other.getByText("Signing out locks all 2 tabs for this account.")).toBeVisible();
@@ -360,7 +360,7 @@ test("public OIDC clients can require provider login, cancel and recover from st
   const {drive,provider,close}=await start({only:true,public:true,open:true,operator});
   try{
     expect((await request.post(drive.origin+"/drive/login",{data:{username:"alex",credential:"a".repeat(64)}})).status()).toBe(403);
-    await page.goto(drive.origin);
+    await openSetup(page,drive.origin);
     await expect(authButton(page)).toBeVisible();
     await expect(field(page,"Username")).toHaveCount(0);
     await screenshot(page,"oidc-default");
@@ -386,7 +386,7 @@ test("public OIDC clients can require provider login, cancel and recover from st
     expect(provider.exchanges).toBe(1);
 
     const admin=await browser.newPage();
-    await admin.goto(drive.origin+"/admin/");
+    await openAdmin(admin,drive.origin);
     await field(admin,"Administrator key").fill(operator);
     await button(admin,"Sign in to admin").click();
     await admin.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
@@ -418,7 +418,7 @@ test("a brief outage on return from the provider doesn’t discard the sign-in",
   });
   try {
     // A first-time user keeps the setup link that started this sign-in.
-    await page.goto(drive.setup);
+    await openSetup(page,drive.setup);
     await expect(authButton(page)).toBeEnabled();
     failures=2;
     await authButton(page).click();
@@ -510,7 +510,7 @@ test("another attempt after a refused account asks the provider for a new sign-i
   const {drive,provider,close}=await start();
   const prompt=()=>provider.lastAuthorization!.get("prompt");
   try {
-    await page.goto(drive.origin);
+    await openSetup(page,drive.origin);
     for (const expected of [null,"login"]) {
       await authButton(page).click();
       await expect(page.getByRole("alert")).toContainText("setup link");
@@ -845,7 +845,7 @@ test("two native OIDC apps pair with Drive and appear under one user in Sync adm
     expect(provider.exchanges).toBe(3);
     await expect(open(page,"Private.txt")).toBeVisible();
     await expect(open(page,"sample.bin")).toHaveCount(0);
-    await admin.goto(drive.origin+"/admin/");
+    await openAdmin(admin,drive.origin);
     await field(admin,"Administrator key").fill(operator);
     await button(admin,"Sign in to admin").click();
     await admin.getByRole("navigation",{name:"Administration"}).getByRole("link",{name:"Users"}).click();
@@ -942,7 +942,7 @@ test("an OIDC device resumes a sealed offline upload after a browser process res
     // browser profile can unlock the device without another password.
     await drive.start(false);
     const second=await launch();
-    await second.goto(drive.origin);
+    await openSetup(second,drive.origin);
     await authButton(second).click();
     await expect(open(second,file)).toBeVisible();
     expect(await protection(second)).toEqual(before);
@@ -988,7 +988,7 @@ test("Use another account asks the provider again in both entry points, even aft
     await expect(second.getByRole("button",{name:"Account menu for "+provider.email})).toBeVisible();
 
     const third=await context.newPage();
-    await third.goto(drive.origin);
+    await openSetup(third,drive.origin);
     await expect(heading(third,"Choose a drive")).toBeVisible();
     await button(third,"Use another account").click();
     provider.subject="third";
@@ -1032,7 +1032,7 @@ test("a canceled account switch still asks for a choice after pasting a setup li
     // Sign out of both tabs. A fresh sign-in on the other tab can now
     // reopen the same account here, without another provider round trip.
     const other=await context.newPage();
-    await other.goto(drive.origin);
+    await openSetup(other,drive.origin);
     const menu=(tab:Page)=>tab.getByRole("button",{name:"Account menu for "+provider.email});
     await expect(menu(other)).toBeVisible();
     await expect(page.locator("#sync-status")).toHaveText("Synced");

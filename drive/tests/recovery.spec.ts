@@ -1,8 +1,8 @@
-import { credentials, expect, finishSetup, test } from "./fixtures";
+import { credentials, expect, finishSetup, openSetup, test } from "./fixtures";
 
 test("saved recovery groups start at FSMK1 and stay readable on a small screen", {tag:"@home-profile"}, async ({ drive, page }) => {
   await page.setViewportSize({ width: 340, height: 780 });
-  await page.goto(drive.setup);
+  await openSetup(page, drive.setup);
   await credentials(page, "field", true, "Home");
   const grid = page.locator(".key-grid");
   await expect(grid.locator("span")).toHaveCount(16);

@@ -3,7 +3,7 @@ import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:f
 import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { expect, openAdminUsers, openLink, openSetup, register, test, type Instance } from "./fixtures";
+import { expect, openAdmin, openLink, openSetup, register, test, type Instance } from "./fixtures";
 import { add, answerReload, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
 
@@ -295,7 +295,7 @@ test("Drive and Admin recover when a page loads without its app",async({drive,pa
     await openLink(guest,link);
     await expect(heading(guest,"Drive couldn’t start")).toBeVisible();
     await screenshot(guest,"start-failed");
-    await openAdminUsers(admin,drive.origin);
+    await openAdmin(admin,drive.origin,"users");
     await expect(heading(admin,"Sync admin couldn’t start")).toBeVisible();
     await screenshot(admin,"admin-start-failed");
     await serve(drive);

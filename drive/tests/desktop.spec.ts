@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { action, add, button, bytes, choose, dialog, field, newFolder, open, sync } from "./actions";
-import { credentials, readableHome, Instance, expect, finishSetup, password, register, test } from "./fixtures";
+import { credentials, readableHome, Instance, expect, finishSetup, openSetup, password, register, test } from "./fixtures";
 import type { Page } from "@playwright/test";
 import { Provider } from "./oidc-provider";
 import { split } from "./split";
@@ -138,7 +138,7 @@ test("return from SSO, recover, restart offline and reconnect without another lo
     provider.configure(host);
     host.environment.FSYNC_LOCAL_LOGIN = "false";
     await host.start(true, assets);
-    await page.goto(host.setup);
+    await openSetup(page, host.setup);
     await button(page, "Continue with Northwind").click();
     const key = await finishSetup(page);
     await add(page, "Shared.txt", "Created after SSO");
@@ -314,7 +314,7 @@ test("a paired Mac can review and approve a new browser and remove it later", as
     const devices = async () => (await mac.send("devices")).devices!;
     const current = (await devices()).known.find(d => d.current)!;
     await expect(mac.send("removeDevice", { device: current.id })).rejects.toThrow(/different/);
-    await next.goto(host.origin);
+    await openSetup(next, host.origin);
     await credentials(next, "robin", false, "Travel laptop");
     await button(next, "Pair with another device").click();
     const shown = next.locator(".pair-values strong");
@@ -352,7 +352,7 @@ test("discover a separate Sync API, pair via OIDC and keep syncing during a Driv
   const mac = new Desktop(deployment.server.data);
   const system = await browser.newPage();
   try {
-    await page.goto(deployment.server.setup);
+    await openSetup(page, deployment.server.setup);
     await button(page, "Continue with Northwind").click();
     await finishSetup(page);
     await mac.unlock(randomBytes(32).toString("hex"));
@@ -806,7 +806,7 @@ test("a fresh Mac opens only the readable home until vault approval, then browse
     return reply.finder!;
   }
   try {
-    await page.goto(host.origin);
+    await openSetup(page, host.origin);
     await button(page, "Continue with Northwind").click();
     await button(page, "Open server-readable drive").click();
     await add(page, "Welcome.txt", "Visible before vault approval");

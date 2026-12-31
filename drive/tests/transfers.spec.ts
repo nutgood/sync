@@ -4,7 +4,7 @@ import { truncate, writeFile } from "node:fs/promises";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 import { proxied } from "./proxy";
 import type { Page } from "@playwright/test";
-import { readableHome, inspectWorker, expect, Instance, register, test } from "./fixtures";
+import { readableHome, inspectWorker, expect, Instance, openSetup, register, test } from "./fixtures";
 
 async function disconnectForUpload(page: Page, drive: Instance) {
   const context = page.context();
@@ -482,7 +482,7 @@ test("a stalled disk save leaves other tabs downloading, and closing the save di
   await expect(open(page,name)).toBeVisible({timeout:60_000});
   await sync(page);
   const second=await context.newPage();
-  await second.goto(drive.origin);
+  await openSetup(second, drive.origin);
   await expect(open(second,"Notes.txt")).toBeVisible();
 
   await page.evaluate(()=>{document.documentElement.dataset.cancel="yes";});

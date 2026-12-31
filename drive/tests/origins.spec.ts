@@ -2,7 +2,7 @@ import { unzipSync } from "fflate";
 import type { Request } from "@playwright/test";
 import { expectOfficeDownload } from "./office-download";
 import { button, field, add, bytes, choose, createLink, edit, heading, open, reloadDocument, screenshot, sync } from "./actions";
-import { acknowledgeStorage, expect, finishSetup, openLink, register, test } from "./fixtures";
+import { acknowledgeStorage, expect, finishSetup, openLink, openSetup, register, test } from "./fixtures";
 import { split } from "./split";
 import { driveWeb } from "./drive-web";
 import { withLoopbackPorts } from "./ports";
@@ -165,7 +165,7 @@ test("trusted apps share protocol access but cannot call operator routes", async
         expect(res.headers()["access-control-allow-origin"]).toBeUndefined();
       }
     }
-    await page.goto(app);
+    await openSetup(page, app);
     expect(await page.evaluate(url => new Promise(resolve => {
       const ws = new WebSocket(url, "fsync.v1");
       ws.onopen = () => { ws.close(); resolve(true); };
@@ -184,7 +184,7 @@ test("operator and Drive OIDC callbacks return to their own origins", {tag:"@hom
   const provider = new Provider();
   const { api, app, notes, server, cleanup } = await split(provider);
   try {
-    await page.goto(server.setup);
+    await openSetup(page, server.setup);
     await button(page, "Continue with Northwind").click();
     await acknowledgeStorage(page);
     await expect(heading(page, "Save your recovery key")).toBeVisible();

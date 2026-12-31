@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { test, expect, finishSetup } from "./fixtures";
+import { openSetup, test, expect, finishSetup } from "./fixtures";
 import { add, approvePair, button, bytes, heading, newFolder, open, screenshot, sync } from "./actions";
 import { clusterBackend, Replicas } from "./replicas";
 
@@ -126,7 +126,7 @@ test("Drive keeps sign-in, file access and live updates across an API handoff", 
     await test.step("Drive alternates every request, including a real provider exchange and file writes", async () => {
       replicas.target = undefined;
       replicas.realtime = 1;
-      await page.goto(site);
+      await openSetup(page, site);
       await button(page, "Continue with Northwind").click();
       await finishSetup(page);
       const file = "Station readings.bin";
@@ -156,7 +156,7 @@ test("Drive keeps sign-in, file access and live updates across an API handoff", 
         await expect.poll(() => connections(1)).toBe(1);
         replicas.realtime = 0;
         replicas.target = 0;
-        await peer.goto(site);
+        await openSetup(peer, site);
         await button(peer, "Continue with Northwind").click();
         await approvePair(page, peer);
         await expect(open(peer, "Station readings.bin")).toBeVisible();

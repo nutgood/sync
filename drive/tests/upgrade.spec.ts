@@ -1,6 +1,6 @@
 import { cpSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { credentials, expect, openLink, register, test, type Instance } from "./fixtures";
+import { credentials, expect, openLink, openSetup, register, test, type Instance } from "./fixtures";
 import { add, button, createLink, heading, screenshot } from "./actions";
 
 // Force the real server to return 404 for a previously referenced URL.
@@ -20,7 +20,7 @@ test("sign-in in a tab left open through an upgrade can reload the worker",async
   await register(page,drive.setup);
   await page.close();
   const tab = await browser.newPage();
-  await tab.goto(drive.origin);
+  await openSetup(tab,drive.origin);
   await expect(button(tab,"Sign in")).toBeEnabled();
   const restored = await missingBundle(drive,/^worker-.*\.js$/);
   await credentials(tab,"robin",false);
@@ -36,7 +36,7 @@ test("sign-in in a tab left open through an upgrade can reload the worker",async
 
 test("a setup invitation survives an upgrade before registration",async ({drive,page}) => {
   // Ordinary operator-issued invitations survive a host restart.
-  await page.goto(drive.invite());
+  await openSetup(page,drive.invite());
   await expect(button(page,"Create account")).toBeEnabled();
   const restored = await missingBundle(drive,/^worker-.*\.js$/);
   await credentials(page,"sky",true);

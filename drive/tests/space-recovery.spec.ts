@@ -6,7 +6,7 @@ import { createServer, request as forward } from "node:http";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, approvePair, button, bytes, dialog, field, heading, open, sync } from "./actions";
-import { expect, finishSetup, readableHome, test } from "./fixtures";
+import { expect, finishSetup, readableHome, openSetup, test } from "./fixtures";
 import { clusterBackend, Replicas } from "./replicas";
 
 // Finish one real S3 PUT but hold back its HTTP response. The test stops
@@ -103,7 +103,7 @@ test("a new publisher takes over an unacknowledged S3 write and a paired restore
         return (await res.json()).host.workerLeader as boolean;
       }
       await test.step("publish a readable home and an opaque vault through both API replicas",async()=>{
-        await page.goto(url);
+        await openSetup(page,url);
         await button(page,"Continue with Northwind").click();
         await finishSetup(page);
         await add(page,"Original.bin",original,"application/octet-stream");
@@ -177,7 +177,7 @@ test("a new publisher takes over an unacknowledged S3 write and a paired restore
       await test.step("download each file in a newly approved browser",async()=>{
         const fresh=await browser.newPage();
         try {
-          await fresh.goto(url);
+          await openSetup(fresh,url);
           await button(fresh,"Continue with Northwind").click();
           await approvePair(page,fresh);
           await verify(fresh,"Original.bin",original);

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { APIRequestContext, Page } from "@playwright/test";
-import { expect, Instance, test } from "./fixtures";
+import { expect, Instance, openAdmin, test } from "./fixtures";
 import { button, field, heading, reloadDocument, screenshot } from "./actions";
 import { Provider } from "./oidc-provider";
 
@@ -55,7 +55,7 @@ test("a dedicated identity provider grants admin access without enabling Drive O
     const config=await request.get(api+"/config");
     expect(config.headers()["cache-control"]).toBe("no-store");
     expect(await config.json()).toEqual({key:false,oidc:{name:p.name}});
-    await page.goto(d.origin+"/admin/#users");
+    await openAdmin(page,d.origin,"users");
     await expect(signIn(page)).toBeEnabled();
     await expect(field(page,"Administrator key")).toHaveCount(0);
     await signIn(page).click();
@@ -214,7 +214,7 @@ test("cancellation, a missing state and a stray callback discard the tab proof a
   const {d,p,close}=await issuer(()=>{});
   try {
     p.deny=true;
-    await page.goto(d.origin+"/admin/");
+    await openAdmin(page,d.origin);
     await signIn(page).click();
     await expect(page.getByRole("alert")).toContainText("cancelled");
     p.deny=false;

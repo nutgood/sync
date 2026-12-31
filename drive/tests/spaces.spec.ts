@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, choose, dialog, field, heading, newFolder, open, screenshot, sync } from "./actions";
-import { expect, finishSetup, inspectWorker, Instance, prepareNativeSource, test } from "./fixtures";
+import { expect, finishSetup, inspectWorker, Instance, openAdmin, openSetup, prepareNativeSource, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { Desktop, readableMac } from "./desktop";
 
@@ -33,7 +33,7 @@ async function host(allowVault = true, storage?:string, operator?:string) {
 }
 
 async function readable(page: Page, origin: string) {
-  await page.goto(origin);
+  await openSetup(page, origin);
   await button(page, "Continue with Northwind").click();
   await button(page, "Open server-readable drive").click();
   await expect(heading(page, "My drive")).toBeVisible();
@@ -532,7 +532,7 @@ test("an admin offers a mount and the owner shares it with current and future us
       await expect(button(page,"Copy space ID")).toBeVisible();
       await button(page,"Cancel").click();
       const op=await admin.newPage();
-      await op.goto(drive.origin+"/admin/");
+      await openAdmin(op, drive.origin);
       await field(op,"Administrator key").fill(key);
       await button(op,"Sign in to admin").click();
       await expect(heading(op,"Overview")).toBeVisible();

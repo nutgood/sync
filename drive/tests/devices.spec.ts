@@ -2,7 +2,7 @@ import { recoveryFile } from "../src/recovery";
 import { randomBytes, randomUUID } from "node:crypto";
 import { cp, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { readableHome, inspectWorker, credentials, diagnose, expect, Instance, password, register, shortLogin, test } from "./fixtures";
+import { readableHome, inspectWorker, credentials, diagnose, expect, Instance, openSetup, password, register, shortLogin, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, open, pair, screenshot, signOut, sync } from "./actions";
 
 test("paired profiles sync live, detect a stale edit and revoke a device",async ({drive,page,browser}) => {
@@ -67,7 +67,7 @@ test("server restart, checkpoint and recovery in a fresh browser",async ({drive,
 
   const fresh = await browser.newPage();
   diagnose(fresh);
-  await fresh.goto(drive.origin);
+  await openSetup(fresh,drive.origin);
   await credentials(fresh,"robin",false,"Recovered browser");
   await button(fresh,"Use recovery key").click();
   await screenshot(fresh,"recover");

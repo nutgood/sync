@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { expect, Instance, test } from "./fixtures";
+import { expect, Instance, openSetup, test } from "./fixtures";
 import assets from "../src/office/engine.json" with {type:"json"};
 import { interruptOfficeBody } from "./office-download";
 
@@ -33,7 +33,7 @@ test("only an opaque networkless Office frame can run the local engine",async({d
       expect(sandbox).toContain("connect-src https://cdn.zetaoffice.net/zetaoffice_latest/");
     }
   }
-  await page.goto(drive.origin);
+  await openSetup(page,drive.origin);
   const loaded=page.waitForEvent("framenavigated",f=>f.url().endsWith("/office/v1/editor"));
   await page.evaluate(()=>{
     const frame=document.createElement("iframe");
@@ -117,7 +117,7 @@ test("the Office installer retries only a failed public component once",async({d
     if(name==="soffice.wasm" && n>2) return route.fulfill({status:502,headers});
     return route.fulfill({headers,body:"test"});
   });
-  await page.goto(drive.origin);
+  await openSetup(page,drive.origin);
   // Exercise just the download port with tiny responses. Only Drive can
   // verify real components and hand them to the editor.
   const fetchParts=(components:string[])=>page.evaluate(names=>new Promise<{files:string[],progress:[string,number][]}>((resolve,reject)=>{

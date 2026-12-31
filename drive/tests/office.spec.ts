@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate";
 import { docx, odf, pptx, tableXlsx, xlsx } from "./office-fixtures";
-import { credentials, expect, openLink, register, test, Instance } from "./fixtures";
+import { credentials, expect, openLink, openSetup, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
@@ -91,7 +91,7 @@ test("an interrupted edit survives an offline tab close and can be recovered fro
   await upload(page,"odt");
   await sync(page);
   const second=await context.newPage();
-  await second.goto(drive.origin);
+  await openSetup(second,drive.origin);
   await expect(open(second,"Fieldwork.odt")).toBeVisible();
   await open(page,"Fieldwork.odt").click();
   await button(page,"Edit").click();
@@ -122,7 +122,7 @@ test("sign-out in a different tab offers a standalone copy of the open Office ed
   await register(page,drive.setup);
   await upload(page,"odt");
   const other=await context.newPage();
-  await other.goto(drive.origin);
+  await openSetup(other,drive.origin);
   await expect(open(other,"Fieldwork.odt")).toBeVisible();
   await open(page,"Fieldwork.odt").click();
   await button(page,"Edit").click();
@@ -160,7 +160,7 @@ test("a removed browser can export its only local Office draft before clearing t
     await expect(page.getByText("Second browser",{exact:true})).toHaveCount(0);
     await button(page,"Close").click();
     const revoked=await remote.newPage();
-    await revoked.goto(drive.origin);
+    await openSetup(revoked,drive.origin);
     await credentials(revoked,"robin",false);
     await expect(revoked.getByRole("heading",{name:"This browser was removed"})).toBeVisible();
     await expect(revoked.getByText(/No pending changes/)).toHaveCount(0);
@@ -269,7 +269,7 @@ test("a save based on an old version keeps both writers' files",async({page,brow
   // Wait for the second replica to see the new head while its editor
   // deliberately keeps the old version open.
   const tab=await second.context().newPage();
-  await tab.goto(drive.origin);
+  await openSetup(tab,drive.origin);
   await expect(open(tab,"Fieldwork.odt")).toBeVisible();
   await sync(tab);
   await open(tab,"Fieldwork.odt").click();
@@ -518,7 +518,7 @@ test("discard after failed full recovery leaves the original as the only Quick e
     await mirror.promise;
     await route.fulfill({body:"wrong version"});
   });
-  await tab.goto(drive.origin);
+  await openSetup(tab,drive.origin);
   await expect(open(tab,"Fieldwork.odt")).toBeVisible();
   await open(page,"Fieldwork.odt").click();
   await button(page,"Edit").click();
@@ -631,7 +631,7 @@ test("optional full editor renders, exports, saves offline and reuses verified b
     // A long burst must produce a recoverable draft even with another
     // cell's uncommitted text still in the input line.
     const peer=await context.newPage();
-    await peer.goto(host.origin);
+    await openSetup(peer,host.origin);
     await expect(open(peer,"Fieldwork.ods")).toBeVisible();
     await page.bringToFront();
     await create(page,"Spreadsheet","Rapid entry");
@@ -777,7 +777,7 @@ test("Office starts on first use, contacts the vendor directly, and respects can
     // Open the second tab before there is a draft. It would offer to
     // recover that draft instead of the installer.
     const waiting=await context.newPage();
-    await waiting.goto(host.origin);
+    await openSetup(waiting,host.origin);
     await open(waiting,"Fieldwork.odt").click();
     await expect(waiting.getByText("Waiting for Office…")).toBeVisible();
     await page.bringToFront();
@@ -899,7 +899,7 @@ test("two simultaneous Office tabs install once and switch live edits into Calc 
     await field(page,"A1").fill("Morning");
     await expect.poll(()=>requested.length).toBe(4);
     const deck=await context.newPage();
-    await deck.goto(host.origin);
+    await openSetup(deck,host.origin);
     await create(deck,"Presentation","April briefing");
     await field(deck,"Text 1").fill("North shore in April");
     await expect(deck.getByText("Waiting for Office…")).toBeVisible();
@@ -1214,7 +1214,7 @@ test("removing a partial Office download keeps the draft and stops automatic dow
     await button(page,"Office settings").click();
     await expect(page.getByText("This browser has 1 of 4 Office files")).toBeVisible();
     const next=await context.newPage();
-    await next.goto(host.origin);
+    await openSetup(next,host.origin);
     await open(next,"Fieldwork.odt").click();
     await expect(next.getByRole("progressbar",{name:"Office download"})).toHaveJSProperty("value",complete.size);
     await page.bringToFront();

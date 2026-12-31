@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, screenshot, sync } from "./actions";
-import { expect, Instance, openLink, register, test } from "./fixtures";
+import { expect, Instance, openAdmin, openLink, register, test } from "./fixtures";
 
 test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ page, browser, request }) => {
   const database = process.env.DRIVE_TEST_OBJECT_DATABASE_FILE;
@@ -34,7 +34,7 @@ test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ p
     await page.close();
 
     const admin = await browser.newPage();
-    await admin.goto(first.origin + "/admin/");
+    await openAdmin(admin, first.origin);
     await field(admin, "Administrator key").fill(operator);
     await button(admin, "Sign in to admin").click();
     await expect(heading(admin, "Overview")).toBeVisible();
