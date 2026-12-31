@@ -30,9 +30,14 @@ if [[ "$DRIVE_PHONE" == duo ]]; then
     echo "Installed Duo boot took $((SECONDS - started))s"
     ready=$SECONDS
     step="locate app data"
+    data=$(python3 -B "$(dirname "$0")/duo.py" --app-data "$id")
+else
+    data=$(sim get_app_container "$id" data)
 fi
-data=$(sim get_app_container "$id" data)
 [[ "$data" == *"/$DRIVE_SIMULATOR/data/Containers/Data/Application/"* ]] || exit 1
+if [[ "$DRIVE_PHONE" == duo ]]; then
+    echo "Duo app data located $((SECONDS - ready))s after boot"
+fi
 cache="$data/Library/Caches"
 mkdir -p "$cache"
 install -m 600 "$1" "$cache/loopback.json"

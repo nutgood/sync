@@ -1,4 +1,4 @@
-"""Select and verify the active screen of the disposable iPhone Duo."""
+"""Wait for Drive and verify the active screen of the disposable iPhone Duo."""
 
 import json
 import os
@@ -32,8 +32,10 @@ def panel(report, inner):
     live = [d for d in displays if d["active"]]
     if len(live) != 1:
         raise Retry("expected one active display")
-    if live[0].get("backlightState") != "activeOn":
-        raise Retry("the active display's backlight is not on")
+    light = live[0].get("backlightState")
+    if light != "activeOn":
+        state = light if light in ("off", "unknown", "activeOff", "inactive") else "unavailable"
+        raise Retry(f"the active display's backlight is not on ({state})")
     # Both backlights can be on at launch. Only the active display has content.
     screen = live[0]
     size = tuple(sorted(screen["nativeSize"]))
@@ -43,24 +45,50 @@ def panel(report, inner):
     return screen["displayId"], size
 
 
-def xcrun(deadline, *args):
+def xcrun(deadline, *args, read_path=False):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise Retry(f"no time left for {args[0]}")
-    # On hosted Macs even a display query can take over 30s. Give it the
-    # same headroom as the PNG, but charge both to the capture deadline.
+    # On hosted Macs even a display query can take over 30s. Charge
+    # each command to the deadline for the whole operation.
     limit = min(55, remaining)
     try:
-        subprocess.run(["xcrun", *args], check=True, timeout=limit,
-                       stdout=subprocess.DEVNULL)
+        result = subprocess.run(["xcrun", *args], check=True, timeout=limit,
+                                stdout=subprocess.PIPE if read_path else subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL if read_path else None)
         # The subprocess timeout can exclude time spent creating the process.
         if time.monotonic() > deadline:
             raise Retry(f"{args[0]} finished after the deadline")
+        if read_path:
+            return os.fsdecode(result.stdout).rstrip("\n")
     except subprocess.CalledProcessError as error:
         raise Retry(f"{args[0]} exited with {error.returncode}") from error
     except subprocess.TimeoutExpired as error:
-        failure = ScreenshotTimeout if args[0] == "simctl" else Retry
+        failure = ScreenshotTimeout if args[:2] == ("simctl", "io") else Retry
         raise failure(f"{args[0]} timed out after {limit:.1f}s") from error
+
+
+def app_data(udid, bundle):
+    # bootstatus can exit successfully before the installed app's data
+    # container is available. Retry only this lookup, never the launch.
+    start = time.monotonic()
+    deadline = start + 120
+    attempts = 0
+    first = None
+    last = "no time left"
+    while deadline - time.monotonic() >= 1:
+        attempts += 1
+        try:
+            return xcrun(deadline, "simctl", "get_app_container", udid, bundle,
+                         "data", read_path=True)
+        except Retry as error:
+            last = str(error)
+            if first is None:
+                first = last
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+    detail = last if not first or first == last else f"{first}, last attempt: {last}"
+    sys.exit(f"Timed out locating the Duo app data container ({detail}, "
+             f"attempts: {attempts}, elapsed: {time.monotonic() - start:.1f}s)")
 
 
 def check(udid, report, inner, deadline):
@@ -159,5 +187,8 @@ def run(udid, inner, output):
 if __name__ == "__main__":
     target = str(uuid.UUID(os.environ["DRIVE_SIMULATOR"])).upper()
     arg = sys.argv[1]
-    run(target, arg == "--wait-inner" or os.environ["DRIVE_PHONE"] == "duo-inner",
-        None if arg in ("--wait-inner", "--wait-active") else Path(arg))
+    if arg == "--app-data":
+        print(app_data(target, sys.argv[2]))
+    else:
+        run(target, arg == "--wait-inner" or os.environ["DRIVE_PHONE"] == "duo-inner",
+            None if arg in ("--wait-inner", "--wait-active") else Path(arg))

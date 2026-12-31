@@ -151,8 +151,10 @@ simulator awake during the exercise and restores its idle setting on exit.
 
 The unattended Duo run leaves the simulator in its initial posture.
 The runner shuts it down after installing Drive. It boots the same
-simulator when the test files are ready. This keeps the display from
-going to sleep during setup, before Drive can keep it awake.
+simulator when the test files are ready. The simulator can report
+that it has started before it can find Drive's data folder. The
+runner allows up to two minutes for that folder to appear. It retries
+the lookup without reinstalling Drive or launching it a second time.
 Once Drive shows the welcome screen, the runner waits up to two minutes
 for two display checks to agree on the same lit panel. Each screenshot
 normally has 80 seconds for both display checks, capture and validation.

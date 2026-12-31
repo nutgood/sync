@@ -36,7 +36,63 @@ def frame(display):
     return b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", *SIZES[display]) + END
 
 
+class InstalledApp(unittest.TestCase):
+    def test_lookup_stalls_share_a_single_deadline(self):
+        now = 0
+        limits = []
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def stall(cmd, *, timeout, **kwargs):
+            self.assertEqual(cmd, ["xcrun", "simctl", "get_app_container", "device", "bundle", "data"])
+            limits.append(timeout)
+            advance(timeout)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run", stall):
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            with self.assertRaisesRegex(SystemExit, "simctl timed out"):
+                duo.app_data("device", "bundle")
+        self.assertEqual(limits, [55, 55, 8])
+        self.assertEqual(now, 120)
+
+    def test_container_returned_after_the_deadline_is_not_used(self):
+        with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run") as run:
+            clock.monotonic.side_effect = [0, 0, 0, 121, 121, 121, 121]
+            run.return_value.stdout = b"private-simulator-path\n"
+            with self.assertRaisesRegex(SystemExit, "after the deadline") as result:
+                duo.app_data("device", "bundle")
+            self.assertNotIn("private-simulator-path", str(result.exception))
+            run.assert_called_once()
+
+    def test_unavailable_container_reports_only_tool_status_and_timing(self):
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        error = subprocess.CalledProcessError(2, ["xcrun"], stderr=b"private-path")
+        with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run", side_effect=error):
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            with self.assertRaisesRegex(SystemExit, "simctl exited with 2") as result:
+                duo.app_data("device", "bundle")
+        self.assertIn("attempts: 120, elapsed: 120.0s", str(result.exception))
+        self.assertNotIn("private-path", str(result.exception))
+
+
 class Capture(unittest.TestCase):
+    def test_unrecognized_backlight_value_stays_out_of_diagnostics(self):
+        displays = json.loads(report(1))
+        displays["result"]["displays"][0]["backlightState"] = "unexpected-value"
+        with self.assertRaisesRegex(duo.Retry, "unavailable") as failure:
+            duo.panel(displays, False)
+        self.assertNotIn("unexpected-value", str(failure.exception))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -156,7 +212,7 @@ class Capture(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.capture(wait=True)
         self.assertIn("active display 3", out.getvalue())
-        self.assertIn("backlight", self.stderr.getvalue())
+        self.assertIn("backlight is not on (inactive)", self.stderr.getvalue())
         self.assertIn("active display changed", self.stderr.getvalue())
         self.assertGreater(self.seconds, 80)
         self.assertLess(self.seconds, 120)
