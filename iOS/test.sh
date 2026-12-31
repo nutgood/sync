@@ -75,9 +75,18 @@ run_model() (
         xcrun simctl bootstatus "$udid" -b
         xcrun simctl install "$udid" "$DRIVE_IOS_APP"
         if [[ $phone == duo ]]; then
-            # Installation and fixture setup can take several minutes. The
-            # Duo can go dark before Drive gets to disable its idle timer.
-            # Keep this new simulator off until the fixture is ready.
+            # simctl can stall for minutes immediately after the second boot.
+            # Locate this installation while the installer is still responsive.
+            DRIVE_DUO_APP_DATA=$(python3 -B iOS/Scripts/duo.py --app-data org.fsync.drive.ios) || {
+                status=$?
+                if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+                    echo "::error file=iOS/test.sh,title=iOS Simulator::duo - locate app data" >&2
+                fi
+                exit "$status"
+            }
+            export DRIVE_DUO_APP_DATA
+            # Boot again when the fixture is ready, so Drive can keep the
+            # screen awake before the Duo's idle timer expires.
             xcrun simctl shutdown "$udid"
         elif [[ $phone == duo-inner ]]; then
             echo "In Device Hub, select $name and click Open below the bezel." >&2

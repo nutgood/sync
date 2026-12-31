@@ -83,8 +83,8 @@ def xcrun(deadline, *args, read_path=False):
 
 
 def app_data(udid, bundle):
-    # bootstatus can exit successfully before the installed app's data
-    # container is available. Retry only this lookup, never the launch.
+    # The installer can finish before the app's data container is available.
+    # Retry only this lookup, never the installation or launch.
     start = time.monotonic()
     deadline = start + 120
     attempts = 0

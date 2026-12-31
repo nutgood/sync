@@ -92,8 +92,18 @@ if [[ "$PROBLEM" == build ]]; then exit 23; fi
 """)
             stub("uuidgen", "echo test")
             stub("python3", """
-[[ "$1" == -B && "$2" == iOS/Scripts/duo.py && "$3" == --wait-inner ]] || exit 22
-echo "open $DRIVE_PHONE" >> events
+[[ "$1" == -B && "$2" == iOS/Scripts/duo.py ]] || exit 22
+case "$3" in
+    --wait-inner) echo "open $DRIVE_PHONE" >> events ;;
+    --app-data)
+        [[ "$4" == org.fsync.drive.ios && "$DRIVE_PHONE" == duo ]] || exit 21
+        echo "locate $DRIVE_PHONE" >> events
+        data="$PWD/$DRIVE_SIMULATOR/data/Containers/Data/Application/private-simulator-path"
+        mkdir -p "$data"
+        echo "$data"
+        if [[ "$PROBLEM" == lookup ]]; then exit 23; fi ;;
+    *) exit 24 ;;
+esac
 """)
             stub("cargo", """echo '{"target":{"name":"drive_desktop"},"profile":{"test":true},"executable":"./fixture"}'""")
             stub("fixture", """
@@ -102,6 +112,7 @@ if [[ "$4" == --list ]]; then
 else
     echo "test $DRIVE_PHONE" >> events
     if [[ "$DRIVE_PHONE" == duo ]]; then
+        [[ "$DRIVE_DUO_APP_DATA" == "$PWD/$DRIVE_SIMULATOR/data/Containers/Data/Application/private-simulator-path" ]] || exit 28
         case "$PROBLEM" in
             duo) exit 17 ;;
             crash) exit 134 ;;
@@ -130,7 +141,7 @@ esac
             result = subprocess.run(
                 [BASH, ios / "test.sh", selection], capture_output=True, text=True, timeout=20,
                 env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
-                     "RUNTIMES": installed(phone=True, duo=True), "PROBLEM": problem,
+                     "RUNTIMES": installed(phone=True, duo=True), "PROBLEM": problem, "GITHUB_ACTIONS": "true",
                      "GITHUB_STEP_SUMMARY": str(root / "summary")},
             )
             self.assertTrue((root / "events").exists(), result.stderr)
@@ -150,12 +161,12 @@ esac
                 self.assertEqual(result.returncode, status, result.stderr)
                 expected = ["build"]
                 if problem == "stopped":
-                    expected.extend(["install duo", "shutdown duo", "test duo", "shutdown duo", "delete duo"])
+                    expected.extend(["install duo", "locate duo", "shutdown duo", "test duo", "shutdown duo", "delete duo"])
                 self.assertEqual(events, expected)
                 self.assertNotIn("Passed", summary)
 
     def test_later_devices_run_after_a_failure_without_hiding_it(self):
-        for problem, status in [("duo", 17), ("boot", 149), ("prepare", 16), ("crash", 134), ("none", 0)]:
+        for problem, status in [("duo", 17), ("boot", 149), ("lookup", 23), ("prepare", 16), ("crash", 134), ("none", 0)]:
             with self.subTest(problem=problem):
                 result, events, summary = self.run_models(problem)
                 self.assertEqual(result.returncode, status, result.stderr)
@@ -164,14 +175,18 @@ esac
                     if model != "duo" or problem != "boot":
                         expected.append("install " + model)
                     if model == "duo" and problem != "boot":
-                        expected.append("shutdown duo")
-                    if model != "duo" or problem not in ("boot", "prepare"):
+                        expected.append("locate duo")
+                        if problem != "lookup":
+                            expected.append("shutdown duo")
+                    if model != "duo" or problem not in ("boot", "lookup", "prepare"):
                         expected.append("test " + model)
                     expected.extend(["shutdown " + model, "delete " + model])
                     passed = model != "duo" or problem == "none"
                     self.assertEqual(f"Passed {model} on" in summary, passed, summary)
                     self.assertEqual(f"Failed {model}" in summary, not passed, summary)
                 self.assertEqual(events, expected)
+                self.assertNotIn("private-simulator-path", result.stdout + result.stderr + summary)
+                self.assertEqual("::duo - locate app data" in result.stderr, problem == "lookup")
 
 
 if __name__ == "__main__":

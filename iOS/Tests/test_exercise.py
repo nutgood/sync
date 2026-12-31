@@ -3,7 +3,6 @@
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -32,7 +31,8 @@ case "$2" in
         if [ "$RESULT" = boot-failure ]; then exit 29; fi
         touch "$APP_DATA/booted" ;;
     get_app_container)
-        if [ "$DRIVE_PHONE" = duo ]; then test -f "$APP_DATA/booted"; fi
+        # This call can stall for minutes immediately after a Duo reboot.
+        if [ "$DRIVE_PHONE" = duo ]; then exit 31; fi
         test "$3" = "$DRIVE_SIMULATOR"
         test "$4" = org.fsync.drive.ios
         test "$5" = data
@@ -42,11 +42,10 @@ case "$2" in
             echo "private-simulator-path" >&2
             exit 2
         fi
-        if [ "$LOOKUP" = wrong-device ]; then echo "$DRIVE_IOS_SCREENSHOTS/wrong"; exit 0; fi
         echo "$APP_DATA" ;;
     launch)
         touch "$APP_DATA/launched"
-        if [ "$LOOKUP" = wrong-device ] || [ "$LOOKUP" = failed-helper ]; then exit 31; fi
+        if [ "$DRIVE_PHONE" = duo ]; then test -f "$APP_DATA/booted"; fi
         cache="$APP_DATA/Library/Caches"
         if [ "$RESULT" = display ]; then
             test "$SIMCTL_CHILD_DRIVE_PHONE" = duo
@@ -83,10 +82,6 @@ esac
 set -eu
 test "$1" = -B
 test "${2##*/}" = duo.py
-if [ "$3" = --app-data ]; then
-    if [ "$LOOKUP" = failed-helper ]; then echo "$APP_DATA"; exit 23; fi
-    exec "$PYTHON" "$@"
-fi
 test "$3" = --wait-active
 cache="$APP_DATA/Library/Caches"
 test "$(cat "$cache/progress")" = display
@@ -95,38 +90,40 @@ if [ "$DISPLAY_STATUS" != 0 ]; then exit "$DISPLAY_STATUS"; fi
 echo done > "$cache/progress"
 """)
                 query.chmod(0o700)
+            saved = data
+            if lookup == "wrong-device":
+                saved = root / "other" / "data/Containers/Data/Application/test"
+                saved.mkdir(parents=True)
+            elif lookup == "missing":
+                saved = data.parent / "missing"
             result = subprocess.run(
                 ["bash", EXERCISE, fixture], capture_output=True, text=True, timeout=10,
                 env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
                      "DRIVE_SIMULATOR": simulator, "DRIVE_PHONE": phone, "DISPLAY_STATUS": str(display_status),
                      "DRIVE_IOS_SCREENSHOTS": str(root), "APP_DATA": str(data),
-                     "RESULT": progress, "LOOKUP": lookup, "PYTHON": sys.executable,
+                     "RESULT": progress, "LOOKUP": lookup, "DRIVE_DUO_APP_DATA": str(saved),
                      "GITHUB_ACTIONS": "true" if hosted else "false"},
             )
-            if lookup in ("wrong-device", "failed-helper"):
+            if lookup in ("wrong-device", "missing"):
                 self.assertFalse((cache / "loopback.json").exists())
+                self.assertFalse((saved / "Library/Caches/loopback.json").exists())
                 self.assertFalse((data / "launched").exists())
             return result
 
-    def test_installed_duo_waits_for_the_app_container_after_boot(self):
-        result = self.exercise("done", phone="duo", lookup="delayed")
+    def test_installed_duo_launches_without_another_lookup_after_boot(self):
+        result = self.exercise("done", phone="duo")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Verified duo", result.stdout)
-        self.assertNotIn("private-simulator-path", result.stdout + result.stderr)
-        result = self.exercise("done", phone="duo", lookup="wrong-device")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("Duo app data located", result.stdout)
-        self.assertIn("duo - locate app data", result.stderr)
-        self.assertNotIn("Verified", result.stdout)
 
-    def test_container_helper_failure_stops_even_if_it_printed_a_path(self):
-        result = self.exercise("display", phone="duo", lookup="failed-helper")
-        self.assertEqual(result.returncode, 23, result.stderr)
-        self.assertNotIn("Duo app data located", result.stdout)
-        self.assertIn("duo - locate app data", result.stderr)
-        self.assertNotIn("Verified", result.stdout)
+    def test_cached_duo_container_must_exist_on_the_same_device(self):
+        for lookup in ("wrong-device", "missing"):
+            with self.subTest(lookup=lookup):
+                result = self.exercise("done", phone="duo", lookup=lookup)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("duo - locate app data", result.stderr)
+                self.assertNotIn("Verified", result.stdout)
 
-    def test_only_a_rebooted_duo_retries_a_missing_container(self):
+    def test_other_models_still_query_their_own_container(self):
         for phone in ("iphone", "tablet", "duo-inner"):
             with self.subTest(phone=phone):
                 result = self.exercise("done", phone=phone, lookup="delayed")
