@@ -2816,7 +2816,7 @@ generated once per logical operation and persisted with it when the operation is
 | `invite_used`, `invite_expired`, `invite_email_mismatch` | accept/send | return to caller |
 | `chain_conflict` | chain append | C-6.4 |
 | `suite_rejected` | any | refetch discovery; return to caller |
-| `rate_limited` | `chunks/read`, `chunks/read-batch`, `references/fetch` | retry the same request at most twice, using C-17.2 for each wait. Return the original error if the requested wait exceeds 10 s. Keep a batch together even on the last refusal. |
+| `rate_limited` | `GET` with share link authorization, `chunks/read`, `chunks/read-batch`, `references/fetch` | retry the same request at most twice, using C-17.2 for each wait. Return the original error if the requested wait exceeds 10 s. Keep a batch together even on the last refusal. |
 | `rate_limited` | other calls | honor `Retry-After` before retrying. A direct call can return the problem to its caller to schedule the retry. |
 | `internal`, `unavailable` | any (proto `ErrorCode::{Internal, Unavailable}`, server.md S-7.9) | outcome unknown (C-17.1): backoff (C-17.2, `retry_after` when present), resend the same bytes |
 | `not_found` | reads | `Error::NotFound` / `VersionGone` (C-10.4) |

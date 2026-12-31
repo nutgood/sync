@@ -55,6 +55,7 @@ pub(crate) enum ContentRead {
     Chunks,
     Batch,
     Reference,
+    LinkMetadata,
 }
 
 /// One request before authentication.
@@ -333,6 +334,14 @@ impl Api {
     /// Sends a request. On `unauthorized` for a session request, opens a new session and
     /// retries once (C-7.3, C-17.4).
     pub(crate) async fn send(&self, mut req: Req) -> Result<HttpResponse, Error> {
+        // Opening a share needs several reads before the first chunk. The
+        // viewer has no session sync loop to schedule a rate-limited read.
+        if req.method == Method::Get
+            && req.auth == Auth::Session
+            && self.link_bearer.borrow().is_some()
+        {
+            return self.read_with_retry(req, ContentRead::LinkMetadata).await;
+        }
         self.send_ref(&mut req).await
     }
 
@@ -1054,21 +1063,27 @@ impl Api {
         .await
     }
 
+    pub(crate) async fn read_content(&self, req: Req, kind: ContentRead) -> Result<Vec<u8>, Error> {
+        Ok(self.read_with_retry(req, kind).await?.body)
+    }
+
     /// Keep the original request together across a short rate limit.
     /// Each attempt goes through session handling and authorization again.
-    pub(crate) async fn read_content(
+    async fn read_with_retry(
         &self,
         mut req: Req,
         kind: ContentRead,
-    ) -> Result<Vec<u8>, Error> {
-        let shared = matches!(kind, ContentRead::Batch);
-        if !shared {
+    ) -> Result<HttpResponse, Error> {
+        // Only a single preview owns its read. Batches serve independent
+        // readers and link metadata belongs to the whole space.
+        let cancellable = matches!(kind, ContentRead::Chunks | ContentRead::Reference);
+        if cancellable {
             req = req.cancellable_read();
         }
         let mut backoff = crate::retry::Backoff::new();
         for _ in 0..2 {
             let error = match self.send_ref(&mut req).await {
-                Ok(response) => return Ok(response.body),
+                Ok(response) => return Ok(response),
                 Err(e) => e,
             };
             let limit = match error.code() {
@@ -1087,14 +1102,13 @@ impl Api {
             if delay > limit {
                 return Err(error);
             }
-            if shared {
-                // Window::wait lets each reader leave independently.
-                self.host.clock.sleep_ms(delay).await;
-            } else {
+            if cancellable {
                 self.host.read_delay(delay).await?;
+            } else {
+                self.host.clock.sleep_ms(delay).await;
             }
         }
-        Ok(self.send_ref(&mut req).await?.body)
+        self.send_ref(&mut req).await
     }
 
     /// The shared request is owned by all live readers. Each waits on its

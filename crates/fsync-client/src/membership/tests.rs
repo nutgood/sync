@@ -452,6 +452,106 @@ fn share_link_read_only() {
     ));
 }
 
+#[test]
+fn share_link_retries_the_same_log_page_after_a_short_rate_limit() {
+    use std::cell::{Cell, OnceCell};
+    use std::rc::Rc;
+
+    let (srv, owner, space) = setup("limited-link@example.org");
+    block_on(space.put(
+        "/readme",
+        PutSource::Bytes(b"hello".to_vec()),
+        PutOptions::default(),
+    ))
+    .unwrap();
+    block_on(owner.flush()).unwrap();
+    let root = block_on(space.node("/")).unwrap().unwrap();
+    let link = block_on(root.share_link(LinkRights::Read)).unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    let page = OnceCell::new();
+    let bearer = OnceCell::new();
+    srv.set_intercept(move |req| {
+        if !req.url.contains("/log?") {
+            return None;
+        }
+        let auth = req.header("authorization").unwrap();
+        assert!(auth.starts_with("FSync-Link "));
+        assert!(bearer.get_or_init(|| auth.to_owned()) == auth);
+        assert_eq!(page.get_or_init(|| req.url.clone()), &req.url);
+        count.set(count.get() + 1);
+        (count.get() <= 2).then(|| crate::HttpResponse {
+            status: 429,
+            headers: vec![("retry-after".into(), count.get().to_string())],
+            body: Vec::new(),
+        })
+    });
+
+    let start = srv.clock.now.get();
+    let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone());
+    let viewer = block_on(Sync::open_link(
+        crate::testing::config("viewer"),
+        host,
+        &link.url,
+    ))
+    .unwrap();
+    assert_eq!(calls.get(), 3);
+    assert_eq!(srv.clock.now.get() - start, 3_000);
+    assert_eq!(block_on(viewer.read_all("/readme")).unwrap(), b"hello");
+}
+
+#[test]
+fn share_link_bounds_waits_and_stops_when_access_changes() {
+    use crate::ProtoErrorCode::{NotMember, RateLimited};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (srv, owner, space) = setup("busy-link@example.org");
+    let root = block_on(space.node("/")).unwrap().unwrap();
+    let link = block_on(root.share_link(LinkRights::Read)).unwrap();
+    let host = Host::new(srv.clone(), MemoryStore::new(), srv.clock.clone());
+    let viewer = block_on(Sync::open_link(
+        crate::testing::config("viewer"),
+        host,
+        &link.url,
+    ))
+    .unwrap();
+
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    srv.set_intercept(move |_| {
+        count.set(count.get() + 1);
+        let (status, seconds) = match count.get() {
+            1 => (429, 11),
+            2..=4 => (429, 2),
+            5 => (429, 1),
+            6 => (403, 0),
+            _ => (429, 1),
+        };
+        Some(crate::HttpResponse {
+            status,
+            headers: vec![("retry-after".into(), seconds.to_string())],
+            body: Vec::new(),
+        })
+    });
+
+    let start = srv.clock.now.get();
+    let error = block_on(viewer.sync()).unwrap_err();
+    assert_eq!(error.code(), Some(&RateLimited));
+    assert_eq!(error.problem().unwrap().retry_after, Some(11));
+    assert_eq!((calls.get(), srv.clock.now.get() - start), (1, 0));
+    let error = block_on(viewer.sync()).unwrap_err();
+    assert_eq!(error.code(), Some(&RateLimited));
+    assert_eq!((calls.get(), srv.clock.now.get() - start), (4, 4_000));
+    let error = block_on(viewer.sync()).unwrap_err();
+    assert_eq!(error.code(), Some(&NotMember));
+    assert_eq!((calls.get(), srv.clock.now.get() - start), (6, 5_000));
+    // A direct session read still leaves retry scheduling to the caller.
+    let result = block_on(owner.inner.api.space_get(&space.id(), None));
+    assert_eq!(result.err().unwrap().code(), Some(&RateLimited));
+    assert_eq!((calls.get(), srv.clock.now.get() - start), (7, 5_000));
+}
+
 /// C-14.1 with mounted descendants, without history: the inherited adds in the child are
 /// followed by the child's own break epoch (new mount, bridge to the parent's previous
 /// mount key, parent wrap to the parent's new one), and both spaces get post-break
