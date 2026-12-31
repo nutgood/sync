@@ -21,6 +21,16 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
 fi
 id=org.fsync.drive.ios
 sim() { xcrun simctl "$1" "$DRIVE_SIMULATOR" "${@:2}"; }
+if [[ "$DRIVE_PHONE" == duo ]]; then
+    # test.sh shut down the installed Duo. Boot it just before launch.
+    # The interactive inner-screen check must keep its selected posture.
+    step="boot installed Duo"
+    started=$SECONDS
+    sim bootstatus -b
+    echo "Installed Duo boot took $((SECONDS - started))s"
+    ready=$SECONDS
+    step="locate app data"
+fi
 data=$(sim get_app_container "$id" data)
 [[ "$data" == *"/$DRIVE_SIMULATOR/data/Containers/Data/Application/"* ]] || exit 1
 cache="$data/Library/Caches"
@@ -29,6 +39,9 @@ install -m 600 "$1" "$cache/loopback.json"
 launch() { SIMCTL_CHILD_DRIVE_SIMULATION=1 SIMCTL_CHILD_DRIVE_PHONE="$DRIVE_PHONE" sim launch "$id"; }
 step=launch
 launch
+if [[ "$DRIVE_PHONE" == duo ]]; then
+    echo "Duo launch finished $((SECONDS - ready))s after boot"
+fi
 last=
 end=$((SECONDS + 390))
 while (( SECONDS < end )); do

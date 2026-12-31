@@ -24,7 +24,15 @@ class Exercise(unittest.TestCase):
             xcrun.write_text("""#!/bin/sh
 set -eu
 case "$2" in
-    get_app_container) echo "$APP_DATA" ;;
+    bootstatus)
+        test "$DRIVE_PHONE" = duo
+        test "$3" = "$DRIVE_SIMULATOR"
+        test "$4" = -b
+        if [ "$RESULT" = boot-failure ]; then exit 29; fi
+        touch "$APP_DATA/booted" ;;
+    get_app_container)
+        if [ "$DRIVE_PHONE" = duo ]; then test -f "$APP_DATA/booted"; fi
+        echo "$APP_DATA" ;;
     launch)
         cache="$APP_DATA/Library/Caches"
         if [ "$RESULT" = display ]; then
@@ -86,6 +94,14 @@ echo done > "$cache/progress"
         self.assertEqual(result.returncode, 21, result.stderr)
         self.assertIn("duo - wait for display", result.stderr)
         self.assertNotIn("Verified", result.stdout)
+
+    def test_installed_duo_must_boot_before_launch(self):
+        result = self.exercise("boot-failure", phone="duo")
+        self.assertEqual(result.returncode, 29, result.stderr)
+        self.assertIn("duo - boot installed Duo", result.stderr)
+        self.assertNotIn("Verified", result.stdout)
+        result = self.exercise("restart", phone="duo-inner")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_hosted_failure_includes_the_stage_but_no_fixture_details(self):
         result = self.exercise("failed timeout waiting for sync\nready test-file-name")

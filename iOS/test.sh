@@ -74,7 +74,12 @@ run_model() (
         xcrun simctl boot "$udid"
         xcrun simctl bootstatus "$udid" -b
         xcrun simctl install "$udid" "$DRIVE_IOS_APP"
-        if [[ $phone == duo-inner ]]; then
+        if [[ $phone == duo ]]; then
+            # Installation and fixture setup can take several minutes. The
+            # Duo can go dark before Drive gets to disable its idle timer.
+            # Keep this new simulator off until the fixture is ready.
+            xcrun simctl shutdown "$udid"
+        elif [[ $phone == duo-inner ]]; then
             echo "In Device Hub, select $name and click Open below the bezel." >&2
             python3 -B iOS/Scripts/duo.py --wait-inner
         fi

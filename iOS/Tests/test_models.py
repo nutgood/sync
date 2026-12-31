@@ -73,7 +73,7 @@ class Selection(unittest.TestCase):
 class Devices(unittest.TestCase):
     """Use the real runner with disposable stand-ins for Cargo and simctl."""
 
-    def run_all(self, problem):
+    def run_models(self, problem, selection="all"):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             ios = root / "iOS"
@@ -91,6 +91,10 @@ echo build >> events
 if [[ "$PROBLEM" == build ]]; then exit 23; fi
 """)
             stub("uuidgen", "echo test")
+            stub("python3", """
+[[ "$1" == -B && "$2" == iOS/Scripts/duo.py && "$3" == --wait-inner ]] || exit 22
+echo "open $DRIVE_PHONE" >> events
+""")
             stub("cargo", """echo '{"target":{"name":"drive_desktop"},"profile":{"test":true},"executable":"./fixture"}'""")
             stub("fixture", """
 if [[ "$4" == --list ]]; then
@@ -112,13 +116,19 @@ case "$2 $3" in
     'list devicetypes') echo 'iPad mini (A17 Pro) (com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro)' ;;
     'create '*) echo 57A23DDE-B1AA-4F3F-BC96-427D36622A34 ;;
     'boot '*) if [[ "$PROBLEM" == boot && "$DRIVE_PHONE" == duo ]]; then exit 149; fi ;;
-    'shutdown '*|'delete '*) echo "$2 $DRIVE_PHONE" >> events ;;
-    'bootstatus '*|'install '*|'macosx swift') ;;
+    'shutdown '*)
+        echo "$2 $DRIVE_PHONE" >> events
+        if [[ "$PROBLEM" == prepare && "$DRIVE_PHONE" == duo && ! -e tried ]]; then
+            touch tried
+            exit 16
+        fi ;;
+    'install '*|'delete '*) echo "$2 $DRIVE_PHONE" >> events ;;
+    'bootstatus '*|'macosx swift') ;;
     *) exit 19 ;;
 esac
 """)
             result = subprocess.run(
-                [BASH, ios / "test.sh", "all"], capture_output=True, text=True, timeout=20,
+                [BASH, ios / "test.sh", selection], capture_output=True, text=True, timeout=20,
                 env={"PATH": str(root) + os.pathsep + os.environ["PATH"],
                      "RUNTIMES": installed(phone=True, duo=True), "PROBLEM": problem,
                      "GITHUB_STEP_SUMMARY": str(root / "summary")},
@@ -127,25 +137,35 @@ esac
             summary = root / "summary"
             return result, (root / "events").read_text().splitlines(), summary.read_text() if summary.exists() else ""
 
+    def test_manual_duo_keeps_the_selected_posture(self):
+        result, events, _ = self.run_models("none", "duo-inner")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(events, ["build", "install duo-inner", "open duo-inner",
+                                  "test duo-inner", "shutdown duo-inner", "delete duo-inner"])
+
     def test_build_failure_and_interrupt_stop_the_run(self):
         for problem, status in [("build", 23), ("stopped", 130)]:
             with self.subTest(problem=problem):
-                result, events, summary = self.run_all(problem)
+                result, events, summary = self.run_models(problem)
                 self.assertEqual(result.returncode, status, result.stderr)
                 expected = ["build"]
                 if problem == "stopped":
-                    expected.extend(["test duo", "shutdown duo", "delete duo"])
+                    expected.extend(["install duo", "shutdown duo", "test duo", "shutdown duo", "delete duo"])
                 self.assertEqual(events, expected)
                 self.assertNotIn("Passed", summary)
 
     def test_later_devices_run_after_a_failure_without_hiding_it(self):
-        for problem, status in [("duo", 17), ("boot", 149), ("crash", 134), ("none", 0)]:
+        for problem, status in [("duo", 17), ("boot", 149), ("prepare", 16), ("crash", 134), ("none", 0)]:
             with self.subTest(problem=problem):
-                result, events, summary = self.run_all(problem)
+                result, events, summary = self.run_models(problem)
                 self.assertEqual(result.returncode, status, result.stderr)
                 expected = ["build"]
                 for model in ("duo", "iphone", "tablet"):
                     if model != "duo" or problem != "boot":
+                        expected.append("install " + model)
+                    if model == "duo" and problem != "boot":
+                        expected.append("shutdown duo")
+                    if model != "duo" or problem not in ("boot", "prepare"):
                         expected.append("test " + model)
                     expected.extend(["shutdown " + model, "delete " + model])
                     passed = model != "duo" or problem == "none"
