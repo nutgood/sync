@@ -15,14 +15,24 @@ const receive = async event => {
   addEventListener("pagehide",()=>controller.abort(),{once:true});
   try {
     await Promise.all(names.map(async name=>{
-      let blob=await component(name,requested,port,controller.signal);
-      if(!blob){
-        await new Promise(done=>setTimeout(done,500));
+      const get=async delay=>{
+        if(delay) await new Promise(done=>setTimeout(done,delay));
         controller.signal.throwIfAborted();
-        blob=await component(name,requested,port,controller.signal);
-        if(!blob) throw Error();
+        return component(name,requested,port,controller.signal);
+      };
+      const first=await get(0);
+      let result=first;
+      if(!result.blob){
+        result=await get(500);
+        // Changing networks can drop a stream and then the connection
+        // attempt itself. At most two attempts may deliver body bytes.
+        // A readable HTTP error never qualifies for the third attempt.
+        if(first.disconnected && result.disconnected && (!first.bytes || !result.bytes)){
+          result=await get(2000);
+        }
       }
-      port.postMessage({name,blob});
+      if(!result.blob) throw Error();
+      port.postMessage({name,blob:result.blob});
     }));
   } catch {
     controller.abort();
@@ -43,7 +53,7 @@ async function component(name,requested,port,signal){
     if(!response.ok || !response.body){
       await response.body?.cancel().catch(()=>{});
       if([408,500,502,503,504].includes(response.status) && !response.headers.has("Retry-After"))
-        return null;
+        return {temporary:true};
       throw Error();
     }
     const stream=response.body.pipeThrough(new TransformStream({
@@ -57,7 +67,7 @@ async function component(name,requested,port,signal){
         sink.enqueue(part);
       },
     }));
-    return await new Response(stream).blob();
+    return {blob:await new Response(stream).blob()};
   } catch(err){
     // blob() can report a broken stream as TypeError or AbortError. It
     // can also mask our size error, so check the limit and cancellation
@@ -65,6 +75,6 @@ async function component(name,requested,port,signal){
     const interrupted=err instanceof TypeError || (err instanceof DOMException && err.name==="AbortError");
     if(signal.aborted || size>limits[name] || !interrupted) throw err;
     if(last) port.postMessage({name,loaded:0});
-    return null;
+    return {disconnected:true,bytes:size};
   }
 }

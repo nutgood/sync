@@ -118,9 +118,27 @@ test("the Office installer retries only a failed public component once",async({d
     return route.fulfill({headers,body:"test"});
   });
   await openSetup(page,drive.origin);
+  const fetchParts=downloadFromFrame(page);
+  const parts=["soffice.data","soffice.js","soffice.wasm"];
+  expect((await fetchParts(parts)).files).toEqual(parts);
+  expect(Object.fromEntries(calls)).toEqual({"soffice.data":2,"soffice.js":1,"soffice.wasm":2});
+  const interrupted=await fetchParts(["soffice.data","soffice.js"]);
+  expect(interrupted.files).toEqual(["soffice.data","soffice.js"]);
+  expect(interrupted.progress).toEqual([["soffice.data",1024*1024],["soffice.data",0]]);
+  expect(calls.get("soffice.data")).toBe(4);
+  expect(calls.get("soffice.js")).toBe(2);
+  expect((await fetchParts(["soffice.js"])).files).toEqual(["failed"]);
+  expect(calls.get("soffice.js")).toBe(3);
+  expect((await fetchParts(["soffice.data.js.metadata"])).files).toEqual(["failed"]);
+  expect(calls.get("soffice.data.js.metadata")).toBe(1);
+  expect((await fetchParts(["soffice.wasm"])).files).toEqual(["failed"]);
+  expect(calls.get("soffice.wasm")).toBe(4);
+});
+
+function downloadFromFrame(page:import("@playwright/test").Page){
   // Exercise just the download port with tiny responses. Only Drive can
   // verify real components and hand them to the editor.
-  const fetchParts=(components:string[])=>page.evaluate(names=>new Promise<{files:string[],progress:[string,number][]}>((resolve,reject)=>{
+  return (components:string[])=>page.evaluate(names=>new Promise<{files:string[],progress:[string,number][]}>((resolve,reject)=>{
     const frame=document.createElement("iframe");
     frame.sandbox.add("allow-scripts");
     frame.src="/office/v1/download";
@@ -141,18 +159,36 @@ test("the Office installer retries only a failed public component once",async({d
     frame.onload=()=>frame.contentWindow!.postMessage({components:names},"*",[port2]);
     document.body.append(frame);
   }),components);
-  const parts=["soffice.data","soffice.js","soffice.wasm"];
-  expect((await fetchParts(parts)).files).toEqual(parts);
-  expect(Object.fromEntries(calls)).toEqual({"soffice.data":2,"soffice.js":1,"soffice.wasm":2});
-  const interrupted=await fetchParts(["soffice.data","soffice.js"]);
-  expect(interrupted.files).toEqual(["soffice.data","soffice.js"]);
-  expect(interrupted.progress).toEqual([["soffice.data",1024*1024],["soffice.data",0]]);
-  expect(calls.get("soffice.data")).toBe(4);
-  expect(calls.get("soffice.js")).toBe(2);
-  expect((await fetchParts(["soffice.js"])).files).toEqual(["failed"]);
-  expect(calls.get("soffice.js")).toBe(3);
-  expect((await fetchParts(["soffice.data.js.metadata"])).files).toEqual(["failed"]);
-  expect(calls.get("soffice.data.js.metadata")).toBe(1);
-  expect((await fetchParts(["soffice.wasm"])).files).toEqual(["failed"]);
-  expect(calls.get("soffice.wasm")).toBe(4);
+}
+
+test("two network drops allow one extra attempt only if one delivered no bytes",async({drive,page,context})=>{
+  const headers={"Access-Control-Allow-Origin":"*","Cross-Origin-Resource-Policy":"cross-origin"};
+  const responses:("reset"|"wait"|number)[]=[];
+  await interruptOfficeBody(context);
+  await context.route("https://cdn.zetaoffice.net/**",route=>{
+    const next=responses.shift();
+    if(next==="reset") return route.abort("connectionreset");
+    if(next==="wait") return route.fulfill({status:503,headers:{
+      ...headers,"Access-Control-Expose-Headers":"Retry-After","Retry-After":"60",
+    }});
+    // 202 simulates a connection lost after the first MiB.
+    return route.fulfill({status:next??200,headers,body:"test"});
+  });
+  await openSetup(page,drive.origin);
+  const fetchParts=downloadFromFrame(page);
+  const file="soffice.wasm";
+  for(const plan of [[202,"reset",200],["reset",202,200],["reset","reset",200]] as const){
+    responses.push(...plan);
+    const result=await fetchParts([file]);
+    expect(result.files).toEqual([file]);
+    expect(responses).toHaveLength(0);
+    expect(result.progress).toEqual(plan[0]===202||plan[1]===202?[[file,1024*1024],[file,0]]:[]);
+  }
+  for(const plan of [
+    ["wait"],[202,202],["reset",503],[503,"reset"],["reset","reset","reset"],[202,"reset",202],
+  ] as const){
+    responses.push(...plan,200);
+    expect((await fetchParts([file])).files).toEqual(["failed"]);
+    expect(responses.splice(0)).toEqual([200]);
+  }
 });

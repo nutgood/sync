@@ -31,15 +31,19 @@ export async function interruptOfficeBody(context: BrowserContext, waitForProgre
 
 // Every file must finish once. A retry is valid only after a network
 // failure or a temporary HTTP error, never after a successful download.
+// The browser reports failed requests here. The installer test in
+// office-host.spec.ts also checks the byte counts for each interruption.
 export async function expectOfficeDownload(requests: Request[]) {
   const paths = requests.map(r => new URL(r.url()).pathname);
   const expected = manifest.map(item => "/zetaoffice_latest/" + item.name);
   expect([...new Set(paths)].sort()).toEqual(expected.sort());
   for (const path of expected) {
     const attempts = requests.filter((_, i) => paths[i] === path);
-    expect(attempts.length, path).toBeLessThanOrEqual(2);
-    if (attempts.length === 2 && !attempts[0].failure()) {
-      expect([408, 500, 502, 503, 504], path).toContain((await attempts[0].response())?.status());
+    expect(attempts.length, path).toBeLessThanOrEqual(3);
+    for (const attempt of attempts.slice(0, -1)) {
+      if (attempt.failure()) continue;
+      expect(attempts, path).toHaveLength(2);
+      expect([408, 500, 502, 503, 504], path).toContain((await attempt.response())?.status());
     }
     const last = attempts.at(-1)!;
     expect(last.failure(), path).toBeNull();

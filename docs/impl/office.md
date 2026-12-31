@@ -81,11 +81,16 @@ Set `DRIVE_OFFICE` on the service that serves the Drive UI. In a split deploymen
 | `off` | Disable the full editor and the installer on this host. Quick edit and PDF viewing remain available. |
 | Absolute directory | Download on first Office use from a read-only local mirror. The external installer is disabled. |
 
-If the connection drops during a download or the vendor reports a temporary
-failure, the installer tries that file once more. It starts the file from
-the beginning, so the progress bar may move back. It keeps the other
-downloads. If the second attempt fails, you can keep working in Quick edit
-and choose **Retry Office** when the connection returns.
+When downloading from the vendor, Drive retries a file after half a
+second if the connection drops or the vendor reports a temporary failure.
+If the browser reports two network errors and at least one attempt
+delivered no data, Drive waits two seconds and tries one last time.
+Each attempt starts that file from the beginning, so the progress bar
+may move back. Drive keeps the other downloads.
+
+Drive stops retrying if it can read a `Retry-After` header. The vendor must
+expose that header to the browser for this to work. You can keep working
+in Quick edit and choose **Retry Office** when the connection returns.
 
 When a download fails, Drive can keep complete, verified files in the
 browser cache. This works with the vendor and a local mirror. Drive checks
