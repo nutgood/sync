@@ -500,14 +500,30 @@ test("an operator can review and verify a space move and set future assignments"
     expect(readdirSync(join(root,"archive"))).toHaveLength(1); // Only its private marker.
     // An outage since the review must leave both the binding and report intact.
     const unplugged=join(root,"offline");
+    let starts=0;
+    page.on("request",r=>{if(r.url()===cmd&&r.method()==="POST"&&r.postDataJSON().change.action==="start") starts++;});
     renameSync(join(root,"archive"),unplugged);
     try {
+      // Two missed checks mark the pool offline. The first request checks the
+      // disk without refreshing the dialog. The operator then sees the outage.
+      const failed=await request.post(cmd,{headers,data:{change:{action:"start"},revision:preview.operation.revision}});
+      expect(failed.status()).toBe(400);
       await button(page,"Start move").click();
       await expect(page.getByRole("dialog").getByRole("alert")).toContainText("destination is offline");
+      await expect(button(page,"Refresh pool status")).toBeEnabled();
+      await expect(page.getByRole("dialog").getByText(/destination is offline/)).toHaveCount(1);
+      await expect(button(page,"Start move")).toBeDisabled();
       const kept=(await list()).spaces[0];
       expect(kept.assignment.pool).toBe("studio");
       expect(kept.operation.revision).toBe(preview.operation.revision);
     } finally { renameSync(unplugged,join(root,"archive")); }
+    // Only the server checks the disk. Once it returns, the dialog should
+    // allow another attempt, without repeating the failed move.
+    await expect(button(page,"Start move")).toBeEnabled({timeout:30_000});
+    await expect(page.getByRole("dialog").getByText("archive is back online.",{exact:false})).toBeVisible();
+    await expect(button(page,"Refresh pool status")).toHaveCount(0);
+    expect(starts).toBe(1);
+    expect((await list()).spaces[0].operation.revision).toBe(preview.operation.revision);
     // An unavailable source can instead fail during copying. Return to it
     // once it comes back, without changing the space or its access.
     renameSync(join(root,"studio"),unplugged);
@@ -516,6 +532,7 @@ test("an operator can review and verify a space move and set future assignments"
       await expect(button(page,"Move back")).toBeVisible();
       expect((await list()).spaces[0].assignment.pool).toBe("archive");
     } finally { renameSync(unplugged,join(root,"studio")); }
+    await expect(button(page,"Move back")).toBeEnabled({timeout:30_000});
     await button(page,"Move back").click();
     const confirm = page.getByRole("dialog");
     await expect(confirm).toContainText("New uploads will go back to studio");
@@ -658,6 +675,72 @@ test("a pending reset is visible and pauses while access is suspended",async ({b
     await button(page,"Restore account").click();
     await expect(message).toContainText("Account reset pending");
     await expect(message).toContainText("cancel the reset");
+  } finally {
+    await owner.close();
+    await drive.cleanup();
+  }
+});
+
+test("disconnect approval applies only to the reviewed move and file revisions",async({page,browser,request})=>{
+  const {drive,key}=instance();
+  const owner=await browser.newPage();
+  try {
+    await drive.start();
+    await register(owner,drive.setup,"robin");
+    await sync(owner);
+    const headers=auth(await session(request,drive,key));
+    const api=drive.origin+"/admin/api/users";
+    const users:UserPage=await (await request.get(api+"?kind=person",{headers})).json();
+    const id=users.users[0].id;
+    const path=api+"/"+id+"/storage";
+    const status=await (await request.get(path,{headers})).json();
+    const space=status.spaces[0];
+    status.pools=[{name:"studio",medium:"local",available:true}];
+    space.assignment={pool:"studio",layout:"native"};
+    space.publication={state:"published",head:2,published:2};
+    space.operation={revision:"a",stage:"ready",source:space.assignment,destination:{pool:"studio",layout:"managed"},
+      reviewed_bytes:1,reviewed_objects:1,inherited_bytes:0,planned_bytes:0,copied_bytes:0,copied_objects:0,updated_ms:Date.now()};
+    let failed=false;
+    const offline={status:503,json:{error:"Storage unavailable"}};
+    await page.route(path,route=>failed ? route.fulfill(offline) : route.fulfill({json:status}));
+    await page.route(path+"/progress",route=>route.fulfill({json:status}));
+    await page.route(path+"/"+space.id,route=>{failed=true;return route.fulfill(offline);});
+    await admin(page,drive,key);
+    await page.goto(drive.origin+"/admin/#users/"+id);
+    await page.getByRole("button",{name:/Manage storage for/}).click();
+    const dialog=page.getByRole("dialog");
+    const approval=dialog.getByRole("checkbox",{name:/checked the external files/});
+    const disconnect=button(page,"Disconnect and move");
+    for(const change of ["none","move","saved","published"]){
+      await approval.check();
+      await expect(disconnect).toBeEnabled();
+      if(change==="move") space.operation.revision="b";
+      if(change==="saved") space.publication.head++;
+      if(change==="published"){
+        space.publication.published++;
+        // A move in another space starts automatic progress checks for this page.
+        status.spaces.push({...space,id:"other",namespace:"other",operation:{...space.operation,stage:"copying"}});
+      }
+      // Wait for the new report even when it should leave approval intact.
+      space.namespace="after-"+change;
+      await button(page,"Refresh status").click();
+      await expect(dialog).toContainText(space.namespace);
+      await expect(approval).toBeChecked({checked:change==="none"});
+      await expect(disconnect).toBeEnabled({enabled:change==="none"});
+    }
+    await approval.check();
+    status.spaces.pop();
+    space.operation.revision="c";
+    space.namespace="after-background-refresh";
+    await expect(dialog).toContainText(space.namespace);
+    await expect(approval).not.toBeChecked();
+    await expect(disconnect).toBeDisabled();
+    // A failed change and its status refresh can return the same error.
+    await approval.check();
+    await disconnect.click();
+    await expect(dialog.getByRole("alert")).toHaveText(["Storage unavailable"]);
+    await expect(button(page,"Refresh status")).toBeEnabled();
+    await expect(approval).not.toBeChecked();
   } finally {
     await owner.close();
     await drive.cleanup();

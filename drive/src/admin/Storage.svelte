@@ -51,11 +51,20 @@
   let previous=$state.raw<Defaults>();
   let draft=$state({home:"",e2ee:"",plaintext:""});
   let generation=0;
-  let timer:ReturnType<typeof setTimeout>;
+  let loading=$state(false);
+  let failedPool=$state<string>();
   let disposed=false;
   const current=$derived(page?.spaces.find(s=>s.id===selected));
   const options=$derived(page?.pools??[]);
   const online=(pool?:string)=>!pool||options.some(item=>item.name===pool&&item.available!==false);
+  // Only watch a pool that can unblock an action in the open dialog.
+  const waitingForPool=$derived.by(()=>{
+    const op=current?.operation;
+    if(!op||!page?.workers) return false;
+    const offline=(pool?:string)=>options.some(p=>p.name===pool&&p.available===false);
+    if(op.stage==="ready") return offline(op.destination?.pool);
+    return (op.stage==="paused"||op.stage==="failed") && (offline(op.source?.pool)||offline(op.destination?.pool));
+  });
   const available=$derived(page?.sources?.filter(s=>s.pool===current?.assignment?.pool) ?? []);
   const unchanged=$derived(destination===current?.assignment?.pool && layout===current.assignment.layout);
   const path=$derived("/users/"+id+"/storage");
@@ -77,31 +86,51 @@
   const assignment=(pool:string,layout:Layout):Assignment|null=>pool?{pool,layout}:null;
   const mode=(profile:Profile|null)=>profile==="plaintext"?"Server-readable":"End-to-end encrypted";
 
-  async function load(index=cursors.length-1,after=cursors[index],background=false) {
+  async function load(index=cursors.length-1,after=cursors[index],refresh:"manual"|"progress"|"pools"="manual") {
     const request=++generation;
-    clearTimeout(timer);
+    loading=true;
     try {
       const query=after?"?after="+after:"";
-      const next=await (background ? api.observe<Page>(path+"/progress"+query) : api.request<Page>(path+query));
+      const next=await (refresh!=="manual" ? api.observe<Page>(path+"/progress"+query) : api.request<Page>(path+query));
       if (disposed||request!==generation) return;
       problem="";
+      if(refresh==="pools"&&page) {
+        // Keep the reviewed operation and its revision. Availability alone
+        // must never replace the move that the operator agreed to start.
+        page={...page,pools:next.pools};
+        return;
+      }
+      if(current&&consent) {
+        // Another operator can change a review. Another device can publish
+        // new files. Neither change carries the operator's agreement forward.
+        const updated=next.spaces.find(s=>s.id===selected);
+        if(updated?.operation?.revision!==current.operation?.revision
+          ||updated?.publication?.head!==current.publication?.head
+          ||updated?.publication?.published!==current.publication?.published) consent=false;
+      }
       page=next;
       cursors=[...cursors.slice(0,index),after];
       if (selected&&!next.spaces.some(s=>s.id===selected)) close();
-      if(next.spaces.some(s=>s.operation?.stage==="reviewing"||s.operation?.stage==="copying")) {
-        timer=setTimeout(()=>void load(undefined,undefined,true),1500);
-      }
     } catch(e) {
       if (!disposed&&request===generation) problem=errorText(e);
+    } finally {
+      if(request===generation) loading=false;
     }
   }
+  $effect(()=>{
+    if(!page||busy||loading||problem) return;
+    const moving=page.spaces.some(s=>s.operation?.stage==="reviewing"||s.operation?.stage==="copying");
+    if(!moving&&!waitingForPool) return;
+    const timer=setTimeout(()=>void load(undefined,undefined,moving?"progress":"pools"),moving?1500:5000);
+    return ()=>clearTimeout(timer);
+  });
   // Follow a refresh of the account. Open dialogs keep their own drafts, and
   // a change in progress reloads this page when it finishes.
   $effect(()=>{
     void summary.at;
     untrack(()=>{ if (!busy) void load(); });
   });
-  onMount(()=>()=>{disposed=true; clearTimeout(timer);});
+  onMount(()=>()=>{disposed=true;});
   function close() { configuring=false;selected="";destination="";issue=""; }
   function configure() {
     if(!page) return;
@@ -115,8 +144,9 @@
     if (busy||!page) return;
     busy=true;
     issue="";
-    clearTimeout(timer);
+    failedPool=undefined;
     generation++;
+    loading=false;
     try {
       if(action==="save") {
         const next={home:draft.home||null,e2ee:assignment(draft.e2ee,layouts.e2ee),plaintext:assignment(draft.plaintext,layouts.plaintext)};
@@ -145,7 +175,9 @@
     } catch(e) {
       consent=false;
       issue=errorText(e);
+      const target=action==="reverse"?current?.operation?.source:action==="start"||action==="resume"?current?.operation?.destination:null;
       await load();
+      if(target&&!online(target.pool)) failedPool=target.pool;
     } finally { busy=false; }
   }
 </script>
@@ -332,7 +364,7 @@
           <p>New uploads will go to <b>{name(op.destination)}</b> immediately. Sync verifies each copy before switching reads. Keep both pools online through the seven-day cleanup period.</p>
         {/if}
         {#if op.destination?.layout==="native"}{@render explanation(current.confidentiality)}{/if}
-        {#if !online(op.destination?.pool)}<p class="op-warning">The destination is offline. Restore the connection before starting the move.</p>{/if}
+        {#if !online(op.destination?.pool)&&!(issue&&failedPool===op.destination?.pool)}<p class="op-warning">The destination is offline. Restore the connection before starting the move.</p>{/if}
       {:else if reversing&&op}
         <p>New uploads will go back to <b>{name(op.source)}</b> immediately. Sync will copy back files from {name(op.destination)} and verify each one. If that pool goes offline, restore its connection and resume the move to finish.</p>
         {#if op.source?.layout==="native"}<p>Sync will use managed storage. Your previous external folder will stay disconnected.</p>{/if}
@@ -370,10 +402,16 @@
           <p>Measure the stored objects referenced by this space. This includes history and staged uploads. Account quotas also cover signed records.</p>
         {/if}
       {/if}
-      {#if !reversing && options.some(pool=>pool.available===false)}
+      {#if options.some(pool=>pool.available===false)}
         <Button disabled={busy} onclick={()=>void load()}>Refresh pool status</Button>
       {/if}
-      {#if issue||problem}<div role="alert" class="op-error">{issue||problem}</div>{/if}
+      {#if issue&&failedPool&&online(failedPool)}
+        <p role="status">{failedPool} is back online. Review the move before trying again.</p>
+        <details><summary>Last attempt</summary>{issue}</details>
+      {:else if issue}
+        <div role="alert" class="op-error">{issue}</div>
+      {/if}
+      {#if problem&&problem!==issue}<div role="alert" class="op-error">{problem}</div>{/if}
       <div class="modal-actions">
         {#if op?.stage==="ready"||op?.stage==="reviewing"}
           <Button disabled={busy} onclick={()=>submit("dismiss")}>Discard review</Button>

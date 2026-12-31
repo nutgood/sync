@@ -689,6 +689,12 @@ records the operator and the affected account.
    both pools have adequate headroom. The review copies no bytes.
 3. **Start move** checks the destination again before switching new
    uploads. If the check fails, the current assignment stays in place.
+   When the server marks a pool offline, leave the move dialog open.
+   Admin checks the pool every five seconds while it waits. If a
+   check fails, choose **Refresh pool status** to resume. Once the pool comes
+   back, check the move and try again. Admin never repeats the move for
+   you. If the review, saved files or published files change, you must
+   confirm again before disconnecting a native folder.
    Old objects stay readable while their pool is available. Sync checks each source and reads back the entire new
    generation before switching the reference in metadata. The same
    transaction records progress and schedules retirement of the old key.
