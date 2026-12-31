@@ -1,4 +1,4 @@
-import { expect, credentials, register, test } from "./fixtures";
+import { expect, credentials, openSetup, register, test } from "./fixtures";
 import { action, add, answerReload, button, bytes, dialog, heading, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { emptyTransfers, needsAttention, syncSummary, writeStage } from "../src/transfers";
 import type { Pending, SyncStatus } from "../src/types";
@@ -58,7 +58,7 @@ test("a policy change pauses old tabs and keeps a queued file through the update
     const older=await idle.newPage();
     await pair(page,older,drive.origin);
     const tab=await idle.newPage();
-    await tab.goto(drive.origin);
+    await openSetup(tab,drive.origin);
     const writer=await waiting.newPage();
     await pair(page,writer,drive.origin,"robin","Field laptop");
     for(const client of [older,tab,writer]) await expect(open(client,"Sample.txt")).toBeVisible();
@@ -91,7 +91,7 @@ test("a policy change pauses old tabs and keeps a queued file through the update
       await button(client,"Close").click();
     }
     const restored=await waiting.newPage();
-    await restored.goto(drive.origin);
+    await openSetup(restored,drive.origin);
     await credentials(restored,"robin",false);
     await expect(restored.locator("#sync-status")).toHaveText("Update Drive");
     await button(restored,"Sync details").click();

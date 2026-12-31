@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { writeFile } from "node:fs/promises";
-import { expect, register, test, credentials } from "./fixtures";
+import { expect, register, test, credentials, openSetup } from "./fixtures";
 import { action, add, button, bytes, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import type { BrowserContext, Page } from "@playwright/test";
 
 async function join(context:BrowserContext, origin:string) {
   const tab = await context.newPage();
-  await tab.goto(origin);
+  await openSetup(tab,origin);
   await expect(heading(tab,"My drive")).toBeVisible();
   await expect(button(tab,"Upload")).toBeEnabled();
   return tab;
@@ -104,7 +104,8 @@ test("closing the source tab during encryption keeps the selection and peer tran
   try {
     await pair(page,peer,drive.origin);
     const index=info.outputPath("Index.txt");
-    await writeFile(index,"Keep this file in the same batch");
+    const indexText="Keep this file in the same batch";
+    await writeFile(index,indexText);
     await field(page,"Select files to upload").setInputFiles([file,index]);
     await expect(next.locator(".transfer")).toContainText(name);
     await page.close();
@@ -113,13 +114,15 @@ test("closing the source tab during encryption keeps the selection and peer tran
     await expect(open(peer,"Index.txt")).toBeVisible();
     const fileCopy=await bytes(peer,()=>action(peer,name,"Download"));
     expect(fileCopy.data.equals(payload)).toBe(true);
+    const indexCopy=await bytes(peer,()=>action(peer,"Index.txt","Download"));
+    expect(indexCopy.data.toString()).toBe(indexText);
     expect(await writers(next)).toBe(1);
   } finally { await peer.close(); }
 });
 
 test("idle tabs join on sign-in while different accounts and sign-outs stay isolated",async({drive,page,context})=>{
   const idle=await context.newPage();
-  await idle.goto(drive.origin);
+  await openSetup(idle,drive.origin);
   await expect(button(idle,"Sign in")).toBeVisible();
   await register(page,drive.setup,"river");
   await expect(heading(idle,"My drive")).toBeVisible();
@@ -135,7 +138,7 @@ test("idle tabs join on sign-in while different accounts and sign-outs stay isol
   await expect(open(page,"Willow files")).toHaveCount(0);
   expect(await writers(page)).toBe(2);
   const choice=await context.newPage();
-  await choice.goto(drive.origin);
+  await openSetup(choice,drive.origin);
   await expect(heading(choice,"Choose a drive")).toBeVisible();
   await screenshot(choice,"choose-drive");
   await choice.getByRole("button",{name:/willow/}).click();
@@ -164,7 +167,7 @@ test("a dedicated worker and a newer shared worker cannot race the same replica"
   await newFolder(page,"Protected");
   await sync(page);
   const other=await context.newPage();
-  await other.goto(drive.origin);
+  await openSetup(other,drive.origin);
   await credentials(other,"robin",false);
   await expect(other.getByRole("alert")).toContainText("Another Drive session");
   expect(await writers(page)).toBe(1);

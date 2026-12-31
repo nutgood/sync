@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Dialog, Locator, Page } from "@playwright/test";
-import { acknowledgeStorage, credentials, expect } from "./fixtures";
+import { acknowledgeStorage, credentials, expect, openSetup } from "./fixtures";
 
 export const button = (page: Page,name: string) => page.getByRole("button",{name,exact:true});
 export const dialog = (page: Page) => page.getByRole("dialog");
@@ -101,7 +101,7 @@ export async function signOut(page: Page) {
 }
 
 export async function pair(owner: Page, next: Page, host: string, user = "robin", label = "Second browser") {
-  await next.goto(host);
+  await openSetup(next,host);
   await credentials(next,user,false,label);
   await approvePair(owner,next);
 }

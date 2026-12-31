@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { action, add, button, bytes, choose, dialog, field, heading, newFolder, open, pair, sync } from "./actions";
-import { expect, register, test } from "./fixtures";
+import { expect, openSetup, register, test } from "./fixtures";
 import { proxied } from "./proxy";
 
 test.beforeEach(async({page})=>{
@@ -27,7 +27,7 @@ for (const task of ["Make a copy","Make available offline"]) {
       await action(first,"Notes.txt","Make available offline");
       await expect(open(first,"Notes.txt").locator('[aria-label="Available offline"]')).toHaveCount(1);
       const second=await context.newPage();
-      await second.goto(site.origin);
+      await openSetup(second,site.origin);
       await expect(open(second,large)).toBeVisible();
 
       let held=0;

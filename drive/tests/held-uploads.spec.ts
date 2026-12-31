@@ -3,7 +3,7 @@ import { cpSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContext, Page } from "@playwright/test";
 import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, reloadDocument, sync } from "./actions";
-import { expect, Instance, register, test } from "./fixtures";
+import { expect, Instance, openSetup, register, test } from "./fixtures";
 
 const blocked = "Tide survey.bin";
 
@@ -12,7 +12,7 @@ test.beforeEach(async({page})=>{
 });
 
 // Playwright can't reach into a shared worker on every engine. Serve one that
-// loads the real worker, then holds the second block of a large file.
+// loads the real worker, then holds the first scan at or past 4 MiB.
 async function holdUploads(context:BrowserContext) {
   const web=test.info().outputPath("web");
   cpSync("dist",web,{recursive:true});
@@ -48,7 +48,7 @@ test("tabs open, reload, edit and save while another tab prepares a large upload
     await newFolder(page,"Charts");
     await sync(page);
     const second=await context.newPage();
-    await second.goto(server.origin);
+    await openSetup(second,server.origin);
     await expect(open(second,"Notes.txt")).toBeVisible();
 
     const contents=randomBytes(9*1024*1024);
@@ -56,7 +56,7 @@ test("tabs open, reload, edit and save while another tab prepares a large upload
     await expect(page.locator("html")).toHaveAttribute("data-held","yes");
 
     const third=await context.newPage();
-    await third.goto(server.origin);
+    await openSetup(third,server.origin);
     await expect(heading(third,"My drive")).toBeVisible();
     await reloadDocument(second);
     await expect(open(second,"Notes.txt")).toBeVisible();
@@ -96,6 +96,39 @@ test("tabs open, reload, edit and save while another tab prepares a large upload
     await expect(open(second,blocked)).toBeVisible();
     await expect(page.locator(".transfer")).toHaveCount(0);
     const saved=await bytes(second,()=>action(second,blocked,"Download"));
+    expect(saved.data.equals(contents)).toBe(true);
+  } finally { await server.cleanup(); }
+});
+
+test("another tab finishes an upload when its source closes during a blocked scan",async({page,context})=>{
+  const server=await holdUploads(context);
+  try {
+    await register(page,server.setup);
+    const next=await context.newPage();
+    await openSetup(next,server.origin);
+    await expect(button(next,"Upload")).toBeEnabled();
+
+    const openTabs=()=>next.evaluate(async()=>
+      (await navigator.locks.query()).held?.filter(lock=>
+        lock.mode==="exclusive" && lock.name?.startsWith("drive-open-v1:")).length);
+    await expect.poll(openTabs).toBe(2);
+
+    // Leave a partial block beyond the scanner's eight 1 MiB read-ahead slots.
+    const contents=randomBytes(16*1024*1024+117);
+    const file=test.info().outputPath(blocked);
+    writeFileSync(file,contents);
+    await field(page,"Select files to upload").setInputFiles(file);
+    // Wait for the scanner itself. A progress row alone could outlive the scan.
+    await expect(next.locator("html")).toHaveAttribute("data-held","yes");
+    await page.close();
+    await expect.poll(openTabs).toBe(1);
+    await expect(next.locator(".transfer")).toContainText(blocked);
+    await expect(open(next,blocked)).toHaveCount(0);
+    await release(next);
+
+    await expect(open(next,blocked)).toBeVisible();
+    await expect(next.locator(".transfer")).toHaveCount(0);
+    const saved=await bytes(next,()=>action(next,blocked,"Download"));
     expect(saved.data.equals(contents)).toBe(true);
   } finally { await server.cleanup(); }
 });

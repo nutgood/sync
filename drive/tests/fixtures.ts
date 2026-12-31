@@ -153,8 +153,8 @@ export async function credentials(page: Page, username: string, setup: boolean, 
 // Linux can stay on about:blank after the server sends the first page.
 // We cannot distinguish that stall from a slow server, so report it.
 // Only repeat the initial local GET before the browser sees a response.
-// Drive puts its setup code in the fragment. The SDK example opens a bare
-// origin. Both send credentials only after this page has loaded.
+// Drive puts its setup code in the fragment. New tabs, pairing and the SDK
+// example open a bare origin. Never repeat a sign-in or a transfer.
 export async function openSetup(page: Page, url: string) {
   if (process.platform !== "linux" || page.context().browser()?.browserType().name() !== "webkit"
     || page.url() !== "about:blank" || !/^http:\/\/127\.0\.0\.1:\d+(?:\/#setup=.+)?$/.test(url)) {
