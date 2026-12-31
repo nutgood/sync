@@ -37,7 +37,28 @@ def frame(display):
 
 
 class InstalledApp(unittest.TestCase):
-    def test_lookup_stalls_share_a_single_deadline(self):
+    def test_slow_lookup_can_finish_without_restarting_simctl(self):
+        elapsed = 0
+        path = "private-simulator-path"
+
+        def lookup(cmd, *, timeout, **kwargs):
+            nonlocal elapsed
+            self.assertEqual(cmd, ["xcrun", "simctl", "get_app_container", "device", "bundle", "data"])
+            elapsed += min(137, timeout)
+            if timeout < 137:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return subprocess.CompletedProcess(cmd, 0, stdout=os.fsencode(path + "\n"))
+
+        with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run", side_effect=lookup) as tool:
+            clock.monotonic.side_effect = lambda: elapsed
+            with patch.dict(os.environ, GITHUB_ACTIONS="true"):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(duo.app_data("device", "bundle"), path)
+        tool.assert_called_once()
+        self.assertEqual(err.getvalue().strip(), "Duo data lookup took 137.0s (attempts: 1)")
+        self.assertNotIn(path, err.getvalue())
+
+    def test_early_failure_and_stall_share_a_single_lookup_deadline(self):
         now = 0
         limits = []
 
@@ -48,6 +69,9 @@ class InstalledApp(unittest.TestCase):
         def stall(cmd, *, timeout, **kwargs):
             self.assertEqual(cmd, ["xcrun", "simctl", "get_app_container", "device", "bundle", "data"])
             limits.append(timeout)
+            if len(limits) == 1:
+                advance(37)
+                raise subprocess.CalledProcessError(2, cmd)
             advance(timeout)
             raise subprocess.TimeoutExpired(cmd, timeout)
 
@@ -56,12 +80,12 @@ class InstalledApp(unittest.TestCase):
             clock.sleep.side_effect = advance
             with self.assertRaisesRegex(SystemExit, "simctl timed out"):
                 duo.app_data("device", "bundle")
-        self.assertEqual(limits, [55, 55, 8])
-        self.assertEqual(now, 120)
+        self.assertEqual(limits, [240, 202])
+        self.assertEqual(now, 240)
 
     def test_container_returned_after_the_deadline_is_not_used(self):
         with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run") as run:
-            clock.monotonic.side_effect = lambda: 121 if run.called else 0
+            clock.monotonic.side_effect = lambda: 241 if run.called else 0
             run.return_value.stdout = b"private-simulator-path\n"
             with self.assertRaisesRegex(SystemExit, "after the deadline") as result:
                 duo.app_data("device", "bundle")
@@ -81,7 +105,7 @@ class InstalledApp(unittest.TestCase):
             clock.sleep.side_effect = advance
             with self.assertRaisesRegex(SystemExit, "simctl exited with 2") as result:
                 duo.app_data("device", "bundle")
-        self.assertIn("attempts: 120, elapsed: 120.0s", str(result.exception))
+        self.assertIn("attempts: 240, elapsed: 240.0s", str(result.exception))
         self.assertNotIn("private-path", str(result.exception))
 
 

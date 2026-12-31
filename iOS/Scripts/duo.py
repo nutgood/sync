@@ -11,6 +11,7 @@ import time
 import uuid
 
 
+APP_DATA_SECONDS = 240
 CAPTURE_SECONDS = 80
 TOOL_SECONDS = 50
 HOST_TOOL_SECONDS = TOOL_SECONDS + 5
@@ -50,14 +51,14 @@ def panel(report, inner):
     return screen["displayId"], size
 
 
-def xcrun(deadline, *args, read_path=False):
+def xcrun(deadline, *args, read_path=False, command_limit=HOST_TOOL_SECONDS):
     started = time.monotonic()
     remaining = deadline - started
     if remaining <= 0:
         raise Retry(f"no time left for {args[0]}")
     # On hosted Macs even a display query can take over 30s. Charge
     # each command to the deadline for the whole operation.
-    limit = min(HOST_TOOL_SECONDS, remaining)
+    limit = min(command_limit, remaining)
 
     def failure(reason, *, timed_out=False):
         # The tool's own timeout may fire before the host's. A short call
@@ -84,17 +85,22 @@ def xcrun(deadline, *args, read_path=False):
 
 def app_data(udid, bundle):
     # The installer can finish before the app's data container is available.
-    # Retry only this lookup, never the installation or launch.
+    # A single lookup can outlast the display tools' 55s limit on a busy Mac.
+    # Let it use the remaining setup time. Retry only if it returns early.
     start = time.monotonic()
-    deadline = start + 120
+    deadline = start + APP_DATA_SECONDS
     attempts = 0
     first = None
     last = "no time left"
     while deadline - time.monotonic() >= 1:
         attempts += 1
         try:
-            return xcrun(deadline, "simctl", "get_app_container", udid, bundle,
-                         "data", read_path=True)
+            path = xcrun(deadline, "simctl", "get_app_container", udid, bundle,
+                         "data", read_path=True, command_limit=APP_DATA_SECONDS)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"Duo data lookup took {time.monotonic() - start:.1f}s "
+                      f"(attempts: {attempts})", file=sys.stderr)
+            return path
         except Retry as error:
             last = str(error)
             if first is None:

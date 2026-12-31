@@ -151,8 +151,11 @@ simulator awake during the exercise and restores its idle setting on exit.
 
 The unattended Duo run leaves the simulator in its initial posture.
 The runner finds Drive's data folder after installation, while the
-simulator is still running. It allows up to two minutes for the folder
-to appear. It then shuts down the simulator and starts it again when
+simulator is still running. A slow lookup can use the full four minutes
+allowed for this step. If the tool reports an error sooner, the runner
+can try again within the same four minutes. It prints the time and
+attempt count in CI and keeps the folder path private.
+It then shuts down the simulator and starts it again when
 the test files are ready. It checks that the folder still exists on
 the same device before it copies the files and launches Drive. This
 avoids a second lookup while the simulator is starting up.

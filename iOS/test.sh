@@ -75,8 +75,8 @@ run_model() (
         xcrun simctl bootstatus "$udid" -b
         xcrun simctl install "$udid" "$DRIVE_IOS_APP"
         if [[ $phone == duo ]]; then
-            # simctl can stall for minutes immediately after the second boot.
-            # Locate this installation while the installer is still responsive.
+            # Find the data folder before reboot so the next launch can
+            # start as soon as the simulator is ready.
             DRIVE_DUO_APP_DATA=$(python3 -B iOS/Scripts/duo.py --app-data org.fsync.drive.ios) || {
                 status=$?
                 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
