@@ -80,12 +80,21 @@ test("a device removed on the server asks for a sign-in before it reports the re
     // The next open has no valid grant. Its session is still active.
     expect(await open(false)).toBe("ready");
     // Keep one write on the device, and another one in progress.
-    await peer.context().route("**/v1/spaces/**", route =>
-      route.request().method() === "GET" ? route.fallback() : route.abort());
+    let draftBlocked = false;
+    await peer.context().route("**/v1/spaces/**", async route => {
+      const request = route.request();
+      if (request.method() === "GET") return route.fallback();
+      await route.abort();
+      if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/commit"))
+        draftBlocked = true;
+    });
     await peer.evaluate(async () => {
       await window.example.select();
       await window.example.space.put("/draft", new Blob(["unsent"]));
     });
+    // A local save can finish while the worker is still catching up. Wait
+    // for its first upload attempt so the slow disk can't stall startup.
+    await expect.poll(() => draftBlocked).toBe(true);
     const release = await holdStore(peer);
     await peer.evaluate(() => {
       window.closing = window.example.space.put("/late", new Blob(["late"])).then(() => "saved", error => error.name);
