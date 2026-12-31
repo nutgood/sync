@@ -164,17 +164,25 @@ export class AdminApi {
   #idle=0;
   #expires=0;
   #timer?:ReturnType<typeof setTimeout>;
+  #lastAction=0;
   constructor(private expired:()=>void) {}
 
-  private touch() {
+  private touch(started=performance.now()) {
+    // Refresh can fan out into several requests. Count a successful one
+    // from when it began. A late reply must neither add idle time nor
+    // replace a newer action's timer.
+    if (started<this.#lastAction) return;
+    this.#lastAction=started;
     clearTimeout(this.#timer);
-    const ms=Math.min(this.#idle,this.#expires-Date.now());
+    const elapsed=performance.now()-started;
+    const ms=Math.min(this.#idle-elapsed,this.#expires-Date.now());
     this.#timer=setTimeout(() => { this.clear(); this.expired(); },Math.max(0,ms));
   }
   private clear() {
     discard(this.#handoff);
     this.#handoff=undefined;
     this.#session="";
+    this.#lastAction=0;
     clearTimeout(this.#timer);
   }
   async login(key:string) {
@@ -223,6 +231,7 @@ export class AdminApi {
     return this.send<T>(path,method,body,loginKey,signal,!loginKey);
   }
   private async send<T>(path:string,method:string,body?:unknown,loginKey?:string,signal?:AbortSignal,active=false):Promise<T> {
+    const started=performance.now();
     const token=loginKey ?? this.#session;
     if (!token) throw new Error("Sign in to Sync admin.");
     const res=await fetch("/admin/api"+path,{
@@ -237,7 +246,7 @@ export class AdminApi {
       const data=await res.json().catch(()=>({}));
       throw new Error(data.error || "Request failed ("+res.status+"). Try again.");
     }
-    if (active) this.touch();
+    if (active) this.touch(started);
     return res.status===204 ? (undefined as T) : await res.json() as T;
   }
 }

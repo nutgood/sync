@@ -183,6 +183,8 @@ test("operator login is separate, short lived, origin pinned and revocable",asyn
 test("progress updates of a running move do not keep an unattended console signed in",async({page,browser,request})=>{
   const {drive,key}=instance();
   const owner=await browser.newPage();
+  let release!:()=>void;
+  const delayed=new Promise<void>(resolve=>{release=resolve;});
   try {
     await drive.start();
     await register(owner,drive.setup,"robin");
@@ -193,15 +195,30 @@ test("progress updates of a running move do not keep an unattended console signe
     expect((await request.get(drive.origin+path+"/progress")).status()).toBe(401);
     expect(await (await request.get(drive.origin+path+"/progress",{headers})).json())
       .toEqual(await (await request.get(drive.origin+path,{headers})).json());
+    // Refresh data updates the account and the space list separately.
+    // Hold the second account response until a later progress check.
+    let details=0;
+    await page.route(drive.origin+"/admin/api/users/"+users.users[0].id,async route=>{
+      if(++details!==2) return route.continue();
+      const response=await route.fetch();
+      const json:Detail=await response.json();
+      await delayed;
+      json.user.name="Updated account";
+      await route.fulfill({response,json});
+    });
     let polls=0;
     let requests=0;
     // Keep the operation in progress for as long as the console watches it.
     await page.route(url=>url.pathname===path || url.pathname===path+"/progress",async route=>{
       const label=route.request().url().includes("/progress") ? "poll-"+(++polls) : "refresh-"+(++requests);
       const response=await route.fetch();
+      if(response.status()===401) return route.fulfill({response});
       const json=await response.json();
       // The timer for the next poll starts after this response is shown.
       json.spaces[0].namespace=label;
+      // An offline pool exposes a manual status check independent of the
+      // in-flight account refresh.
+      json.pools=[{name:"archive",medium:"local",available:false}];
       json.spaces[0].operation={revision:"a",stage:"copying",source:null,destination:null,reviewed_bytes:1,reviewed_objects:1,
         inherited_bytes:0,planned_bytes:1,copied_objects:0,copied_bytes:0,updated_ms:Date.now(),problem:null};
       await route.fulfill({response,json});
@@ -221,13 +238,26 @@ test("progress updates of a running move do not keep an unattended console signe
     await button(page,"Refresh data").click();
     await expect(button(page,"Refresh data")).toBeEnabled();
     await expect(section).toContainText("refresh-2");
-    await advance(20);
+    await expect.poll(()=>details).toBe(2);
+    await advance(10);
+    await page.getByRole("button",{name:/Manage storage for/}).click();
+    await button(page,"Refresh pool status").click();
+    await expect(page.getByRole("dialog")).toContainText("refresh-3");
+    await button(page,"Close").last().click();
+    await advance(10);
+    expect(requests).toBe(3);
+    release();
+    await expect(heading(page,"Updated account")).toBeVisible();
+    // The manual check at minute 30 sets the deadline to minute 60.
+    // A reply at 40 to the request at 20 must not move it to 50 or 70.
+    await advance(11);
     await expect(section).toContainText("Moving");
-    expect(requests).toBeLessThan(3);
-    await page.clock.fastForward(11*60_000);
+    await page.clock.fastForward(10*60_000);
     await expect(heading(page,"Administrator sign-in")).toBeVisible();
     await expect(page.getByRole("alert")).toContainText("expired");
   } finally {
+    release();
+    await page.unrouteAll({behavior:"wait"});
     await owner.close();
     await drive.cleanup();
   }
