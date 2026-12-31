@@ -68,9 +68,8 @@
   </div>
   <div class="actions">
     {#if !editor}
-      <IconButton class="large" label="Download original" onclick={()=>view.download()}><Download size={18}/></IconButton>
-      {#if history}<IconButton class="large" label="Version history" onclick={history}><History size={18}/></IconButton>{/if}
-      {#if share}<IconButton class="large" label="Share file" onclick={share}><Share2 size={18}/></IconButton>{/if}
+      <!-- Preview actions appear as the file loads. Let them grow to the left
+           so the file controls stay under the pointer throughout a click. -->
       {#if kind==="presentation" && (view.pdf||view.basic?.pages.length)}
         <Button icon={Play} class="present" disabled={busy} onclick={present}>Present</Button>
       {/if}
@@ -80,6 +79,9 @@
         <Button icon={Pencil} class="primary" title={active?"Edit in "+view.app:undefined}
           disabled={busy || view.reading && !view.pdf && !view.basic} onclick={edit}>Edit</Button>
       {/if}
+      <IconButton class="large" label="Download original" onclick={()=>view.download()}><Download size={18}/></IconButton>
+      {#if history}<IconButton class="large" label="Version history" onclick={history}><History size={18}/></IconButton>{/if}
+      {#if share}<IconButton class="large" label="Share file" onclick={share}><Share2 size={18}/></IconButton>{/if}
     {:else if !editor.stopped}
       <Button icon={Save} class="primary" disabled={busy || editor.conflict} onclick={()=>editor.save()}>Save</Button>
     {/if}

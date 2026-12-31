@@ -45,8 +45,33 @@ test("flat documents become editable copies without installing the full suite",a
     await button(page,"Close file").click();
     await expect(open(page,"Observations.odt")).toBeVisible();
     await expect(open(page,"Observations.fodt")).toBeVisible();
+
+    // Hold this file's inspection until the user presses Download original.
+    const scan=await page.evaluateHandle(size=>{
+      const read=Blob.prototype.arrayBuffer;
+      let release!:()=>void;
+      const gate=new Promise<void>(resolve=>{release=resolve;});
+      const state={held:false,release};
+      Blob.prototype.arrayBuffer=async function(){
+        if(this.size===size){
+          Blob.prototype.arrayBuffer=read;
+          state.held=true;
+          await gate;
+        }
+        return read.call(this);
+      };
+      return state;
+    },Buffer.byteLength(sample));
     await open(page,"Observations.fodt").click();
-    const result=await bytes(page,()=>button(page,"Download original").click());
+    await expect.poll(()=>scan.evaluate(s=>s.held)).toBe(true);
+    await button(page,"Download original").hover();
+    const result=await bytes(page,async()=>{
+      await page.mouse.down();
+      try {
+        await scan.evaluate(s=>s.release());
+        await expect(button(page,"Edit a copy")).toBeVisible();
+      } finally { await page.mouse.up(); }
+    });
     expect(result.data.toString()).toBe(sample);
     await button(page,"Close file").click();
     await add(page,"Macros.fodt",sample.replace("<ooo:libraries","<ooo:module xmlns:ooo=\"http://openoffice.org/2004/office\"/><ooo:libraries"),"application/xml");
