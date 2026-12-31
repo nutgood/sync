@@ -66,6 +66,21 @@ test("tabs open, reload, edit and save while another tab prepares a large upload
     await open(second,"Notes.txt").click();
     await expect(dialog(second)).toContainText("Leave at noon");
     await button(second,"Close").click();
+
+    // The thumbnail can be replaced between pressing and releasing the
+    // mouse. The click should still open the file at the latest version.
+    const notes=open(second,"Notes.txt");
+    const thumbnail=notes.locator(".text-mini");
+    await expect(thumbnail).toHaveText("Leave at noon");
+    await notes.hover();
+    await second.mouse.down();
+    try {
+      await edit(third,"Notes.txt","Leave at dusk");
+      await expect(thumbnail).toHaveText("Leave at dusk");
+    } finally {await second.mouse.up();}
+    await expect(dialog(second)).toContainText("Leave at dusk");
+    await button(second,"Close").click();
+
     await expect(page.locator(".transfer")).toContainText(blocked);
     await expect(open(page,blocked)).toHaveCount(0);
 
