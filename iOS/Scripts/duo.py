@@ -12,14 +12,15 @@ import uuid
 
 
 CAPTURE_SECONDS = 80
+TOOL_SECONDS = 50
 
 
 class Retry(Exception):
     """The simulator is still starting up or its display changed."""
 
 
-class ScreenshotTimeout(Retry):
-    """The host stopped waiting for simctl to write a frame."""
+class ToolStall(Retry):
+    """A slow tool failure or a screenshot timeout."""
 
 
 def panel(report, inner):
@@ -46,26 +47,35 @@ def panel(report, inner):
 
 
 def xcrun(deadline, *args, read_path=False):
-    remaining = deadline - time.monotonic()
+    started = time.monotonic()
+    remaining = deadline - started
     if remaining <= 0:
         raise Retry(f"no time left for {args[0]}")
     # On hosted Macs even a display query can take over 30s. Charge
     # each command to the deadline for the whole operation.
-    limit = min(55, remaining)
+    limit = min(TOOL_SECONDS + 5, remaining)
+
+    def failure(reason, *, timed_out=False):
+        # The tool's own timeout may fire before the host's. A short call
+        # cut off after repeated bad display reports is not itself a stall.
+        # A screenshot can have less time left after a slow, valid query.
+        screenshot_timeout = timed_out and args[:2] == ("simctl", "io")
+        kind = ToolStall if screenshot_timeout or time.monotonic() - started >= TOOL_SECONDS else Retry
+        return kind(f"{args[0]} {reason}")
+
     try:
         result = subprocess.run(["xcrun", *args], check=True, timeout=limit,
                                 stdout=subprocess.PIPE if read_path else subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL if read_path else None)
         # The subprocess timeout can exclude time spent creating the process.
         if time.monotonic() > deadline:
-            raise Retry(f"{args[0]} finished after the deadline")
+            raise failure("finished after the deadline")
         if read_path:
             return os.fsdecode(result.stdout).rstrip("\n")
     except subprocess.CalledProcessError as error:
-        raise Retry(f"{args[0]} exited with {error.returncode}") from error
+        raise failure(f"exited with {error.returncode}") from error
     except subprocess.TimeoutExpired as error:
-        failure = ScreenshotTimeout if args[:2] == ("simctl", "io") else Retry
-        raise failure(f"{args[0]} timed out after {limit:.1f}s") from error
+        raise failure(f"timed out after {limit:.1f}s", timed_out=True) from error
 
 
 def app_data(udid, bundle):
@@ -95,7 +105,7 @@ def check(udid, report, inner, deadline):
     # A brief disconnect can leave a failed or stale report during a fold.
     # The caller retries within the same deadline, including after capture.
     report.unlink(missing_ok=True)
-    xcrun(deadline, "devicectl", "--timeout", "50", "device", "info", "displays",
+    xcrun(deadline, "devicectl", "--timeout", str(TOOL_SECONDS), "device", "info", "displays",
           "--device", udid, "--json-output", str(report))
     try:
         return panel(json.loads(report.read_bytes()), inner)
@@ -127,11 +137,12 @@ def run(udid, inner, output):
     attempts = 0
     first = last = None
     with tempfile.TemporaryDirectory(dir=None if wait else output.parent) as directory:
-        report = Path(directory) / "displays.json"
-        shot = Path(directory) / "frame.png"
         # A final sub-second xcrun would only obscure the previous failure.
         while deadline - time.monotonic() >= 1:
             attempts += 1
+            # A late write from the previous attempt must not supply either file.
+            report = Path(directory) / f"displays-{attempts}.json"
+            shot = Path(directory) / f"frame-{attempts}.png"
             try:
                 stage = "waiting for display" if wait else "before capture"
                 display, size = check(udid, report, inner, deadline)
@@ -140,7 +151,6 @@ def run(udid, inner, output):
                 else:
                     # simctl can succeed with a black frame from an inactive screen.
                     stage = "taking screenshot"
-                    shot.unlink(missing_ok=True)
                     xcrun(deadline, "simctl", "io", udid, "screenshot",
                           f"--display={display}", "--type=png", str(shot))
                 stage = "confirming display"
@@ -153,12 +163,10 @@ def run(udid, inner, output):
                 if time.monotonic() > deadline:
                     raise Retry("validation finished after the deadline")
             except Retry as error:
-                if isinstance(error, ScreenshotTimeout):
-                    # simctl can stall until there's no time to check the panel
-                    # again. Reserve one more window from the original start.
-                    # A second stall cannot move this deadline any further.
+                if isinstance(error, ToolStall) and stage in ("before capture", "taking screenshot"):
+                    # Either tool can stall before we have a frame. Share one
+                    # reserve across attempts. Never extend a confirmation.
                     deadline = start + 2 * CAPTURE_SECONDS
-                    shot = Path(directory) / f"frame-{attempts}.png"
                 reason = f"{stage}: {error}"
                 if first is None:
                     first = reason

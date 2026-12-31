@@ -61,7 +61,7 @@ class InstalledApp(unittest.TestCase):
 
     def test_container_returned_after_the_deadline_is_not_used(self):
         with patch.object(duo, "time") as clock, patch.object(duo.subprocess, "run") as run:
-            clock.monotonic.side_effect = [0, 0, 0, 121, 121, 121, 121]
+            clock.monotonic.side_effect = lambda: 121 if run.called else 0
             run.return_value.stdout = b"private-simulator-path\n"
             with self.assertRaisesRegex(SystemExit, "after the deadline") as result:
                 duo.app_data("device", "bundle")
@@ -101,6 +101,7 @@ class Capture(unittest.TestCase):
         self.panels = iter(())
         self.default = 1
         self.frames = []
+        self.report_paths = []
         self.screenshot_paths = []
         self.overrides = iter(())
         self.stderr = io.StringIO()
@@ -120,6 +121,7 @@ class Capture(unittest.TestCase):
         path = Path(cmd[-1])
         self.assertFalse(path.exists(), "reused a stale report or screenshot")
         if cmd[1] == "devicectl":
+            self.report_paths.append(path)
             delay = next(self.query_times, self.query_time)
             timeout = min(timeout, int(cmd[cmd.index("--timeout") + 1]))
             panel = next(self.panels, self.default)
@@ -166,6 +168,55 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.image.read_bytes(), frame(3))
         self.assertLess(self.seconds, 80)
 
+    def test_stalled_first_display_query_restarts_the_capture(self):
+        # The hosted runner took 93s to report a 55s timeout. Process startup
+        # and shutdown do not necessarily count towards the command timeout.
+        self.start_times = iter([43])
+        self.query_times = iter([100, 4, 4])
+        self.panels = iter([1, 3, 3])
+        self.capture()
+        self.assertIn("before capture: devicectl timed out", self.stderr.getvalue())
+        self.assertNotIn(self.report_paths[0], self.report_paths[1:])
+        self.assertEqual(self.frames, [3])
+        self.assertEqual(self.image.read_bytes(), frame(3))
+        self.assertGreater(self.seconds, 93)
+        self.assertLess(self.seconds, 160)
+
+    def test_display_tool_can_time_out_before_the_host_or_return_too_late(self):
+        for first, delay in [(None, 93), (1, 83)]:
+            with self.subTest(first=first):
+                self.seconds = 0
+                self.image.unlink(missing_ok=True)
+                self.start_times = iter([delay])
+                self.panels = iter([first, 3, 3])
+                self.capture()
+                self.assertEqual(self.image.read_bytes(), frame(3))
+                self.assertLess(self.seconds, 160)
+
+    def test_short_query_cut_off_at_the_deadline_gets_no_reserve(self):
+        self.query_time = 7
+        with self.assertRaisesRegex(SystemExit, "outer display is still active"):
+            self.capture(inner=True)
+        self.assertLessEqual(self.seconds, 80)
+        self.assertEqual(self.frames, [])
+
+    def test_display_and_screenshot_timeouts_share_one_reserve(self):
+        self.query_times = iter([100, 1, 100])
+        self.capture_time = 100
+        with self.assertRaisesRegex(SystemExit, "before capture: devicectl timed out"):
+            self.capture()
+        self.assertGreater(self.seconds, 155)
+        self.assertLessEqual(self.seconds, 160)
+        self.assertFalse(self.image.exists())
+
+    def test_wait_for_display_gets_no_capture_reserve(self):
+        self.query_time = 100
+        with self.assertRaisesRegex(SystemExit, "waiting for display: devicectl timed out"):
+            self.capture(wait=True)
+        self.assertGreater(self.seconds, 119)
+        self.assertLessEqual(self.seconds, 120)
+        self.assertEqual(self.frames, [])
+
     def test_stalled_screenshot_restarts_with_a_fresh_display_check(self):
         # A hosted Mac had under three seconds left after simctl timed out.
         # The next display query also took over 35 seconds to start.
@@ -180,6 +231,19 @@ class Capture(unittest.TestCase):
         self.assertEqual(self.image.read_bytes(), frame(3))
         self.assertGreater(self.seconds, 116)
         self.assertLess(self.seconds, 160)
+
+    def test_screenshot_timeout_after_a_slow_query_still_gets_the_reserve(self):
+        # Only 45s remain for simctl. It can time out before the 50s threshold
+        # for a stalled display query.
+        self.query_times = iter([35, 4, 4])
+        self.capture_times = iter([100, 4])
+        self.panels = iter([1, 3, 3])
+        self.capture()
+        self.assertEqual(self.frames, [1, 3])
+        self.assertNotEqual(*self.screenshot_paths)
+        self.assertEqual(self.image.read_bytes(), frame(3))
+        self.assertGreater(self.seconds, 92)
+        self.assertLess(self.seconds, 93)
 
     def test_repeated_screenshot_timeouts_cannot_extend_the_second_deadline(self):
         self.capture_times = iter([100, 100])

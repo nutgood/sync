@@ -158,11 +158,13 @@ the lookup without reinstalling Drive or launching it a second time.
 Once Drive shows the welcome screen, the runner waits up to two minutes
 for two display checks to agree on the same lit panel. Each screenshot
 normally has 80 seconds for both display checks, capture and validation.
-If `simctl` times out taking the screenshot, the runner discards the
-frame and starts again with a fresh display check. In that case the
-deadline is 160 seconds from the original start, even if the tool
-times out again. The test app waits up to 210 seconds for the runner,
-including the time it takes the host to start the script.
+If the screenshot command times out, the runner starts again with a
+fresh display check. It also retries if that command or a display query
+before capture takes at least 50 seconds and fails or finishes too late.
+In these cases, all attempts share a deadline of 160 seconds from the
+original start. The check after capture cannot extend that deadline.
+The test app waits up to 210 seconds for the runner, including the
+time it takes the host to start the script.
 If the active panel changes during capture, the runner discards that
 frame and tries again. Run `python3 -B iOS/Tests/test_duo.py` to check these
 rules and the time limits without a simulator.

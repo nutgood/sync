@@ -81,8 +81,8 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(850))
         try record("capture " + name)
         let saved = cache.appendingPathComponent("captured-" + name)
-        // Duo can spend two 80s windows on a stalled simctl capture. On a
-        // busy host, starting a process can itself take over 35 seconds.
+        // Duo can spend two 80s windows on a stalled display query or capture.
+        // On a busy host, starting a process can itself take over 35 seconds.
         let model = ProcessInfo.processInfo.environment["DRIVE_PHONE"]
         let isDuo = model == "duo" || model == "duo-inner"
         try await wait("host capture of \(name)", timeout: .seconds(isDuo ? 210 : 90)) {
