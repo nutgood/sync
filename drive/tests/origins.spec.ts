@@ -2,7 +2,7 @@ import { unzipSync } from "fflate";
 import type { Request } from "@playwright/test";
 import { expectOfficeDownload } from "./office-download";
 import { button, field, add, bytes, choose, createLink, edit, heading, open, reloadDocument, screenshot, sync } from "./actions";
-import { acknowledgeStorage, expect, finishSetup, register, test } from "./fixtures";
+import { acknowledgeStorage, expect, finishSetup, openLink, register, test } from "./fixtures";
 import { split } from "./split";
 import { driveWeb } from "./drive-web";
 import { withLoopbackPorts } from "./ports";
@@ -51,7 +51,7 @@ test("the static Drive app uses a different Sync host for sign-in, live links an
     const link = await createLink(page, name);
     expect(new URL(link).origin === app).toBe(true);
     const guest = await browser.newPage();
-    await guest.goto(link);
+    await openLink(guest,link);
     const reader = guest.getByRole("region", { name: "File preview" });
     await expect(reader).toContainText("northern cove");
     // Existing clients should keep talking to Sync with the UI server offline.

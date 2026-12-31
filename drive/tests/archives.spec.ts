@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { strToU8, zipSync, type Zippable } from "fflate";
-import { expect, register, test } from "./fixtures";
+import { expect, openLink, register, test } from "./fixtures";
 import { add, button, bytes, createLink, dialog, field, open, screenshot, sync } from "./actions";
 import { observe } from "./preview-reads";
 import { writeDocument } from "./pdf-fixture";
@@ -52,7 +52,7 @@ test("browse, search and extract individual entries by range, including in a gue
   const link=await createLink(page,name);
   const guest=await browser.newPage({viewport:{width:390,height:780}});
   try{
-    await guest.goto(link);
+    await openLink(guest,link);
     await open(guest,"Charts").click();
     await open(guest,"Temperatures.json").click();
     await expect(guest.getByRole("button",{name:"Formatted"})).toBeVisible();

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { readableHome, inspectWorker, diagnose, expect, register, test, type Instance } from "./fixtures";
+import { readableHome, inspectWorker, diagnose, expect, openLink, register, test, type Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, edit, field, heading, newFolder, open, screenshot, sync } from "./actions";
 import type { Browser, Page } from "@playwright/test";
 
@@ -30,7 +30,7 @@ test("view-only folder links isolate the share, update and stop after revocation
   diagnose(view);
   const seen: string[] = [];
   view.context().on("request",req => seen.push(req.url().split("#")[0] + (req.postDataBuffer()?.toString("utf8") ?? "")));
-  await view.goto(link);
+  await openLink(view,link);
   await expect(open(view,"lake.txt")).toBeVisible();
   const viewport = view.viewportSize()!;
   await view.setViewportSize({width:340,height:780});
@@ -72,7 +72,7 @@ test("single file sharing keeps a live document and isolates each independent li
   const link = await createLink(page,name);
   const tab = await context.newPage();
   diagnose(tab);
-  await tab.goto(link);
+  await openLink(tab,link);
   const reader = tab.getByRole("region",{name:"File preview"});
   await expect(heading(tab,name)).toBeVisible();
   await expect(reader).toContainText("from owner");
@@ -288,7 +288,7 @@ test("revoking a shared folder preserves a stalled upload for export and leaves 
   await add(guest,"personal.txt","An unrelated file");
   const link = await createLink(guest,"personal.txt");
   const viewer = await browser.newPage();
-  await viewer.goto(link);
+  await openLink(viewer,link);
   await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("An unrelated file");
   await viewer.close();
   await button(guest,"Sync details").click();
@@ -318,7 +318,7 @@ test("closing a stalled preview frees the reader before the old response arrives
   const link = await createLink(page,"Archive");
   const viewer = await browser.newPage();
   try {
-    await viewer.goto(link);
+    await openLink(viewer,link);
     // List mode keeps both files out of the thumbnail cache.
     await button(viewer,"List view").click();
     await open(viewer,"Journal").click();
@@ -357,7 +357,7 @@ test("a stalled download cannot block a preview or mix the two files",async ({dr
   const link = await createLink(page,"Collection");
   const viewer = await browser.newPage();
   try {
-    await viewer.goto(link);
+    await openLink(viewer,link);
     await expect(open(viewer,"note.txt").locator(".text-mini")).toContainText("Second line.");
     let release!: () => void;
     const gate = new Promise<void>(done => release = done);
@@ -393,7 +393,7 @@ test("a photo link opens directly into a responsive reader and closes on revocat
   const link = await createLink(page,name);
   const viewer = await browser.newPage({viewport:{width:390,height:844}});
   try {
-    await viewer.goto(link);
+    await openLink(viewer,link);
     const reader = viewer.getByRole("region",{name:"File preview"});
     const photo = reader.getByRole("img",{name,exact:true});
     await expect(photo).toBeVisible();
@@ -445,7 +445,7 @@ test("a shared link can retry its first load without restoring its secret to the
   const viewer = await browser.newPage();
   try {
     const url = new URL(link);
-    await viewer.goto(url.origin + url.pathname);
+    await openLink(viewer,url.origin + url.pathname);
     await expect(viewer.getByRole("alert")).toContainText("complete link");
     await viewer.context().route("**/v1/**",route => route.abort());
     await viewer.goto(link);
@@ -501,4 +501,27 @@ test("invited document editors share a directional selection without disclosing 
     await expect(dialog(page)).not.toContainText("2 editing");
     await button(page,"Done").click();
   } finally { await other.close(); }
+});
+
+test("a shared file opens after a short rate limit on its change log",async ({drive,page,browser}) => {
+  await register(page,drive.setup,"brook");
+  await add(page,"directions.txt","Take the trail");
+  const link = await createLink(page,"directions.txt");
+  const viewer = await browser.newPage();
+  try {
+    const reads: {url:string, time:number}[] = [];
+    await viewer.context().route("**/v1/spaces/*/log?*", route => {
+      const request = route.request();
+      if (request.method() !== "GET") return route.continue();
+      reads.push({url:request.url(), time:performance.now()});
+      if (reads.length === 1) return route.fulfill({status:429,headers:{"Retry-After":"1"}});
+      return route.continue();
+    });
+    await openLink(viewer,link);
+    await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("Take the trail");
+    expect(reads.length).toBe(2);
+    expect(reads[1].url === reads[0].url).toBe(true);
+    expect(reads[1].time - reads[0].time).toBeGreaterThanOrEqual(950);
+    expect(viewer.url() === drive.origin + "/").toBe(true);
+  } finally { await viewer.close(); }
 });

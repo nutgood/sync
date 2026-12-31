@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { basename } from "node:path";
 import type { Page } from "@playwright/test";
-import { expect, register, test } from "./fixtures";
+import { expect, openLink, register, test } from "./fixtures";
 import { button, createLink, field, open, sync } from "./actions";
 import { split } from "./split";
 import { observe, play } from "./preview-reads";
@@ -88,7 +88,7 @@ test("play and seek a large encrypted file in Drive and a fresh view-only link",
   const guest = await browser.newPage();
   try {
     await observe(guest);
-    await guest.goto(link);
+    await openLink(guest,link);
     await play(guest,size);
   } finally { await guest.close(); }
 });

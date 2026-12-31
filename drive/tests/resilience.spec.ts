@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { inspectWorker, expect, password, register, shortLogin, test } from "./fixtures";
+import { inspectWorker, expect, password, openLink, register, shortLogin, test } from "./fixtures";
 import { action, add, button, bytes, dialog, edit, field, heading, newFolder, open, pair, sync } from "./actions";
 
 async function root(page: Page) {
@@ -160,7 +160,7 @@ for (const state of ["shared","trashed"] as const) {
     if (link) {
       await sync(page);
       const viewer = await context.newPage();
-      await viewer.goto(link);
+      await openLink(viewer,link);
       await expect(heading(viewer,"Archive")).toBeVisible();
       await expect(open(viewer,"private.txt")).toHaveCount(0);
     }
@@ -175,7 +175,7 @@ test("an owner can revoke a live link from Trash",async ({drive,page,context}) =
   await trash(page,name);
   await button(page,"Trash").click();
   const viewer = await context.newPage();
-  await viewer.goto(link);
+  await openLink(viewer,link);
   await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("shared text");
   await action(page,name,"Manage access");
   await button(page,"Revoke link").click();
@@ -194,7 +194,7 @@ test("a share inside a trashed parent stays manageable without restoring it",asy
   await root(page);
   await trash(page,"Parent");
   const viewer = await context.newPage();
-  await viewer.goto(link);
+  await openLink(viewer,link);
   await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("display copy");
   await button(page,"Trash").click();
   await expect(button(page,"Details for exhibit.txt")).toBeVisible();
@@ -217,7 +217,7 @@ test("a link poll that loses connectivity preserves the last verified view",asyn
   const link = await share(page,"map.txt");
   const viewer = await browser.newPage();
   try {
-    await viewer.goto(link);
+    await openLink(viewer,link);
     await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("The way home");
     await viewer.context().setOffline(true);
     await button(viewer,"Sync now").click();

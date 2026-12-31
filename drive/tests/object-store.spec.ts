@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, screenshot, sync } from "./actions";
-import { expect, Instance, register, test } from "./fixtures";
+import { expect, Instance, openLink, register, test } from "./fixtures";
 
 test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ page, browser, request }) => {
   const database = process.env.DRIVE_TEST_OBJECT_DATABASE_FILE;
@@ -58,7 +58,7 @@ test("PostgreSQL and S3 survive complete replacement of the API pod", async ({ p
     await next.start(false);
     expect((await request.get(next.origin + "/readyz")).status()).toBe(200);
     const guest = await browser.newPage();
-    await guest.goto(link);
+    await openLink(guest,link);
     const result = await bytes(guest, () => button(guest, "Download").click());
     expect(result.name).toBe(name);
     expect(result.data.equals(original)).toBe(true);

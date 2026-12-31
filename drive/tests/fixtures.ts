@@ -150,15 +150,26 @@ export async function credentials(page: Page, username: string, setup: boolean, 
   await page.getByRole("button", { name: setup ? "Create account" : "Sign in", exact: true }).click();
 }
 
+// Only these local HTML pages are safe to request twice. Setup codes
+// and share secrets are fragments. Neither is sent with the request.
+export function openSetup(page: Page, url: string) {
+  const local = /^http:\/\/127\.0\.0\.1:\d+(?:\/#setup=.+)?$/.test(url);
+  return openInitialPage(page, url, local ? "setup" : undefined);
+}
+
+export function openLink(page: Page, url: string) {
+  const local = /^http:\/\/127\.0\.0\.1:\d+\/link\/[0-9a-f]{32}(?:#[A-Za-z0-9_-]{43})?$/.test(url);
+  return openInitialPage(page, url, local ? "share link" : undefined);
+}
+
 // With Cross-Origin-Opener-Policy: same-origin, Playwright WebKit on
 // Linux can stay on about:blank after the server sends the first page.
 // We cannot distinguish that stall from a slow server, so report it.
 // Only repeat the initial local GET before the browser sees a response.
-// Drive puts its setup code in the fragment. New tabs, pairing and the SDK
-// example open a bare origin. Never repeat a sign-in or a transfer.
-export async function openSetup(page: Page, url: string) {
-  if (process.platform !== "linux" || page.context().browser()?.browserType().name() !== "webkit"
-    || page.url() !== "about:blank" || !/^http:\/\/127\.0\.0\.1:\d+(?:\/#setup=.+)?$/.test(url)) {
+// Never repeat a sign-in, an API request or a transfer.
+async function openInitialPage(page: Page, url: string, local?: "setup" | "share link") {
+  if (!local || process.platform !== "linux" || page.context().browser()?.browserType().name() !== "webkit"
+    || page.url() !== "about:blank") {
     await page.goto(url);
     return;
   }
@@ -169,7 +180,7 @@ export async function openSetup(page: Page, url: string) {
     await page.goto(url, { waitUntil: "commit", timeout: 15_000 });
   } catch (err) {
     if (!(err instanceof errors.TimeoutError) || responded || page.url() !== "about:blank") throw err;
-    console.warn("WebKit stayed on a blank page. Reopening the local setup page once.");
+    console.warn("WebKit stayed on a blank page. Reopening the local " + local + " page once.");
     await page.goto(url);
     return;
   } finally {

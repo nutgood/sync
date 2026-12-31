@@ -1,6 +1,6 @@
 import { cpSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { credentials, expect, register, test, type Instance } from "./fixtures";
+import { credentials, expect, openLink, register, test, type Instance } from "./fixtures";
 import { add, button, createLink, heading, screenshot } from "./actions";
 
 // Force the real server to return 404 for a previously referenced URL.
@@ -56,7 +56,7 @@ test("a missing WASM bundle during an upgrade keeps the shared link usable on re
   await page.close();
   const restored = await missingBundle(drive,/\.wasm$/);
   const tab = await browser.newPage();
-  await tab.goto(link);
+  await openLink(tab,link);
   await expect(button(tab,"Reload Drive")).toBeVisible();
   expect(tab.url() === drive.origin + "/").toBe(true);
   await restored();

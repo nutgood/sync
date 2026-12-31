@@ -1,4 +1,4 @@
-import { expect, register, test } from "./fixtures";
+import { expect, openLink, register, test } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, field, open, screenshot, sync } from "./actions";
 import { formattedJson, language, parts } from "../src/reader/text";
 
@@ -142,7 +142,7 @@ test("Markdown is inert on a shared link and HTML remains source text",async({dr
   const calls:string[]=[];
   await guest.route(/\.invalid\//,r=>{calls.push(r.request().url());return r.abort();});
   try{
-    await guest.goto(link);
+    await openLink(guest,link);
     const reader=guest.getByRole("article",{name:"Markdown preview"});
     await expect(reader).toContainText("Displayed literally");
     await expect(reader.locator("img,b,iframe,object")).toHaveCount(0);

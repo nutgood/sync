@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { nativeApp } from "./native-app";
 import type { APIRequestContext, BrowserContext, Page } from "@playwright/test";
 import { action, add, button, bytes, createLink, dialog, field, heading, open, screenshot, signOut, sync } from "./actions";
-import { acknowledgeStorage, inspectWorker, diagnose, expect, finishSetup, Instance, register, test } from "./fixtures";
+import { acknowledgeStorage, inspectWorker, diagnose, expect, finishSetup, Instance, openLink, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 
 const phrase=randomUUID();
@@ -951,7 +951,7 @@ test("an OIDC device resumes a sealed offline upload after a browser process res
     const link=await createLink(second,file);
     const guest=await browser.newPage();
     try {
-      await guest.goto(link);
+      await openLink(guest,link);
       const saved=await bytes(guest,()=>button(guest,"Download").click());
       expect(saved.data.equals(original)).toBe(true);
     } finally {await guest.close();}

@@ -1,7 +1,7 @@
 import { unzipSync } from "fflate";
 import type { Page } from "@playwright/test";
 import { mapSelection, scalarLength, splice, utf16Offset } from "../src/document";
-import { diagnose, expect, Instance, register, test } from "./fixtures";
+import { diagnose, expect, Instance, openLink, register, test } from "./fixtures";
 import { action, button, bytes, choose, createLink, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
 
 const text = (page:Page) => page.getByRole("textbox",{name:"Document text"});
@@ -266,7 +266,7 @@ test("an anonymous document link stays read-only and follows changes across a sh
   const viewer = await browser.newPage({viewport:{width:390,height:844}});
   try {
     diagnose(viewer);
-    await viewer.goto(link);
+    await openLink(viewer,link);
     await expect(text(viewer)).toHaveText(note);
     await expect(text(viewer).locator(".italic")).toHaveText("Malcesine");
     await expect(text(viewer).locator(".highlight")).toHaveText("08:15");

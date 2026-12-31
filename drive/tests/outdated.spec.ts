@@ -3,7 +3,7 @@ import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:f
 import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { expect, register, test, type Instance } from "./fixtures";
+import { expect, openLink, register, test, type Instance } from "./fixtures";
 import { add, answerReload, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
 
@@ -292,7 +292,7 @@ test("Drive and Admin recover when a page loads without its app",async({drive,pa
   const admin=await browser.newPage();
   const visitor=await browser.newPage();
   try {
-    await guest.goto(link);
+    await openLink(guest,link);
     await expect(heading(guest,"Drive couldn’t start")).toBeVisible();
     await screenshot(guest,"start-failed");
     await admin.goto(drive.origin+"/admin/#users");
@@ -328,7 +328,7 @@ test("a visitor returns to a shared link after an update, and staying keeps it o
   const busy=await browser.newPage();
   try {
     for (const tab of [visitor,busy]) {
-      await tab.goto(link);
+      await openLink(tab,link);
       await expect(open(tab,"Tides.epub")).toBeVisible();
       await mark(tab);
     }

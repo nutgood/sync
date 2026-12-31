@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { randomBytes } from "node:crypto";
-import { expect, inspectWorker, Instance, register, test } from "./fixtures";
+import { expect, inspectWorker, Instance, openLink, register, test } from "./fixtures";
 import { action, add, button, bytes, dialog, field, heading, newFolder, open, pair, screenshot, sync } from "./actions";
 
 const confirm = (page:Page,name="Empty trash") => dialog(page).getByRole("button",{name,exact:true});
@@ -265,7 +265,7 @@ test("emptying trash keeps a shared space reachable and its link revocable",asyn
   await expect(details(page,"Public update.txt")).toBeVisible();
   const viewer=await browser.newPage();
   try{
-    await viewer.goto(link);
+    await openLink(viewer,link);
     await expect(viewer.getByRole("region",{name:"File preview"})).toContainText("The tide is out.");
     await expect(button(viewer,"Empty trash")).toHaveCount(0);
     await action(page,"Public update.txt","Manage access");

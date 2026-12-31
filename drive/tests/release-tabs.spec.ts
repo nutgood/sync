@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { action, add, button, bytes, createLink, field, heading, open, reloadDocument, screenshot, signOut, sync } from "./actions";
 import { driveWeb } from "./drive-web";
-import { credentials, expect, finishSetup, register, test } from "./fixtures";
+import { credentials, expect, finishSetup, openLink, register, test } from "./fixtures";
 import { Provider } from "./oidc-provider";
 import { split } from "./split";
 
@@ -166,7 +166,7 @@ test("three OIDC tabs recover offline files through a Drive update and Sync rest
     const link=await createLink(page,name);
     const guest=await browser.newPage();
     try {
-      await guest.goto(link);
+      await openLink(guest,link);
       const result=await bytes(guest,()=>button(guest,"Download").click());
       expect(result.data.equals(original)).toBe(true);
     } finally { await guest.close(); }

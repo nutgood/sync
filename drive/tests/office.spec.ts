@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate";
 import { docx, odf, pptx, tableXlsx, xlsx } from "./office-fixtures";
-import { credentials, expect, register, test, Instance } from "./fixtures";
+import { credentials, expect, openLink, register, test, Instance } from "./fixtures";
 import { action, add, button, bytes, choose, createLink, dialog, field, heading, newFolder, open, pair, screenshot, signOut, sync } from "./actions";
 import manifest from "../src/office/engine.json" with { type: "json" };
 import { PreviewIndex } from "../src/office/preview-index";
@@ -297,7 +297,7 @@ test("a link recipient can read an Office file without an account or edit contro
   await sync(page);
   const link=await createLink(page,"Fieldwork.odp");
   const guest=await browser.newPage();
-  await guest.goto(link);
+  await openLink(guest,link);
   await button(guest,"Open preview").click();
   await expect(guest.getByText("Survey results",{exact:true})).toBeVisible();
   await expect(button(guest,"Edit")).toHaveCount(0);

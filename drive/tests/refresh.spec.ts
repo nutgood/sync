@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { add, button, bytes, createLink, field, heading, open, reloadDocument, signOut, sync } from "./actions";
-import { readableHome, inspectWorker, expect, Instance, password, register, test } from "./fixtures";
+import { readableHome, inspectWorker, expect, Instance, password, openLink, register, test } from "./fixtures";
 
 const fallback=process.env.DRIVE_TEST_ROLLBACK_WEB;
 const legacy=process.env.DRIVE_TEST_PREVIOUS_WEB;
@@ -67,7 +67,7 @@ for (const {name,from:previous,to,format} of cases) test(name,async ({ page, con
   const link=await createLink(page,"Pending.bin");
   const guest=await browser.newPage();
   try {
-    await guest.goto(link);
+    await openLink(guest,link);
     const result=await bytes(guest,()=>button(guest,"Download").click());
     expect(result.data.equals(data)).toBe(true);
   } finally { await guest.close(); }
@@ -107,7 +107,7 @@ test("a shared worker can reopen a file staged while the server was stopped",asy
   const link = await createLink(second,name);
   const guest = await browser.newPage();
   try {
-    await guest.goto(link);
+    await openLink(guest,link);
     const result = await bytes(guest,()=>button(guest,"Download").click());
     expect(result.data.equals(data)).toBe(true);
   } finally { await guest.close(); }
