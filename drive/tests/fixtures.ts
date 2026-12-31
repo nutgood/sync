@@ -162,12 +162,17 @@ export function openLink(page: Page, url: string) {
   return openInitialPage(page, url, local ? "share link" : undefined);
 }
 
+export function openAdminUsers(page: Page, origin: string) {
+  const local = /^http:\/\/127\.0\.0\.1:\d+$/.test(origin);
+  return openInitialPage(page, origin + "/admin/#users", local ? "admin" : undefined);
+}
+
 // With Cross-Origin-Opener-Policy: same-origin, Playwright WebKit on
 // Linux can stay on about:blank after the server sends the first page.
 // We cannot distinguish that stall from a slow server, so report it.
 // Only repeat the initial local GET before the browser sees a response.
 // Never repeat a sign-in, an API request or a transfer.
-async function openInitialPage(page: Page, url: string, local?: "setup" | "share link") {
+async function openInitialPage(page: Page, url: string, local?: "setup" | "share link" | "admin") {
   if (!local || process.platform !== "linux" || page.context().browser()?.browserType().name() !== "webkit"
     || page.url() !== "about:blank") {
     await page.goto(url);

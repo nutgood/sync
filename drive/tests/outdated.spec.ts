@@ -3,7 +3,7 @@ import { cpSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:f
 import { resolve } from "node:path";
 import type { Page } from "@playwright/test";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
-import { expect, openLink, register, test, type Instance } from "./fixtures";
+import { expect, openAdminUsers, openLink, openSetup, register, test, type Instance } from "./fixtures";
 import { add, answerReload, button, createLink, dialog, heading, newFolder, open, pair, reloadDocument, screenshot, sync } from "./actions";
 import { blank } from "../src/office/new";
 
@@ -103,7 +103,7 @@ test("an Office window that was already loaded names the update for the parts it
   await expect(dialog(page).getByText("Blank page")).toBeVisible();
   await button(page,"Close file").click();
   const other=await context.newPage();
-  await other.goto(drive.origin);
+  await openSetup(other,drive.origin);
   await expect(heading(other,"My drive").or(button(other,"Sign in"))).toBeVisible();
   const shared=await heading(other,"My drive").isVisible();
   await serve(drive,nextRelease());
@@ -295,7 +295,7 @@ test("Drive and Admin recover when a page loads without its app",async({drive,pa
     await openLink(guest,link);
     await expect(heading(guest,"Drive couldn’t start")).toBeVisible();
     await screenshot(guest,"start-failed");
-    await admin.goto(drive.origin+"/admin/#users");
+    await openAdminUsers(admin,drive.origin);
     await expect(heading(admin,"Sync admin couldn’t start")).toBeVisible();
     await screenshot(admin,"admin-start-failed");
     await serve(drive);
@@ -308,7 +308,7 @@ test("Drive and Admin recover when a page loads without its app",async({drive,pa
 
     // The page's own script is gone, so nothing can run on it.
     await serve(drive,without(/assets\/index-[\w-]{8}\.js/));
-    await visitor.goto(drive.origin);
+    await openSetup(visitor,drive.origin);
     await expect(heading(visitor,"Still loading")).toBeHidden();
     await expect(heading(visitor,"Still loading")).toBeVisible();
     await screenshot(visitor,"slow-start");
