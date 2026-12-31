@@ -226,7 +226,7 @@ impl Catalog {
             // The physical Trash name is the only copy in managed mode.
             // Record post-rename ctime so a later write through an open
             // descriptor cannot be mistaken for the same version.
-            let at = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
+            let at = paths::current(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
             if !item.stamp.matches_identity(&at) {
                 return Err(Fault::Conflict);
             }

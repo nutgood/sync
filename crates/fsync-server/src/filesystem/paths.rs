@@ -177,12 +177,47 @@ pub(super) fn inspect(parent: &File, path: &str) -> Result<Option<Stamp>> {
 /// Refresh metadata for mutation/recovery decisions even on a client
 /// with a warm NFS attribute cache. Directory scans use the cheaper inspect.
 pub(super) fn current(parent: &File, path: &str) -> Result<Option<Stamp>> {
-    match within(parent, path, OFlags::PATH) {
+    retry_stale_lookup(|| match within(parent, path, OFlags::PATH) {
         Ok(file) => Stamp::read(&file, AtFlags::STATX_FORCE_SYNC),
         Err(Fault::Conflict | Fault::Bad(_)) => Ok(None),
         Err(e) => Err(e),
+    })
+}
+
+// A peer can replace a file while SMB still caches its old handle.
+// Reopen the name once so the caller can compare the new identity.
+// A stale mount must still return an error, never a missing entry.
+fn retry_stale_lookup(mut lookup: impl FnMut() -> Result<Option<Stamp>>) -> Result<Option<Stamp>> {
+    match lookup() {
+        Err(Fault::Io(e)) if e.kind() == std::io::ErrorKind::StaleNetworkFileHandle => lookup(),
+        other => other,
     }
 }
+
+#[test]
+fn only_a_stale_handle_reopens_the_name_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = root(dir.path()).unwrap();
+    let expected = Stamp::require(&parent).unwrap();
+    let mut replies = [Err(Errno::STALE.into()), Ok(Some(expected.clone()))].into_iter();
+    assert_eq!(
+        retry_stale_lookup(|| replies.next().unwrap()).unwrap(),
+        Some(expected)
+    );
+
+    for (error, attempts) in [(Errno::STALE, 2), (Errno::IO, 1), (Errno::ACCESS, 1)] {
+        let mut calls = 0;
+        let result = retry_stale_lookup(|| {
+            calls += 1;
+            Err(error.into())
+        });
+        assert!(
+            matches!(result, Err(Fault::Io(e)) if e.raw_os_error() == Some(error.raw_os_error()))
+        );
+        assert_eq!(calls, attempts);
+    }
+}
+
 /// On Linux a second spelling of an SMB directory can disable server file
 /// IDs across the mount. Detect aliases using a private regular file.
 pub(super) fn ascii_aliases(dir: &File, marker: &str) -> Result<bool> {

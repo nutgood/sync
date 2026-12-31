@@ -126,6 +126,8 @@ class Inventory(unittest.TestCase):
                 ("e2e", "storage::renames::spellings_on_a_real_volume_that_ignores_case", env),
                 ("server", "filesystem::tests::native_nfs_round_trip",
                  {"FSYNC_TEST_NATIVE_NFS": str(mounts["nfs"].resolve())}),
+                ("server", "filesystem::tests::native_smb_round_trip",
+                 {"FSYNC_TEST_NATIVE_SMB": str(mounts["smb"].resolve())}),
                 ("server", "filesystem::tests::a_new_spelling_keeps_the_item_on_storage_that_ignores_case", env),
             ]
             self.assertCountEqual(failed, [case for _, case, _ in expected])
@@ -134,7 +136,7 @@ class Inventory(unittest.TestCase):
             self.assertEqual(run.call_count, len(expected))
             self.assertEqual(list(mounts["smb"].iterdir()), [])
 
-    def test_storage_skips_mount_checks_without_nfs_or_case_folding(self):
+    def test_storage_also_checks_uploads_on_case_sensitive_smb(self):
         script = str(ROOT / "scripts/test-storage.py")
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -143,11 +145,16 @@ class Inventory(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             check = runpy.run_path(script)["mount_checks"]
-            with patch.object(Path, "exists", return_value=False):
-                for share in (None, Path(tmp)):
-                    self.assertEqual(check("e2e", {"nfs": None, "smb": share}, {}, False), [])
+            self.assertEqual(check("e2e", {"nfs": None, "smb": None}, {}, False), [])
             build.assert_not_called()
             run.assert_not_called()
+            with patch.object(Path, "exists", return_value=False):
+                self.assertEqual(check("e2e", {"nfs": None, "smb": Path(tmp)}, {}, False), [])
+            build.assert_called_once_with(False)
+            run.assert_called_once_with(
+                build.return_value, "filesystem::tests::native_smb_round_trip", "--ignored",
+                env={"FSYNC_TEST_NATIVE_SMB": str(Path(tmp).resolve())},
+            )
 
     def test_a_timeout_identifies_the_case(self):
         output = io.StringIO()

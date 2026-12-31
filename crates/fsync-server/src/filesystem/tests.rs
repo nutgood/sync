@@ -904,27 +904,81 @@ fn a_file_or_folder_moved_behind_a_symlink_keeps_its_history() {
     }
 }
 
+fn mounted_library(
+    base: &std::path::Path,
+    history: &str,
+) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    // Keep the SQLite index local. Only the exported directory and its
+    // private sibling belong on the mount.
+    let (local, cfg) = setup();
+    let mounted = tempfile::tempdir_in(base).unwrap();
+    let remote = mounted.path();
+    fs::create_dir(remote.join("photos")).unwrap();
+    let cfg = cfg
+        .replace(
+            &format!("{}/photos", local.path().display()),
+            &format!("{}/photos", remote.display()),
+        )
+        .replace(
+            &format!("{}/state", local.path().display()),
+            &format!("{}/state", remote.display()),
+        )
+        .replace("history=\"full\"", &format!("history=\"{history}\""));
+    (local, mounted, cfg)
+}
+
+#[test]
+#[ignore = "set FSYNC_TEST_NATIVE_SMB to a disposable SMB directory, then run with --ignored"]
+fn native_smb_round_trip() {
+    let base = std::env::var_os("FSYNC_TEST_NATIVE_SMB").expect("missing test mount");
+    let user = &[1; 48];
+    for history in ["full", "managed"] {
+        let (local, mounted, cfg) = mounted_library(base.as_ref(), history);
+        let root = mounted.path().join("photos");
+        let db = open(local.path(), &cfg, ManualClock::new(100)).unwrap();
+        // The first save changes the staged file's mode before copying
+        // its history. A cached ctime can make this look like a conflict.
+        let key = start(&db, "draft.txt", 5, None);
+        db.part(user, key.clone(), 0, b"start").unwrap();
+        let first = db.finish(user, key.clone(), None).unwrap();
+        assert_eq!(db.finish(user, key, None).unwrap(), first);
+        assert_eq!(content(&db, &first), "start");
+
+        // An outside save at the same name and size really is a conflict.
+        // Retry the same upload as a copy without a scan in between.
+        let key = start(&db, "draft.txt", 5, Some(&first));
+        db.part(user, key.clone(), 0, b"drive").unwrap();
+        fs::write(root.join("other.tmp"), b"other").unwrap();
+        fs::rename(root.join("other.tmp"), root.join("draft.txt")).unwrap();
+        assert!(matches!(
+            db.finish(user, key.clone(), None),
+            Err(Fault::Conflict)
+        ));
+        let copy = db.finish(user, key, Some("copy.txt".into())).unwrap();
+        assert_ne!(first.node, copy.node);
+        assert_eq!(fs::read(root.join("draft.txt")).unwrap(), b"other");
+        assert_eq!(fs::read(root.join("copy.txt")).unwrap(), b"drive");
+        // A move through Trash changes ctime without changing the bytes.
+        let deleted = db.delete(copy.target()).unwrap();
+        let restored = db.restore(deleted.target(), None, None, None).unwrap();
+        assert_eq!((restored.node, restored.version), (copy.node, copy.version));
+        assert_eq!(content(&db, &restored), "drive");
+        if history == "full" {
+            let (mut original, _) = db.retained(first.node, first.version).unwrap();
+            let mut text = String::new();
+            original.read_to_string(&mut text).unwrap();
+            assert_eq!(text, "start");
+        }
+    }
+}
+
 #[test]
 #[ignore = "set FSYNC_CASEFOLD_DIR to an empty directory that ignores case"]
 fn a_new_spelling_keeps_the_item_on_storage_that_ignores_case() {
     let base = std::env::var_os("FSYNC_CASEFOLD_DIR").unwrap();
     for history in ["managed", "full"] {
-        let (t, cfg) = setup();
-        let folded = tempfile::tempdir_in(&base).unwrap();
+        let (t, folded, cfg) = mounted_library(base.as_ref(), history);
         let d = folded.path();
-        fs::create_dir(d.join("photos")).unwrap();
-        // Only the exported directory and its private sibling are on the
-        // mount. Keep the SQLite index on the local filesystem.
-        let cfg = cfg
-            .replace(
-                &format!("{}/photos", t.path().display()),
-                &format!("{}/photos", d.display()),
-            )
-            .replace(
-                &format!("{}/state", t.path().display()),
-                &format!("{}/state", d.display()),
-            )
-            .replace("history=\"full\"", &format!("history=\"{history}\""));
         let db = open(t.path(), &cfg, ManualClock::new(100)).unwrap();
         let root = d.join("photos");
         fs::write(root.join("IMG.JPG"), "a photo").unwrap();
@@ -2070,19 +2124,10 @@ fn resumption_checksums_cover_each_block_and_the_exact_durable_tail() {
 #[ignore = "set FSYNC_TEST_NATIVE_NFS to a disposable NFS directory, then run with --ignored"]
 fn native_nfs_round_trip() {
     let root = std::env::var_os("FSYNC_TEST_NATIVE_NFS").expect("missing test mount");
-    let nas = tempfile::tempdir_in(root).unwrap();
-    let (t, cfg) = setup();
+    let (t, nas, cfg) = mounted_library(root.as_ref(), "full");
     let d = t.path();
-    let base = nas.path().display().to_string();
-    let cfg = cfg
-        .replace(
-            &format!("{}/photos", d.display()),
-            &format!("{base}/photos"),
-        )
-        .replace(&format!("{}/state", d.display()), &format!("{base}/state"));
     let cfg = format!("{cfg}require_nfs=true\n");
     let dir = nas.path().join("photos");
-    fs::create_dir(&dir).unwrap();
     let clock = ManualClock::new(10);
     let db = open(d, &cfg, clock.clone()).unwrap();
     fs::write(dir.join("photo"), "street").unwrap();

@@ -56,6 +56,7 @@ ELSEWHERE = {
     "fsync_server::filesystem::tests::a_new_spelling_keeps_the_item_on_storage_that_ignores_case":
         "scripts/test-storage.py --smb on a share that ignores case",
     "fsync_server::filesystem::tests::native_nfs_round_trip": "scripts/test-storage.py --nfs",
+    "fsync_server::filesystem::tests::native_smb_round_trip": "scripts/test-storage.py --smb",
     "fsync_server::hub::tests::hub_idle_memory": "benchmark",
     "garbage_collection::retired_chunks_under_load": "benchmark",
     "http_references::promotion_*": "scripts/test-postgres-failover.py --references",

@@ -1060,9 +1060,13 @@ a separate PostgreSQL database
 for each case and a random prefix in a temporary FoundationDB instance.
 Omit optional flags to mark their combinations as untested.
 With NFS, the script also checks that an open file stays readable while
-the filesystem library replaces or moves it. If the SMB share ignores
-case, the script tests renames such as `photos` to `Photos` in both
-directions and checks that the library keeps file IDs stable.
+the filesystem library replaces or moves it. On SMB, the script uploads
+a file, replaces it outside Sync and checks that **Save a copy** keeps
+both edits. It also checks that moving the copy to Trash and restoring
+it keeps the same version. It runs these checks with both history settings.
+If the share ignores case, the script tests renames such as `photos`
+to `Photos` in both directions and checks that the library keeps file
+IDs stable.
 These checks run before the matrix. They print their results in the
 terminal and count toward the exit status. The CSV covers the matrix only.
 

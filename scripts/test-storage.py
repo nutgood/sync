@@ -44,6 +44,8 @@ def mount_checks(executable, mounts, clean, foundationdb):
         library.append(("filesystem::tests::native_nfs_round_trip",
                         dict(clean, FSYNC_TEST_NATIVE_NFS=str(nfs.resolve()))))
     if (share := mounts["smb"]) is not None:
+        library.append(("filesystem::tests::native_smb_round_trip",
+                        dict(clean, FSYNC_TEST_NATIVE_SMB=str(share.resolve()))))
         # Probe in a fresh directory. Case-sensitive shares still run the matrix.
         with tempfile.TemporaryDirectory(dir=share) as probe:
             (Path(probe) / "Probe").touch()

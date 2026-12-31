@@ -420,7 +420,7 @@ impl Catalog {
             if let Some(key) = &item.trash
                 && version.is_none()
             {
-                let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
+                let stamp = paths::current(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
                 if !item.stamp.matches_identity(&stamp) {
                     return Err(Fault::Conflict);
                 }
@@ -607,7 +607,7 @@ impl Catalog {
     }
 
     fn protect_trash(&self, item: &Item, key: &str) -> Result<ProtectedTrash> {
-        let stamp = paths::inspect(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
+        let stamp = paths::current(&self.dirs.trash, key)?.ok_or(Fault::Conflict)?;
         if !item.stamp.matches_identity(&stamp) || stamp.kind != Kind::File {
             return Err(Fault::Conflict);
         }
@@ -675,7 +675,9 @@ impl Catalog {
             let file = paths::staged(&self.dirs.work, &key, false)?;
             super::attributes::inherit(&self.info, &file, &dir, existing.as_ref())?;
         }
-        let stamp = paths::inspect(&self.dirs.work, &key)?.ok_or(Fault::Conflict)?;
+        // chmod can leave a local ctime in the SMB client's cache. Use
+        // the same server metadata that snapshot and the journal verify.
+        let stamp = paths::current(&self.dirs.work, &key)?.ok_or(Fault::Conflict)?;
         self.dirs.work.sync_all()?;
         let mut held = 0;
         let mut intent = Intent::new(
