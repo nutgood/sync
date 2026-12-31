@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Page } from "@playwright/test";
 import type {} from "../../../crates/fsync-web/example/test";
 import { type StorageTarget, transferHost } from "./host";
-import { expect } from "../fixtures";
+import { expect, openSetup } from "../fixtures";
 
 // Disposable local identity. The recovery text, code comparisons and login
 // tokens stay in the test pages and are never included in assertion output.
@@ -10,7 +10,7 @@ export async function openAccount(page: Page, storage?: StorageTarget) {
   const host = await transferHost(storage, "transfer-example");
   const credential = randomBytes(32).toString("hex");
   async function open(tab: Page, invite?: string) {
-    await tab.goto(host.app);
+    await openSetup(tab, host.app);
     return tab.evaluate(async ({origin, credential, invite, label}) => {
       const username = "sample";
       const startedAt = Date.now();
