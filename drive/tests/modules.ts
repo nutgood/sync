@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer, type ViteDevServer } from "vite";
 import { test as base, expect, type Page } from "@playwright/test";
+import { openModulePage } from "./fixtures";
 
 const isolation={
   "Cross-Origin-Opener-Policy":"same-origin",
@@ -50,7 +51,7 @@ export const test=base.extend<{sources:Page},{vite:string}>({
     // A long compilation can outlast an idle connection, so allow a retry.
     if(browserName==="chromium")
       await page.route(vite+"**",async route=>route.fulfill({response:await route.fetch({maxRetries:3})}));
-    await page.goto(vite+"blank");
+    await openModulePage(page,vite);
     await use(page);
   },
 });

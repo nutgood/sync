@@ -168,12 +168,20 @@ export function openAdmin(page: Page, origin: string, section?: "users") {
   return openInitialPage(page, url, local ? "admin" : undefined);
 }
 
+// The module test server returns an empty HTML document here. The test
+// imports its scripts only after this navigation finishes.
+export function openModulePage(page: Page, origin: string) {
+  const url = origin + "blank";
+  const local = /^http:\/\/127\.0\.0\.1:\d+\/blank$/.test(url);
+  return openInitialPage(page, url, local ? "module" : undefined);
+}
+
 // With Cross-Origin-Opener-Policy: same-origin, Playwright WebKit on
 // Linux can stay on about:blank after the server sends the first page.
 // We cannot distinguish that stall from a slow server, so report it.
 // Only repeat the initial local GET before the browser sees a response.
 // Never repeat a sign-in, an API request or a transfer.
-async function openInitialPage(page: Page, url: string, local?: "setup" | "share link" | "admin") {
+async function openInitialPage(page: Page, url: string, local?: "setup" | "share link" | "admin" | "module") {
   if (!local || process.platform !== "linux" || page.context().browser()?.browserType().name() !== "webkit"
     || page.url() !== "about:blank") {
     await page.goto(url);
