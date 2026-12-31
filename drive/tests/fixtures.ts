@@ -75,7 +75,8 @@ export class Instance {
     child.stderr.on("data", chunk => { this.diagnostics += String(chunk); });
     await new Promise<void>((done, fail) => {
       child.once("error", fail);
-      child.once("exit", code => fail(new Error("Drive exited (" + code + ") " + this.diagnostics.slice(-1000))));
+      // Wait for stderr to drain before classifying a startup bind failure.
+      child.once("close", code => fail(new Error("Drive exited (" + code + ") " + this.diagnostics.slice(-1000))));
       const lines = createInterface({ input: child.stdout });
       lines.on("line", line => {
         if (line.startsWith("Drive is listening at ") || line.startsWith("Sync API is listening at ")) {

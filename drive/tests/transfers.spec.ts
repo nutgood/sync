@@ -2,12 +2,9 @@ import { randomBytes } from "node:crypto";
 import { unzipSync } from "fflate";
 import { truncate, writeFile } from "node:fs/promises";
 import { action, add, button, bytes, dialog, field, newFolder, open, pair, screenshot, sync } from "./actions";
-import { once } from "node:events";
-import { createServer, request } from "node:http";
+import { proxied } from "./proxy";
 import type { Page } from "@playwright/test";
 import { readableHome, inspectWorker, expect, Instance, register, test } from "./fixtures";
-import type { Duplex } from "node:stream";
-import { forwardUpgrade, loopbackPort } from "./ports";
 
 async function disconnectForUpload(page: Page, drive: Instance) {
   const context = page.context();
@@ -151,41 +148,18 @@ test("remaining bytes decrease on acknowledgement and the progress panel stays u
 });
 
 test("a proxy blocking WebSockets still allows automatic uploads and downloads across browsers", async ({ page, browser }) => {
-  // Use a real HTTP proxy. Page routes do not see a shared worker's WebSocket.
-  const port=await loopbackPort();
-  let blocked=0;
-  const proxy=createServer((req,res)=>{
-    const upstream=request({hostname:"127.0.0.1",port,path:req.url,headers:req.headers,method:req.method},reply=>{
-      res.writeHead(reply.statusCode!,reply.headers);
-      reply.pipe(res);
-    });
-    upstream.on("error",()=>res.destroy());
-    res.on("close",()=>upstream.destroy());
-    req.pipe(upstream);
-  });
-  let allowUpgrades=false;
-  const sockets=new Set<Duplex>();
-  proxy.on("upgrade",(req,socket,head)=>{
-    if (allowUpgrades) forwardUpgrade(Number(port),sockets,req,socket,head);
-    else { blocked++; socket.destroy(); }
-  });
-  proxy.listen(0,"127.0.0.1");
-  await once(proxy,"listening");
-  const address=proxy.address();
-  if (!address || typeof address==="string") throw new Error("Missing proxy address");
-  const origin="http://127.0.0.1:"+address.port;
-  const server=new Instance([],{DRIVE_PUBLIC_URL:origin});
-  server.origin="http://127.0.0.1:"+port;
-  const peer=await browser.newPage();
+  const site=await proxied();
+  site.blockUpgrades=true;
+  let peer: Page | undefined;
   try {
-    await server.start(true);
-    await register(page,server.setup);
-    await pair(page,peer,origin);
-    await expect.poll(()=>blocked).toBeGreaterThanOrEqual(2);
+    peer=await browser.newPage();
+    await register(page,site.server.setup);
+    await pair(page,peer,site.origin);
+    await expect.poll(()=>site.blockedUpgrades).toBeGreaterThanOrEqual(2);
     const data=randomBytes(100_000);
     await add(page,"Tunnel.bin",data,"application/octet-stream");
     await expect(open(peer,"Tunnel.bin")).toBeVisible();
-    const file=await bytes(peer,()=>action(peer,"Tunnel.bin","Download"));
+    const file=await bytes(peer,()=>action(peer!,"Tunnel.bin","Download"));
     expect(file.data.equals(data)).toBe(true);
     await newFolder(peer,"Receipt");
     await expect(open(page,"Receipt")).toBeVisible();
@@ -194,16 +168,12 @@ test("a proxy blocking WebSockets still allows automatic uploads and downloads a
     await expect(dialog(page).getByText("Reconnecting",{exact:true})).toBeVisible();
     await screenshot(page,"http-fallback");
     // Restore live updates without a reload, a new edit or a manual sync.
-    allowUpgrades=true;
+    site.blockUpgrades=false;
     await button(peer,"Sync details").click();
     await Promise.all([page,peer].map(tab =>
       expect(dialog(tab).getByText("Connected",{exact:true})).toBeVisible({timeout:20_000})));
   } finally {
-    proxy.close();
-    proxy.closeAllConnections();
-    for (const socket of sockets) socket.destroy();
-    await peer.close();
-    await server.cleanup();
+    await Promise.all([peer?.close(),site.close()]);
   }
 });
 
