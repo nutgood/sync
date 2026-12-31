@@ -1,5 +1,5 @@
 import { recoveryFile } from "../src/recovery";
-import { expect, test as base, type BrowserContext, type Page } from "@playwright/test";
+import { errors, expect, test as base, type BrowserContext, type Page } from "@playwright/test";
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
@@ -149,8 +149,35 @@ export async function credentials(page: Page, username: string, setup: boolean, 
   await page.getByRole("button", { name: setup ? "Create account" : "Sign in", exact: true }).click();
 }
 
+// With Cross-Origin-Opener-Policy: same-origin, Playwright WebKit on
+// Linux can stay on about:blank after the server sends the first page.
+// We cannot distinguish that stall from a slow server, so report it.
+// Only repeat the initial local GET before the browser sees a response.
+// The setup code stays in the fragment and registration happens later.
+async function openSetup(page: Page, url: string) {
+  if (process.platform !== "linux" || page.context().browser()?.browserType().name() !== "webkit"
+    || page.url() !== "about:blank" || !/^http:\/\/127\.0\.0\.1:\d+\/#setup=.+$/.test(url)) {
+    await page.goto(url);
+    return;
+  }
+  let responded = false;
+  const response = () => { responded = true; };
+  page.on("response", response);
+  try {
+    await page.goto(url, { waitUntil: "commit", timeout: 15_000 });
+  } catch (err) {
+    if (!(err instanceof errors.TimeoutError) || responded || page.url() !== "about:blank") throw err;
+    console.warn("WebKit stayed on a blank page. Reopening the local setup page once.");
+    await page.goto(url);
+    return;
+  } finally {
+    page.off("response", response);
+  }
+  await page.waitForLoadState("load");
+}
+
 export async function register(page: Page, url: string, username = "robin") {
-  await page.goto(url);
+  await openSetup(page, url);
   if (process.env.DRIVE_SCREENSHOTS && username === "robin") {
     await page.locator(".auth-art img").evaluate(el => (el as HTMLImageElement).decode());
     await page.screenshot({path: process.env.DRIVE_SCREENSHOTS + "/setup.png"});
